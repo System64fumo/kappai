@@ -699,79 +699,85 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 			y[i] = dot_fn(x, Wb + ((size_t)i * k), k);                                             \
 	}
 
-#define MK_A64_REPACKED_I8MM(fn, row_fn, group_bytes, decode_fn)                                    \
-	static void fn(const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,       \
-				   float *restrict y, int y_row_stride, int n, int k, int m) {                      \
-		const int	   blocks_per_row = k / 32;                                                     \
-		const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q4_0_block);                \
-		const uint8_t *Wb			  = w;                                                          \
-		int			   i			  = 0;                                                          \
-		for (; i + MR <= n; i += MR) {                                                              \
-			const uint8_t *group = Wb + ((size_t)i * row_stride);                                   \
-			int			   t	 = 0;                                                               \
-			for (; t + I8MM_NR <= m; t += I8MM_NR) {                                                \
-				float32x4_t facc[MR / 2][I8MM_NR / 2];                                              \
-				for (int p = 0; p < MR / 2; p++)                                                    \
-					for (int c = 0; c < I8MM_NR / 2; c++)                                           \
-						facc[p][c] = vdupq_n_f32(0.0f);                                             \
-				const q8_0_block *xrow[I8MM_NR];                                                    \
-				for (int c = 0; c < I8MM_NR; c++)                                                   \
-					xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);                        \
-				for (int bi = 0; bi < blocks_per_row; bi++) {                                       \
-					const uint8_t *blk = group + (size_t)bi * (group_bytes);                        \
-					PREFETCH(blk + (group_bytes));                                                  \
-					int8x16_t xq_lo[I8MM_NR];                                                       \
-					int8x16_t xq_hi[I8MM_NR];                                                       \
-					float	  xd[I8MM_NR];                                                          \
-					for (int c = 0; c < I8MM_NR; c++) {                                             \
-						xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);                                  \
-						xq_lo[c] = vld1q_s8(xrow[c][bi].qs);                                        \
-						xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);                                   \
-					}                                                                               \
-					int8x16_t bvec[I8MM_NR / 2][4];                                                 \
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {                                      \
-						const int ca = 2 * cp;                                                      \
-						const int cb = 2 * cp + 1;                                                  \
-						bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb])); \
-						bvec[cp][1] =                                                               \
-							vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));          \
-						bvec[cp][2] = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));  \
-						bvec[cp][3] =                                                               \
-							vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));          \
-					}                                                                               \
-					for (int p = 0; p < MR / 2; p++) {                                              \
-						int8x16_t avec[4];                                                          \
-						float	  dwa, dwb;                                                         \
-						decode_fn(blk, p, avec, &dwa, &dwb);                                        \
-						const float32x4_t srow = vcombine_f32(vdup_n_f32(dwa), vdup_n_f32(dwb));    \
-						for (int cp = 0; cp < I8MM_NR / 2; cp++) {                                  \
-							const float32x4_t dcol = vzip1q_f32(vdupq_n_f32(xd[2 * cp]),            \
-																vdupq_n_f32(xd[(2 * cp) + 1]));     \
-							int32x4_t		  s	   = vdupq_n_s32(0);                                \
-							s					   = vmmlaq_s32(s, avec[0], bvec[cp][0]);           \
-							s					   = vmmlaq_s32(s, avec[1], bvec[cp][1]);           \
-							s					   = vmmlaq_s32(s, avec[2], bvec[cp][2]);           \
-							s					   = vmmlaq_s32(s, avec[3], bvec[cp][3]);           \
-							facc[p][cp] =                                                           \
-								vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));    \
-						}                                                                           \
-					}                                                                               \
-				}                                                                                   \
-				for (int p = 0; p < MR / 2; p++) {                                                  \
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {                                      \
-						float tmp[4];                                                               \
-						vst1q_f32(tmp, facc[p][cp]);                                                \
-						y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];    \
-						y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];    \
-						y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];    \
-						y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];    \
-					}                                                                               \
-				}                                                                                   \
-			}                                                                                       \
-			for (; t < m; t++)                                                                      \
-				row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                              \
-					   y + ((size_t)t * y_row_stride) + i, MR, k);                                  \
-		}                                                                                           \
+#define MK_A64_I8MM_COL_TILES(NC, loop, group, group_bytes, decode_fn)                             \
+	loop {                                                                                         \
+		float32x4_t facc[MR / 2][NC / 2];                                                          \
+		for (int p = 0; p < MR / 2; p++)                                                           \
+			for (int c = 0; c < NC / 2; c++)                                                       \
+				facc[p][c] = vdupq_n_f32(0.0f);                                                    \
+		const q8_0_block *xrow[NC];                                                                \
+		for (int c = 0; c < NC; c++)                                                               \
+			xrow[c] = xq + ((size_t)MIN(t + c, m - 1) * xq_row_stride_blocks);                     \
+		for (int bi = 0; bi < blocks_per_row; bi++) {                                              \
+			const uint8_t *blk = group + (size_t)bi * (group_bytes);                               \
+			PREFETCH(blk + (group_bytes));                                                         \
+			int8x16_t xq_lo[NC];                                                                   \
+			int8x16_t xq_hi[NC];                                                                   \
+			float	  xd[NC];                                                                      \
+			for (int c = 0; c < NC; c++) {                                                         \
+				xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);                                         \
+				xq_lo[c] = vld1q_s8(xrow[c][bi].qs);                                               \
+				xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);                                          \
+			}                                                                                      \
+			int8x16_t bvec[NC / 2][4];                                                             \
+			for (int cp = 0; cp < NC / 2; cp++) {                                                  \
+				const int ca = 2 * cp;                                                             \
+				const int cb = 2 * cp + 1;                                                         \
+				bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));        \
+				bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));      \
+				bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));        \
+				bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));      \
+			}                                                                                      \
+			for (int p = 0; p < MR / 2; p++) {                                                     \
+				int8x16_t avec[4];                                                                 \
+				float	  dwa, dwb;                                                                \
+				decode_fn(blk, p, avec, &dwa, &dwb);                                               \
+				const float32x4_t srow = vcombine_f32(vdup_n_f32(dwa), vdup_n_f32(dwb));           \
+				for (int cp = 0; cp < NC / 2; cp++) {                                              \
+					const float32x4_t dcol =                                                       \
+						vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[(2 * cp) + 1]));        \
+					int32x4_t s = vdupq_n_s32(0);                                                  \
+					s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);                             \
+					s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);                             \
+					s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);                             \
+					s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);                             \
+					facc[p][cp] = vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol)); \
+				}                                                                                  \
+			}                                                                                      \
+		}                                                                                          \
+		for (int p = 0; p < MR / 2; p++) {                                                         \
+			for (int cp = 0; cp < NC / 2; cp++) {                                                  \
+				float tmp[4];                                                                      \
+				vst1q_f32(tmp, facc[p][cp]);                                                       \
+				y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];           \
+				if (t + 2 * cp + 1 < m)                                                            \
+					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];       \
+				y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];           \
+				if (t + 2 * cp + 1 < m)                                                            \
+					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];       \
+			}                                                                                      \
+		}                                                                                          \
+	}
+
+#define MK_A64_REPACKED_I8MM(fn, row_fn, group_bytes, decode_fn)                                   \
+	static void fn(const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,      \
+				   float *restrict y, int y_row_stride, int n, int k, int m) {                     \
+		const int	   blocks_per_row = k / 32;                                                    \
+		const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q4_0_block);               \
+		const uint8_t *Wb			  = w;                                                         \
+		int			   i			  = 0;                                                         \
+		for (; i + MR <= n; i += MR) {                                                             \
+			const uint8_t *group = Wb + ((size_t)i * row_stride);                                  \
+			int			   t	 = 0;                                                              \
+			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + I8MM_NR <= m; t += I8MM_NR), group,          \
+								  group_bytes, decode_fn)                                          \
+			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + 3 == m; t += 3), group, group_bytes,         \
+								  decode_fn)                                                       \
+			MK_A64_I8MM_COL_TILES(2, for (; t + 2 <= m; t += 2), group, group_bytes, decode_fn)    \
+			for (; t < m; t++)                                                                     \
+				row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                             \
+					   y + ((size_t)t * y_row_stride) + i, MR, k);                                 \
+		}                                                                                          \
 	}
 
 #define MK_A64_ROW_DRIVER(fn, wblk_t, xqblk_t, elems, acc_fn)                                      \

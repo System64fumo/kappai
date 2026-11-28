@@ -409,6 +409,7 @@ typedef struct {
 	int				n_heads, pos_start, m, sliding_window, flash_attn;
 	int				n_keys;
 	int				decode_order;
+	int				group_rows;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;

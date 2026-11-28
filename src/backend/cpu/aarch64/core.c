@@ -1370,6 +1370,47 @@ status_code cpu_attention_swa(backend *self, const buffer *q, const buffer *k_ca
 							  n_kv_heads_active);
 }
 
+static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scores) {
+	int pos		   = j->pos_start + row;
+	int n_pos	   = j->n_keys > 0 ? j->n_keys : pos + 1;
+	int attn_start = 0;
+	if (j->sliding_window > 0 && n_pos > j->sliding_window) {
+		attn_start = n_pos - j->sliding_window;
+		n_pos	   = j->sliding_window;
+	}
+	cpu_kv_window_to_slots_base(j->kv_base, &attn_start, &n_pos);
+
+	int			 kvh   = h / j->n_groups;
+	const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+	float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+	if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
+		const uint16_t *k16 =
+			j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		const uint16_t *v16 =
+			j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos, j->n_heads,
+								 j->scale);
+		return;
+	}
+	if (j->kv_quant == KV_QUANT_Q8_0) {
+		const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)kvh * j->kvh_stride) +
+								 ((size_t)attn_start * (size_t)j->hd_stride);
+		const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)kvh * j->kvh_stride) +
+								 ((size_t)attn_start * (size_t)j->hd_stride);
+		q8_preq		   qpq;
+		prequantize_q8_0(qh, j->head_dim, &qpq);
+		cpu_attention_inner_q8_0(k_slice, v_slice, j->hd_stride, &qpq, out_h, j->head_dim, n_pos,
+								 j->scale, j->flash_attn, scores);
+	} else {
+		const uint16_t *k_slice =
+			j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		const uint16_t *v_slice =
+			j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		cpu_attention_inner((uint16_t *)k_slice, (uint16_t *)v_slice, j->hd_stride, qh, out_h,
+							j->head_dim, n_pos, j->scale, j->flash_attn, scores);
+	}
+}
+
 static void cpu_attn_batch_chunk_neon(int begin, int end, int tid, void *ctx) {
 	cpu_attn_batch_job *j			= ctx;
 	int					need_scores = j->pos_start + j->m;
@@ -1377,52 +1418,18 @@ static void cpu_attn_batch_chunk_neon(int begin, int end, int tid, void *ctx) {
 		need_scores = (int)j->kv_rows;
 	float *scores = j->flash_attn ? NULL : cpu_grow_scores(j->p, tid, need_scores);
 
+	if (j->group_rows) {
+		for (int h = begin; h < end; h++)
+			for (int row = 0; row < j->m; row++)
+				cpu_attn_row_head(j, row, h, scores);
+		return;
+	}
 	for (int idx = begin; idx < end; idx++) {
 		int dispatch_row = idx / j->n_heads;
 		int h			 = idx % j->n_heads;
-
-		int row = j->bitrev_perm ? j->bitrev_perm[dispatch_row] : dispatch_row;
-		if (row >= j->m)
-			continue;
-
-		int pos		   = j->pos_start + row;
-		int n_pos	   = j->n_keys > 0 ? j->n_keys : pos + 1;
-		int attn_start = 0;
-		if (j->sliding_window > 0 && n_pos > j->sliding_window) {
-			attn_start = n_pos - j->sliding_window;
-			n_pos	   = j->sliding_window;
-		}
-		cpu_kv_window_to_slots_base(j->kv_base, &attn_start, &n_pos);
-
-		int			 kvh   = h / j->n_groups;
-		const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
-		float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
-		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
-			const uint16_t *k16 =
-				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			const uint16_t *v16 =
-				j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos,
-									 j->n_heads, j->scale);
-			continue;
-		}
-		if (j->kv_quant == KV_QUANT_Q8_0) {
-			const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)kvh * j->kvh_stride) +
-									 ((size_t)attn_start * (size_t)j->hd_stride);
-			const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)kvh * j->kvh_stride) +
-									 ((size_t)attn_start * (size_t)j->hd_stride);
-			q8_preq		   qpq;
-			prequantize_q8_0(qh, j->head_dim, &qpq);
-			cpu_attention_inner_q8_0(k_slice, v_slice, j->hd_stride, &qpq, out_h, j->head_dim,
-									 n_pos, j->scale, j->flash_attn, scores);
-		} else {
-			const uint16_t *k_slice =
-				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			const uint16_t *v_slice =
-				j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			cpu_attention_inner((uint16_t *)k_slice, (uint16_t *)v_slice, j->hd_stride, qh, out_h,
-								j->head_dim, n_pos, j->scale, j->flash_attn, scores);
-		}
+		int row			 = j->bitrev_perm ? j->bitrev_perm[dispatch_row] : dispatch_row;
+		if (row < j->m)
+			cpu_attn_row_head(j, row, h, scores);
 	}
 }
 
@@ -1443,6 +1450,7 @@ static status_code cpu_attention_batch_impl(backend *self, const buffer *q, cons
 		cpu_kv_layer_view_get(p, k_cache, v_cache, layer, n_kv_heads, head_dim, rows);
 
 	int use_bitrev = (m >= ATTN_BITREV_MIN_M);
+	int group_rows = !use_bitrev && m > 1;
 	int m_pow2	   = 1;
 	while (m_pow2 < m)
 		m_pow2 <<= 1;
@@ -1468,11 +1476,12 @@ static status_code cpu_attention_batch_impl(backend *self, const buffer *q, cons
 							  .kvh_stride	  = view.kvh_stride,
 							  .p			  = p,
 							  .bitrev_perm	  = bitrev_perm,
+							  .group_rows	  = group_rows,
 							  .kv_quant		  = p->kv_quant,
 							  .kv_rows		  = rows,
 							  .kv_base		  = base};
 
-	int total		= use_bitrev ? (n_heads * m_pow2) : (n_heads * m);
+	int total		= group_rows ? n_heads : (use_bitrev ? (n_heads * m_pow2) : (n_heads * m));
 	int cur_tid		= tpool_current_tid();
 	int can_recurse = (cur_tid < 0);
 	if (can_recurse && p->pool && p->thread_scratch && total >= 2) {

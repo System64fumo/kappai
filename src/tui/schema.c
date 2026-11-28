@@ -119,6 +119,9 @@ static const field_desc MAIN_FIELDS[] = {
 				 SC_PATH_MAX, "image"),
 	S_MODEL_PATH("llm", "Text encoder", "text encoder GGUF file, relative to the models directory",
 				 llm, SC_PATH_MAX, "language"),
+	S_MODEL_PATH("mtp_model", "MTP model",
+				 "GGUF holding the MTP head; shown when the main model has none", mtp_model,
+				 SC_PATH_MAX, "language"),
 	S_STR("monitor", "Monitor socket", "monitoring socket path, empty = off", monitor, SC_PATH_MAX),
 };
 
@@ -143,7 +146,15 @@ static const field_desc ENGINE_FIELDS[] = {
 	S_MULTI("repack", "Repack", "select weight types to repack", repack, SC_TEXT_MAX,
 			repack_choices, true),
 	S_BOOL("warmup", "Warmup", "pre-process chat template prefix at startup", warmup),
-	S_STR("metrics", "Metrics", "comma list: pp, tg, ttft", metrics, SC_METRICS_MAX),
+	S_STR("metrics", "Metrics", "comma list: pp, tg, ttft, mtp", metrics, SC_METRICS_MAX),
+};
+
+static const field_desc MTP_FIELDS[] = {
+	S_BOOL("enabled", "MTP", "multi-token prediction: draft with the MTP head, verify in one batch",
+		   mtp),
+	S_INT("draft", "Draft tokens", "tokens predicted per round, 1-8", mtp_draft, 1, 8),
+	S_FLT("min_prob", "Min draft prob", "stop drafting below this confidence, 0 = always draft",
+		  mtp_min_prob, 0.0, 1.0),
 };
 
 static const field_desc MOE_FIELDS[] = {
@@ -181,6 +192,7 @@ const schema_tab SCHEMA_TABS[] = {
 	{"main", MAIN_FIELDS, ARRAY_LEN(MAIN_FIELDS)},
 	{"diffusion", DIFFUSION_FIELDS, ARRAY_LEN(DIFFUSION_FIELDS)},
 	{"llm", ENGINE_FIELDS, ARRAY_LEN(ENGINE_FIELDS)},
+	{"mtp", MTP_FIELDS, ARRAY_LEN(MTP_FIELDS)},
 	{"moe", MOE_FIELDS, ARRAY_LEN(MOE_FIELDS)},
 	{"sampling", SAMPLING_FIELDS, ARRAY_LEN(SAMPLING_FIELDS)},
 	{"server", SERVER_FIELDS, ARRAY_LEN(SERVER_FIELDS)},
@@ -370,6 +382,9 @@ void sc_defaults(saved_config *sc) {
 	sc->repeat_penalty = a.repeat_penalty;
 	sc->repeat_last_n  = a.repeat_last_n;
 	sc->warmup		   = a.warmup;
+	sc->mtp			   = c.mtp;
+	sc->mtp_draft	   = c.mtp_draft;
+	sc->mtp_min_prob   = c.mtp_min_prob;
 	sc->server_port	   = a.server_port;
 	sc->server_slots   = a.server_slots;
 
@@ -551,6 +566,7 @@ static const field_desc *find_field(const schema_tab *tab, const char *key, size
 
 #define HCS_SECTION_NONE (-2)
 #define HCS_SECTION_ROOT (-1)
+#define HCS_SECTION_MTP (-3)
 
 static bool section_is_hcs(str_span sec, str_span *device) {
 	if (sec.len == 3 && strncasecmp(sec.p, "hcs", 3) == 0) {
@@ -659,6 +675,11 @@ static int ini_section_line(ini_parser *p, const char *s, size_t len, int line_n
 		snprintf(err, errlen, "line %d: empty section name", line_no);
 		return -1;
 	}
+	if (sec.len == 7 && strncasecmp(sec.p, "hcs:mtp", 7) == 0) {
+		p->hcs_section = HCS_SECTION_MTP;
+		p->skipping	   = false;
+		return 0;
+	}
 	str_span device = {0};
 	if (section_is_hcs(sec, &device)) {
 		p->hcs_used	   = true;
@@ -715,6 +736,15 @@ static int ini_key_line(ini_parser *p, saved_config *sc, const char *s, size_t l
 	memcpy(valbuf, val.p, val.len);
 	valbuf[val.len] = '\0';
 
+	if (!p->tab && p->hcs_section == HCS_SECTION_MTP) {
+		if (strcasecmp(keybuf, "device") != 0 || strlen(valbuf) >= sizeof(sc->mtp_device)) {
+			snprintf(err, errlen, "line %d: invalid key '%s' in section [hcs:mtp]", line_no,
+					 keybuf);
+			return -1;
+		}
+		snprintf(sc->mtp_device, sizeof(sc->mtp_device), "%s", valbuf);
+		return 0;
+	}
 	if (!p->tab) {
 		if (hcs_loader_set(&p->loader, p->hcs_section, keybuf, valbuf, perr, sizeof(perr)) < 0) {
 			snprintf(err, errlen, "line %d: %s", line_no, perr);
@@ -834,6 +864,7 @@ void sc_resolve_model_paths(saved_config *sc) {
 	resolve_in_place(sc->model, sizeof(sc->model));
 	resolve_in_place(sc->vae, sizeof(sc->vae));
 	resolve_in_place(sc->llm, sizeof(sc->llm));
+	resolve_in_place(sc->mtp_model, sizeof(sc->mtp_model));
 }
 
 static void write_hcs(FILE *fp, const hcs_config *h) {
@@ -908,6 +939,8 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 	}
 
 	write_hcs(fp, &sc->hcs);
+	if (sc->mtp_device[0])
+		fprintf(fp, "[hcs:mtp]\ndevice = %s\n\n", sc->mtp_device);
 
 	if (fclose(fp) != 0) {
 		snprintf(err, errlen, "cannot write '%s': %s", tmp, strerror(errno));
@@ -941,11 +974,16 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->seed		  = sc->seed;
 	cfg->ctx_size	  = sc->ctx_size;
 	hcs_materialize(&sc->hcs, sc->model, cfg);
-	cfg->use_mmap	 = sc->use_mmap;
-	cfg->flash_attn	 = sc->flash_attn;
-	cfg->moe_stream	 = sc->moe_stream;
-	cfg->moe_preload = sc->moe_preload;
-	cfg->reasoning	 = sc->reasoning;
+	cfg->use_mmap	  = sc->use_mmap;
+	cfg->flash_attn	  = sc->flash_attn;
+	cfg->moe_stream	  = sc->moe_stream;
+	cfg->moe_preload  = sc->moe_preload;
+	cfg->reasoning	  = sc->reasoning;
+	cfg->mtp		  = sc->mtp;
+	cfg->mtp_draft	  = sc->mtp_draft;
+	cfg->mtp_min_prob = sc->mtp_min_prob;
+	cfg->mtp_device	  = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
+	cfg->mtp_model	  = sc->mtp_model[0] ? sc->mtp_model : NULL;
 
 	a->system		  = sc->system;
 	a->temperature	  = sc->temperature;

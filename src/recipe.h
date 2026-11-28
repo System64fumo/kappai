@@ -412,6 +412,7 @@ typedef struct {
 	int				 n_segs;
 	int				 token_type;
 	int				 last_only;
+	const float		*x_in;
 } row_desc;
 
 typedef struct {
@@ -447,6 +448,11 @@ status_code compute_forward_batch_recipe(struct model *m, struct kvcache *cache,
 										 int n_tokens, int pos_start, int flash_attn,
 										 float *logits_out);
 
+status_code compute_forward_batch_ex_recipe(struct model *m, struct kvcache *cache,
+											struct compute_scratch *s, const int32_t *tokens,
+											int n_tokens, int pos_start, int flash_attn,
+											const float *x_in, bool all_logits, float *logits_out,
+											float *hidden_out);
 status_code compute_hidden_states_recipe(struct model *m, struct kvcache *cache,
 										 struct compute_scratch *s, const int32_t *tokens,
 										 int n_tokens, int flash_attn, float *hidden_out);

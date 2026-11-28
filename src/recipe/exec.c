@@ -701,6 +701,17 @@ static status_code part_run(model *m, compute_scratch *s, const row_desc *rows,
 	return OK;
 }
 
+static status_code x_rows_write(buffer *x, const float *src, int n_floats) {
+	if (buffer_is_host_resident(x)) {
+		memcpy(buffer_f32(x), src, (size_t)n_floats * sizeof(float));
+		return OK;
+	}
+	backend *owner = x->owner;
+	if (!owner || !owner->buffer_write_f32)
+		return ERR_UNSUPPORTED;
+	return owner->buffer_write_f32(owner, x, src, n_floats);
+}
+
 static status_code compute_forward_rows(struct model *m, const row_desc *rows,
 										struct compute_scratch *s, const int32_t *tokens,
 										int flash_attn, float *logits_out, float *hidden_out) {
@@ -730,13 +741,16 @@ static status_code compute_forward_rows(struct model *m, const row_desc *rows,
 	batch_scratch *bs = batch_scratch_prepare(m, s, n_tokens);
 	bs->tokens		  = tokens;
 
-	st = embd_fill_rows(a, &m->tok_embd.buf, m->tok_embd.type, tokens, &bs->pair[r->embd_slot].b,
-						n_tokens, dim, m->arch_info->has_scale_embeddings ? m->dim_sqrt : 1.0f);
-	if (st != OK)
-		goto done;
-
-	st = exec_outer_schedule(r->exec, &r->exec->pre, OP_EMBD_LOOKUP, OP_SCALE_EMBEDDINGS, m, cache,
-							 s, bs, pos_start, n_tokens, flash_attn, NULL);
+	if (rows->x_in) {
+		st = x_rows_write(&bs->pair[r->embd_slot].b, rows->x_in, n_tokens * dim);
+	} else {
+		st =
+			embd_fill_rows(a, &m->tok_embd.buf, m->tok_embd.type, tokens, &bs->pair[r->embd_slot].b,
+						   n_tokens, dim, m->arch_info->has_scale_embeddings ? m->dim_sqrt : 1.0f);
+		if (st == OK)
+			st = exec_outer_schedule(r->exec, &r->exec->pre, OP_EMBD_LOOKUP, OP_SCALE_EMBEDDINGS, m,
+									 cache, s, bs, pos_start, n_tokens, flash_attn, NULL);
+	}
 	if (st != OK)
 		goto done;
 
@@ -747,7 +761,8 @@ static status_code compute_forward_rows(struct model *m, const row_desc *rows,
 		ensure_sync(a);
 		buffer *x = batch_slot(bs, RECIPE_SLOT_X);
 		st		  = x->owner->buffer_read_f32(x->owner, x, hidden_out, n_tokens * dim);
-		goto done;
+		if (st != OK || !logits_out)
+			goto done;
 	}
 	st = batch_run_post_ops(m, cache, s, bs, n_out, flash_attn, logits_out);
 
@@ -978,6 +993,21 @@ status_code compute_forward_batch_recipe(struct model *m, struct kvcache *cache,
 		return OK;
 	row_desc rows = {.n_rows = n_tokens, .pos_start = pos_start, .cache = cache, .last_only = 1};
 	return compute_forward_rows(m, &rows, s, tokens, flash_attn, logits_out, NULL);
+}
+
+status_code compute_forward_batch_ex_recipe(struct model *m, struct kvcache *cache,
+											struct compute_scratch *s, const int32_t *tokens,
+											int n_tokens, int pos_start, int flash_attn,
+											const float *x_in, bool all_logits, float *logits_out,
+											float *hidden_out) {
+	if (n_tokens < 1)
+		return OK;
+	row_desc rows = {.n_rows	= n_tokens,
+					 .pos_start = pos_start,
+					 .cache		= cache,
+					 .last_only = all_logits ? 0 : 1,
+					 .x_in		= x_in};
+	return compute_forward_rows(m, &rows, s, tokens, flash_attn, logits_out, hidden_out);
 }
 
 status_code compute_hidden_states_recipe(struct model *m, struct kvcache *cache,

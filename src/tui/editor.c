@@ -20,6 +20,8 @@
 
 #define EDITOR_MULTI_MAX 32
 
+int mtp_probe(const char *path);
+
 typedef struct {
 	saved_config sc;
 	char		 orig_name[SC_NAME_MAX];
@@ -32,6 +34,7 @@ typedef struct {
 	bool		 probed;
 	bool		 probe_ok;
 	bool		 probe_diffusion;
+	bool		 probe_mtp;
 	int			 n_layers;
 	int			 n_experts;
 	int			 n_kv_layers;
@@ -61,6 +64,9 @@ typedef enum {
 	HCS_REF_POOL_PRIORITY,
 	HCS_REF_STREAM,
 	HCS_REF_PRELOAD,
+	HCS_REF_SECTION_MAIN,
+	HCS_REF_SECTION_MTP,
+	HCS_REF_MTP_DEVICE,
 } hcs_ref_kind;
 
 typedef struct {
@@ -127,8 +133,11 @@ static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 	const char *name = tab->name;
 	if (strcmp(name, "llm") == 0)
 		return !st->probe_diffusion;
-	if (strcmp(name, "main") == 0)
+	if (strcmp(name, "main") == 0) {
+		if (strcmp(f->key, "mtp_model") == 0)
+			return st->probe_ok && !st->probe_diffusion && !st->probe_mtp;
 		return st->probe_diffusion || (strcmp(f->key, "vae") != 0 && strcmp(f->key, "llm") != 0);
+	}
 	if (strcmp(name, "sampling") == 0) {
 		bool diffusion_option = strcmp(f->key, "negative_prompt") == 0 ||
 								strcmp(f->key, "steps") == 0 || strcmp(f->key, "cfg_scale") == 0;
@@ -153,7 +162,7 @@ static bool editor_tab_visible(const editor_state *st, int tab) {
 	bool		known = st->probe_ok || st->probe_diffusion;
 	if (strcmp(name, "diffusion") == 0)
 		return st->probe_diffusion;
-	if (strcmp(name, "llm") == 0)
+	if (strcmp(name, "llm") == 0 || strcmp(name, "mtp") == 0)
 		return known && !st->probe_diffusion;
 	if (strcmp(name, "sampling") == 0)
 		return known;
@@ -290,18 +299,27 @@ static bool editor_pools_visible(const editor_state *st) {
 	return st->sc.hcs.enabled && editor_model_is_moe(st) && st->n_pools >= 2;
 }
 
+static bool editor_hcs_sections(const editor_state *st) {
+	return st->sc.mtp && st->probe_ok && !st->probe_diffusion;
+}
+
+static int editor_hcs_base(const editor_state *st) {
+	return editor_hcs_sections(st) ? 3 : 2;
+}
+
 static int editor_hcs_total_rows(const editor_state *st) {
 	if (!st->sc.hcs.enabled)
 		return 1;
 	int stride	= editor_hcs_fields_per_device(st) + 1;
 	int streams = editor_hcs_stream_rows(st);
-	int rows	= 2 + streams + st->sc.hcs.n_devices * stride + (editor_hcs_can_add(st) ? 1 : 0);
+	int rows	= editor_hcs_base(st) + streams + st->sc.hcs.n_devices * stride +
+				  (editor_hcs_can_add(st) ? 1 : 0);
 	if (editor_pools_visible(st)) {
 		rows += st->n_pools * 3 + 2;
 	} else if (!editor_hcs_can_add(st)) {
 		rows--;
 	}
-	return rows;
+	return rows + (editor_hcs_sections(st) ? 3 : 0);
 }
 
 static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
@@ -309,7 +327,18 @@ static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
 		return (hcs_ref){HCS_REF_ENABLE, -1};
 	int per	   = editor_hcs_fields_per_device(st);
 	int stride = per + 1;
-	int r	   = row - 2;
+	if (editor_hcs_sections(st)) {
+		int total = editor_hcs_total_rows(st);
+		if (row == total - 3)
+			return (hcs_ref){HCS_REF_SPACER, -1};
+		if (row == total - 2)
+			return (hcs_ref){HCS_REF_SECTION_MTP, -1};
+		if (row == total - 1)
+			return (hcs_ref){HCS_REF_MTP_DEVICE, -1};
+		if (row == 2)
+			return (hcs_ref){HCS_REF_SECTION_MAIN, -1};
+	}
+	int r = row - editor_hcs_base(st);
 	if (r < 0)
 		return (hcs_ref){HCS_REF_SPACER, -1};
 	int streams = editor_hcs_stream_rows(st);
@@ -389,7 +418,8 @@ static bool editor_row_is_spacer(const editor_state *st, int tab, int row) {
 	if (!editor_tab_is_hcs(tab) || !st->sc.hcs.enabled)
 		return false;
 	hcs_ref_kind kind = editor_hcs_ref(st, row).kind;
-	return kind == HCS_REF_SPACER || kind == HCS_REF_SEP;
+	return kind == HCS_REF_SPACER || kind == HCS_REF_SEP || kind == HCS_REF_SECTION_MAIN ||
+		   kind == HCS_REF_SECTION_MTP;
 }
 
 static void editor_pools_build(editor_state *st);
@@ -411,6 +441,14 @@ static void editor_hcs_row_text(const editor_state *st, int row, char *label, si
 	}
 	if (ref.kind == HCS_REF_SPACER)
 		return;
+	if (ref.kind == HCS_REF_MTP_DEVICE) {
+		snprintf(label, label_cap, "Device 1");
+		const char *name = st->sc.mtp_device[0] ? st->sc.mtp_device : h->devices[0].name;
+		backend_device_label(name, val, val_cap);
+		if (!st->sc.mtp_device[0] && strlen(val) + 18 < val_cap)
+			strcat(val, " (same as main)");
+		return;
+	}
 	if (ref.kind == HCS_REF_STREAM) {
 		snprintf(label, label_cap, "Expert streaming");
 		snprintf(val, val_cap, "%s", st->sc.moe_stream ? "on" : "off");
@@ -492,6 +530,7 @@ static void editor_refresh_probe(editor_state *st) {
 	st->probed	 = true;
 	st->probe_ok = hcs_probe_model(model, &st->n_layers, &st->n_experts, &st->n_kv_layers) == 0;
 	st->probe_diffusion = diffusion_probe(model);
+	st->probe_mtp		= mtp_probe(model) >= 0;
 	editor_pools_build(st);
 	if (!editor_model_is_dense(st))
 		return;
@@ -614,6 +653,20 @@ static void editor_draw_rows(const editor_state *st) {
 				mvaddch(y, x, ACS_HLINE);
 			attroff(ui_attr(UI_DIM));
 			continue;
+		}
+		if (editor_tab_is_hcs(st->tab) && st->sc.hcs.enabled) {
+			hcs_ref_kind kind = editor_hcs_ref(st, row).kind;
+			if (kind == HCS_REF_SECTION_MAIN || kind == HCS_REF_SECTION_MTP) {
+				char title[24];
+				snprintf(title, sizeof(title), "[ %s ]",
+						 kind == HCS_REF_SECTION_MAIN ? "Main" : "MTP");
+				attron(ui_attr(UI_DIM));
+				for (int x = 2; x < right; x++)
+					mvaddch(y, x, ACS_HLINE);
+				attroff(ui_attr(UI_DIM));
+				ui_putn(y, 4, title, (int)strlen(title), A_BOLD);
+				continue;
+			}
 		}
 		if (editor_row_is_spacer(st, st->tab, row))
 			continue;
@@ -1242,6 +1295,17 @@ static void editor_edit_hcs_row(editor_state *st, int row) {
 	case HCS_REF_ADD:
 		editor_add_hcs_device(st);
 		return;
+	case HCS_REF_MTP_DEVICE: {
+		static const char *const modes[] = {"same as main model", "choose device..."};
+		int idx = ui_select("MTP device", modes, 2, st->sc.mtp_device[0] ? 1 : 0);
+		if (idx == 0 && st->sc.mtp_device[0]) {
+			st->sc.mtp_device[0] = '\0';
+			st->dirty			 = true;
+		} else if (idx == 1) {
+			editor_edit_device(st, "MTP device", st->sc.mtp_device, sizeof(st->sc.mtp_device));
+		}
+		return;
+	}
 	case HCS_REF_DEVICE:
 		editor_edit_device(st, "Device", st->sc.hcs.devices[ref.device].name,
 						   sizeof(st->sc.hcs.devices[ref.device].name));
@@ -1317,6 +1381,8 @@ static const char *editor_row_hint(const editor_state *st, char *label_buf, size
 	if (editor_tab_is_hcs(st->tab)) {
 		hcs_ref ref = editor_hcs_ref(st, st->row);
 		editor_hcs_row_text(st, st->row, label_buf, label_cap, value_buf, value_cap);
+		if (ref.kind == HCS_REF_MTP_DEVICE)
+			return "device running the one-layer MTP head; unset = the main model's device";
 		return ref.kind == HCS_REF_ENABLE	 ? EDITOR_HCS_ENABLE_HINT
 			   : ref.kind == HCS_REF_ADD	 ? "add another device; it starts with no layers"
 			   : ref.kind == HCS_REF_STREAM	 ? "stream experts between devices instead of holding "

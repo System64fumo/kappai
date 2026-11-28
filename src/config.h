@@ -21,6 +21,8 @@ typedef struct config {
 	const char		*monitor;
 	const char		*repack;
 	const char		*fuse;
+	const char		*mtp_device;
+	const char		*mtp_model;
 	uint64_t		 seed;
 
 	int			ctx_size;
@@ -28,6 +30,8 @@ typedef struct config {
 	int			moe_cache_cap;
 	int			moe_pin;
 	int			ngl;
+	int			mtp_draft;
+	float		mtp_min_prob;
 	int			n_layer_devices;
 	const char *layer_devices[CONFIG_MAX_LAYER_DEVICES];
 	int			layer_counts[CONFIG_MAX_LAYER_DEVICES];
@@ -50,6 +54,7 @@ typedef struct config {
 	bool profile_time;
 	bool reasoning;
 	bool disable_failsafes;
+	bool mtp;
 } config;
 
 config config_defaults(void);

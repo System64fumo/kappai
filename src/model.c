@@ -3303,14 +3303,20 @@ status_code model_set_layer_backend_range(model *m, int begin, int end, backend 
 	return OK;
 }
 
-status_code model_load_parse(model *m, const char *path, backend *bk, int use_mmap,
-							 const char *repack_config, gguf_ctx *preparsed) {
+status_code model_load_parse_view(model *m, const char *path, backend *bk, int use_mmap,
+								  const char *repack_config, gguf_ctx *preparsed,
+								  model_gguf_view_fn view, void *view_ud) {
 	memset(m, 0, sizeof(*m));
 	m->backend = bk;
 
 	status_code s = model_load_open(m, path, use_mmap, repack_config, preparsed);
 	if (s != OK) {
 		goto fail;
+	}
+	if (view) {
+		s = view(&m->gctx, view_ud);
+		if (s != OK)
+			goto fail;
 	}
 
 	const gguf_ctx *g = &m->gctx;
@@ -3362,6 +3368,11 @@ fail:
 	ERROR("model_load_parse: aborting load of '%s' due to above error", path);
 	model_free(m);
 	return (s == OK) ? ERR_FORMAT : s;
+}
+
+status_code model_load_parse(model *m, const char *path, backend *bk, int use_mmap,
+							 const char *repack_config, gguf_ctx *preparsed) {
+	return model_load_parse_view(m, path, bk, use_mmap, repack_config, preparsed, NULL, NULL);
 }
 
 status_code model_upload_weights(model *m) {

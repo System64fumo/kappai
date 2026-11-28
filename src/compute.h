@@ -84,6 +84,8 @@ typedef struct {
 	float_buf gdn_beta;
 	float_buf gdn_out;
 	float_buf gdn_w[4];
+	float	**ckpt;
+	int		  ckpt_rows;
 } scratch_hybrid;
 
 typedef struct {
@@ -123,6 +125,11 @@ status_code compute_forward(model *m, kvcache *cache, compute_scratch *s, int to
 status_code compute_forward_batch(model *m, kvcache *cache, compute_scratch *s,
 								  const int32_t *tokens, int n_tokens, int pos_start,
 								  int flash_attn, float *logits_out);
+
+status_code compute_forward_batch_ex(model *m, kvcache *cache, compute_scratch *s,
+									 const int32_t *tokens, int n_tokens, int pos_start,
+									 int flash_attn, const float *x_in, bool all_logits,
+									 float *logits_out, float *hidden_out);
 
 int compute_prefill_pipelinable(const model *m);
 

@@ -1529,6 +1529,61 @@ void gguf_free(gguf_ctx *ctx) {
 	gguf_ctx_init(ctx);
 }
 
+status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value) {
+	if (!c || !c->valid)
+		return ERR_INVALID_ARG;
+	for (size_t i = 0; i < c->n_kv; i++) {
+		if (strcmp(c->kv_keys[i], key) != 0)
+			continue;
+		if (c->kv_types[i] == GGUF_TYPE_ARRAY || c->kv_types[i] == GGUF_TYPE_STRING)
+			return ERR_FORMAT;
+		c->kv_types[i] = GGUF_TYPE_I32;
+		c->kv_vals[i]  = (uint64_t)(uint32_t)value;
+		return OK;
+	}
+	size_t n		  = c->n_kv + 1;
+	c->kv_keys		  = xrealloc((void *)c->kv_keys, n * sizeof(char *));
+	c->kv_types		  = xrealloc(c->kv_types, n * sizeof(uint32_t));
+	c->kv_vals		  = xrealloc(c->kv_vals, n * sizeof(uint64_t));
+	c->kv_strs		  = xrealloc(c->kv_strs, n * sizeof(gguf_str));
+	c->kv_arr_type	  = xrealloc(c->kv_arr_type, n * sizeof(uint32_t));
+	c->kv_arr_len	  = xrealloc(c->kv_arr_len, n * sizeof(uint64_t));
+	c->kv_arr_data	  = xrealloc((void *)c->kv_arr_data, n * sizeof(void *));
+	size_t i		  = c->n_kv;
+	c->kv_keys[i]	  = str_arena_dup(&c->strs, key, strlen(key));
+	c->kv_types[i]	  = GGUF_TYPE_I32;
+	c->kv_vals[i]	  = (uint64_t)(uint32_t)value;
+	c->kv_strs[i]	  = (gguf_str){0};
+	c->kv_arr_type[i] = 0;
+	c->kv_arr_len[i]  = 0;
+	c->kv_arr_data[i] = NULL;
+	c->n_kv			  = n;
+	free(c->kv_hash);
+	c->kv_hash = NULL;
+	strtab_build(&c->kv_hash, &c->kv_hash_cap, c->n_kv, c->n_kv * 2 + 1, kv_key_at, c->kv_keys,
+				 "metadata key");
+	return OK;
+}
+
+status_code gguf_rename_tensors(gguf_ctx *c,
+								const char *(*rename)(const char *name, char *buf, size_t cap,
+													  void *ud),
+								void *ud) {
+	if (!c || !c->valid)
+		return ERR_INVALID_ARG;
+	for (size_t i = 0; i < c->n_tensors; i++) {
+		char		buf[sizeof(c->tensors[i].name)];
+		const char *to = rename(c->tensors[i].name, buf, sizeof(buf), ud);
+		if (to && to != c->tensors[i].name)
+			snprintf(c->tensors[i].name, sizeof(c->tensors[i].name), "%s", to);
+	}
+	free(c->tensor_hash);
+	c->tensor_hash = NULL;
+	strtab_build(&c->tensor_hash, &c->tensor_hash_cap, c->n_tensors, c->n_tensors * 2,
+				 tensor_name_at, c->tensors, "tensor name");
+	return OK;
+}
+
 static ptrdiff_t find_kv(const gguf_ctx *c, const char *key) {
 	return strtab_find(c->kv_hash, c->kv_hash_cap, key);
 }

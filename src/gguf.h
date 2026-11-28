@@ -202,6 +202,12 @@ status_code gguf_get_arr_str(const gguf_ctx *c, const char *key, const char *con
 status_code gguf_get_arr_bool(const gguf_ctx *c, const char *key, const uint8_t **out,
 							  size_t *out_count);
 
+status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value);
+status_code gguf_rename_tensors(gguf_ctx *c,
+								const char *(*rename)(const char *name, char *buf, size_t cap,
+													  void *ud),
+								void *ud);
+
 const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name);
 const gguf_tensor *gguf_require_tensor(const gguf_ctx *c, const char *name);
 
