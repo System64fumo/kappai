@@ -307,6 +307,22 @@ status_code compute_forward_batch(model *m, kvcache *cache, compute_scratch *s,
 										logits_out);
 }
 
+status_code compute_forward_batch_ex(model *m, kvcache *cache, compute_scratch *s,
+									 const int32_t *tokens, int n_tokens, int pos_start,
+									 int flash_attn, const float *x_in, bool all_logits,
+									 float *logits_out, float *hidden_out) {
+	status_code wst = batch_window_check(m, pos_start, n_tokens);
+	if (wst != OK)
+		return wst;
+	status_code st = compute_scratch_ensure(s, m, cache->n_ctx);
+	if (st != OK)
+		return st;
+	compute_scratch_reserve_rows(m, s, n_tokens);
+	backend_bind_phase(n_tokens > 1 ? TPOOL_PHASE_PREFILL : TPOOL_PHASE_DECODE);
+	return compute_forward_batch_ex_recipe(m, cache, s, tokens, n_tokens, pos_start, flash_attn,
+										   x_in, all_logits, logits_out, hidden_out);
+}
+
 int compute_prefill_pipelinable(const model *m) {
 	return recipe_prefill_pipelinable(m);
 }

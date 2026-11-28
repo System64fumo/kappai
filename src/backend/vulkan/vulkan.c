@@ -5,6 +5,7 @@
 #include "recipe.h"
 #include "shaders_embedded.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,6 @@
 #define VK_QMV_COLS 4
 #define VK_QMM_TILE 64
 #define VK_XQ_BLOCK_BYTES 48
-#define VK_ATTN_DEC_MAX_M 4
 #define VK_ATTN_DEC_MAX_HEAD_DIM 512
 #define VK_ATTN_DEC_TARGET_WG 256
 #define VK_ATTN_DEC_MAX_SPLITS 64
@@ -377,12 +377,16 @@ typedef struct {
 	vk_pipeline_set p_qk_norm_rope;
 	vk_pipeline_set p_rope_qk_batch;
 	vk_pipeline_set p_dequant;
+	vk_pipeline_set p_mem_read;
 	vk_pipeline_set p_ffn_activate_batch;
 	vk_pipeline_set p_ffn_activate_fused_batch;
 	vk_pipeline_set p_elementwise_batch;
 	vk_pipeline_set p_q8_quant[2];
 	vk_pipeline_set p_nn[VK_NN_COUNT];
 	vk_pipeline_set p_qmm[VQ_MM_COUNT];
+	vk_pipeline_set p_qmm_iq4_m16;
+	vk_pipeline_set p_iq2s_tile;
+
 	vk_pipeline_set p_mmf[VK_MMF_TYPES];
 	vk_pipeline_set p_qmv[VQ_COUNT][2];
 	vk_attn_cache	attn_cache[VK_ATTN_KIND_MAX];
@@ -485,8 +489,6 @@ static status_code vk_timeline_wait(vk_priv *p, uint64_t value);
 static void		   vk_timeline_poll(vk_priv *p);
 static int		   vk_timeline_done(vk_priv *p, uint64_t value);
 
-static int g_probed = -1;
-
 #define VK_SUBALLOC_BLOCK_SIZE (64ull << 20)
 #define VK_SUBALLOC_MAX_REQ (4ull << 20)
 #define VK_SUBALLOC_MAX_BLOCKS 8
@@ -564,97 +566,6 @@ static const char *vk_result_str(int r) {
 	}
 }
 
-static status_code vk_probe(void) {
-	if (g_probed >= 0)
-		return g_probed == 1 ? OK : ERR_UNSUPPORTED;
-
-	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
-								.apiVersion = VK_API_VERSION_1_1};
-	VkInstanceCreateInfo ici = {.sType			  = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-								.pApplicationInfo = &app};
-	VkInstance			 inst;
-	if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) {
-		g_probed = 0;
-		return ERR_UNSUPPORTED;
-	}
-
-	uint32_t count = 0;
-	vkEnumeratePhysicalDevices(inst, &count, NULL);
-	vkDestroyInstance(inst, NULL);
-
-	g_probed = (count > 0) ? 1 : 0;
-	return g_probed == 1 ? OK : ERR_UNSUPPORTED;
-}
-
-static int vk_device_count(void) {
-	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
-								.apiVersion = VK_API_VERSION_1_1};
-	VkInstanceCreateInfo ici = {.sType			  = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-								.pApplicationInfo = &app};
-	VkInstance			 inst;
-	if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS)
-		return 0;
-	uint32_t count = 0;
-	vkEnumeratePhysicalDevices(inst, &count, NULL);
-	vkDestroyInstance(inst, NULL);
-	return (int)count;
-}
-
-static int vk_device_uma(int device_index) {
-	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
-								.apiVersion = VK_API_VERSION_1_1};
-	VkInstanceCreateInfo ici = {.sType			  = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-								.pApplicationInfo = &app};
-	VkInstance			 inst;
-	if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS)
-		return 0;
-	uint32_t count = 0;
-	vkEnumeratePhysicalDevices(inst, &count, NULL);
-	int uma = 0;
-	if (device_index >= 0 && (uint32_t)device_index < count) {
-		VkPhysicalDevice *devs = xmalloc(count * sizeof(VkPhysicalDevice));
-		vkEnumeratePhysicalDevices(inst, &count, devs);
-		VkPhysicalDeviceProperties props;
-		vkGetPhysicalDeviceProperties(devs[device_index], &props);
-		uma = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-			  props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-		free(devs);
-	}
-	vkDestroyInstance(inst, NULL);
-	return uma;
-}
-
-static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, size_t cap);
-
-static status_code vk_device_identity(int device_index, char *out, size_t cap) {
-	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
-								.apiVersion = VK_API_VERSION_1_1};
-	VkInstanceCreateInfo ici = {.sType			  = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-								.pApplicationInfo = &app};
-	VkInstance			 inst;
-	if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS)
-		return ERR_UNSUPPORTED;
-
-	uint32_t count = 0;
-	vkEnumeratePhysicalDevices(inst, &count, NULL);
-	if (count == 0) {
-		vkDestroyInstance(inst, NULL);
-		return ERR_UNSUPPORTED;
-	}
-	if (device_index < 0 || (uint32_t)device_index >= count) {
-		vkDestroyInstance(inst, NULL);
-		return ERR_INVALID_ARG;
-	}
-	VkPhysicalDevice *devs = xmalloc(count * sizeof(VkPhysicalDevice));
-	vkEnumeratePhysicalDevices(inst, &count, devs);
-	VkPhysicalDevice phys = devs[device_index];
-	free(devs);
-
-	status_code rc = vk_device_identity_query(phys, out, cap);
-	vkDestroyInstance(inst, NULL);
-	return rc;
-}
-
 static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, size_t cap) {
 	int has_pci_ext = 0;
 	{
@@ -709,6 +620,83 @@ static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, si
 		return OK;
 	}
 	return ERR_UNSUPPORTED;
+}
+
+#define VK_DEVICE_IDENTITY_CAP 48
+
+typedef struct {
+	int			uma;
+	status_code identity_rc;
+	char		identity[VK_DEVICE_IDENTITY_CAP];
+} vk_device_info;
+
+static pthread_once_t  g_device_infos_once = PTHREAD_ONCE_INIT;
+static vk_device_info *g_device_infos;
+static int			   g_device_total;
+
+static void vk_device_infos_init(void) {
+	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
+								.apiVersion = VK_API_VERSION_1_1};
+	VkInstanceCreateInfo ici = {.sType			  = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+								.pApplicationInfo = &app};
+	VkInstance			 inst;
+	if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS)
+		return;
+
+	uint32_t count = 0;
+	vkEnumeratePhysicalDevices(inst, &count, NULL);
+	if (count > 0) {
+		VkPhysicalDevice *devs = xmalloc(count * sizeof(VkPhysicalDevice));
+		vkEnumeratePhysicalDevices(inst, &count, devs);
+		g_device_infos = xcalloc(count, sizeof(vk_device_info));
+		for (uint32_t i = 0; i < count; i++) {
+			VkPhysicalDeviceProperties props;
+			vkGetPhysicalDeviceProperties(devs[i], &props);
+			g_device_infos[i].uma = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+									props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+			g_device_infos[i].identity_rc = vk_device_identity_query(
+				devs[i], g_device_infos[i].identity, VK_DEVICE_IDENTITY_CAP);
+		}
+		free(devs);
+	}
+	g_device_total = (int)count;
+	vkDestroyInstance(inst, NULL);
+}
+
+static int vk_device_total(void) {
+	pthread_once(&g_device_infos_once, vk_device_infos_init);
+	return g_device_total;
+}
+
+static const vk_device_info *vk_device_info_at(int device_index) {
+	if (device_index < 0 || device_index >= vk_device_total())
+		return NULL;
+	return &g_device_infos[device_index];
+}
+
+static status_code vk_probe(void) {
+	return vk_device_total() > 0 ? OK : ERR_UNSUPPORTED;
+}
+
+static int vk_device_count(void) {
+	return vk_device_total();
+}
+
+static int vk_device_uma(int device_index) {
+	const vk_device_info *info = vk_device_info_at(device_index);
+	return info && info->uma;
+}
+
+static status_code vk_device_identity(int device_index, char *out, size_t cap) {
+	if (vk_device_total() == 0)
+		return ERR_UNSUPPORTED;
+	const vk_device_info *info = vk_device_info_at(device_index);
+	if (!info)
+		return ERR_INVALID_ARG;
+	if (info->identity_rc != OK)
+		return info->identity_rc;
+	snprintf(out, cap, "%s", info->identity);
+	return OK;
 }
 
 static status_code vk_check_fail(vk_priv *p, VkResult r, const char *expr, const char *file,
@@ -1085,6 +1073,7 @@ static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed) {
 			&p->p_ffn_activate_batch,
 			&p->p_elementwise_batch,
 			&p->p_dequant,
+			&p->p_mem_read,
 		};
 		for (int i = 0; i < VK_NN_COUNT; i++)
 			vk_desc_cache_drop_buf(p, &p->p_nn[i], freed);
@@ -2117,14 +2106,16 @@ static void vk_qcore_init(vk_priv *p) {
 		vk_create_pipeline(p, shader_q8k_quant_spv, sizeof(shader_q8k_quant_spv), 3, 16,
 						   &p->p_q8_quant[1]) != OK)
 		return;
-	p->p_q8_quant[0].name = "q8_quant";
-	p->p_q8_quant[1].name = "q8k_quant";
+	p->p_q8_quant[0].name					 = "q8_quant";
+	p->p_q8_quant[1].name					 = "q8k_quant";
+	static const uint32_t VQ_MV_FAM0_SPEC[2] = {1, 8};
 	for (int t = 0; t < VQ_COUNT; t++) {
 		for (int c = 0; c < 2; c++) {
-			bool wg16 = p->caps.is_mali;
+			bool			wg16 = p->caps.is_mali;
+			const uint32_t *spec = (t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c];
 			if (vk_create_pipeline_spec(p, wg16 ? MV[t].spv_wg16 : MV[t].spv,
-										wg16 ? MV[t].len_wg16 : MV[t].len, 4, 16, VQ_MV_SPEC[c],
-										sizeof(VQ_MV_SPEC[c]), &p->p_qmv[t][c]) != OK)
+										wg16 ? MV[t].len_wg16 : MV[t].len, 4, 16, spec, 8,
+										&p->p_qmv[t][c]) != OK)
 				return;
 			p->p_qmv[t][c].name = MV[t].name[c];
 		}
@@ -2134,6 +2125,12 @@ static void vk_qcore_init(vk_priv *p) {
 			return;
 		p->p_qmm[t].name = MM[t].name;
 	}
+	if (vk_create_pipeline(p, shader_q_matmul_m16_iq4_nl_spv, shader_q_matmul_m16_iq4_nl_spv_len, 4,
+						   16, &p->p_qmm_iq4_m16) == OK)
+		p->p_qmm_iq4_m16.name = "q_matmul_m16_iq4_nl";
+	if (vk_create_pipeline(p, shader_matmul_iq2s_tile_spv, shader_matmul_iq2s_tile_spv_len, 5, 16,
+						   &p->p_iq2s_tile) == OK)
+		p->p_iq2s_tile.name = "matmul_iq2s_tile";
 	p->qcore_ok = 1;
 }
 
@@ -2964,6 +2961,12 @@ static status_code vk_init(backend *self, int device_index) {
 	if (s == OK)
 		p->p_dequant.name = "dequant";
 
+	s = vk_create_pipeline(p, shader_mem_read_spv, shader_mem_read_spv_len, 2, 8, &p->p_mem_read);
+	if (s == OK) {
+		p->p_mem_read.name = "mem_read";
+		self->caps |= BCAP_MEM_BANDWIDTH;
+	}
+
 	s = vk_create_pipeline(p, shader_ffn_activate_batch_spv, shader_ffn_activate_batch_spv_len, 3,
 						   20, &p->p_ffn_activate_batch);
 	if (s == OK)
@@ -3102,6 +3105,7 @@ static void vk_free(backend *self) {
 		vk_destroy_pipeline(p, &p->p_qk_norm_rope);
 		vk_destroy_pipeline(p, &p->p_rope_qk_batch);
 		vk_destroy_pipeline(p, &p->p_dequant);
+		vk_destroy_pipeline(p, &p->p_mem_read);
 		vk_destroy_pipeline(p, &p->p_ffn_activate_batch);
 		vk_destroy_pipeline(p, &p->p_ffn_activate_fused_batch);
 		vk_destroy_pipeline(p, &p->p_elementwise_batch);
@@ -3951,7 +3955,7 @@ static status_code vk_buffer_write_f32(backend *self, buffer *buf, const float *
 	return vk_buffer_upload(self, buf, host_src, (size_t)n * sizeof(float));
 }
 
-static status_code vk_zero_buffer(vk_priv *p, vk_buf *b) {
+static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
 	if (!b->buf || !b->size)
 		return OK;
 	vk_ring_slot *r = &p->ring[p->ring_cur];
@@ -3961,7 +3965,7 @@ static status_code vk_zero_buffer(vk_priv *p, vk_buf *b) {
 			return bs;
 	}
 	p->stream_seq++;
-	vkCmdFillBuffer(p->cmd, b->buf, 0, VK_WHOLE_SIZE, 0);
+	vkCmdFillBuffer(p->cmd, b->buf, 0, VK_WHOLE_SIZE, value);
 	r->has_work = 1;
 	return vk_run_cmd_sync(p);
 }
@@ -4018,7 +4022,7 @@ static status_code vk_kv_store_alloc(vk_priv *p, size_t total, size_t per_layer_
 			s = vk_alloc_buffer(p, total, kv_usage, kv_fallback, &out->single);
 		if (s == OK) {
 			out->chunked = 0;
-			s			 = vk_zero_buffer(p, &out->single);
+			s			 = vk_fill_buffer(p, &out->single, 0);
 			if (s != OK)
 				return s;
 			return OK;
@@ -4065,7 +4069,7 @@ static status_code vk_kv_store_alloc(vk_priv *p, size_t total, size_t per_layer_
 				  i, n, layer_sz);
 			return s;
 		}
-		s = vk_zero_buffer(p, &chunks[i]);
+		s = vk_fill_buffer(p, &chunks[i], 0);
 		if (s != OK) {
 			for (int j = 0; j <= i; j++)
 				vk_free_buffer(p, &chunks[j]);
@@ -4186,6 +4190,89 @@ static size_t vk_mem_available(backend *self) {
 	if (heap_total <= p->device_local_allocated)
 		return 0;
 	return heap_total - p->device_local_allocated;
+}
+
+static status_code vk_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
+	vk_priv *p = self->priv;
+	if (!bytes_per_sec)
+		return ERR_INVALID_ARG;
+	if (!p->dev || p->device_lost || !p->p_mem_read.pipeline)
+		return ERR_UNSUPPORTED;
+
+	status_code s = vk_run_cmd_sync(p);
+	if (s != OK)
+		return s;
+
+	size_t want = (size_t)256 << 20;
+	if (p->caps.max_storage_buffer_range > 0 && want > (size_t)p->caps.max_storage_buffer_range)
+		want = (size_t)p->caps.max_storage_buffer_range;
+	want &= ~(size_t)15;
+	if (want < ((size_t)8 << 20))
+		return ERR_UNSUPPORTED;
+
+	vk_buf *src	  = NULL;
+	size_t	bytes = want;
+	for (; bytes >= ((size_t)8 << 20); bytes /= 2) {
+		src = xcalloc(1, sizeof(*src));
+		s	= vk_alloc_buffer(p, bytes,
+							  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+							  vk_resident_flags(p), src);
+		if (s == OK)
+			break;
+		free(src);
+		src = NULL;
+	}
+	if (!src)
+		return ERR_OUT_OF_MEMORY;
+
+	uint32_t n_vec	= (uint32_t)(bytes / 16);
+	uint32_t groups = (n_vec + 4095u) / 4096u;
+	if (groups == 0)
+		groups = 1;
+	if (p->caps.max_workgroup_count[0] > 0 && groups > p->caps.max_workgroup_count[0])
+		groups = p->caps.max_workgroup_count[0];
+
+	vk_buf *dst = xcalloc(1, sizeof(*dst));
+	s = vk_alloc_buffer(p, (size_t)groups * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+						vk_resident_flags(p), dst);
+	if (s != OK) {
+		vk_free_buffer(p, src);
+		free(src);
+		free(dst);
+		return s;
+	}
+
+	s = vk_fill_buffer(p, src, 0x9E3779B9u);
+	if (s == OK) {
+		struct {
+			uint32_t n, groups;
+		} push			= {n_vec, groups};
+		vk_buf *bufs[2] = {src, dst};
+		double	best	= 0.0;
+		for (int i = 0; i < 7; i++) {
+			uint64_t t0 = time_us();
+			s = vk_dispatch_ex(p, &p->p_mem_read, bufs, NULL, NULL, 2, &push, sizeof(push), groups,
+							   1, 0x2);
+			if (s == OK)
+				s = vk_run_cmd_sync(p);
+			double us = (double)(time_us() - t0);
+			if (s != OK || i < 2)
+				continue;
+			double bw = us > 0.0 ? (double)bytes * 1e6 / us : 0.0;
+			if (bw > best)
+				best = bw;
+		}
+		if (best > 0.0)
+			*bytes_per_sec = best;
+		else if (s == OK)
+			s = ERR_UNSUPPORTED;
+	}
+
+	vk_free_buffer(p, src);
+	vk_free_buffer(p, dst);
+	free(src);
+	free(dst);
+	return s;
 }
 
 static status_code vk_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buffer *v_out) {
@@ -4901,7 +4988,7 @@ static int vk_qcore_type(vk_priv *p, uint32_t w_type, int k, int m) {
 		if (MAP[i].type != w_type)
 			continue;
 		int fam = vk_qfamily(MAP[i].vq);
-		if (k % BLOCK[fam] != 0 || (fam != 0 && m >= VK_QMM_MIN_M))
+		if (k % BLOCK[fam] != 0 || (fam == 2 && m >= VK_QMM_MIN_M && !p->caps.is_mali))
 			return -1;
 		return MAP[i].vq;
 	}
@@ -4948,15 +5035,21 @@ static status_code vk_qcore_matmul(vk_priv *p, int t, const buffer *w, const buf
 	VkDeviceSize	 offs[4] = {w->offset, xs->offset, y->offset, res ? res->offset : 0};
 	vk_pipeline_set *ps;
 	uint32_t		 gx, gy;
-	if (m >= VK_QMM_MIN_M) {
-		ps = &p->p_qmm[t];
-		gx = (uint32_t)((m + VK_QMM_TILE - 1) / VK_QMM_TILE);
+	if (t < VQ_MM_COUNT && (m >= VK_QMM_MIN_M || (t == VQ_IQ4_NL && m > 1))) {
+		int tile = VK_QMM_TILE;
+		ps		 = &p->p_qmm[t];
+		if (t == VQ_IQ4_NL && m <= 16 && p->p_qmm_iq4_m16.pipeline) {
+			ps	 = &p->p_qmm_iq4_m16;
+			tile = 16;
+		}
+		gx = (uint32_t)((m + tile - 1) / tile);
 		gy = (uint32_t)((n + VK_QMM_TILE - 1) / VK_QMM_TILE);
 	} else {
-		int c = m == 1 ? 0 : 1;
-		ps	  = &p->p_qmv[t][c];
-		gx	  = (uint32_t)((n + (int)VQ_MV_SPEC[c][1] - 1) / (int)VQ_MV_SPEC[c][1]);
-		gy	  = (uint32_t)((m + (int)VQ_MV_SPEC[c][0] - 1) / (int)VQ_MV_SPEC[c][0]);
+		int c	 = m == 1 ? 0 : 1;
+		ps		 = &p->p_qmv[t][c];
+		int rows = (t < VQ_DENSE && c == 0) ? 8 : (int)VQ_MV_SPEC[c][1];
+		gx		 = (uint32_t)((n + rows - 1) / rows);
+		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][0] - 1) / (int)VQ_MV_SPEC[c][0]);
 	}
 	if (gx > p->caps.max_workgroup_count[0] || gy > p->caps.max_workgroup_count[1])
 		return ERR_UNSUPPORTED;
@@ -5030,6 +5123,10 @@ static int vk_mmf_usable(vk_priv *p, uint32_t w_type, int k, int m) {
 	int idx = vk_mmf_index(w_type);
 	if (idx < 0 || m < VK_QMM_MIN_M || !p->p_mmf[idx].pipeline)
 		return 0;
+	if (p->caps.is_mali && idx >= 3 && idx <= 6)
+		return 0;
+	if (w_type == GGML_TYPE_Q6_K || w_type == GGML_TYPE_IQ2_S)
+		return 0;
 	if (idx >= VK_MMF_FIRST_GRID && !vk_iq_grid_buf(p, w_type))
 		return 0;
 	if (idx < 3)
@@ -5047,17 +5144,25 @@ static status_code vk_mmf_dispatch(vk_priv *p, int pipe, const buffer *w, const 
 						  4 * sizeof(int32_t), gx, gy, 1u << 2);
 }
 
-static status_code vk_mmf_run(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
-							  buffer *y, int n, int k, int m) {
-	const int32_t push[4] = {n, k / 32, m, 0};
-	return vk_mmf_dispatch(self->priv, vk_mmf_index(w_type), w, x, y, NULL,
+static status_code vk_mmf_run_res(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
+								  const buffer *res, buffer *y, int n, int k, int m) {
+	int32_t res_mode = 0;
+	if (res)
+		res_mode = (as_vkbuf(res) == as_vkbuf(y) && res->offset == y->offset) ? 2 : 1;
+	const int32_t push[4] = {n, k / 32, m, res_mode};
+	return vk_mmf_dispatch(self->priv, vk_mmf_index(w_type), w, x, y, res,
 						   vk_iq_grid_buf(self->priv, w_type), push, (uint32_t)((m + 63) / 64),
 						   (uint32_t)((n + 63) / 64));
 }
 
+static status_code vk_mmf_run(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
+							  buffer *y, int n, int k, int m) {
+	return vk_mmf_run_res(self, w, w_type, x, NULL, y, n, k, m);
+}
+
 static int vk_mv_usable(vk_priv *p, uint32_t w_type, int k) {
 	int idx = vk_mmf_index(w_type);
-	return !p->qcore_ok && idx >= VK_MV_FIRST && k % 256 == 0 &&
+	return !p->qcore_ok && idx >= VK_MV_FIRST && idx < 12 && k % 256 == 0 &&
 		   p->p_mmf[idx + VK_MV_PIPE_OFFSET].pipeline &&
 		   (idx < VK_MMF_FIRST_GRID || vk_iq_grid_buf(p, w_type));
 }
@@ -5132,6 +5237,9 @@ static status_code vk_matmul_impl(backend *self, const buffer *w, uint32_t w_typ
 		if (qs != ERR_UNSUPPORTED)
 			return qs;
 	}
+
+	if (vk_mmf_usable(p, w_type, k, 1))
+		return vk_mmf_run_res(self, w, w_type, x, residual, y, n, k, 1);
 
 	vk_pipeline_set *ps = vk_matmul_pipeline(p, w_type);
 
@@ -5621,13 +5729,12 @@ static status_code vk_attention_decode(backend *self, const buffer *q, vk_buf *k
 									   int n_kv_heads, int head_dim, int n_ctx, float scale,
 									   int window, int m, int kv_q8, int kv_row_bytes) {
 	vk_priv *p		  = self->priv;
-	int		 start	  = window > 0 ? MAX(0, pos_start + 1 - window) : 0;
-	int		 n_pos	  = MAX(pos_start + m - start, 1);
+	int		 last_pos = pos_start + m - 1;
+	int		 start	  = window > 0 ? MAX(0, last_pos + 1 - window) : 0;
+	int		 n_pos	  = MAX(last_pos + 1 - start, 1);
 	int		 n_wg	  = n_heads * m;
-	int		 n_splits = MIN((VK_ATTN_DEC_TARGET_WG + n_wg - 1) / n_wg, VK_ATTN_DEC_MAX_SPLITS);
-	n_splits  = MAX(MIN(n_splits, (n_pos + VK_ATTN_DEC_MIN_CHUNK - 1) / VK_ATTN_DEC_MIN_CHUNK), 1);
-	int chunk = (n_pos + n_splits - 1) / n_splits;
-	n_splits  = (n_pos + chunk - 1) / chunk;
+	int		 chunk = MIN((VK_ATTN_DEC_TARGET_WG + n_heads - 1) / n_heads, VK_ATTN_DEC_MAX_SPLITS);
+	int n_splits = MAX(MIN(chunk, (n_pos + VK_ATTN_DEC_MIN_CHUNK - 1) / VK_ATTN_DEC_MIN_CHUNK), 1);
 
 	size_t		part_bytes = (size_t)n_wg * n_splits * (size_t)(head_dim + 2) * sizeof(float);
 	status_code s = vk_ensure_scratch(self, &p->attn_part_buf, &p->attn_part_cap, part_bytes);
@@ -5779,19 +5886,8 @@ static status_code vk_attention_impl(backend *self, const buffer *q, const buffe
 		uint32_t	 groups	 = (uint32_t)vk_flash_groups(p, head_dim, n_heads, n_kv_heads);
 		vk_buf		*bufs[4] = {as_vkbuf(q), kb, vb, as_vkbuf(out)};
 		VkDeviceSize offs[4] = {q->offset, 0, 0, out->offset};
-		status_code	 _fds	 = vk_dispatch_ex(p, flash_ps, bufs, offs, NULL, 4, &push, sizeof(push),
-											  groups, 1, 1u << 3);
-		if (_fds == OK) {
-			static int _dbg_flash = 0;
-			if (!_dbg_flash) {
-				_dbg_flash = 1;
-				float v	   = 0.0f;
-				vk_buf_download_raw(self, as_vkbuf(out), out->offset, &v, sizeof(float));
-				fprintf(stderr, "FLASH debug: out0=%.6f kv_q8=%d layer_off=%zu\\n", (double)v,
-						kv_q8, layer_off_flash);
-			}
-		}
-		return _fds;
+		return vk_dispatch_ex(p, flash_ps, bufs, offs, NULL, 4, &push, sizeof(push), groups, 1,
+							  1u << 3);
 	}
 
 	status_code s = vk_ensure_scores_buf(self, n_heads, n_ctx);
@@ -6771,6 +6867,21 @@ static status_code vk_matmul_batch(backend *self, const buffer *w, uint32_t w_ty
 			return qs;
 	}
 
+	if (w_type == GGML_TYPE_IQ2_S && m > 1 && p->p_iq2s_tile.pipeline && k > 0 && (k % 256) == 0) {
+		status_code qs = vk_qcore_quantize(self, 1, x, NULL, -1, k, m);
+		if (qs == OK) {
+			struct {
+				int32_t n, kb, m, res_mode;
+			} push			= {n, k / 256, m, 0};
+			vk_buf *grid	= vk_iq_grid_buf(p, w_type);
+			vk_buf *bufs[5] = {as_vkbuf(w), as_vkbuf(&p->xq_buf[1]), as_vkbuf(y), vk_dummy_buf(p),
+							   grid};
+			VkDeviceSize offs[5] = {w->offset, p->xq_buf[1].offset, y->offset, 0, 0};
+			return vk_dispatch_2d_ex(p, &p->p_iq2s_tile, bufs, offs, NULL, 5, &push, sizeof(push),
+									 (uint32_t)((n + 63) / 64), (uint32_t)((m + 15) / 16), 1u << 2);
+		}
+	}
+
 	if (w_type == GGML_TYPE_IQ4_NL && p->p_matmul_iq4_nl_batch.pipeline && k > 0 && (k % 32) == 0) {
 		vk_buf *dummy = vk_dummy_buf(p);
 		struct {
@@ -6816,6 +6927,18 @@ static status_code vk_matmul_multi_batch(backend *self, const buffer **w, const 
 				st			 = vk_matmul(self, w[i], w_types[i], &x_row, &y_row, n_list[i], k);
 			}
 		}
+		return st;
+	}
+
+	int all_dense = 1;
+	for (int i = 0; i < n_matmuls; i++)
+		all_dense &= w_types[i] == GGML_TYPE_F32 || w_types[i] == GGML_TYPE_F16 ||
+					 w_types[i] == GGML_TYPE_BF16;
+	if (all_dense && m > 0) {
+		status_code st = OK;
+		for (int i = 0; i < n_matmuls && st == OK; i++)
+			if (n_list[i] > 0)
+				st = vk_matmul_batch(self, w[i], w_types[i], x, y[i], n_list[i], k, m);
 		return st;
 	}
 
@@ -7333,13 +7456,13 @@ static status_code vk_rope_qk_batch(backend *self, buffer *q, buffer *k, int n_h
 	if (s != OK)
 		return s;
 	struct {
-		int32_t n_heads, n_kv_heads, head_dim, pos, neox, m;
-	} push				  = {n_heads, n_kv_heads, head_dim, pos_start, self->rope_neox, m};
-	vk_buf		*bufs[4]  = {as_vkbuf(q), as_vkbuf(k), as_vkbuf(p->rope_cos_buf_active),
-							 as_vkbuf(p->rope_sin_buf_active)};
-	VkDeviceSize offs[4]  = {q->offset, k->offset, 0, 0};
-	uint32_t	 total_q  = (uint32_t)(n_heads * half);
-	uint32_t	 total_k  = (uint32_t)(n_kv_heads * half);
+		int32_t n_heads, n_kv_heads, head_dim, pos, neox, m, rope_dim;
+	} push				 = {n_heads, n_kv_heads, head_dim, pos_start, self->rope_neox, m, head_dim};
+	vk_buf		*bufs[4] = {as_vkbuf(q), as_vkbuf(k), as_vkbuf(p->rope_cos_buf_active),
+							as_vkbuf(p->rope_sin_buf_active)};
+	VkDeviceSize offs[4] = {q->offset, k->offset, 0, 0};
+	uint32_t	 total_q = (uint32_t)(n_heads * half);
+	uint32_t	 total_k = (uint32_t)(n_kv_heads * half);
 	uint32_t	 groups_x = (total_q + total_k + 63) / 64;
 	return vk_dispatch_2d_ex(p, &p->p_rope_qk_batch, bufs, offs, NULL, 4, &push, sizeof(push),
 							 groups_x, (uint32_t)m, 0x3);
@@ -7355,19 +7478,21 @@ static status_code vk_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 	if (!p->p_rope_qk_batch.pipeline)
 		return ERR_UNSUPPORTED;
 
-	int			half = head_dim / 2;
-	status_code s	 = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base);
+	int			table_half = rope_dim / 2;
+	status_code s		   = vk_ensure_rope_bufs(self, table_half, rope_cos_base, rope_sin_base);
 	if (s != OK)
 		return s;
+
 	struct {
 		int32_t n_heads, n_kv_heads, head_dim, pos, neox, m;
 		int32_t rope_dim;
-	} push = {n_heads, n_kv_heads, head_dim, pos_start, self->rope_neox, n_rows, rope_dim};
+	} push				  = {n_heads, n_kv_heads, head_dim, pos_start, 1, n_rows, rope_dim};
 	vk_buf		*bufs[4]  = {as_vkbuf(q), as_vkbuf(k), as_vkbuf(p->rope_cos_buf_active),
 							 as_vkbuf(p->rope_sin_buf_active)};
 	VkDeviceSize offs[4]  = {q->offset, k->offset, 0, 0};
-	uint32_t	 total_q  = (uint32_t)(n_heads * half);
-	uint32_t	 total_k  = (uint32_t)(n_kv_heads * half);
+	uint32_t	 half	  = (uint32_t)(head_dim / 2);
+	uint32_t	 total_q  = (uint32_t)n_heads * half;
+	uint32_t	 total_k  = (uint32_t)n_kv_heads * half;
 	uint32_t	 groups_x = (total_q + total_k + 63) / 64;
 	return vk_dispatch_2d_ex(p, &p->p_rope_qk_batch, bufs, offs, NULL, 4, &push, sizeof(push),
 							 groups_x, (uint32_t)n_rows, 0x3);
@@ -7403,24 +7528,9 @@ static status_code vk_rope_tables_get(backend *self, int head_dim, const float *
 			float *tbl		   = xmalloc(need);
 			float *cos_tab	   = tbl;
 			float *sin_tab	   = tbl + table_floats;
-			double base_freq   = 1.0;
-			for (int j = 0; j < half; j++) {
-				double fv = freq_factors[j];
-				double ff = (fv >= 1e10 || fv == 0.0) ? 0.0 : fv;
-				if (ff > 0.0) {
-					for (int pp = 0; pp < n_ctx; pp++) {
-						double angle				   = base_freq * ff * (double)pp;
-						cos_tab[(size_t)pp * half + j] = (float)cos(angle);
-						sin_tab[(size_t)pp * half + j] = (float)sin(angle);
-					}
-				} else {
-					for (int pp = 0; pp < n_ctx; pp++) {
-						cos_tab[(size_t)pp * half + j] = 1.0f;
-						sin_tab[(size_t)pp * half + j] = 0.0f;
-					}
-				}
-				base_freq *= theta_scale;
-			}
+			for (int pp = 0; pp < n_ctx; pp++)
+				rope_cs_row(cos_tab + ((size_t)pp * half), sin_tab + ((size_t)pp * half), 1, half,
+							(double)pp, theta_scale, freq_factors);
 			status_code s = vk_buffer_upload(self, &p->rope_ff_buf, tbl, need);
 			free(tbl);
 			if (s != OK)
@@ -7537,8 +7647,8 @@ static status_code vk_attention_batch_impl(backend *self, const buffer *q, const
 	else
 		kv_row_bytes = (size_t)head_dim * sizeof(uint16_t);
 
-	if (m <= VK_ATTN_DEC_MAX_M && head_dim <= VK_ATTN_DEC_MAX_HEAD_DIM && (head_dim & 1) == 0 &&
-		p->p_attn_decode.pipeline && p->p_attn_merge.pipeline) {
+	if (head_dim <= VK_ATTN_DEC_MAX_HEAD_DIM && (head_dim & 1) == 0 && p->p_attn_decode.pipeline &&
+		p->p_attn_merge.pipeline) {
 		return vk_attention_decode(self, q, kb, vb, layer_off, out, pos_start, n_heads, n_kv_heads,
 								   head_dim, n_ctx, scale, sliding_window, m, kv_q8,
 								   (int)kv_row_bytes);
@@ -8415,6 +8525,7 @@ static status_code vk_ctor(backend *out) {
 	out->buffer_write_f32				 = vk_buffer_write_f32;
 	out->mem_available					 = vk_mem_available;
 	out->mem_total						 = vk_mem_total;
+	out->mem_bandwidth_probe			 = vk_mem_bandwidth_probe;
 	out->kv_alloc						 = vk_kv_alloc;
 	out->kv_free						 = vk_kv_free;
 	out->kv_put							 = vk_kv_put;

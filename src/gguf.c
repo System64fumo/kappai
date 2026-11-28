@@ -93,32 +93,39 @@ static int gguf_open_ro(const char *path, size_t *fsize) {
 
 static const ggml_type_info *ggml_type_lookup(uint32_t t) {
 	static const ggml_type_info table[] = {
-		[GGML_TYPE_F32]				= {GGML_TYPE_F32, "f32", 4, 1},
-		[GGML_TYPE_F16]				= {GGML_TYPE_F16, "f16", 2, 1},
-		[GGML_TYPE_BF16]			= {GGML_TYPE_BF16, "bf16", 2, 1},
-		[GGML_TYPE_Q4_0]			= {GGML_TYPE_Q4_0, "q4_0", 18, 32},
-		[GGML_TYPE_Q4_1]			= {GGML_TYPE_Q4_1, "q4_1", 20, 32},
-		[GGML_TYPE_Q5_0]			= {GGML_TYPE_Q5_0, "q5_0", 22, 32},
-		[GGML_TYPE_Q5_1]			= {GGML_TYPE_Q5_1, "q5_1", 24, 32},
-		[GGML_TYPE_Q8_0]			= {GGML_TYPE_Q8_0, "q8_0", 34, 32},
-		[GGML_TYPE_Q8_1]			= {GGML_TYPE_Q8_1, "q8_1", 36, 32},
-		[GGML_TYPE_Q3_K]			= {GGML_TYPE_Q3_K, "q3_K", 110, 256},
-		[GGML_TYPE_Q4_K]			= {GGML_TYPE_Q4_K, "q4_K", 144, 256},
-		[GGML_TYPE_Q5_K]			= {GGML_TYPE_Q5_K, "q5_K", 176, 256},
-		[GGML_TYPE_Q6_K]			= {GGML_TYPE_Q6_K, "q6_K", 210, 256},
-		[GGML_TYPE_IQ4_NL]			= {GGML_TYPE_IQ4_NL, "iq4_nl", 18, 32},
-		[GGML_TYPE_IQ3_S]			= {GGML_TYPE_IQ3_S, "iq3_s", 110, 256},
-		[GGML_TYPE_IQ2_XXS]			= {GGML_TYPE_IQ2_XXS, "iq2_xxs", 66, 256},
-		[GGML_TYPE_IQ3_XXS]			= {GGML_TYPE_IQ3_XXS, "iq3_xxs", 98, 256},
-		[GGML_TYPE_IQ2_S]			= {GGML_TYPE_IQ2_S, "iq2_s", 82, 256},
-		[GGML_TYPE_IQ4_XS]			= {GGML_TYPE_IQ4_XS, "iq4_xs", 136, 256},
-		[GGML_TYPE_Q8_0_REPACKED]	= {GGML_TYPE_Q8_0_REPACKED, "q8_0_repacked", 34, 32},
-		[GGML_TYPE_Q4_0_REPACKED]	= {GGML_TYPE_Q4_0_REPACKED, "q4_0_repacked", 18, 32},
-		[GGML_TYPE_IQ3_S_REPACKED]	= {GGML_TYPE_IQ3_S_REPACKED, "iq3_s_repacked", 134, 256},
-		[GGML_TYPE_IQ4_NL_REPACKED] = {GGML_TYPE_IQ4_NL_REPACKED, "iq4_nl_repacked", 18, 32},
-		[GGML_TYPE_Q4_K_REPACKED]	= {GGML_TYPE_Q4_K_REPACKED, "q4_k_repacked", 148, 256},
-		[GGML_TYPE_Q5_K_REPACKED]	= {GGML_TYPE_Q5_K_REPACKED, "q5_k_repacked", 180, 256},
-		[GGML_TYPE_Q6_K_REPACKED]	= {GGML_TYPE_Q6_K_REPACKED, "q6_k_repacked", 210, 256},
+		[GGML_TYPE_F32]				 = {GGML_TYPE_F32, "f32", 4, 1},
+		[GGML_TYPE_F16]				 = {GGML_TYPE_F16, "f16", 2, 1},
+		[GGML_TYPE_BF16]			 = {GGML_TYPE_BF16, "bf16", 2, 1},
+		[GGML_TYPE_Q4_0]			 = {GGML_TYPE_Q4_0, "q4_0", 18, 32},
+		[GGML_TYPE_Q4_1]			 = {GGML_TYPE_Q4_1, "q4_1", 20, 32},
+		[GGML_TYPE_Q5_0]			 = {GGML_TYPE_Q5_0, "q5_0", 22, 32},
+		[GGML_TYPE_Q5_1]			 = {GGML_TYPE_Q5_1, "q5_1", 24, 32},
+		[GGML_TYPE_Q8_0]			 = {GGML_TYPE_Q8_0, "q8_0", 34, 32},
+		[GGML_TYPE_Q8_1]			 = {GGML_TYPE_Q8_1, "q8_1", 36, 32},
+		[GGML_TYPE_Q3_K]			 = {GGML_TYPE_Q3_K, "q3_K", 110, 256},
+		[GGML_TYPE_Q4_K]			 = {GGML_TYPE_Q4_K, "q4_K", 144, 256},
+		[GGML_TYPE_Q5_K]			 = {GGML_TYPE_Q5_K, "q5_K", 176, 256},
+		[GGML_TYPE_Q6_K]			 = {GGML_TYPE_Q6_K, "q6_K", 210, 256},
+		[GGML_TYPE_IQ4_NL]			 = {GGML_TYPE_IQ4_NL, "iq4_nl", 18, 32},
+		[GGML_TYPE_IQ3_S]			 = {GGML_TYPE_IQ3_S, "iq3_s", 110, 256},
+		[GGML_TYPE_IQ2_XXS]			 = {GGML_TYPE_IQ2_XXS, "iq2_xxs", 66, 256},
+		[GGML_TYPE_IQ3_XXS]			 = {GGML_TYPE_IQ3_XXS, "iq3_xxs", 98, 256},
+		[GGML_TYPE_IQ2_S]			 = {GGML_TYPE_IQ2_S, "iq2_s", 82, 256},
+		[GGML_TYPE_IQ4_XS]			 = {GGML_TYPE_IQ4_XS, "iq4_xs", 136, 256},
+		[GGML_TYPE_Q8_0_REPACKED]	 = {GGML_TYPE_Q8_0_REPACKED, "q8_0_repacked", 34, 32},
+		[GGML_TYPE_Q4_0_REPACKED]	 = {GGML_TYPE_Q4_0_REPACKED, "q4_0_repacked", 18, 32},
+		[GGML_TYPE_IQ3_S_REPACKED]	 = {GGML_TYPE_IQ3_S_REPACKED, "iq3_s_repacked", 134, 256},
+		[GGML_TYPE_IQ4_NL_REPACKED]	 = {GGML_TYPE_IQ4_NL_REPACKED, "iq4_nl_repacked", 18, 32},
+		[GGML_TYPE_Q4_K_REPACKED]	 = {GGML_TYPE_Q4_K_REPACKED, "q4_k_repacked", 144, 256},
+		[GGML_TYPE_Q5_K_REPACKED]	 = {GGML_TYPE_Q5_K_REPACKED, "q5_k_repacked", 180, 256},
+		[GGML_TYPE_Q6_K_REPACKED]	 = {GGML_TYPE_Q6_K_REPACKED, "q6_k_repacked", 210, 256},
+		[GGML_TYPE_Q4_1_REPACKED]	 = {GGML_TYPE_Q4_1_REPACKED, "q4_1_repacked", 20, 32},
+		[GGML_TYPE_Q5_0_REPACKED]	 = {GGML_TYPE_Q5_0_REPACKED, "q5_0_repacked", 22, 32},
+		[GGML_TYPE_Q5_1_REPACKED]	 = {GGML_TYPE_Q5_1_REPACKED, "q5_1_repacked", 24, 32},
+		[GGML_TYPE_IQ2_XXS_REPACKED] = {GGML_TYPE_IQ2_XXS_REPACKED, "iq2_xxs_repacked", 138, 256},
+		[GGML_TYPE_IQ2_S_REPACKED]	 = {GGML_TYPE_IQ2_S_REPACKED, "iq2_s_repacked", 146, 256},
+		[GGML_TYPE_IQ3_XXS_REPACKED] = {GGML_TYPE_IQ3_XXS_REPACKED, "iq3_xxs_repacked", 138, 256},
+		[GGML_TYPE_IQ4_XS_REPACKED]	 = {GGML_TYPE_IQ4_XS_REPACKED, "iq4_xs_repacked", 138, 256},
 	};
 	if (t >= ARRAY_LEN(table))
 		return NULL;
@@ -1520,6 +1527,61 @@ void gguf_free(gguf_ctx *ctx) {
 	if (ctx->fd >= 0)
 		close(ctx->fd);
 	gguf_ctx_init(ctx);
+}
+
+status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value) {
+	if (!c || !c->valid)
+		return ERR_INVALID_ARG;
+	for (size_t i = 0; i < c->n_kv; i++) {
+		if (strcmp(c->kv_keys[i], key) != 0)
+			continue;
+		if (c->kv_types[i] == GGUF_TYPE_ARRAY || c->kv_types[i] == GGUF_TYPE_STRING)
+			return ERR_FORMAT;
+		c->kv_types[i] = GGUF_TYPE_I32;
+		c->kv_vals[i]  = (uint64_t)(uint32_t)value;
+		return OK;
+	}
+	size_t n		  = c->n_kv + 1;
+	c->kv_keys		  = xrealloc((void *)c->kv_keys, n * sizeof(char *));
+	c->kv_types		  = xrealloc(c->kv_types, n * sizeof(uint32_t));
+	c->kv_vals		  = xrealloc(c->kv_vals, n * sizeof(uint64_t));
+	c->kv_strs		  = xrealloc(c->kv_strs, n * sizeof(gguf_str));
+	c->kv_arr_type	  = xrealloc(c->kv_arr_type, n * sizeof(uint32_t));
+	c->kv_arr_len	  = xrealloc(c->kv_arr_len, n * sizeof(uint64_t));
+	c->kv_arr_data	  = xrealloc((void *)c->kv_arr_data, n * sizeof(void *));
+	size_t i		  = c->n_kv;
+	c->kv_keys[i]	  = str_arena_dup(&c->strs, key, strlen(key));
+	c->kv_types[i]	  = GGUF_TYPE_I32;
+	c->kv_vals[i]	  = (uint64_t)(uint32_t)value;
+	c->kv_strs[i]	  = (gguf_str){0};
+	c->kv_arr_type[i] = 0;
+	c->kv_arr_len[i]  = 0;
+	c->kv_arr_data[i] = NULL;
+	c->n_kv			  = n;
+	free(c->kv_hash);
+	c->kv_hash = NULL;
+	strtab_build(&c->kv_hash, &c->kv_hash_cap, c->n_kv, c->n_kv * 2 + 1, kv_key_at, c->kv_keys,
+				 "metadata key");
+	return OK;
+}
+
+status_code gguf_rename_tensors(gguf_ctx *c,
+								const char *(*rename)(const char *name, char *buf, size_t cap,
+													  void *ud),
+								void *ud) {
+	if (!c || !c->valid)
+		return ERR_INVALID_ARG;
+	for (size_t i = 0; i < c->n_tensors; i++) {
+		char		buf[sizeof(c->tensors[i].name)];
+		const char *to = rename(c->tensors[i].name, buf, sizeof(buf), ud);
+		if (to && to != c->tensors[i].name)
+			snprintf(c->tensors[i].name, sizeof(c->tensors[i].name), "%s", to);
+	}
+	free(c->tensor_hash);
+	c->tensor_hash = NULL;
+	strtab_build(&c->tensor_hash, &c->tensor_hash_cap, c->n_tensors, c->n_tensors * 2,
+				 tensor_name_at, c->tensors, "tensor name");
+	return OK;
 }
 
 static ptrdiff_t find_kv(const gguf_ctx *c, const char *key) {

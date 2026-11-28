@@ -27,6 +27,8 @@ typedef struct {
 	char model[SC_PATH_MAX];
 	char vae[SC_PATH_MAX];
 	char llm[SC_PATH_MAX];
+	char mtp_model[SC_PATH_MAX];
+	char mtp_device[SC_TEXT_MAX];
 	char negative_prompt[SC_SYSTEM_MAX];
 	char output_dir[SC_PATH_MAX];
 	char preview_path[SC_PATH_MAX];
@@ -50,12 +52,14 @@ typedef struct {
 	int width;
 	int height;
 	int steps;
+	int mtp_draft;
 
 	float temperature;
 	float top_p;
 	float min_p;
 	float repeat_penalty;
 	float cfg_scale;
+	float mtp_min_prob;
 	float preview_interval;
 
 	bool flash_attn;
@@ -64,6 +68,7 @@ typedef struct {
 	bool moe_preload;
 	bool reasoning;
 	bool warmup;
+	bool mtp;
 } saved_config;
 
 typedef enum {

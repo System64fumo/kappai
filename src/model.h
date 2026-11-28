@@ -264,6 +264,12 @@ status_code model_load_backend_ex_repack(model *m, const char *path, backend *bk
 
 status_code model_load_parse(model *m, const char *path, backend *bk, int use_mmap,
 							 const char *repack_config, gguf_ctx *preparsed);
+
+typedef status_code (*model_gguf_view_fn)(gguf_ctx *g, void *ud);
+
+status_code model_load_parse_view(model *m, const char *path, backend *bk, int use_mmap,
+								  const char *repack_config, gguf_ctx *preparsed,
+								  model_gguf_view_fn view, void *view_ud);
 status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers);
 status_code model_upload_weights(model *m);
 status_code model_build_recipe(model *m);

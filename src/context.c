@@ -7,6 +7,7 @@
 #include "memory.h"
 #include "model.h"
 #include "moe/moe_stream.h"
+#include "mtp.h"
 #include "recipe.h"
 
 #include <json-c/json.h>
@@ -94,6 +95,36 @@ static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_pro
 		pp->chained_cb(layer_idx, n_layers, (int)done, batched, pp->chained_ud);
 }
 
+struct prefill_progress_handle {
+	progress		  prog;
+	prefill_progress  pp;
+	layer_progress_cb saved_cb;
+	void			 *saved_ud;
+};
+
+prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens) {
+	prefill_progress_handle *h = xcalloc(1, sizeof(*h));
+	h->saved_cb				   = c->scratch.layer_cb;
+	h->saved_ud				   = c->scratch.layer_cb_ud;
+	progress_start(&h->prog, "prompt processing", (uint64_t)n_tokens);
+	h->pp.prog		   = &h->prog;
+	h->pp.total_tokens = n_tokens;
+	h->pp.chained_cb   = h->saved_cb;
+	h->pp.chained_ud   = h->saved_ud;
+	compute_set_layer_progress_cb(&c->scratch, prefill_progress_on_layer, &h->pp);
+	return h;
+}
+
+void context_prefill_progress_chunk(prefill_progress_handle *h, int chunk_offset, int chunk_size) {
+	prefill_progress_start_chunk(&h->pp, chunk_offset, chunk_size);
+}
+
+void context_prefill_progress_end(context *c, prefill_progress_handle *h) {
+	compute_set_layer_progress_cb(&c->scratch, h->saved_cb, h->saved_ud);
+	progress_finish(&h->prog);
+	free(h);
+}
+
 void context_set_debug_prompt(context *c, bool enabled) {
 	c->debug_prompt = enabled;
 }
@@ -116,6 +147,12 @@ static status_code context_open_device(context *c, const char *spec, backend **o
 	if (backend_parse_device(spec, name, sizeof(name), &device_index) != 0) {
 		ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", spec);
 		return ERR_INVALID_ARG;
+	}
+	char canonical[BACKEND_DEVICE_NAME_MAX];
+	backend_format_device(name, device_index, canonical, sizeof(canonical));
+	if (strcmp(canonical, c->device_spec) == 0) {
+		*out = c->backend;
+		return OK;
 	}
 	if (strcmp(name, "cpu") == 0) {
 		backend_host_request();
@@ -143,6 +180,30 @@ static status_code context_open_device(context *c, const char *spec, backend **o
 	return OK;
 }
 
+static status_code context_open_mtp_device(context *c, const char *spec, backend **out) {
+	if (!spec || !spec[0])
+		spec = c->device_spec;
+	char name[BACKEND_DEVICE_NAME_MAX];
+	int	 device_index = 0;
+	if (backend_parse_device(spec, name, sizeof(name), &device_index) != 0) {
+		ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", spec);
+		return ERR_INVALID_ARG;
+	}
+	if (c->n_extra_backends >= CONFIG_MAX_LAYER_DEVICES) {
+		ERROR("too many devices opened (max %d)", CONFIG_MAX_LAYER_DEVICES);
+		return ERR_INVALID_ARG;
+	}
+	status_code s = backend_create(name, device_index, out);
+	if (s != OK) {
+		ERROR("failed to initialize MTP device '%s'", spec);
+		return s;
+	}
+	snprintf(c->extra_specs[c->n_extra_backends], sizeof(c->extra_specs[0]), "mtp:%s", spec);
+	c->extra_backends[c->n_extra_backends++] = *out;
+	backend_host_use(*out);
+	return OK;
+}
+
 static status_code apply_layer_map(context *c, const config *cfg) {
 	int n_layers = c->m.n_layers;
 	int total	 = 0;
@@ -155,14 +216,12 @@ static status_code apply_layer_map(context *c, const config *cfg) {
 
 	int begin = 0;
 	for (int i = 0; i < cfg->n_layer_devices; i++) {
-		int		 end = begin + cfg->layer_counts[i];
-		backend *be	 = c->backend;
-		if (i > 0 || strcmp(cfg->layer_devices[i], cfg->device) != 0) {
-			status_code s = context_open_device(c, cfg->layer_devices[i], &be);
-			if (s != OK)
-				return s;
-			be->rope_neox = c->m.arch_info->uses_neox_rope;
-		}
+		int			end = begin + cfg->layer_counts[i];
+		backend	   *be	= NULL;
+		status_code s	= context_open_device(c, cfg->layer_devices[i], &be);
+		if (s != OK)
+			return s;
+		be->rope_neox = c->m.arch_info->uses_neox_rope;
 		if (be != c->backend && model_set_layer_backend_range(&c->m, begin, end, be) != OK)
 			return ERR_INVALID_ARG;
 		begin = end;
@@ -179,10 +238,8 @@ static status_code apply_expert_parts(context *c, const config *cfg) {
 		return ERR_INVALID_ARG;
 	}
 	for (int i = 0; i < cfg->n_expert_devices; i++) {
-		backend	   *be = c->backend;
-		status_code s  = OK;
-		if (!cfg->device || strcmp(cfg->expert_devices[i], cfg->device) != 0)
-			s = context_open_device(c, cfg->expert_devices[i], &be);
+		backend	   *be = NULL;
+		status_code s  = context_open_device(c, cfg->expert_devices[i], &be);
 		if (s != OK)
 			return s;
 		bool is_host = backend_has_cap(be, BCAP_IS_HOST);
@@ -216,8 +273,7 @@ static void context_log_assignment(context *c, const config *cfg) {
 		for (int i = 0; i < cfg->n_layer_devices; i++) {
 			int		 end = begin + cfg->layer_counts[i];
 			backend *be	 = c->backend;
-			if (i > 0 || strcmp(cfg->layer_devices[i], cfg->device) != 0)
-				context_open_device(c, cfg->layer_devices[i], &be);
+			context_open_device(c, cfg->layer_devices[i], &be);
 			INFO("layers %d-%d on '%s' (%s)", begin, end - 1, be->name, cfg->layer_devices[i]);
 			begin = end;
 		}
@@ -231,8 +287,7 @@ static void context_log_assignment(context *c, const config *cfg) {
 		return;
 	for (int i = 0; i < cfg->n_expert_devices; i++) {
 		backend *be = c->backend;
-		if (!cfg->device || strcmp(cfg->expert_devices[i], cfg->device) != 0)
-			context_open_device(c, cfg->expert_devices[i], &be);
+		context_open_device(c, cfg->expert_devices[i], &be);
 		bool is_host = backend_has_cap(be, BCAP_IS_HOST);
 		INFO("experts: %d/layer on '%s' (%s)", cfg->expert_counts[i], is_host ? "cpu" : be->name,
 			 cfg->expert_devices[i]);
@@ -310,20 +365,27 @@ status_code context_init(context *c, const config *cfg) {
 	} else
 		monitor_reset(&c->monitor);
 
-	status_code s = ERR_INVALID_ARG;
+	status_code s	   = ERR_INVALID_ARG;
+	backend	   *mtp_be = NULL;
 	if (cfg->shared_backend) {
 		c->backend		   = cfg->shared_backend;
 		c->borrows_backend = true;
-		s				   = OK;
-	} else if (!cfg->device || strcmp(cfg->device, "auto") == 0) {
-		s = backend_create_best(&c->backend);
+		if (cfg->device)
+			snprintf(c->device_spec, sizeof(c->device_spec), "%s", cfg->device);
+		s = OK;
 	} else {
-		char name[32];
+		char best[BACKEND_DEVICE_NAME_MAX];
+		char name[BACKEND_DEVICE_NAME_MAX];
 		int	 device_index = 0;
-		if (backend_parse_device(cfg->device, name, sizeof(name), &device_index) != 0) {
-			ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", cfg->device);
+		bool auto_device  = !cfg->device || strcmp(cfg->device, "auto") == 0;
+		if (auto_device)
+			backend_best_device(best, sizeof(best));
+		const char *requested = auto_device ? best : cfg->device;
+		if (backend_parse_device(requested, name, sizeof(name), &device_index) != 0) {
+			ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", requested);
 			return ERR_INVALID_ARG;
 		}
+		backend_format_device(name, device_index, c->device_spec, sizeof(c->device_spec));
 		s = backend_create(name, device_index, &c->backend);
 	}
 	if (s != OK) {
@@ -345,21 +407,25 @@ status_code context_init(context *c, const config *cfg) {
 		goto fail_backend;
 	}
 
-	for (int i = 0; i < cfg->n_layer_devices; i++)
-		if (strcmp(cfg->layer_devices[i], cfg->device) != 0) {
+	for (int i = 0; i < cfg->n_layer_devices; i++) {
+		backend *be = NULL;
+		s			= context_open_device(c, cfg->layer_devices[i], &be);
+		if (s != OK)
+			goto fail_model;
+	}
+	if (c->m.moe.n_experts > 0)
+		for (int i = 0; i < cfg->n_expert_devices; i++) {
 			backend *be = NULL;
-			s			= context_open_device(c, cfg->layer_devices[i], &be);
+			s			= context_open_device(c, cfg->expert_devices[i], &be);
 			if (s != OK)
 				goto fail_model;
 		}
-	if (c->m.moe.n_experts > 0)
-		for (int i = 0; i < cfg->n_expert_devices; i++)
-			if (strcmp(cfg->expert_devices[i], cfg->device) != 0) {
-				backend *be = NULL;
-				s			= context_open_device(c, cfg->expert_devices[i], &be);
-				if (s != OK)
-					goto fail_model;
-			}
+
+	if (cfg->mtp) {
+		s = context_open_mtp_device(c, cfg->mtp_device, &mtp_be);
+		if (s != OK)
+			goto fail_model;
+	}
 
 	backend *prefill_backends[CONFIG_MAX_LAYER_DEVICES];
 	int		 n_prefill_backends = 0;
@@ -495,14 +561,14 @@ status_code context_init(context *c, const config *cfg) {
 	s = kvcache_init(&c->kv, &c->m, n_ctx, kv_quant);
 	if (s != OK) {
 		ERROR("failed to init KV cache");
-		goto fail_chat;
+		goto fail_kv;
 	}
 
 	if (c->m.mixed_backend_mode && !c->m.full_sequence) {
 		s = kvcache_alloc_mirrors(&c->kv, &c->m);
 		if (s != OK) {
 			ERROR("failed to allocate host-side KV cache mirror for mixed backend mode");
-			goto fail_chat;
+			goto fail_kv;
 		}
 		DEBUG("mixed backend mode: allocated host KV cache mirror");
 	}
@@ -517,9 +583,14 @@ status_code context_init(context *c, const config *cfg) {
 	c->fed_ids.p   = xmalloc((size_t)n_ctx * sizeof(int32_t));
 	c->fed_ids.cap = n_ctx;
 
+	if (cfg->mtp && mtp_init(c, cfg, mtp_be) != OK)
+		WARN("mtp: unavailable, running without multi-token prediction");
+
 	monitor_log_listening(&c->monitor);
 	return OK;
 
+fail_kv:
+	kvcache_free(&c->kv);
 fail_chat:
 	chat_template_free(&c->chat);
 fail_tokenizer:
@@ -541,6 +612,7 @@ void context_free(context *c) {
 	monitor_free(&c->monitor);
 	atomic_store(&g_monitor, NULL);
 	sampler_free(&c->samp);
+	mtp_free(c);
 	coop_close(c->coop);
 	compute_scratch_free(&c->scratch);
 	kvcache_free(&c->kv);
@@ -570,6 +642,7 @@ void context_reset_session(context *c) {
 void context_reset(context *c) {
 	context_reset_session(c);
 	kvcache_reset(&c->kv);
+	mtp_reset(c);
 	c->fed_ids.n		= 0;
 	c->warmup_done		= false;
 	c->session_poisoned = false;
@@ -585,6 +658,7 @@ status_code context_slot_init(context *s, const context *e) {
 	s->last_prompt_tokens = 0;
 	s->sync_render		  = e->sync_render ? xstrdup(e->sync_render) : NULL;
 	s->coop				  = NULL;
+	s->mtp				  = NULL;
 	s->idle.active		  = false;
 	s->yield			  = NULL;
 	s->yield_ud			  = NULL;
@@ -666,6 +740,14 @@ static void fed_ids_append(context *c, int32_t token) {
 static void fed_ids_sync(context *c) {
 	if (c->fed_ids.n > c->kv.n_pos)
 		c->fed_ids.n = c->kv.n_pos;
+}
+
+void context_fed_ids_append(context *c, int32_t token) {
+	fed_ids_append(c, token);
+}
+
+void context_fed_ids_sync(context *c) {
+	fed_ids_sync(c);
 }
 
 static int32_t fed_ids_common_prefix(const context *c, const int32_t *ids, int n) {
@@ -997,6 +1079,8 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 		return 0;
 	if (c->kv.n_pos + n > c->n_ctx)
 		return ERR_INVALID_ARG;
+	if (mtp_active(c) && c->mtp)
+		return mtp_feed_tokens_batch(c, tokens, n, quiet);
 	fed_ids_sync(c);
 
 	int pos = c->kv.n_pos;
@@ -1516,7 +1600,8 @@ prefill_result context_prefill_tokens(context *c, const int32_t *tokens, int n_t
 	return result;
 }
 
-static void print_metrics(const char *spec, double pp, double tg, double ttft_ms) {
+static void print_metrics(const char *spec, double pp, double tg, double ttft_ms,
+						  const mtp_stats *mtp) {
 	char		buf[160];
 	size_t		pos	  = 0;
 	const char *p	  = spec;
@@ -1532,7 +1617,7 @@ static void print_metrics(const char *spec, double pp, double tg, double ttft_ms
 		if (seg_len == 0)
 			continue;
 
-		char part[48];
+		char part[64];
 		if (seg_len == 2 && (seg[0] | 0x20) == 'p' && (seg[1] | 0x20) == 'p')
 			snprintf(part, sizeof(part), "PP: %.2f t/s", pp);
 		else if (seg_len == 2 && (seg[0] | 0x20) == 't' && (seg[1] | 0x20) == 'g')
@@ -1543,6 +1628,14 @@ static void print_metrics(const char *spec, double pp, double tg, double ttft_ms
 				snprintf(part, sizeof(part), "TTFT: %.2f ms", ttft_ms);
 			else
 				snprintf(part, sizeof(part), "TTFT: --");
+		} else if (seg_len == 3 && (seg[0] | 0x20) == 'm' && (seg[1] | 0x20) == 't' &&
+				   (seg[2] | 0x20) == 'p' && mtp) {
+			if (mtp->drafted > 0)
+				snprintf(part, sizeof(part), "MTP: %llu/%llu (%.1f%%)",
+						 (unsigned long long)mtp->accepted, (unsigned long long)mtp->drafted,
+						 100.0 * (double)mtp->accepted / (double)mtp->drafted);
+			else
+				snprintf(part, sizeof(part), "MTP: --");
 		} else
 			continue;
 
@@ -1606,8 +1699,13 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 
 	uint64_t t_dec_start = time_us();
 	uint64_t ttft_us	 = 0;
-	int		 generated	 = context_decode_loop(c, max_tokens, samp, on_token, ud, t_turn_start_us,
-											   &ttft_us, out_unfed_tail);
+	int		 generated	 = -1;
+	if (c->mtp)
+		generated =
+			mtp_decode_loop(c, max_tokens, on_token, ud, t_turn_start_us, &ttft_us, out_unfed_tail);
+	if (generated < 0)
+		generated = context_decode_loop(c, max_tokens, samp, on_token, ud, t_turn_start_us,
+										&ttft_us, out_unfed_tail);
 	ensure_sync(c->backend);
 	uint64_t t_dec_end = time_us();
 
@@ -1617,7 +1715,9 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 	if (log_get_level() <= LOG_INFO)
 		fputc('\n', stderr);
 	if (show_pp_tg && metrics_spec && metrics_spec[0])
-		print_metrics(metrics_spec, pf.tps, decode_tps, ttft_us > 0 ? ttft_ms : -1);
+		print_metrics(metrics_spec, pf.tps, decode_tps, ttft_us > 0 ? ttft_ms : -1,
+					  mtp_get_stats(c));
+	mtp_print_stats(c);
 	if (prof_was_on) {
 		profile_set_wall(&c->scratch.prof, decode_us);
 		profile_print(&c->scratch.prof, "decode", stderr);

@@ -3,6 +3,7 @@
 #include "common.h"
 #include "gl_context.h"
 #include "log.h"
+#include "numeric.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
 
@@ -66,7 +67,7 @@ static const struct {
 	const char *name;
 	const char *src;
 } gl_shader_includes[] = {
-	{"activate.glsl", gl_shader_activate_src},
+	{"numeric.glsl", gl_shader_numeric_src},
 };
 
 #define GL_SAMPLE_CHUNK 2048
@@ -191,6 +192,7 @@ typedef enum {
 	GL_PIPE_SAMPLE_LARGE_FINAL,
 	GL_PIPE_SAMPLE_FULL_SUM,
 	GL_PIPE_SAMPLE_FULL_DRAW,
+	GL_PIPE_MEM_READ,
 	GL_PIPE_COUNT
 } gl_pipe_id;
 
@@ -488,7 +490,7 @@ static void gl_softmax_masked(float *scores, int n_valid) {
 			m = scores[i];
 	float sum = 0.0f;
 	for (int i = 0; i < n_valid; i++) {
-		scores[i] = expf(scores[i] - m);
+		scores[i] = num_expf(scores[i] - m);
 		sum += scores[i];
 	}
 	float inv = 1.0f / sum;
@@ -1252,7 +1254,7 @@ static void gl_scratch_pool_release(gl_priv *p, gl_buf *b) {
 	gl_buf_free(p, b);
 }
 
-static status_code gl_dispatch(gl_priv *p, gl_pipeline *pipe, gl_buf **bufs, int n_bufs,
+static status_code gl_dispatch(gl_priv *p, gl_pipeline *pipe, const buffer *const *bufs, int n_bufs,
 							   const char *const *uniform_names, const int *uniforms,
 							   int n_uniforms, GLuint groups_x, GLuint groups_y, GLuint groups_z,
 							   int n_outputs) {
@@ -1265,33 +1267,24 @@ static status_code gl_dispatch(gl_priv *p, gl_pipeline *pipe, gl_buf **bufs, int
 	GL_ENTER(p);
 
 	for (int i = 0; i < n_bufs && i < GL_MAX_BINDINGS; i++)
-		gl_buf_sync_to_device(bufs[i]);
+		if (bufs[i])
+			gl_buf_sync_to_device(as_glbuf(bufs[i]));
 
 	gl_use_pipeline(p, pipe);
 	for (int i = 0; i < n_bufs && i < GL_MAX_BINDINGS; i++) {
 		if (!bufs[i])
 			continue;
-		gl_bind_raw(p, i, bufs[i]->name, 0, 0, i >= n_bufs - n_outputs);
+		if (i >= n_bufs - n_outputs)
+			gl_bind_ssbo_out(i, bufs[i]);
+		else
+			gl_bind_ssbo(i, bufs[i]);
 	}
 	gl_pui(pipe, uniform_names, uniforms, n_uniforms);
 
 	gl_launch(p, groups_x, groups_y, groups_z);
-	return OK;
-}
-
-static status_code gl_dispatch_all_dirty(gl_priv *p, gl_pipeline *pipe, gl_buf **bufs, int n_bufs,
-										 const char *const *uniform_names, const int *uniforms,
-										 int n_uniforms, GLuint gx, GLuint gy, GLuint gz,
-										 int n_outputs) {
-	status_code s = gl_dispatch(p, pipe, bufs, n_bufs, uniform_names, uniforms, n_uniforms, gx, gy,
-								gz, n_outputs);
-	if (s != OK)
-		return s;
-	if (n_outputs > n_bufs)
-		n_outputs = n_bufs;
 	for (int i = n_bufs - n_outputs; i < n_bufs; i++)
-		if (bufs[i])
-			bufs[i]->device_dirty = 1;
+		if (i >= 0 && bufs[i])
+			as_glbuf(bufs[i])->device_dirty = 1;
 	return OK;
 }
 
@@ -1554,6 +1547,7 @@ static status_code gl_init(backend *self, int device_index) {
 									   UINT32_MAX, 1, 0},
 		[GL_PIPE_GDN_CONV]			= {"gdn_conv", gl_shader_gdn_conv_src, 0, UINT32_MAX, 1, 0},
 		[GL_PIPE_GDN_HEADS]			= {"gdn_heads", gl_shader_gdn_heads_src, 0, UINT32_MAX, 1, 0},
+		[GL_PIPE_MEM_READ]			= {"mem_read", gl_shader_mem_read_src, 0, UINT32_MAX, 1, 0},
 	};
 	_Static_assert(ARRAY_LEN(defs) == GL_PIPE_COUNT, "pipeline definition count mismatch");
 
@@ -1702,6 +1696,7 @@ static status_code gl_init(backend *self, int device_index) {
 
 	if (p->ctx.unified_memory)
 		self->caps |= BCAP_UNIFIED_MEMORY;
+	self->caps |= BCAP_MEM_BANDWIDTH;
 	p->device_local_total_estimate = p->ctx.video_memory_bytes;
 
 	log_tag("OGL", "%.*s", (int)backend_name_brief_len(p->ctx.renderer), p->ctx.renderer);
@@ -2110,6 +2105,92 @@ static size_t gl_mem_available(backend *self) {
 	return total - p->device_local_allocated;
 }
 
+static status_code gl_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
+	gl_priv *p = self->priv;
+	if (!bytes_per_sec)
+		return ERR_INVALID_ARG;
+	GL_ENTER(p);
+	if (!p->pipes[GL_PIPE_MEM_READ].program)
+		return ERR_UNSUPPORTED;
+
+	gl_finish(p);
+
+	size_t want = (size_t)256 << 20;
+	want &= ~(size_t)15;
+	if (want < ((size_t)8 << 20))
+		return ERR_UNSUPPORTED;
+
+	gl_buf *src	  = NULL;
+	size_t	bytes = want;
+	for (; bytes >= ((size_t)8 << 20); bytes /= 2) {
+		src = gl_buf_alloc_ex(p, bytes, GL_STATIC_DRAW, NULL, false, NULL);
+		if (src)
+			break;
+	}
+	if (!src)
+		return ERR_OUT_OF_MEMORY;
+
+	const size_t pattern_bytes = (size_t)4 << 20;
+	uint32_t	*pattern	   = xmalloc(pattern_bytes);
+	uint32_t	 st			   = 0x9E3779B9u;
+	for (size_t i = 0; i < pattern_bytes / sizeof(uint32_t); i++) {
+		st ^= st << 13;
+		st ^= st >> 17;
+		st ^= st << 5;
+		pattern[i] = st;
+	}
+	glBindBuffer(GL_SHADER_STORAGE_BUFFER, src->name);
+	for (size_t off = 0; off < bytes; off += pattern_bytes) {
+		size_t len = MIN(bytes - off, pattern_bytes);
+		glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len, pattern);
+	}
+	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+	free(pattern);
+
+	uint32_t n_vec	= (uint32_t)(bytes / 16);
+	uint32_t groups = (n_vec + 4095u) / 4096u;
+	if (groups == 0)
+		groups = 1;
+	if (p->ctx.max_dispatch[0] > 0 && groups > (uint32_t)p->ctx.max_dispatch[0])
+		groups = (uint32_t)p->ctx.max_dispatch[0];
+
+	gl_buf *dst =
+		gl_buf_alloc_ex(p, (size_t)groups * sizeof(uint32_t), GL_DYNAMIC_COPY, NULL, false, NULL);
+	if (!dst) {
+		gl_buf_free(p, src);
+		return ERR_OUT_OF_MEMORY;
+	}
+
+	buffer src_b = {.handle = gl_buf_handle(src), .size = bytes, .owner = self};
+	buffer dst_b = {
+		.handle = gl_buf_handle(dst), .size = (size_t)groups * sizeof(uint32_t), .owner = self};
+	const buffer *bufs[2]	  = {&src_b, &dst_b};
+	const char	 *unames[2]	  = {"u_n", "u_groups"};
+	int			  uniforms[2] = {(int)n_vec, (int)groups};
+	double		  best		  = 0.0;
+	status_code	  s			  = OK;
+	for (int i = 0; i < 7; i++) {
+		uint64_t t0 = time_us();
+		s = gl_dispatch(p, &p->pipes[GL_PIPE_MEM_READ], bufs, 2, unames, uniforms, 2, groups, 1, 1,
+						1);
+		if (s == OK)
+			gl_finish(p);
+		double us = (double)(time_us() - t0);
+		if (s != OK || i < 2)
+			continue;
+		double bw = us > 0.0 ? (double)bytes * 1e6 / us : 0.0;
+		if (bw > best)
+			best = bw;
+	}
+
+	gl_buf_free(p, src);
+	gl_buf_free(p, dst);
+	if (best <= 0.0)
+		return s != OK ? s : ERR_UNSUPPORTED;
+	*bytes_per_sec = best;
+	return OK;
+}
+
 static void gl_release_thread(backend *self) {
 	gl_priv *p		  = self->priv;
 	gl_thread_current = NULL;
@@ -2210,6 +2291,8 @@ static status_code gl_argmax_stage1(gl_priv *p, const buffer *logits, int n, int
 		p->argmax_partial_bytes			= partial_bytes;
 		p->argmax_partial->device_dirty = 1;
 	}
+
+	gl_buf_sync_to_device(as_glbuf(logits));
 
 	gl_pipeline *pipe = &p->pipes[GL_PIPE_ARGMAX_STAGE1];
 	gl_use_pipeline(p, pipe);
@@ -2689,10 +2772,7 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	}
 	}
 
-	size_t	row_stride = ggml_row_size(tok_embd_type, dim);
-	gl_buf *bufs[2]	   = {as_glbuf(tok_embd), as_glbuf(x_out)};
-	gl_buf_sync_to_device(bufs[0]);
-	gl_buf_sync_to_device(bufs[1]);
+	size_t row_stride = ggml_row_size(tok_embd_type, dim);
 
 	if (pipe == &p->pipes[GL_PIPE_EMBD_LOOKUP_QUANT]) {
 		int uniforms[5]				 = {token, dim, (int)tok_embd_type, (int)row_stride, tok_slot};
@@ -2715,7 +2795,7 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		gl_pu(pipe, unames[4], uniforms[4]);
 		GLuint groups = (GLuint)((dim + 63) / 64);
 		gl_launch(p, groups, 1, 1);
-		bufs[1]->device_dirty = 1;
+		as_glbuf(x_out)->device_dirty = 1;
 		return OK;
 	}
 
@@ -2724,10 +2804,8 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	GLuint			   groups	   = (GLuint)((dim + 63) / 64);
 	if (tok_slot >= 0)
 		gl_bind_raw(p, 5, p->tok_reg->name, 0, 0, 0);
-	status_code s = gl_dispatch(p, pipe, bufs, 2, unames, uniforms, 4, groups, 1, 1, 1);
-	if (s == OK)
-		bufs[1]->device_dirty = 1;
-	return s;
+	const buffer *bufs[2] = {tok_embd, x_out};
+	return gl_dispatch(p, pipe, bufs, 2, unames, uniforms, 4, groups, 1, 1, 1);
 }
 
 static status_code gl_rmsnorm_quantize(gl_priv *p, const buffer *x, const buffer *w, buffer *y,
@@ -3028,16 +3106,31 @@ static status_code gl_split_qgate(backend *self, const buffer *mixed, buffer *q,
 		return OK;
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
+	buffer		  stage	  = {0};
+	const buffer *mix_src = mixed;
+	if (as_glbuf(mixed) == as_glbuf(q) || as_glbuf(mixed) == as_glbuf(gate)) {
+		status_code cs = self->buffer_alloc_scratch(self, mixed->size, &stage);
+		if (cs != OK)
+			return cs;
+		cs = gl_copy_buffer(self, mixed, &stage, (int)(mixed->size / sizeof(float)));
+		if (cs != OK) {
+			self->buffer_free(self, &stage);
+			return cs;
+		}
+		mix_src = &stage;
+	}
 	status_code s =
-		gl_elementwise(p, q, mixed, gate, n_heads * head_dim, 5, 0.0f, head_dim, n_rows);
+		gl_elementwise(p, q, mix_src, gate, n_heads * head_dim, 5, 0.0f, head_dim, n_rows);
 	if (s == ERR_INVALID_ARG) {
 		WARN("gl: split_qgate: routing to CPU due to bad buffer");
 		backend_report_host_fallback(self, "split_qgate", HFB_BUF_HOST_RESIDENT,
 									 "buffer is not a device buffer; executed on host (cpu)");
 		backend *host = backend_host();
 		if (host && host->split_qgate)
-			return host->split_qgate(host, mixed, q, gate, n_heads, head_dim, n_rows);
+			s = host->split_qgate(host, mixed, q, gate, n_heads, head_dim, n_rows);
 	}
+	if (stage.owner)
+		self->buffer_free(self, &stage);
 	return s;
 }
 
@@ -3372,23 +3465,9 @@ static gl_rope_cache *gl_rope_cache_slot(gl_priv *p, const float *cos_base, cons
 static void gl_rope_freq_rows(const float *freq_factors, int half, float theta, int pos0, int count,
 							  float *cos_out, float *sin_out) {
 	double theta_scale = pow((double)theta, -1.0 / (double)half);
-	for (int i = 0; i < count; i++) {
-		double base_freq = 1.0;
-		for (int j = 0; j < half; j++) {
-			float  fv = freq_factors[j];
-			double ff = (fv >= 1e10f || fv == 0.0f) ? 0.0 : (double)fv;
-			float  c  = 1.0f;
-			float  sn = 0.0f;
-			if (ff > 0.0) {
-				double angle = base_freq * ff * (double)(pos0 + i);
-				c			 = (float)cos(angle);
-				sn			 = (float)sin(angle);
-			}
-			cos_out[(size_t)i * half + j] = c;
-			sin_out[(size_t)i * half + j] = sn;
-			base_freq *= theta_scale;
-		}
-	}
+	for (int i = 0; i < count; i++)
+		rope_cs_row(cos_out + ((size_t)i * half), sin_out + ((size_t)i * half), 1, half,
+					(double)(pos0 + i), theta_scale, freq_factors);
 }
 
 static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, const float *sin_base,
@@ -3588,7 +3667,6 @@ static status_code gl_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 	gl_pu(&p->pipes[GL_PIPE_PARTIAL_ROPE_QK], "u_n_kv_heads", n_kv_heads);
 	gl_pu(&p->pipes[GL_PIPE_PARTIAL_ROPE_QK], "u_head_dim", head_dim);
 	gl_pu(&p->pipes[GL_PIPE_PARTIAL_ROPE_QK], "u_rope_dim", rope_dim);
-	gl_pu(&p->pipes[GL_PIPE_PARTIAL_ROPE_QK], "u_pos0", pos_start);
 	gl_pu(&p->pipes[GL_PIPE_PARTIAL_ROPE_QK], "u_n_rows", n_rows);
 
 	int	   total_heads = n_heads + n_kv_heads;
@@ -6556,6 +6634,7 @@ static status_code gl_ctor(backend *out) {
 	out->ple_combine					 = gl_ple_combine;
 	out->mem_available					 = gl_mem_available;
 	out->mem_total						 = gl_mem_total;
+	out->mem_bandwidth_probe			 = gl_mem_bandwidth_probe;
 	out->release_thread					 = gl_release_thread;
 	out->synchronize					 = gl_synchronize;
 	out->set_gpu_profile				 = gl_set_gpu_profile;

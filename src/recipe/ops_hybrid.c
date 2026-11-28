@@ -167,22 +167,36 @@ status_code op_gated_delta_net(exec_ctx *ctx) {
 				st = ERR_INVALID_ARG;
 				break;
 			}
-			int	   row0	   = c * seg.rows;
-			buffer mixed_v = gdn_rows(mixed_b, row0, p->conv_dim, seg.rows);
-			buffer z_v	   = gdn_rows(z_b, row0, p->value_dim, seg.rows);
-			buffer alpha_v = gdn_rows(alpha_b, row0, p->n_value_heads, seg.rows);
-			buffer beta_v  = gdn_rows(beta_b, row0, p->n_value_heads, seg.rows);
-			buffer out_v   = gdn_rows(out_b, row0, p->value_dim, seg.rows);
-			d.n_tokens	   = seg.rows;
-			d.reset		   = exec_segment_pos(ctx, c) == 0;
-			d.mixed		   = &mixed_v;
-			d.z			   = &z_v;
-			d.alpha		   = &alpha_v;
-			d.beta		   = &beta_v;
-			d.out		   = &out_v;
-			d.conv_state   = &hc->conv_buf[ctx->li];
-			d.state		   = &hc->state_buf[ctx->li];
-			st			   = t->gated_delta_net(t, &d);
+			const scratch_hybrid *sh = &ctx->s->hybrid;
+			const int ncp = seg.n_calls == 1 && sh->ckpt && sh->ckpt[ctx->li] && sh->ckpt_rows > 0
+								? MIN(sh->ckpt_rows, seg.rows - 1)
+								: 0;
+			const size_t layer_floats = hc->conv_stride + hc->recurrent_stride;
+			int			 row0		  = c * seg.rows;
+			buffer		 mixed_v, z_v, alpha_v, beta_v, out_v;
+			d.mixed		 = &mixed_v;
+			d.z			 = &z_v;
+			d.alpha		 = &alpha_v;
+			d.beta		 = &beta_v;
+			d.out		 = &out_v;
+			d.conv_state = &hc->conv_buf[ctx->li];
+			d.state		 = &hc->state_buf[ctx->li];
+			for (int done = 0, r = 1; done < seg.rows && st == OK; r++) {
+				const int upto = r <= ncp ? r : seg.rows;
+				const int rows = upto - done;
+				mixed_v		   = gdn_rows(mixed_b, row0 + done, p->conv_dim, rows);
+				z_v			   = gdn_rows(z_b, row0 + done, p->value_dim, rows);
+				alpha_v		   = gdn_rows(alpha_b, row0 + done, p->n_value_heads, rows);
+				beta_v		   = gdn_rows(beta_b, row0 + done, p->n_value_heads, rows);
+				out_v		   = gdn_rows(out_b, row0 + done, p->value_dim, rows);
+				d.n_tokens	   = rows;
+				d.reset		   = done == 0 && exec_segment_pos(ctx, c) == 0;
+				st			   = t->gated_delta_net(t, &d);
+				if (st == OK && r <= ncp)
+					st = kvcache_export_state(exec_segment_cache(ctx, c), ctx->m, ctx->li,
+											  sh->ckpt[ctx->li] + (size_t)(r - 1) * layer_floats);
+				done = upto;
+			}
 		}
 		profile_end(&ctx->s->prof, &ps);
 		return st;
@@ -235,19 +249,18 @@ status_code op_gated_delta_net(exec_ctx *ctx) {
 			st = ERR_INVALID_ARG;
 			break;
 		}
-		int	   row0	   = c * seg.rows;
-		buffer mixed_v = gdn_host_rows(t, mixed, row0, p->conv_dim, seg.rows);
-		buffer z_v	   = gdn_host_rows(t, z, row0, p->value_dim, seg.rows);
-		buffer alpha_v = gdn_host_rows(t, alpha, row0, p->n_value_heads, seg.rows);
-		buffer beta_v  = gdn_host_rows(t, beta, row0, p->n_value_heads, seg.rows);
-		buffer out_v   = gdn_host_rows(t, out, row0, p->value_dim, seg.rows);
-		buffer conv_v  = buffer_host_view(t, hc->conv_state + (size_t)ctx->li * hc->conv_stride,
-										  hc->conv_stride * sizeof(float));
+		const scratch_hybrid *sh = &ctx->s->hybrid;
+		const int	 ncp = seg.n_calls == 1 && sh->ckpt && sh->ckpt[ctx->li] && sh->ckpt_rows > 0
+							   ? MIN(sh->ckpt_rows, seg.rows - 1)
+							   : 0;
+		const size_t layer_floats = hc->conv_stride + hc->recurrent_stride;
+		int			 row0		  = c * seg.rows;
+		buffer		 mixed_v, z_v, alpha_v, beta_v, out_v;
+		buffer conv_v = buffer_host_view(t, hc->conv_state + (size_t)ctx->li * hc->conv_stride,
+										 hc->conv_stride * sizeof(float));
 		buffer state_v =
 			buffer_host_view(t, hc->recurrent_state + (size_t)ctx->li * hc->recurrent_stride,
 							 hc->recurrent_stride * sizeof(float));
-		d.n_tokens	 = seg.rows;
-		d.reset		 = exec_segment_pos(ctx, c) == 0;
 		d.mixed		 = &mixed_v;
 		d.z			 = &z_v;
 		d.alpha		 = &alpha_v;
@@ -255,7 +268,27 @@ status_code op_gated_delta_net(exec_ctx *ctx) {
 		d.out		 = &out_v;
 		d.conv_state = &conv_v;
 		d.state		 = &state_v;
-		st			 = t->gated_delta_net(t, &d);
+		for (int done = 0, r = 1; done < seg.rows && st == OK; r++) {
+			const int upto = r <= ncp ? r : seg.rows;
+			const int rows = upto - done;
+			mixed_v		   = gdn_host_rows(t, mixed, row0 + done, p->conv_dim, rows);
+			z_v			   = gdn_host_rows(t, z, row0 + done, p->value_dim, rows);
+			alpha_v		   = gdn_host_rows(t, alpha, row0 + done, p->n_value_heads, rows);
+			beta_v		   = gdn_host_rows(t, beta, row0 + done, p->n_value_heads, rows);
+			out_v		   = gdn_host_rows(t, out, row0 + done, p->value_dim, rows);
+			d.n_tokens	   = rows;
+			d.reset		   = done == 0 && exec_segment_pos(ctx, c) == 0;
+			st			   = t->gated_delta_net(t, &d);
+			if (st == OK && r <= ncp) {
+				float *ckpt = sh->ckpt[ctx->li] + (size_t)(r - 1) * layer_floats;
+				memcpy(ckpt, hc->conv_state + (size_t)ctx->li * hc->conv_stride,
+					   hc->conv_stride * sizeof(float));
+				memcpy(ckpt + hc->conv_stride,
+					   hc->recurrent_state + (size_t)ctx->li * hc->recurrent_stride,
+					   hc->recurrent_stride * sizeof(float));
+			}
+			done = upto;
+		}
 	}
 	if (st == OK)
 		st = recipe_slot_write_commit(ctx, ctx->op->out, out, out_n);
@@ -383,8 +416,8 @@ backend_weight weight_view(const weight_ref *w) {
 }
 
 status_code op_hc_init(exec_ctx *ctx) {
-	backend *a = exec_layer_backend(ctx);
-	if (!a->hc_init)
+	backend *a = OP_BACKEND(exec_layer_backend(ctx), hc_init);
+	if (!a || !a->hc_init)
 		return ERR_UNSUPPORTED;
 	const model	 *m		 = ctx->m;
 	exec_segments seg	 = exec_segments_of(ctx);
@@ -404,8 +437,8 @@ status_code op_hc_init(exec_ctx *ctx) {
 }
 
 status_code op_hc_final(exec_ctx *ctx) {
-	backend *a = exec_layer_backend(ctx);
-	if (!a->hc_final)
+	backend *a = OP_BACKEND(exec_layer_backend(ctx), hc_final);
+	if (!a || !a->hc_final)
 		return ERR_UNSUPPORTED;
 	const model	 *m		 = ctx->m;
 	exec_segments seg	 = exec_segments_of(ctx);
@@ -425,8 +458,8 @@ status_code op_hc_final(exec_ctx *ctx) {
 }
 
 status_code op_hc_pre(exec_ctx *ctx) {
-	backend *a = exec_layer_backend(ctx);
-	if (!a->hc_pre)
+	backend *a = OP_BACKEND(exec_layer_backend(ctx), hc_pre);
+	if (!a || !a->hc_pre)
 		return ERR_UNSUPPORTED;
 	const model			*m			= ctx->m;
 	const layer_weights *L			= &m->layers[ctx->li];
@@ -469,8 +502,8 @@ status_code op_hc_pre(exec_ctx *ctx) {
 }
 
 status_code op_hc_post(exec_ctx *ctx) {
-	backend *a = exec_layer_backend(ctx);
-	if (!a->hc_post)
+	backend *a = OP_BACKEND(exec_layer_backend(ctx), hc_post);
+	if (!a || !a->hc_post)
 		return ERR_UNSUPPORTED;
 	const model	 *m			 = ctx->m;
 	exec_segments seg		 = exec_segments_of(ctx);
@@ -500,9 +533,9 @@ status_code op_hc_post(exec_ctx *ctx) {
 }
 
 status_code op_kda(exec_ctx *ctx) {
-	backend		   *a = exec_layer_backend(ctx);
+	backend		   *a = OP_BACKEND(exec_layer_backend(ctx), kda);
 	kvcache_hybrid *c = ctx->rows.cache ? ctx->rows.cache->hybrid : NULL;
-	if (!a->kda || !c || !c->conv_buf || !c->state_buf)
+	if (!a || !a->kda || !c || !c->conv_buf || !c->state_buf)
 		return ERR_UNSUPPORTED;
 	const model			*m = ctx->m;
 	const layer_weights *L = &m->layers[ctx->li];

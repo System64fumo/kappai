@@ -53,13 +53,20 @@ typedef enum {
 	GGML_TYPE_IQ4_XS  = 23,
 	GGML_TYPE_BF16	  = 30,
 
-	GGML_TYPE_Q8_0_REPACKED	  = 0x43,
-	GGML_TYPE_Q4_0_REPACKED	  = 0x44,
-	GGML_TYPE_IQ3_S_REPACKED  = 0x45,
-	GGML_TYPE_IQ4_NL_REPACKED = 0x46,
-	GGML_TYPE_Q4_K_REPACKED	  = 0x47,
-	GGML_TYPE_Q5_K_REPACKED	  = 0x48,
-	GGML_TYPE_Q6_K_REPACKED	  = 0x49,
+	GGML_TYPE_Q8_0_REPACKED	   = 0x43,
+	GGML_TYPE_Q4_0_REPACKED	   = 0x44,
+	GGML_TYPE_IQ3_S_REPACKED   = 0x45,
+	GGML_TYPE_IQ4_NL_REPACKED  = 0x46,
+	GGML_TYPE_Q4_K_REPACKED	   = 0x47,
+	GGML_TYPE_Q5_K_REPACKED	   = 0x48,
+	GGML_TYPE_Q6_K_REPACKED	   = 0x49,
+	GGML_TYPE_Q4_1_REPACKED	   = 0x4A,
+	GGML_TYPE_Q5_0_REPACKED	   = 0x4B,
+	GGML_TYPE_Q5_1_REPACKED	   = 0x4C,
+	GGML_TYPE_IQ2_XXS_REPACKED = 0x4D,
+	GGML_TYPE_IQ2_S_REPACKED   = 0x4E,
+	GGML_TYPE_IQ3_XXS_REPACKED = 0x4F,
+	GGML_TYPE_IQ4_XS_REPACKED  = 0x50,
 
 } ggml_type;
 
@@ -194,6 +201,12 @@ status_code gguf_get_arr_str(const gguf_ctx *c, const char *key, const char *con
 							 size_t *out_count);
 status_code gguf_get_arr_bool(const gguf_ctx *c, const char *key, const uint8_t **out,
 							  size_t *out_count);
+
+status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value);
+status_code gguf_rename_tensors(gguf_ctx *c,
+								const char *(*rename)(const char *name, char *buf, size_t cap,
+													  void *ud),
+								void *ud);
 
 const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name);
 const gguf_tensor *gguf_require_tensor(const gguf_ctx *c, const char *name);

@@ -426,6 +426,11 @@ float max_combined_ratio_at(const float *a, const float *b, int n, float atol, f
 
 verdict classify_output(const char *tol_kind, const float *y_ref, const float *y_got, int n,
 						status_code tgt_status, char *detail, size_t detail_sz) {
+	static int bits_env = -1;
+	if (bits_env < 0)
+		bits_env = getenv("KAPPAI_TEST_BITS") != NULL;
+	if (bits_env && tol_kind && strcmp(tol_kind, "loose") == 0)
+		tol_kind = "bits";
 	if (tgt_status == ERR_UNSUPPORTED) {
 		snprintf(detail, detail_sz, "missing native implementation");
 		return V_SKIP;
@@ -453,19 +458,25 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 
 	if (tol_kind && strcmp(tol_kind, "bits") == 0) {
 		int ndiff = 0;
+		int first = -1;
 		for (int i = 0; i < n; i++) {
 			uint32_t a, b;
 			memcpy(&a, &y_ref[i], sizeof(a));
 			memcpy(&b, &y_got[i], sizeof(b));
-			if (a != b)
+			if (a != b) {
+				if (first < 0)
+					first = i;
 				ndiff++;
+			}
 		}
 		if (ndiff == 0) {
 			snprintf(detail, detail_sz, "bit-identical (%d values)", n);
 			return V_PASS;
 		}
-		snprintf(detail, detail_sz, "%d/%d values differ in low bits (not bit-identical)", ndiff,
-				 n);
+		snprintf(detail, detail_sz,
+				 "%d/%d values differ in low bits (not bit-identical); first@%d ref=%.9g got=%.9g",
+				 ndiff, n, first, first >= 0 ? y_ref[first] : 0.0f,
+				 first >= 0 ? y_got[first] : 0.0f);
 		return V_FAIL;
 	}
 
@@ -681,6 +692,27 @@ int test_repack_base_type(uint32_t type, uint32_t *base_type_out) {
 	case GGML_TYPE_Q6_K_REPACKED:
 		*base_type_out = GGML_TYPE_Q6_K;
 		return 1;
+	case GGML_TYPE_Q4_1_REPACKED:
+		*base_type_out = GGML_TYPE_Q4_1;
+		return 1;
+	case GGML_TYPE_Q5_0_REPACKED:
+		*base_type_out = GGML_TYPE_Q5_0;
+		return 1;
+	case GGML_TYPE_Q5_1_REPACKED:
+		*base_type_out = GGML_TYPE_Q5_1;
+		return 1;
+	case GGML_TYPE_IQ2_XXS_REPACKED:
+		*base_type_out = GGML_TYPE_IQ2_XXS;
+		return 1;
+	case GGML_TYPE_IQ2_S_REPACKED:
+		*base_type_out = GGML_TYPE_IQ2_S;
+		return 1;
+	case GGML_TYPE_IQ3_XXS_REPACKED:
+		*base_type_out = GGML_TYPE_IQ3_XXS;
+		return 1;
+	case GGML_TYPE_IQ4_XS_REPACKED:
+		*base_type_out = GGML_TYPE_IQ4_XS;
+		return 1;
 	default:
 		*base_type_out = type;
 		return 0;
@@ -696,6 +728,13 @@ int test_repack_n_align(uint32_t type) {
 	case GGML_TYPE_Q4_K_REPACKED:
 	case GGML_TYPE_Q5_K_REPACKED:
 	case GGML_TYPE_Q6_K_REPACKED:
+	case GGML_TYPE_Q4_1_REPACKED:
+	case GGML_TYPE_Q5_0_REPACKED:
+	case GGML_TYPE_Q5_1_REPACKED:
+	case GGML_TYPE_IQ2_XXS_REPACKED:
+	case GGML_TYPE_IQ2_S_REPACKED:
+	case GGML_TYPE_IQ3_XXS_REPACKED:
+	case GGML_TYPE_IQ4_XS_REPACKED:
 		return 8;
 	default:
 		return 1;
@@ -708,6 +747,13 @@ int test_type_per_row(uint32_t type) {
 	case GGML_TYPE_Q8_0_REPACKED:
 	case GGML_TYPE_IQ4_NL_REPACKED:
 	case GGML_TYPE_IQ3_S_REPACKED:
+	case GGML_TYPE_Q4_1_REPACKED:
+	case GGML_TYPE_Q5_0_REPACKED:
+	case GGML_TYPE_Q5_1_REPACKED:
+	case GGML_TYPE_IQ2_XXS_REPACKED:
+	case GGML_TYPE_IQ2_S_REPACKED:
+	case GGML_TYPE_IQ3_XXS_REPACKED:
+	case GGML_TYPE_IQ4_XS_REPACKED:
 		return 0;
 	default:
 		return 1;
@@ -778,22 +824,43 @@ const qtype_info QTYPES[] = {
 	{"q4_0", GGML_TYPE_Q4_0, 32, 18},
 	{"q4_0_repacked", GGML_TYPE_Q4_0_REPACKED, 32, 18},
 	{"q4_1", GGML_TYPE_Q4_1, 32, 20},
+#if !defined(__x86_64__)
+	{"q4_1_repacked", GGML_TYPE_Q4_1_REPACKED, 32, 20},
+#endif
 	{"q5_0", GGML_TYPE_Q5_0, 32, 22},
+#if !defined(__x86_64__)
+	{"q5_0_repacked", GGML_TYPE_Q5_0_REPACKED, 32, 22},
+#endif
 	{"q5_1", GGML_TYPE_Q5_1, 32, 24},
+#if !defined(__x86_64__)
+	{"q5_1_repacked", GGML_TYPE_Q5_1_REPACKED, 32, 24},
+#endif
 	{"q8_0", GGML_TYPE_Q8_0, 32, 34},
 	{"q8_0_repacked", GGML_TYPE_Q8_0_REPACKED, 32, 34},
 	{"q4_K", GGML_TYPE_Q4_K, 256, 144},
-	{"q4_k_repacked", GGML_TYPE_Q4_K_REPACKED, 256, 148},
+	{"q4_k_repacked", GGML_TYPE_Q4_K_REPACKED, 256, 144},
 	{"q5_K", GGML_TYPE_Q5_K, 256, 176},
 	{"q5_k_repacked", GGML_TYPE_Q5_K_REPACKED, 256, 180},
 	{"q6_K", GGML_TYPE_Q6_K, 256, 210},
 	{"q6_k_repacked", GGML_TYPE_Q6_K_REPACKED, 256, 210},
 	{"iq2_xxs", GGML_TYPE_IQ2_XXS, 256, 66},
+#if !defined(__x86_64__)
+	{"iq2_xxs_repacked", GGML_TYPE_IQ2_XXS_REPACKED, 256, 138},
+#endif
 	{"iq2_s", GGML_TYPE_IQ2_S, 256, 82},
+#if !defined(__x86_64__)
+	{"iq2_s_repacked", GGML_TYPE_IQ2_S_REPACKED, 256, 146},
+#endif
 	{"iq3_xxs", GGML_TYPE_IQ3_XXS, 256, 98},
+#if !defined(__x86_64__)
+	{"iq3_xxs_repacked", GGML_TYPE_IQ3_XXS_REPACKED, 256, 138},
+#endif
 	{"iq3_s", GGML_TYPE_IQ3_S, 256, 110},
 	{"iq3_s_repacked", GGML_TYPE_IQ3_S_REPACKED, 256, 134},
 	{"iq4_xs", GGML_TYPE_IQ4_XS, 256, 136},
+#if !defined(__x86_64__)
+	{"iq4_xs_repacked", GGML_TYPE_IQ4_XS_REPACKED, 256, 138},
+#endif
 	{"iq4_nl", GGML_TYPE_IQ4_NL, 32, 18},
 	{"iq4_nl_repacked", GGML_TYPE_IQ4_NL_REPACKED, 32, 18},
 	{"f32", GGML_TYPE_F32, 1, sizeof(float)},
@@ -897,38 +964,86 @@ int wants_all(int argc, char **argv) {
 	return 0;
 }
 
-void usage(const char *prog) {
-	fprintf(stderr,
-			"Usage:\n"
-			"  %s [--all | <target>...]        per-op validation: target(s) vs default reference\n"
-			"  %s <ref> <target>...            backend-vs-backend: <ref> is the reference\n"
-			"  %s --bench [matmul|attn|dequant|tok|e2e|all] [--all | <backend>]   benchmarks\n"
-			"  %s --model <path> [--all | <b>...]  real-model greedy-decode cross-check\n"
-			"\n"
-			"Modes:\n"
-			"  (default)    per-op correctness (each op vs reference) plus combined-op tests\n"
-			"               (single layer, multi-layer prefill, decode chains, and a full\n"
-			"               prompt-processing + %d-token generation sweep across "
-			"architectures) --\n"
-			"               catches compounding errors across op chains; reference errors or\n"
-			"               NaN/Inf at any step are always reported as a failure\n"
-			"  --bench      matmul GFLOPS | attention latency | dequant throughput |\n"
-			"               tokenizer throughput | end-to-end tok/s\n"
-			"               (pick: matmul attn dequant tok e2e all)\n"
-			"  --model      load a real GGUF model and cross-validate greedy decode\n"
-			"\n"
-			"Options:\n"
-			"  --all              run against every available backend\n"
-			"  --n-prefill N      override prefill token count (model mode, e2e bench)\n"
-			"  --n-decode  N      override decode token count (model mode, e2e bench)\n"
-			"  -h, --help         this message\n"
-			"\n"
-			"Available backends: ",
-			prog, prog, prog, prog, ARCH_GENERATE_N_DECODE);
+int test_enum_devices(test_device *out, int max) {
+	char specs[TEST_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
+	int	 n	  = backend_enum_devices(specs, MIN(max, TEST_MAX_DEVICES));
+	int	 kept = 0;
+	for (int i = 0; i < n; i++) {
+		test_device *d = &out[kept];
+		if (backend_parse_device(specs[i], d->backend, sizeof(d->backend), &d->index) != 0)
+			continue;
+		snprintf(d->spec, sizeof(d->spec), "%s", specs[i]);
+		kept++;
+	}
+	return kept;
+}
+
+const test_device *test_find_device(const test_device *devs, int n, const char *spec) {
+	for (int i = 0; i < n; i++)
+		if (strcmp(devs[i].spec, spec) == 0)
+			return &devs[i];
+	return NULL;
+}
+
+const test_device *test_default_reference(const test_device *devs, int n) {
+	for (int i = 0; i < n; i++)
+		if (strcmp(devs[i].backend, "cpu_scalar") == 0)
+			return &devs[i];
+	for (int i = 0; i < n; i++)
+		if (strcmp(devs[i].backend, "cpu") == 0)
+			return &devs[i];
+	return n > 0 ? &devs[0] : NULL;
+}
+
+int test_device_priority(const test_device *d) {
 	backend_info infos[BACKEND_MAX];
 	int			 n = backend_list(infos, BACKEND_MAX);
 	for (int i = 0; i < n; i++)
-		fprintf(stderr, "%s%s%s", i ? ", " : "", infos[i].name,
-				infos[i].available ? "" : "(unavailable)");
+		if (strcmp(infos[i].name, d->backend) == 0)
+			return infos[i].priority;
+	return -1;
+}
+
+status_code test_device_create(const test_device *d, backend **out) {
+	return backend_create(d->backend, d->index, out);
+}
+
+void usage(const char *prog) {
+	fprintf(
+		stderr,
+		"Usage:\n"
+		"  %s [--all | <device>...]        per-op validation: device(s) vs default reference\n"
+		"  %s <ref> <device>...            device-vs-device: <ref> is the reference\n"
+		"  %s --bench [matmul|attn|dequant|tok|e2e|all] [--all | <device>]   benchmarks\n"
+		"  %s --archs [--all | [<ref>] <device>...]  per-architecture cross-device check\n"
+		"\n"
+		"Modes:\n"
+		"  (default)    per-op correctness (each op vs reference) plus combined-op tests\n"
+		"               (single layer, multi-layer prefill, decode chains, and a full\n"
+		"               prompt-processing + %d-token generation sweep across "
+		"architectures) --\n"
+		"               catches compounding errors across op chains; reference errors or\n"
+		"               NaN/Inf at any step are always reported as a failure\n"
+		"  --bench      matmul GFLOPS | attention latency | dequant throughput |\n"
+		"               tokenizer throughput | end-to-end tok/s | memory bandwidth\n"
+		"               (pick: matmul attn dequant tok e2e mem all)\n"
+		"  --archs      fabricate a GGUF per architecture, run prefill + decode on two\n"
+		"               devices and report where and by how much they diverge\n"
+		"\n"
+		"Options:\n"
+		"  --all              run against every available device\n"
+		"  --n-prefill N      override prefill token count (archs mode, e2e bench)\n"
+		"  --n-decode  N      override decode token count (archs mode, e2e bench)\n"
+		"  --arch NAME        restrict --archs to one architecture (repeatable)\n"
+		"  --quant TYPE       store fabricated weights as TYPE (f32 f16 bf16 q4_0 q4_1 q5_0 q5_1\n"
+		"                     q8_0 iq4_nl q3_k q4_k q5_k q6_k iq4_xs iq3_s iq3_xxs iq2_xxs iq2_s)\n"
+		"  -h, --help         this message\n"
+		"\n"
+		"Available devices: ",
+		prog, prog, prog, prog, ARCH_GENERATE_N_DECODE);
+	test_device devs[TEST_MAX_DEVICES];
+	int			n = test_enum_devices(devs, TEST_MAX_DEVICES);
+	for (int i = 0; i < n; i++)
+		fprintf(stderr, "%s%s", i ? ", " : "", devs[i].spec);
 	fprintf(stderr, "\n");
 }

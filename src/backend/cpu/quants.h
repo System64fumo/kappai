@@ -3,17 +3,58 @@
 
 #include "../../common.h"
 #include "gguf.h"
+#include "numeric.h"
 #include <math.h>
 
 #define Q8_0_REPACKED_ROWS 8
 #define Q4_0_REPACKED_ROWS 8
 #define Q8_0_REPACKED_GROUP_BYTES (Q8_0_REPACKED_ROWS * sizeof(uint16_t) + Q8_0_REPACKED_ROWS * 32)
 #define Q4_0_REPACKED_GROUP_BYTES (Q4_0_REPACKED_ROWS * sizeof(uint16_t) + Q4_0_REPACKED_ROWS * 16)
+#define Q4_1_REPACKED_ROWS 8
+#define Q4_1_REPACKED_OFF_D 0
+#define Q4_1_REPACKED_OFF_M 16
+#define Q4_1_REPACKED_OFF_QS 32
+#define Q4_1_REPACKED_GROUP_BYTES (Q4_1_REPACKED_OFF_QS + Q4_1_REPACKED_ROWS * 16)
+#define Q5_0_REPACKED_ROWS 8
+#define Q5_0_REPACKED_OFF_D 0
+#define Q5_0_REPACKED_OFF_QH 16
+#define Q5_0_REPACKED_OFF_QS 48
+#define Q5_0_REPACKED_GROUP_BYTES (Q5_0_REPACKED_OFF_QS + Q5_0_REPACKED_ROWS * 16)
+#define Q5_1_REPACKED_ROWS 8
+#define Q5_1_REPACKED_OFF_D 0
+#define Q5_1_REPACKED_OFF_M 16
+#define Q5_1_REPACKED_OFF_QH 32
+#define Q5_1_REPACKED_OFF_QS 64
+#define Q5_1_REPACKED_GROUP_BYTES (Q5_1_REPACKED_OFF_QS + Q5_1_REPACKED_ROWS * 16)
 #define IQ4_NL_REPACKED_ROWS 8
 #define IQ3_S_REPACKED_BLOCK_BYTES 134
 #define IQ3_S_REPACKED_ROWS 8
 #define IQ3_S_REPACKED_GROUP_BYTES                                                                 \
 	(IQ3_S_REPACKED_ROWS * sizeof(uint16_t) + IQ3_S_REPACKED_ROWS * 4 + IQ3_S_REPACKED_ROWS * 128)
+#define IQ4_XS_REPACKED_ROWS 8
+#define IQ4_XS_REPACKED_ROW_BYTES (sizeof(uint16_t) + 8 + 128)
+#define IQ4_XS_REPACKED_GROUP_BYTES (IQ4_XS_REPACKED_ROWS * IQ4_XS_REPACKED_ROW_BYTES)
+#define IQ4_XS_REPACKED_OFF_D 0
+#define IQ4_XS_REPACKED_OFF_SCALES (IQ4_XS_REPACKED_ROWS * sizeof(uint16_t))
+#define IQ4_XS_REPACKED_OFF_QS (IQ4_XS_REPACKED_OFF_SCALES + IQ4_XS_REPACKED_ROWS * 8)
+#define IQ3_XXS_REPACKED_ROWS 8
+#define IQ3_XXS_REPACKED_ROW_BYTES (sizeof(uint16_t) + 8 + 128)
+#define IQ3_XXS_REPACKED_GROUP_BYTES (IQ3_XXS_REPACKED_ROWS * IQ3_XXS_REPACKED_ROW_BYTES)
+#define IQ3_XXS_REPACKED_OFF_D 0
+#define IQ3_XXS_REPACKED_OFF_SCALES (IQ3_XXS_REPACKED_ROWS * sizeof(uint16_t))
+#define IQ3_XXS_REPACKED_OFF_QS (IQ3_XXS_REPACKED_OFF_SCALES + IQ3_XXS_REPACKED_ROWS * 8)
+#define IQ2_XXS_REPACKED_ROWS 8
+#define IQ2_XXS_REPACKED_ROW_BYTES (sizeof(uint16_t) + 8 + 128)
+#define IQ2_XXS_REPACKED_GROUP_BYTES (IQ2_XXS_REPACKED_ROWS * IQ2_XXS_REPACKED_ROW_BYTES)
+#define IQ2_XXS_REPACKED_OFF_D 0
+#define IQ2_XXS_REPACKED_OFF_SCALES (IQ2_XXS_REPACKED_ROWS * sizeof(uint16_t))
+#define IQ2_XXS_REPACKED_OFF_QS (IQ2_XXS_REPACKED_OFF_SCALES + IQ2_XXS_REPACKED_ROWS * 8)
+#define IQ2_S_REPACKED_ROWS 8
+#define IQ2_S_REPACKED_ROW_BYTES (sizeof(uint16_t) + 16 + 128)
+#define IQ2_S_REPACKED_GROUP_BYTES (IQ2_S_REPACKED_ROWS * IQ2_S_REPACKED_ROW_BYTES)
+#define IQ2_S_REPACKED_OFF_D 0
+#define IQ2_S_REPACKED_OFF_SCALES (IQ2_S_REPACKED_ROWS * sizeof(uint16_t))
+#define IQ2_S_REPACKED_OFF_QS (IQ2_S_REPACKED_OFF_SCALES + IQ2_S_REPACKED_ROWS * 16)
 
 #define Q4_K_REPACKED_ROWS 8
 #define Q4_K_REPACKED_OFF_D 0
@@ -21,7 +62,7 @@
 #define Q4_K_REPACKED_OFF_SCALES 32
 #define Q4_K_REPACKED_OFF_SE 32
 
-#define Q4_K_REPACKED_OFF_QS 160
+#define Q4_K_REPACKED_OFF_QS (Q4_K_REPACKED_OFF_SCALES + Q4_K_REPACKED_ROWS * 12)
 #define Q4_K_REPACKED_GROUP_BYTES (Q4_K_REPACKED_OFF_QS + Q4_K_REPACKED_ROWS * 128)
 
 #define Q5_K_REPACKED_ROWS 8
@@ -169,11 +210,13 @@ typedef struct {
 	size_t q8_buf_elems;
 } quant_scratch;
 
-float	 f16_to_f32(uint16_t h);
-uint16_t f32_to_f16(float f);
-void	 f32_to_f16_row(const float *src, uint16_t *dst, int n);
-void	 scale_f32(float *x, float s, int n);
-void	 add_scale_f32(float *x, const float *y, float s, int n);
+float				   f16_to_f32(uint16_t h);
+static inline uint16_t f32_to_f16(float f) {
+	return num_f32_to_f16(f);
+}
+void f32_to_f16_row(const float *src, uint16_t *dst, int n);
+void scale_f32(float *x, float s, int n);
+void add_scale_f32(float *x, const float *y, float s, int n);
 void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n);
 void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
 					  float inv_rms, int n);
@@ -204,6 +247,10 @@ typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
 float rmsnorm_sum_sq(const float *x, int n);
+
+void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
+							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
+							  float scale);
 
 float bf16_to_f32(uint16_t h);
 
@@ -255,6 +302,15 @@ void repack_q4_0_to_q4_0_repacked_rows(const void *src, void *dst, int row_begin
 void matmul_q4_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m);
+void matmul_q4_1_repacked_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m);
+void matmul_q5_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m);
+void matmul_q5_1_repacked_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m);
 
 void repack_q4_k_to_q4_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k);
@@ -276,6 +332,27 @@ void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 
 void repack_iq3_s_to_iq3_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 										 int k);
+
+void repack_iq4_xs_to_iq4_xs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										   int k);
+void matmul_iq4_xs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										   size_t	   xq_row_stride_blocks, float *restrict y,
+										   int y_row_stride, int n, int k, int m);
+void repack_iq3_xxs_to_iq3_xxs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+											 int k);
+void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+											size_t		xq_row_stride_blocks, float *restrict y,
+											int y_row_stride, int n, int k, int m);
+void repack_iq2_xxs_to_iq2_xxs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+											 int k);
+void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+											size_t		xq_row_stride_blocks, float *restrict y,
+											int y_row_stride, int n, int k, int m);
+void repack_iq2_s_to_iq2_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k);
+void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										  size_t	  xq_row_stride_blocks, float *restrict y,
+										  int y_row_stride, int n, int k, int m);
 
 void matmul_iq3_s_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_block *restrict xq,
 													 float *restrict y, int row_begin, int row_end,
@@ -366,30 +443,59 @@ float dot_f32(const float *restrict a, const float *restrict b, int n);
 
 void rmsnorm(const float *x, const float *w, float *y, int n, float eps);
 
+static inline float num_dot_f32_f16(const float *a, const uint16_t *b, int n) {
+	float lane[NUM_DOT_LANES] = {0};
+	for (int d = 0; d < n; d++)
+		lane[d & (NUM_DOT_LANES - 1)] = fmaf(a[d], f16_to_f32(b[d]), lane[d & (NUM_DOT_LANES - 1)]);
+	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+		for (int l = 0; l < s; l++)
+			lane[l] += lane[l + s];
+	return lane[0];
+}
+
+static inline float num_dot_f32(const float *a, const float *b, int n) {
+	float lane[NUM_DOT_LANES] = {0};
+	for (int d = 0; d < n; d++)
+		lane[d & (NUM_DOT_LANES - 1)] = fmaf(a[d], b[d], lane[d & (NUM_DOT_LANES - 1)]);
+	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+		for (int l = 0; l < s; l++)
+			lane[l] += lane[l + s];
+	return lane[0];
+}
+
+static inline float num_dot_f32_bf16(const float *a, const uint16_t *b, int n) {
+	float lane[NUM_DOT_LANES] = {0};
+	for (int d = 0; d < n; d++)
+		lane[d & (NUM_DOT_LANES - 1)] =
+			fmaf(a[d], num_bits_f32((uint32_t)b[d] << 16), lane[d & (NUM_DOT_LANES - 1)]);
+	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+		for (int l = 0; l < s; l++)
+			lane[l] += lane[l + s];
+	return lane[0];
+}
+
+static inline float attn_block_sum4(const float *w) {
+	return (w[0] + w[1]) + (w[2] + w[3]);
+}
+
 static inline float silu(float x) {
-	return x / (1.0f + expf(-x));
+	return num_silu(x);
 }
 
 static inline float gelu_tanh(float x) {
-	const float c	  = 0.7978845608028654f;
-	float		x3	  = x * x * x;
-	float		inner = c * (x + (0.044715f * x3));
-	return 0.5f * x * (1.0f + tanhf(inner));
+	return num_gelu_tanh(x);
 }
 
 static inline float sigmoidf(float x) {
-	if (x >= 0.0f)
-		return 1.0f / (1.0f + expf(-x));
-	float z = expf(x);
-	return z / (1.0f + z);
+	return num_sigmoidf(x);
 }
 
 static inline float softplusf(float x) {
 	if (x > 20.0f)
 		return x;
 	if (x < -20.0f)
-		return expf(x);
-	return log1pf(expf(x));
+		return num_expf(x);
+	return log1pf(num_expf(x));
 }
 
 static inline void rope_rotate_neox(float *v, int n_heads, int head_dim, int rope_dim,
@@ -402,8 +508,8 @@ static inline void rope_rotate_neox(float *v, int n_heads, int head_dim, int rop
 			float s		 = rope_sin[j];
 			float v0	 = vh[j];
 			float v1	 = vh[j + half];
-			vh[j]		 = (v0 * c) - (v1 * s);
-			vh[j + half] = (v0 * s) + (v1 * c);
+			vh[j]		 = fmaf(-v1, s, v0 * c);
+			vh[j + half] = fmaf(v1, c, v0 * s);
 		}
 	}
 }
@@ -418,8 +524,8 @@ static inline void rope_rotate_rows(float *v, int n_heads, int row_stride, int h
 				float s		 = cs[(2 * j) + 1];
 				float v0	 = vh[j];
 				float v1	 = vh[j + half];
-				vh[j]		 = (v0 * c) - (v1 * s);
-				vh[j + half] = (v0 * s) + (v1 * c);
+				vh[j]		 = fmaf(-v1, s, v0 * c);
+				vh[j + half] = fmaf(v1, c, v0 * s);
 			}
 		}
 		return;
@@ -431,8 +537,8 @@ static inline void rope_rotate_rows(float *v, int n_heads, int row_stride, int h
 			float s			= cs[(2 * j) + 1];
 			float v0		= vh[2 * j];
 			float v1		= vh[(2 * j) + 1];
-			vh[2 * j]		= (v0 * c) - (v1 * s);
-			vh[(2 * j) + 1] = (v0 * s) + (v1 * c);
+			vh[2 * j]		= fmaf(-v1, s, v0 * c);
+			vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
 		}
 	}
 }
@@ -461,6 +567,10 @@ static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t
 
 static const int8_t kvalues_iq4nl[16] = {
 	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+static const int8_t iq3_xxs_repacked_decode[16] = {
+	0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1,
 };
 
 typedef iq3_s_block iq3s_block;

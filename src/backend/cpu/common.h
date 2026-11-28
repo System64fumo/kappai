@@ -58,7 +58,7 @@ static inline size_t cpu_host_mem_total(void) {
 #define CPU_BACKEND_CAPS                                                                           \
 	(BCAP_IS_HOST | BCAP_MULTI_MATMUL | BCAP_ROPE_QK_FUSED | BCAP_MATMUL_RESIDUAL |                \
 	 BCAP_MATMUL_QONLY | BCAP_RMSNORM_ADD | BCAP_MATMUL_FFN_DOWN | BCAP_KV_QUANT_Q8_0 |            \
-	 BCAP_KV_POS_CAP | BCAP_KV_SHIFT)
+	 BCAP_KV_POS_CAP | BCAP_KV_SHIFT | BCAP_MEM_BANDWIDTH)
 
 status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int));
 
@@ -394,6 +394,7 @@ typedef struct {
 	float		   *outf;
 	int				n_groups, head_dim, hd_stride, n_pos, flash_attn;
 	int				n_heads;
+	int				decode_order;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;
@@ -407,6 +408,8 @@ typedef struct {
 	int				n_groups, head_dim, hd_stride;
 	int				n_heads, pos_start, m, sliding_window, flash_attn;
 	int				n_keys;
+	int				decode_order;
+	int				group_rows;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;
@@ -431,6 +434,37 @@ typedef struct {
 	int			 qk_head, qk_rope, qk_nope, v_head, kv_lora, n_pos, half_rope, pos;
 	float		 scale;
 } cpu_mla_job;
+
+typedef struct {
+	const float *q_src;
+	const float *rope_cos;
+	const float *rope_sin;
+	const float *k_b_h;
+	const float *v_b_h;
+	const float *layer_c;
+	const float *k_pe_rot_all;
+	int			 qk_head, qk_nope, qk_rope, kv_lora, v_head, total_dim, n_pos;
+	float		 scale;
+} cpu_mla_head_args;
+
+void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h);
+
+typedef struct {
+	const float *q_abs;
+	const float *cache;
+	const float *v_b;
+	float		*out;
+	int			 n_pos, kv_lora, v_head;
+	float		 scale;
+} cpu_mla_abs_args;
+
+void cpu_mla_abs_head(const cpu_mla_abs_args *a, int h, float *sc, float *lat);
+void cpu_l2_normalize_heads(float *x, int n_heads, int head_dim);
+void cpu_causal_conv_silu(float *state, const float *w, float *x, int channels, int kernel);
+void cpu_kda_gates(float *g, float *beta, const float *dt_bias, const float *ssm_a, int n_heads,
+				   int head_dim, float lower_bound);
+void cpu_kda_heads_range(float *state, const float *q, const float *k, const float *v,
+						 const float *g, const float *beta, float *out, int S, int begin, int end);
 
 typedef struct {
 	const float *layer_c;

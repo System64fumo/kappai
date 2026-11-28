@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 
 struct coop;
+struct mtp_state;
 
 typedef struct {
 	model				  m;
@@ -38,8 +39,10 @@ typedef struct {
 	int					  n_extra_backends;
 	bool				  borrows_backend;
 	mem_topology		  topo;
+	char				  device_spec[BACKEND_DEVICE_NAME_MAX];
 	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][64];
 	struct coop			 *coop;
+	struct mtp_state	 *mtp;
 	monitor_layer_tracker layer_tracker;
 	chat_template_state	  chat;
 	bool				  warmup_done;
@@ -134,6 +137,13 @@ int context_completion(context *c, const char *prompt, int max_tokens, const sam
 void context_idle_prefill_start(context *c);
 void context_idle_prefill_wait(context *c);
 
-int32_t *context_ids_scratch(context *c, int n);
+int32_t								  *context_ids_scratch(context *c, int n);
+typedef struct prefill_progress_handle prefill_progress_handle;
+
+prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens);
+void context_prefill_progress_chunk(prefill_progress_handle *h, int chunk_offset, int chunk_size);
+void context_prefill_progress_end(context *c, prefill_progress_handle *h);
+void context_fed_ids_append(context *c, int32_t token);
+void context_fed_ids_sync(context *c);
 
 #endif

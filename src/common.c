@@ -5,6 +5,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "common.h"
+#include "log.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -98,6 +99,28 @@ void *xmalloc_aligned(size_t n, size_t align) {
 	void *p = NULL;
 	if (posix_memalign(&p, align, n) != 0)
 		oom_abort(n);
+	return p;
+}
+
+void madvise_hugepage(void *ptr, size_t bytes) {
+#ifdef MADV_HUGEPAGE
+	if (!ptr || bytes == 0)
+		return;
+	uintptr_t page	= (uintptr_t)page_size_cached();
+	uintptr_t start = ((uintptr_t)ptr + page - 1) & ~(page - 1);
+	uintptr_t end	= ((uintptr_t)ptr + bytes) & ~(page - 1);
+	if (end <= start)
+		return;
+	if (madvise((void *)start, end - start, MADV_HUGEPAGE) != 0)
+		DEBUG("madvise(MADV_HUGEPAGE) on %zu bytes failed: %s", bytes, strerror(errno));
+#endif
+}
+
+void *xmalloc_huge(size_t n) {
+	if (n < HUGE_PAGE_BYTES)
+		return xmalloc_aligned(n, 64);
+	void *p = xmalloc_aligned(n, HUGE_PAGE_BYTES);
+	madvise_hugepage(p, n);
 	return p;
 }
 
@@ -425,22 +448,29 @@ void copy_weight_chunked(void *dst, const void *src, size_t bytes, int release_s
 	}
 }
 
-void rope_cs_fill(float *cs, int half, int pos, double theta_scale, const float *freq_factors) {
+double rope_freq_factor(const float *freq_factors, int j) {
+	if (!freq_factors)
+		return 1.0;
+	float fv = freq_factors[j];
+	return (fv >= 1e10f || fv == 0.0f) ? 0.0 : (double)fv;
+}
+
+void rope_cs_row(float *cos_out, float *sin_out, int stride, int half, double pos,
+				 double theta_scale, const float *freq_factors) {
 	double base_freq = 1.0;
-	for (int j = 0; j < half; j++) {
-		double ff = 1.0;
-		if (freq_factors) {
-			float fv = freq_factors[j];
-			ff		 = (fv >= 1e10f || fv == 0.0f) ? 0.0 : (double)fv;
+	for (int j = 0; j < half; j++, base_freq *= theta_scale) {
+		double ff = rope_freq_factor(freq_factors, j);
+		if (ff <= 0.0) {
+			cos_out[(size_t)j * stride] = 1.0f;
+			sin_out[(size_t)j * stride] = 0.0f;
+			continue;
 		}
-		if (ff > 0.0) {
-			double angle	= base_freq * ff * (double)pos;
-			cs[2 * j]		= (float)cos(angle);
-			cs[(2 * j) + 1] = (float)sin(angle);
-		} else {
-			cs[2 * j]		= 1.0f;
-			cs[(2 * j) + 1] = 0.0f;
-		}
-		base_freq *= theta_scale;
+		double angle				= base_freq * ff * pos;
+		cos_out[(size_t)j * stride] = (float)cos(angle);
+		sin_out[(size_t)j * stride] = (float)sin(angle);
 	}
+}
+
+void rope_cs_fill(float *cs, int half, int pos, double theta_scale, const float *freq_factors) {
+	rope_cs_row(cs, cs + 1, 2, half, (double)pos, theta_scale, freq_factors);
 }

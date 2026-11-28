@@ -56,6 +56,8 @@ config config_defaults(void) {
 	c.moe_stream	= false;
 	c.moe_cache_cap = 0;
 	c.ngl			= -1;
+	c.mtp_draft		= 2;
+	c.mtp_min_prob	= 0.0f;
 
 	return c;
 }
@@ -104,14 +106,17 @@ void config_usage(FILE *fp, bool is_server) {
 			"  --mmap [bool]            mmap model weights (default: on)\n"
 			"  --repack MODE            weight repacking: all|none|<types> (default: smart)\n"
 			"  --fuse LIST              load-time weight fusion, comma list: qkv\n"
-			"  --moe-stream [bool]      streaming expert cache for MoE models (default: on)\n"
+			"  --moe-stream [bool]      streaming expert cache for MoE models (default: off)\n"
 			"  --moe-cache <n>          per-layer LRU capacity for expert cache\n"
 			"  --moe-preload            eagerly load all expert weights at startup\n"
 			"  --moe-pin <n>            pin first n experts per layer (never evicted)\n"
 			"  --moe-pin-list <ids>     pin specific expert ids, e.g. \"3,17,42\"\n"
 			"  --stream [bool]          stream partial output as it's generated (default: on)\n"
 			"  --metrics <list>         comma-separated metrics to print after generation,\n"
-			"                           in any order: pp,tg,ttft (default: pp,tg)\n"
+			"                           in any order: pp,tg,ttft,mtp (default: pp,tg)\n"
+			"  --mtp [bool]             multi-token prediction: draft with the model's MTP head\n"
+			"                           and verify in one batch (default: off)\n"
+			"  --mtp-draft <n>          tokens to predict per MTP round (default: 2)\n"
 			"  --warmup [bool]          pre-process the static prefix of the chat template\n"
 			"                           at startup (default: on)\n\n"
 			"LLM behavior:\n"
@@ -397,7 +402,9 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_API_KEY,
 		OPT_SLOTS,
 		OPT_REPEAT_PENALTY,
-		OPT_REPEAT_LAST_N
+		OPT_REPEAT_LAST_N,
+		OPT_MTP,
+		OPT_MTP_DRAFT
 	};
 
 	cli_option_desc opts[] = {
@@ -444,6 +451,8 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"slots", OPT_SLOTS, CLI_OPT_INT, &a->server_slots, 1, 4096},
 		{"repeat-penalty", OPT_REPEAT_PENALTY, CLI_OPT_FLOAT, &a->repeat_penalty, 1e-6, 1000.0},
 		{"repeat-last-n", OPT_REPEAT_LAST_N, CLI_OPT_INT, &a->repeat_last_n, 0, INT_MAX},
+		{"mtp", OPT_MTP, CLI_OPT_BOOL_FLAG, &cfg->mtp, 0, 0},
+		{"mtp-draft", OPT_MTP_DRAFT, CLI_OPT_INT, &cfg->mtp_draft, 1, 8},
 	};
 	size_t n_opts = sizeof(opts) / sizeof(opts[0]);
 
