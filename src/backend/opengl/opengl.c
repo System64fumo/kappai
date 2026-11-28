@@ -43,7 +43,7 @@
 #define GL_ATTENTION_Q_CHUNK 4
 #define GL_ATTENTION_WG 64
 #define GL_ATTENTION_MAX_SPLITS 64
-#define GL_ATTENTION_MIN_CHUNK 16
+#define GL_ATTENTION_MIN_CHUNK 64
 #define GL_ATTENTION_TARGET_WORKGROUPS 256
 #define GL_MATMUL_COLS 4
 #define GL_MM_TILE 64
@@ -68,6 +68,7 @@ static const struct {
 	const char *src;
 } gl_shader_includes[] = {
 	{"numeric.glsl", gl_shader_numeric_src},
+	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
 };
 
 #define GL_SAMPLE_CHUNK 2048
@@ -151,6 +152,9 @@ typedef enum {
 	GL_PIPE_MATMUL_Q4_K_REPACKED,
 	GL_PIPE_MATMUL_Q5_K_REPACKED,
 	GL_PIPE_MATMUL_Q6_K_REPACKED,
+	GL_PIPE_MATMUL_Q4_1_REPACKED,
+	GL_PIPE_MATMUL_Q5_0_REPACKED,
+	GL_PIPE_MATMUL_Q5_1_REPACKED,
 	GL_PIPE_MATMUL_Q4_0_REPACKED_TILED,
 	GL_PIPE_MATMUL_Q8_0_REPACKED_TILED,
 	GL_PIPE_MATMUL_IQ4_NL_REPACKED_TILED,
@@ -393,6 +397,8 @@ struct gl_priv {
 
 	int device_lost;
 	int matmul_wg;
+	int repack_wg;
+	int has_dot;
 
 	char *attention_src;
 	int	  attention_batch_tile_t;
@@ -588,6 +594,10 @@ static int gl_attention_batch_tile_t(const gl_context *ctx) {
 	return tile_t;
 }
 
+static int gl_is_mali(const gl_context *ctx) {
+	return strstr(ctx->renderer, "Mali") || strstr(ctx->renderer, "Panfrost");
+}
+
 static int gl_matmul_wg(const gl_context *ctx) {
 	const char *override = getenv("KAPPAI_GL_MATMUL_WG");
 	if (override) {
@@ -597,9 +607,22 @@ static int gl_matmul_wg(const gl_context *ctx) {
 		WARN("gl: ignoring KAPPAI_GL_MATMUL_WG=%s (need a power of two in [4, %d])", override,
 			 ctx->max_wg_size);
 	}
-	if (strstr(ctx->renderer, "Mali") || strstr(ctx->renderer, "Panfrost"))
+	if (gl_is_mali(ctx))
 		return 4;
 	return 32;
+}
+
+static int gl_repack_wg(const gl_context *ctx) {
+	const char *override = getenv("KAPPAI_GL_REPACK_WG");
+	if (override) {
+		int wg = atoi(override);
+		if (wg >= 8 && wg <= ctx->max_wg_size && (wg & (wg - 1)) == 0)
+			return wg;
+	}
+	int wg = gl_is_mali(ctx) ? 8 : 64;
+	if (ctx->max_wg_size > 0 && wg > ctx->max_wg_size)
+		wg = ctx->max_wg_size;
+	return wg;
 }
 
 static char *gl_shader_with_define(const char *src, const char *name, int value) {
@@ -1331,6 +1354,9 @@ static status_code gl_init(backend *self, int device_index) {
 		self->priv = NULL;
 		return ERR_UNSUPPORTED;
 	}
+	const char *gl_ext = (const char *)glGetString(GL_EXTENSIONS);
+	p->has_dot		   = gl_ext && (strstr(gl_ext, "GL_EXT_shader_integer_dot_product") != NULL ||
+									strstr(gl_ext, "GL_EXT_integer_dot_product") != NULL);
 
 	GLint max_invocations = 0, max_shared = 0;
 	glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &max_invocations);
@@ -1339,6 +1365,7 @@ static status_code gl_init(backend *self, int device_index) {
 		max_invocations >= 256 && max_shared >= 16384 ? GL_SAMPLE_CHUNK * GL_SAMPLE_MAX_GROUPS : 0;
 
 	p->matmul_wg	 = gl_matmul_wg(&p->ctx);
+	p->repack_wg	 = gl_repack_wg(&p->ctx);
 	p->attention_src = gl_shader_with_define(gl_shader_attention_src, "ATTN_WG", GL_ATTENTION_WG);
 	p->attention_batch_tile_t = gl_attention_batch_tile_t(&p->ctx);
 	p->attention_batch_src =
@@ -1448,7 +1475,7 @@ static status_code gl_init(backend *self, int device_index) {
 										  GGML_TYPE_Q4_0_REPACKED, 8, 32},
 		[GL_PIPE_MATMUL_Q8_0_REPACKED] = {"matmul_q8_0_repacked", gl_shader_matmul_q8_0_src,
 										  GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
-										  GGML_TYPE_Q8_0_REPACKED, 8, 32},
+										  GGML_TYPE_Q8_0_REPACKED, 32, 32},
 		[GL_PIPE_MATMUL_IQ4_NL_REPACKED] = {"matmul_iq4_nl_repacked", gl_shader_matmul_iq4_nl_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ |
 												GL_PIPE_F_IQ4NL_LUT,
@@ -1465,6 +1492,15 @@ static status_code gl_init(backend *self, int device_index) {
 											GL_PIPE_F_MATMUL_WG | GL_PIPE_F_REPACKED |
 												GL_PIPE_F_USES_XQK,
 											GGML_TYPE_Q6_K_REPACKED, 4, 256},
+		[GL_PIPE_MATMUL_Q4_1_REPACKED]	 = {"matmul_q4_1_repacked", gl_shader_matmul_q4_1_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q4_1_REPACKED, 32, 32},
+		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_q5_0_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q5_0_REPACKED, 16, 32},
+		[GL_PIPE_MATMUL_Q5_1_REPACKED]	 = {"matmul_q5_1_repacked", gl_shader_matmul_q5_1_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q5_1_REPACKED, 16, 32},
 		[GL_PIPE_MATMUL_Q4_0_REPACKED_TILED]   = {"matmul_q4_0_repacked_tiled",
 												  gl_shader_matmul_q4_0_src,
 												  GL_PIPE_F_MATMUL_WG |
@@ -1476,7 +1512,7 @@ static status_code gl_init(backend *self, int device_index) {
 												  GL_PIPE_F_MATMUL_WG |
 													  GL_PIPE_F_TILED | GL_PIPE_F_REPACKED_LANE |
 													  GL_PIPE_F_USES_XQ,
-												  UINT32_MAX, 8, 32},
+												  UINT32_MAX, 32, 32},
 		[GL_PIPE_MATMUL_IQ4_NL_REPACKED_TILED] = {"matmul_iq4_nl_repacked_tiled",
 												  gl_shader_matmul_iq4_nl_src,
 												  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED |
@@ -1567,7 +1603,9 @@ static status_code gl_init(backend *self, int device_index) {
 	for (int i = 0; i < GL_PIPE_COUNT; i++) {
 		char *tuned_src = NULL;
 		if (defs[i].flags & GL_PIPE_F_MATMUL_WG) {
-			tuned_src = gl_shader_with_define(defs[i].src, "WG", p->matmul_wg);
+			int wg	  = ((defs[i].flags & GL_PIPE_F_REPACKED) && p->repack_wg > 8) ? p->repack_wg
+																				   : p->matmul_wg;
+			tuned_src = gl_shader_with_define(defs[i].src, "WG", wg);
 			if (!tuned_src) {
 				s = ERR_INTERNAL;
 				break;
@@ -1583,6 +1621,28 @@ static status_code gl_init(backend *self, int device_index) {
 			}
 			free(tuned_src);
 			tuned_src = with_repacked;
+		}
+		if (p->has_dot && defs[i].src == gl_shader_matmul_q8_0_src) {
+			char *with_dot =
+				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "HAS_DOT", 1);
+			if (!with_dot) {
+				free(tuned_src);
+				s = ERR_INTERNAL;
+				break;
+			}
+			free(tuned_src);
+			tuned_src = with_dot;
+		}
+		if (defs[i].flags & GL_PIPE_F_REPACKED_LANE) {
+			char *with_rp =
+				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "RP_WG", p->repack_wg);
+			if (!with_rp) {
+				free(tuned_src);
+				s = ERR_INTERNAL;
+				break;
+			}
+			free(tuned_src);
+			tuned_src = with_rp;
 		}
 		if (defs[i].flags & GL_PIPE_F_TILED) {
 			char *with_cols =
@@ -1624,7 +1684,9 @@ static status_code gl_init(backend *self, int device_index) {
 		p->pipes[i].src			= defs[i].src;
 		p->pipes[i].flags		= defs[i].flags;
 		p->pipes[i].w_type		= defs[i].w_type;
-		p->pipes[i].rows_per_wg = defs[i].rows_per_wg;
+		p->pipes[i].rows_per_wg = ((defs[i].flags & GL_PIPE_F_REPACKED_LANE) && p->repack_wg > 8)
+									  ? 8
+									  : defs[i].rows_per_wg;
 		p->pipes[i].block_size	= defs[i].block_size;
 		free(tuned_src);
 		if (s != OK) {
@@ -1700,9 +1762,11 @@ static status_code gl_init(backend *self, int device_index) {
 	p->device_local_total_estimate = p->ctx.video_memory_bytes;
 
 	log_tag("OGL", "%.*s", (int)backend_name_brief_len(p->ctx.renderer), p->ctx.renderer);
-	DEBUG("opengl: %s (max_wg=%d, shared=%dKB, ssbo_bindings=%d, attn_wg=%d, matmul_wg=%d)",
-		  p->ctx.renderer, p->ctx.max_wg_size, p->ctx.max_shared_bytes / 1024,
-		  p->ctx.max_ssbo_bindings, GL_ATTENTION_WG, p->matmul_wg);
+	DEBUG("opengl: %s (max_wg=%d, max_dispatch=%d, shared=%dKB, ssbo_bindings=%d, attn_wg=%d, "
+		  "matmul_wg=%d, repack_wg=%d, int_dot=%d)",
+		  p->ctx.renderer, p->ctx.max_wg_size, p->ctx.max_dispatch[0],
+		  p->ctx.max_shared_bytes / 1024, p->ctx.max_ssbo_bindings, GL_ATTENTION_WG, p->matmul_wg,
+		  p->repack_wg, p->has_dot);
 
 	gl_release_thread(self);
 	return OK;
@@ -1772,7 +1836,8 @@ static int gl_type_is_repacked(uint32_t type) {
 	return type == GGML_TYPE_Q4_0_REPACKED || type == GGML_TYPE_Q8_0_REPACKED ||
 		   type == GGML_TYPE_IQ4_NL_REPACKED || type == GGML_TYPE_Q4_K_REPACKED ||
 		   type == GGML_TYPE_Q5_K_REPACKED || type == GGML_TYPE_Q6_K_REPACKED ||
-		   type == GGML_TYPE_IQ3_S_REPACKED;
+		   type == GGML_TYPE_Q4_1_REPACKED || type == GGML_TYPE_Q5_0_REPACKED ||
+		   type == GGML_TYPE_Q5_1_REPACKED || type == GGML_TYPE_IQ3_S_REPACKED;
 }
 
 static int gl_matmul_pipe_for_type(gl_priv *p, uint32_t w_type, gl_pipeline **out_pipe,
@@ -2092,8 +2157,12 @@ static status_code gl_copy_buffer(backend *self, const buffer *src, buffer *dst,
 
 static size_t gl_mem_total(backend *self) {
 	gl_priv *p = self->priv;
-	if (!p->device_local_total_estimate && p->ctx.unified_memory)
-		p->device_local_total_estimate = backend_mem_total(backend_host());
+	if (!p->device_local_total_estimate && p->ctx.unified_memory) {
+		long pages	   = sysconf(_SC_PHYS_PAGES);
+		long page_size = sysconf(_SC_PAGE_SIZE);
+		if (pages > 0 && page_size > 0)
+			p->device_local_total_estimate = (size_t)pages * (size_t)page_size;
+	}
 	return p->device_local_total_estimate;
 }
 
@@ -2688,6 +2757,8 @@ static status_code gl_buf_read_range(gl_buf *b, size_t byte_off, size_t len, voi
 	return OK;
 }
 
+static status_code gl_ensure_dummy(gl_priv *p);
+
 static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_embd_type,
 								  int token, int dim, buffer *x_out) {
 	gl_priv *p = self->priv;
@@ -2775,19 +2846,21 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	size_t row_stride = ggml_row_size(tok_embd_type, dim);
 
 	if (pipe == &p->pipes[GL_PIPE_EMBD_LOOKUP_QUANT]) {
+		status_code ds = gl_ensure_dummy(p);
+		if (ds != OK)
+			return ds;
 		int uniforms[5]				 = {token, dim, (int)tok_embd_type, (int)row_stride, tok_slot};
 		static const char *unames[5] = {"u_token", "u_dim", "u_type", "u_row_stride", "u_tok_slot"};
 		gl_use_pipeline(p, pipe);
 		gl_bind_ssbo(0, tok_embd);
 		gl_bind_ssbo_out(1, x_out);
-		if (tok_slot >= 0)
-			gl_bind_raw(p, 5, p->tok_reg->name, 0, 0, 0);
+		gl_bind_raw(p, 5, tok_slot >= 0 ? p->tok_reg->name : p->dummy->name, 0, 0, 0);
 		if ((tok_embd_type == GGML_TYPE_IQ2_S || tok_embd_type == GGML_TYPE_IQ2_XXS ||
 			 tok_embd_type == GGML_TYPE_IQ3_XXS || tok_embd_type == GGML_TYPE_IQ4_XS) &&
 			p->iqx_grid)
 			gl_bind_raw(p, 2, p->iqx_grid->name, 0, 0, 0);
 		else
-			gl_bind_raw(p, 2, p->iq3s_grid->name, 0, 0, 0);
+			gl_bind_raw(p, 2, p->iq3s_grid ? p->iq3s_grid->name : p->dummy->name, 0, 0, 0);
 		gl_pu(pipe, unames[0], uniforms[0]);
 		gl_pu(pipe, unames[1], uniforms[1]);
 		gl_pu(pipe, unames[2], uniforms[2]);
@@ -2802,8 +2875,10 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	int				   uniforms[4] = {token, dim, (int)row_stride, tok_slot};
 	static const char *unames[4]   = {"u_token", "u_dim", "u_row_stride", "u_tok_slot"};
 	GLuint			   groups	   = (GLuint)((dim + 63) / 64);
-	if (tok_slot >= 0)
-		gl_bind_raw(p, 5, p->tok_reg->name, 0, 0, 0);
+	status_code		   ds		   = gl_ensure_dummy(p);
+	if (ds != OK)
+		return ds;
+	gl_bind_raw(p, 5, tok_slot >= 0 ? p->tok_reg->name : p->dummy->name, 0, 0, 0);
 	const buffer *bufs[2] = {tok_embd, x_out};
 	return gl_dispatch(p, pipe, bufs, 2, unames, uniforms, 4, groups, 1, 1, 1);
 }
@@ -3685,23 +3760,12 @@ static status_code gl_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								  uint32_t *re_type_out) {
 	(void)self;
-	const uint64_t rows_group = 8;
-	uint32_t	   re_type	  = 0;
-	if (d1 % rows_group == 0) {
+	uint32_t re_type = 0;
+	if (d1 % 8 == 0) {
 		if (type == GGML_TYPE_Q4_0 && d0 % 32 == 0)
 			re_type = GGML_TYPE_Q4_0_REPACKED;
 		else if (type == GGML_TYPE_Q8_0 && d0 % 32 == 0)
 			re_type = GGML_TYPE_Q8_0_REPACKED;
-		else if (type == GGML_TYPE_IQ4_NL && d0 % 32 == 0)
-			re_type = GGML_TYPE_IQ4_NL_REPACKED;
-		else if (type == GGML_TYPE_IQ3_S && d0 % 256 == 0)
-			re_type = GGML_TYPE_IQ3_S_REPACKED;
-		else if (type == GGML_TYPE_Q4_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q4_K_REPACKED;
-		else if (type == GGML_TYPE_Q5_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q5_K_REPACKED;
-		else if (type == GGML_TYPE_Q6_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q6_K_REPACKED;
 	}
 	if (!re_type)
 		return ERR_UNSUPPORTED;
@@ -3711,10 +3775,7 @@ static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 
 static status_code gl_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
 									int n_rows, int k) {
-	uint32_t	re_type = 0;
-	status_code ps		= gl_repack_plan(self, type, (uint64_t)k, (uint64_t)n_rows, &re_type);
-	if (ps != OK)
-		return ps;
+	(void)self;
 	if (!src || !dst || n_rows <= 0 || k <= 0)
 		return ERR_INVALID_ARG;
 	backend *host = backend_host();
@@ -3910,7 +3971,9 @@ static gl_pipeline *gl_matmul_batch_pipe(gl_priv *p, gl_pipeline *pipe, int m) {
 	};
 	if (m < 2 || (pipe->flags & (GL_PIPE_F_TILED | GL_PIPE_F_MM)))
 		return pipe;
-	for (size_t i = 0; m >= GL_MM_MIN_M && i < ARRAY_LEN(mm_pipes); i++)
+	if (gl_is_mali(&p->ctx) && pipe->w_type == GGML_TYPE_F32)
+		return pipe;
+	for (size_t i = 0; m >= GL_MM_MIN_M && !gl_is_mali(&p->ctx) && i < ARRAY_LEN(mm_pipes); i++)
 		if (pipe == &p->pipes[mm_pipes[i][0]] && p->pipes[mm_pipes[i][1]].program)
 			return &p->pipes[mm_pipes[i][1]];
 	for (int i = 0; i < GL_PIPE_COUNT; i++) {
@@ -3948,7 +4011,9 @@ static status_code gl_matmul_launch_chunked(gl_priv *p, gl_pipeline *pipe, long 
 	if (total_wg <= 0)
 		return OK;
 	long chunk_max = gl_matmul_chunk_wg(p, pipe, k_blocks_eff);
-	long done	   = 0;
+	if (p->ctx.max_dispatch[0] > 0 && chunk_max > (long)p->ctx.max_dispatch[0])
+		chunk_max = (long)p->ctx.max_dispatch[0];
+	long done = 0;
 	while (done < total_wg) {
 		long chunk = total_wg - done;
 		if (chunk > chunk_max)
@@ -4166,6 +4231,28 @@ static status_code gl_matmul_batch(backend *self, const buffer *w, uint32_t w_ty
 		if ((x->offset % align) != 0 || (y->offset % align) != 0 ||
 			((size_t)k * sizeof(float)) % align != 0 || ((size_t)n * sizeof(float)) % align != 0)
 			goto host_fallback;
+	}
+
+	if (gl_is_mali(&p->ctx)) {
+		gl_pipeline *bpipe = gl_matmul_batch_pipe(p, pipe, m);
+		int			 rows  = bpipe->rows_per_wg > 0 ? bpipe->rows_per_wg : 1;
+		int			 cols  = (bpipe->flags & GL_PIPE_F_TILED) ? GL_MATMUL_COLS
+							 : (bpipe->flags & GL_PIPE_F_MM)  ? GL_MM_TILE
+															  : 1;
+		long		 total = (long)((n + rows - 1) / rows) * (long)((m + cols - 1) / cols);
+		int			 k_eff = block_size > 0 ? k / block_size : (k + 31) / 32;
+		if (total > gl_matmul_chunk_wg(p, bpipe, k_eff)) {
+			for (int r = 0; r < m; r++) {
+				buffer		xv = buffer_slice(x, (size_t)r * (size_t)k * sizeof(float),
+											  (size_t)k * sizeof(float));
+				buffer		yv = buffer_slice(y, (size_t)r * (size_t)n * sizeof(float),
+											  (size_t)n * sizeof(float));
+				status_code rs = gl_matmul(self, w, w_type, &xv, &yv, n, k);
+				if (rs != OK)
+					return rs;
+			}
+			return OK;
+		}
 	}
 
 	{

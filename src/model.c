@@ -813,9 +813,10 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 
 	int home_is_cpu = backend_has_cap(home, BCAP_IS_HOST);
 
-	int remote	  = backend_has_cap(home, BCAP_REMOTE);
-	int do_repack = (home_is_cpu || remote) && n_dims == 2 && wc == WCLASS_MATMUL && d0 > 0 &&
-					d1 > 0 && model_should_repack_cached(m, type);
+	int remote	   = backend_has_cap(home, BCAP_REMOTE);
+	int can_repack = home_is_cpu || remote || (home && home->repack_plan && home->repack_weight);
+	int do_repack  = can_repack && n_dims == 2 && wc == WCLASS_MATMUL && d0 > 0 && d1 > 0 &&
+					 model_should_repack_cached(m, type);
 
 	uint32_t re_type = 0;
 	if (do_repack && home->repack_plan)

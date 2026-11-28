@@ -6,7 +6,7 @@ precision highp float;
 #define MT 1
 #endif
 #if MT == 1
-#define KB 6
+#define KB 2
 #define WG 64
 #else
 #define KB 1

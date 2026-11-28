@@ -1168,8 +1168,12 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 				status = ERR_COMPUTE_FAIL;
 				goto fail;
 			}
-			if (c->yield && chunk_offset + chunk_size < n)
-				c->yield(c->yield_ud);
+			if (chunk_offset + chunk_size < n) {
+				if (c->backend && c->backend->synchronize)
+					c->backend->synchronize(c->backend);
+				if (c->yield)
+					c->yield(c->yield_ud);
+			}
 		}
 
 	if (show_progress) {

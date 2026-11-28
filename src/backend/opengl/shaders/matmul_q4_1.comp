@@ -6,11 +6,22 @@ precision highp int;
 #define WG 32
 #endif
 
-layout(local_size_x = WG) in;
+#ifndef RP_WG
+#define RP_WG 8
+#endif
+#define RP_SPLITS (RP_WG / 8)
 
+#ifdef REPACKED
+layout(local_size_x = RP_WG) in;
+layout(std430, binding = 0) readonly buffer WBuf {
+	uvec4 w[];
+};
+#else
+layout(local_size_x = WG) in;
 layout(std430, binding = 0) readonly buffer WBuf {
 	uint w[];
 };
+#endif
 layout(std430, binding = 1) readonly buffer XQBuf {
 	uvec4 xq4[];
 };
@@ -83,6 +94,107 @@ uint dot_w(uvec4 wv, uvec4 xv) {
 	return wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
 }
 
+#include "matmul_repack.glsl"
+
+#ifdef REPACKED
+#define RP_BLOCK_U128 10u
+
+#define RP_GROUPS 4u
+
+#if RP_SPLITS > 1
+void main(void) {
+	rp_split_ctx ctx = rp_split_begin(10u);
+	float		 acc[MT];
+	for (int i = 0; i < MT; i++)
+		acc[i] = 0.0;
+	for (int bi = int(ctx.split); bi < u_k_blocks; bi += RP_SPLITS) {
+		uint  base = ctx.gbase + uint(bi) * 10u;
+		uint  dw   = w[base][ctx.lrow >> 1u];
+		uint  mw   = w[base + 1u][ctx.lrow >> 1u];
+		float d	   = h2f((ctx.lrow & 1u) != 0u ? dw >> 16u : dw);
+		float m	   = h2f((ctx.lrow & 1u) != 0u ? mw >> 16u : mw);
+		uvec4 qv   = w[base + 2u + ctx.lrow];
+		for (int c = 0; c < MT; c++) {
+			uint  xi = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+			uvec4 xs = xq4[xi + 2u];
+			int sx = pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
+					 pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
+			float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+			acc[c] += d * uintBitsToFloat(xs.x) * float(sx) + m * sxq;
+		}
+	}
+	rp_split_end(ctx, acc);
+}
+#else
+void main(void) {
+	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
+	uint mb	   = uint(max(u_m, 1));
+	uint mt	   = (mb + uint(MT) - 1u) / uint(MT);
+	uint col0  = (wgid % mt) * uint(MT);
+	uint ncols = min(uint(MT), mb - col0);
+	uint grp0  = (wgid / mt) * RP_GROUPS;
+	uint lane  = gl_LocalInvocationID.x;
+	uint ngrp  = (uint(u_n) + 7u) / 8u;
+
+	uint  gb[4];
+	uint  row[4];
+	bool  live[4];
+	float acc[4 * MT];
+	for (int g = 0; g < 4; g++) {
+		uint gv = min(grp0 + uint(g), ngrp - 1u);
+		gb[g]	= gv * uint(u_k_blocks) * RP_BLOCK_U128;
+		row[g]	= gv * 8u + lane;
+		live[g] = (grp0 + uint(g) < ngrp) && (int(row[g]) < u_n);
+	}
+	for (int i = 0; i < 4 * MT; i++)
+		acc[i] = 0.0;
+
+	for (int bi = 0; bi < u_k_blocks; bi++) {
+		float d[4];
+		float m[4];
+		uvec4 qv[4];
+		for (int g = 0; g < 4; g++) {
+			uint base = gb[g] + uint(bi) * RP_BLOCK_U128;
+			uint dw	  = w[base][lane >> 1u];
+			uint mw	  = w[base + 1u][lane >> 1u];
+			d[g]	  = h2f((lane & 1u) != 0u ? dw >> 16u : dw);
+			m[g]	  = h2f((lane & 1u) != 0u ? mw >> 16u : mw);
+			qv[g]	  = w[base + 2u + lane];
+		}
+		for (int c = 0; c < MT; c++) {
+			uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+			uvec4 xs  = xq4[xi + 2u];
+			float dxq = uintBitsToFloat(xs.x);
+			float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+			uvec4 x0  = xq4[xi + 3u];
+			uvec4 x1  = xq4[xi + 4u];
+			uvec4 x2  = xq4[xi + 5u];
+			uvec4 x3  = xq4[xi + 6u];
+			for (int g = 0; g < 4; g++) {
+				int sx = pair_field_sum(dot_pairs(qv[g].x, x0) + dot_pairs(qv[g].y, x1)) +
+						 pair_field_sum(dot_pairs(qv[g].z, x2) + dot_pairs(qv[g].w, x3));
+				acc[g * MT + c] += d[g] * dxq * float(sx) + m[g] * sxq;
+			}
+		}
+	}
+	for (int g = 0; g < 4; g++) {
+		if (!live[g])
+			continue;
+		for (int c = 0; c < MT; c++) {
+			if (uint(c) >= ncols)
+				break;
+			uint yi = (col0 + uint(c)) * uint(u_n) + row[g];
+			if (u_add_residual == 1)
+				y[yi] = acc[g * MT + c] + res[row[g]];
+			else if (u_add_residual == 2)
+				y[yi] += acc[g * MT + c];
+			else
+				y[yi] = acc[g * MT + c];
+		}
+	}
+}
+#endif
+#else
 #if MT > 1
 void main(void) {
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
@@ -193,4 +305,5 @@ void main(void) {
 		}
 	}
 }
+#endif
 #endif
