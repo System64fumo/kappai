@@ -51,8 +51,6 @@ typedef struct {
 	float		 scale;
 } mla_attn_job_neon;
 
-static const float KDA_L2_EPS = 1e-6f;
-
 static inline void neon_zero_f32(float *dst, int n) {
 	float32x4_t zero = vdupq_n_f32(0.0f);
 	int			d	 = 0;
@@ -2520,11 +2518,9 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 		for (int p = 0; p < pairs; p++) {
 			float o0 = o_g[p * 2];
 			float o1 = o_g[p * 2 + 1];
-			float l	 = l_g[p];
 			for (int g = 1; g < split_groups; g++) {
 				o0 += o_g[((size_t)g * pairs + p) * 2];
 				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-				l += l_g[(size_t)g * pairs + p];
 			}
 			o_s[((size_t)split * pairs + p) * 2]	 = o0;
 			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;

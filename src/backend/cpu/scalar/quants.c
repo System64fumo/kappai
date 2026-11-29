@@ -996,16 +996,6 @@ static void matmul_f32_row_thunk(const void *w, const float *restrict x, float *
 	matmul_f32_f32((const float *)w, x, y, n, k);
 }
 
-static void matmul_f16_row_thunk(const void *w, const float *restrict x, float *restrict y, int n,
-								 int k) {
-	matmul_f16_f32(w, x, y, n, k);
-}
-
-static void matmul_bf16_row_thunk(const void *w, const float *restrict x, float *restrict y, int n,
-								  int k) {
-	matmul_bf16_f32(w, x, y, n, k);
-}
-
 static void matmul_panel_batch(const void *restrict w, const float *restrict x, float *restrict y,
 							   int n, int k, int m, int x_row_stride, int y_row_stride,
 							   size_t row_bytes, matmul_row_fn row_fn) {

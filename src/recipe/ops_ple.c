@@ -62,7 +62,7 @@ static void ple_build_plan_fill(ple_build_plan *p, struct model *m, backend *dev
 static int ple_build_dev_caps_ok(backend *a, const struct model *m, int batched) {
 	int has_proj = batched ? (a->matmul_batch != NULL) : (a->matmul != NULL);
 	int has_norm = batched ? (a->rmsnorm_batch != NULL) : (a->rmsnorm != NULL);
-	return a->embd_lookup && has_proj && a->scale_inplace && has_norm && a->ple_combine &&
+	return has_proj && a->scale_inplace && has_norm && a->ple_combine &&
 		   matmul_type_ok(a, m->layer_dims.per_layer_model_proj.type);
 }
 

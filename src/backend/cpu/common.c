@@ -1939,7 +1939,8 @@ static void cpu_repack_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 #define REPACK_IDENTITY_ROWS(name, type)                                                           \
-	static void name(const void *src, void *dst, int row_begin, int row_end, int k) {              \
+	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
+											 int row_end, int k) {                                 \
 		size_t row = ggml_row_size(type, (size_t)k);                                               \
 		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
 			   (size_t)(row_end - row_begin) * row);                                               \
@@ -2210,12 +2211,8 @@ status_code cpu_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t 
 	} else if (type == GGML_TYPE_Q6_K && (d0 % 256) == 0 && (d1 % Q6_K_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_Q6_K_REPACKED;
 #if !defined(__x86_64__)
-	} else if (type == GGML_TYPE_Q4_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_Q4_1_REPACKED;
 	} else if (type == GGML_TYPE_Q5_0 && (d0 % 32) == 0 && (d1 % 8) == 0) {
 		re_type = GGML_TYPE_Q5_0_REPACKED;
-	} else if (type == GGML_TYPE_Q5_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_Q5_1_REPACKED;
 	} else if (type == GGML_TYPE_IQ2_XXS && (d0 % 256) == 0 && (d1 % 8) == 0) {
 		re_type = GGML_TYPE_IQ2_XXS_REPACKED;
 	} else if (type == GGML_TYPE_IQ2_S && (d0 % 256) == 0 && (d1 % 8) == 0) {
@@ -3304,7 +3301,6 @@ static const matmul_kernel k_kernel_by_type[GGML_TYPE_IQ4_XS_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_Q4_K_REPACKED, matmul_q4_k_repacked_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_Q5_K_REPACKED, matmul_q5_k_repacked_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_Q6_K_REPACKED, matmul_q6_k_repacked_q8_k_qonly_f32, 3),
-	MATMUL_KERNEL(GGML_TYPE_Q4_1_REPACKED, matmul_q4_1_repacked_q8_qonly_f32, 2),
 	MATMUL_KERNEL(GGML_TYPE_Q5_0_REPACKED, matmul_q5_0_repacked_q8_qonly_f32, 1),
 	MATMUL_KERNEL(GGML_TYPE_Q5_1_REPACKED, matmul_q5_1_repacked_q8_qonly_f32, 2),
 	MATMUL_KERNEL(GGML_TYPE_IQ2_XXS_REPACKED, matmul_iq2_xxs_repacked_q8_k_qonly_f32, 3),
@@ -3393,10 +3389,9 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 									 float *restrict y_sub, int n_sub) {
 	static _Thread_local float *row_buf;
 	static _Thread_local size_t row_buf_cap;
-	if (row_buf_cap < (size_t)j->k) {
+	if (!row_buf || row_buf_cap < (size_t)j->k) {
 		row_buf = xrealloc(row_buf, (size_t)j->k * sizeof(float));
-		if (!row_buf_cap)
-			tlocal_register((void **)&row_buf);
+		tlocal_register((void **)&row_buf);
 		row_buf_cap = (size_t)j->k;
 	}
 	dequant_blocks_fn dequant_fn;

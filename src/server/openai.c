@@ -1362,8 +1362,7 @@ static bool decode_batch_on_device(openai_state *st, const oa_decode_batch *b) {
 		return false;
 	for (int i = 0; i < b->n; i++) {
 		oa_task *t = b->tasks[i];
-		if (t->decode_logits || !t->slot->sess.backend->sample ||
-			!context_can_sample_on_device(&t->slot->sess))
+		if (t->decode_logits || !context_can_sample_on_device(&t->slot->sess))
 			return false;
 	}
 	return true;

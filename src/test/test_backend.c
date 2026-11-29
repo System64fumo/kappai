@@ -237,8 +237,8 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 	float *y_ref = xmalloc((size_t)dim * sizeof(float));
 	float *y_got = xmalloc((size_t)dim * sizeof(float));
 	for (int ti = 0; ti < n_tok; ti++) {
-		int			token = tokens[ti];
-		status_code s_ref = ref->embd_lookup(ref, &w_ref, qt->type, token, dim, &out_ref);
+		int token = tokens[ti];
+		ref->embd_lookup(ref, &w_ref, qt->type, token, dim, &out_ref);
 		if (ref->synchronize)
 			ref->synchronize(ref);
 		ref->buffer_read_f32(ref, &out_ref, y_ref, dim);

@@ -160,6 +160,15 @@ typedef struct {
 } kv_desc;
 
 typedef struct {
+	const buffer *k;
+	const buffer *v;
+	int			  layer;
+	int			  pos_start;
+	int			  row0;
+	int			  rows;
+} attn_batch_call;
+
+typedef struct {
 	int src_pos;
 	int dst_pos;
 	int n_rows;
@@ -475,6 +484,10 @@ struct backend {
 								   const buffer *v_cache, buffer *out, int layer, int pos_start,
 								   int n_heads, int n_kv_heads, int head_dim, int n_ctx,
 								   int flash_attn, float scale, int n_kv_heads_active, int m);
+	status_code (*attention_batch_multi)(backend *self, const buffer *q, buffer *out,
+										 const attn_batch_call *calls, int n_calls, int n_heads,
+										 int n_kv_heads, int head_dim, int flash_attn, float scale,
+										 int n_kv_heads_active, int window);
 	status_code (*attention_swa_batch)(backend *self, const buffer *q, const buffer *k_cache,
 									   const buffer *v_cache, buffer *out, int layer, int pos_start,
 									   int n_heads, int n_kv_heads, int head_dim, int n_ctx,

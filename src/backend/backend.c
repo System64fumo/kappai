@@ -285,6 +285,7 @@ static void log_op_homes(backend *b) {
 		{"rope_qk_batch", b->rope_qk_batch != NULL},
 		{"qk_norm_rope", b->qk_norm_rope != NULL},
 		{"attention_batch", b->attention_batch != NULL},
+		{"attention_batch_multi", b->attention_batch_multi != NULL},
 		{"attention_swa_batch", b->attention_swa_batch != NULL},
 		{"ffn_activate_batch", b->ffn_activate_batch != NULL},
 		{"matmul_ffn_down_batch", b->matmul_ffn_down_batch != NULL},

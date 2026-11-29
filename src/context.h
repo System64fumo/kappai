@@ -40,7 +40,7 @@ typedef struct {
 	bool				  borrows_backend;
 	mem_topology		  topo;
 	char				  device_spec[BACKEND_DEVICE_NAME_MAX];
-	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][64];
+	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][BACKEND_DEVICE_NAME_MAX + 4];
 	struct coop			 *coop;
 	struct mtp_state	 *mtp;
 	monitor_layer_tracker layer_tracker;

@@ -1142,7 +1142,6 @@ static void synth_free_layer(layer_weights *L, int li) {
 static void synth_model_free(synth_model *sm) {
 	if (!sm)
 		return;
-	backend *a = sm->m.backend;
 	weight_free(&sm->m.tok_embd.buf);
 	weight_free(&sm->m.output_norm_w.buf);
 	weight_free(&sm->m.output_w.buf);

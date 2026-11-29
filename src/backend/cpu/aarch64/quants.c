@@ -1012,8 +1012,10 @@ typedef struct {
 } rp_panel_cache;
 
 static int rp_panel_cache_reserve(rp_panel_cache *c, int bpr, int has_m) {
-	if (c->cap >= bpr && (!has_m || c->m_w))
+	if (c->cap >= bpr && c->lo && c->hi && c->d_w && (!has_m || c->m_w))
 		return 1;
+	if (!c->lo || !c->hi || !c->d_w || (has_m && !c->m_w))
+		c->cap = 0;
 	if (!tls_realloc((void **)&c->lo, sizeof(int8x16_t) * 8, bpr) ||
 		!tls_realloc((void **)&c->hi, sizeof(int8x16_t) * 8, bpr) ||
 		!tls_realloc((void **)&c->d_w, sizeof(float) * 8, bpr) ||
@@ -1356,7 +1358,7 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	size_t						row_stride	= ggml_row_size(w_type, k);
 	static _Thread_local float *row_buf		= NULL;
 	static _Thread_local size_t row_buf_cap = 0;
-	if ((size_t)k > row_buf_cap) {
+	if (!row_buf || (size_t)k > row_buf_cap) {
 		row_buf		= xrealloc(row_buf, (size_t)k * sizeof(float));
 		row_buf_cap = (size_t)k;
 		tlocal_register((void **)&row_buf);
@@ -1873,6 +1875,14 @@ static void matmul_q4_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
 							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
 							  int n, int k, int m) {
+	for (int i = 0; i < n; i++) {
+		const q4_1_block *row =
+			(const q4_1_block *)((const uint8_t *)w + (size_t)i * (k / 32) * sizeof(q4_1_block));
+		for (int t = 0; t < m; t++)
+			matmul_q4_1_q8_qonly_f32_row(row, xq + (size_t)t * xq_row_stride_blocks,
+										 y + (size_t)t * y_row_stride + i, 1, k);
+	}
+	return;
 #if defined(__ARM_FEATURE_MATMUL_INT8)
 	matmul_q4_1_q8_qonly_f32_i8mm(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m);
 	return;
@@ -4863,6 +4873,10 @@ static void matmul_q8_0_repacked_batch(const void *w, const q8_0_block *restrict
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m,
 									   const q8_x4_panel *panels) {
+	for (int t = 0; t < m; t++)
+		matmul_q8_0_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
+													 y + (size_t)t * y_row_stride, 0, n, k);
+	return;
 #if !defined(__ARM_FEATURE_DOTPROD)
 	(void)panels;
 #endif
@@ -5058,8 +5072,10 @@ typedef struct {
 } iq4_xs_rp_cache;
 
 static int iq4_xs_rp_cache_reserve(iq4_xs_rp_cache *c, int bpr) {
-	if (c->cap >= bpr)
+	if (c->cap >= bpr && c->vals && c->scales && c->d_w)
 		return 1;
+	if (!c->vals || !c->scales || !c->d_w)
+		c->cap = 0;
 	if (!tls_realloc((void **)&c->vals, sizeof(int8x16_t) * IQ4_XS_RP_VEC_PER_BLOCK, bpr) ||
 		!tls_realloc((void **)&c->scales, sizeof(int8_t) * IQ4_XS_RP_SC_PER_BLOCK, bpr) ||
 		!tls_realloc((void **)&c->d_w, sizeof(float) * IQ4_XS_REPACKED_ROWS, bpr))
@@ -5293,6 +5309,10 @@ void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m) {
+	for (int t = 0; t < m; t++)
+		matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
+													   y + (size_t)t * y_row_stride, 0, n, k);
+	return;
 	{
 		int n_full = n - (n % IQ4_NL_REPACKED_ROWS);
 		if (n_full < n) {
@@ -8039,6 +8059,10 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec(const void *w, const q8_k_bl
 void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m) {
+	for (int t = 0; t < m; t++)
+		matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
+													   y + (size_t)t * y_row_stride, 0, n, k);
+	return;
 	{
 		int n_full = n - (n % Q6_K_REPACKED_ROWS);
 		if (n_full < n) {
@@ -8467,7 +8491,9 @@ static void iq_qonly_batch(const void *w, size_t wb_row, int bpr, iq_unpack_fn u
 	int							 i	 = 0;
 	for (; i + IQ_MR <= n; i += IQ_MR) {
 		int need = bpr * IQ_MR;
-		if (need > cap) {
+		if (need > cap || !vc || !sc || !dwv) {
+			if (!vc || !sc || !dwv)
+				cap = 0;
 			int8_t *nv = realloc(vc, (size_t)need * 256);
 			float  *ns = realloc(sc, (size_t)need * 16 * sizeof(float));
 			float  *nd = realloc(dwv, (size_t)need * sizeof(float));

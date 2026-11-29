@@ -608,6 +608,45 @@ status_code op_kv_put(exec_ctx *ctx) {
 	return st;
 }
 
+static status_code attention_multi_run(exec_ctx *ctx, backend *a, buffer *q_all, buffer *o_all,
+									   const exec_segments *seg, int use_swa) {
+	int	  n_heads			= ctx->op->u.attention.n_heads;
+	int	  n_kv_heads		= ctx->op->u.attention.n_kv_heads;
+	int	  head_dim			= ctx->op->u.attention.head_dim;
+	float scale				= ctx->op->u.attention.scale;
+	int	  sliding_window	= ctx->op->u.attention.sliding_window;
+	int	  n_kv_heads_active = ctx->op->u.attention.n_kv_heads_active;
+	int	  kv_layer =
+		ctx->m->arch_info->has_variable_layer_dims ? ctx->op->u.attention.kv_layer : ctx->li;
+	attn_batch_call *calls = xmalloc((size_t)seg->n_calls * sizeof(*calls));
+	status_code		 st	   = OK;
+	for (int c = 0; c < seg->n_calls && st == OK; c++) {
+		kvcache *cache = exec_segment_cache(ctx, c);
+		buffer	*kb;
+		buffer	*vb;
+		int		 kv_slot;
+		kvcache_attn_view(cache, ctx->m, ctx->li, kv_layer, &kb, &vb, &kv_slot);
+		backend *kv_owner = kb->owner ? kb->owner : cache->backend;
+		if (a != kv_owner && !backend_has_cap(kv_owner, BCAP_IS_HOST) &&
+			!backend_has_cap(kv_owner, BCAP_HOST_VISIBLE_BUFFERS)) {
+			st = ERR_UNSUPPORTED;
+			break;
+		}
+		calls[c] = (attn_batch_call){.k			= kb,
+									 .v			= vb,
+									 .layer		= kv_slot,
+									 .pos_start = exec_segment_pos(ctx, c),
+									 .row0		= exec_seg_row0(seg, c),
+									 .rows		= exec_seg_rows(seg, c)};
+	}
+	if (st == OK)
+		st = a->attention_batch_multi(a, q_all, o_all, calls, seg->n_calls, n_heads, n_kv_heads,
+									  head_dim, ctx->flash_attn, scale, n_kv_heads_active,
+									  use_swa ? sliding_window : 0);
+	free(calls);
+	return st;
+}
+
 static status_code attention_run(exec_ctx *ctx, backend *a, int use_swa) {
 	int	  n_heads			= ctx->op->u.attention.n_heads;
 	int	  n_kv_heads		= ctx->op->u.attention.n_kv_heads;
@@ -622,6 +661,12 @@ static status_code attention_run(exec_ctx *ctx, backend *a, int use_swa) {
 	buffer		 *q_all = batch_slot(ctx->bs, ctx->op->in[0]);
 	buffer		 *o_all = batch_slot(ctx->bs, ctx->op->out);
 	status_code	  st	= OK;
+	if (seg.n_calls > 1 && !ctx->rows.seg_rows && a->attention_batch_multi) {
+		st = attention_multi_run(ctx, a, q_all, o_all, &seg, use_swa);
+		if (st != ERR_UNSUPPORTED)
+			return st;
+		st = OK;
+	}
 	for (int c = 0; c < seg.n_calls && st == OK; c++) {
 		buffer	 q_view = batch_row_view(q_all, exec_seg_row0(&seg, c), n_heads * head_dim);
 		buffer	 o_view = batch_row_view(o_all, exec_seg_row0(&seg, c), n_heads * head_dim);
