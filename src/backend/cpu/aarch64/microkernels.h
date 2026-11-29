@@ -144,41 +144,50 @@ static inline float mk_a64_iq4_nl_acc(const void *wb, const void *xb, float acc)
 	return fmaf(f16_to_f32_fast(b->d) * f16_to_f32_fast(x->d), (float)vaddvq_s32(dot), acc);
 }
 
+static inline int32x4_t q6_k_group_accum(int32x4_t sum, int8x16_t w, const int8_t *q8, int scale) {
+	const int32x4_t dot = dotprod2_s8(w, vld1q_s8(q8), vdupq_n_s8(0), vdupq_n_s8(0));
+	return vmlaq_n_s32(sum, dot, scale);
+}
+
 static inline float mk_a64_q6_k_acc(const void *wb, const void *xb, float acc) {
-	const q6_k_block *b = wb;
-	const q8_k_block *x = xb;
-	int8_t			  a[256];
-	const uint8_t	 *ql = b->ql;
-	const uint8_t	 *qh = b->qh;
-	int8_t			 *p	 = a;
+	const q6_k_block *b	  = wb;
+	const q8_k_block *x	  = xb;
+	const uint8_t	 *ql  = b->ql;
+	const uint8_t	 *qh  = b->qh;
+	const uint8x16_t  m0f = vdupq_n_u8(0x0F);
+	const uint8x16_t  m03 = vdupq_n_u8(3);
+	const int8x16_t	  off = vdupq_n_s8(32);
+	int32x4_t		  sum = vdupq_n_s32(0);
 	for (int n_iter = 0; n_iter < 2; n_iter++) {
-		for (int l = 0; l < 32; l++) {
-			p[l]	  = (int8_t)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-			p[l + 32] = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-			p[l + 64] = (int8_t)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-			p[l + 96] = (int8_t)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+		for (int h = 0; h < 2; h++) {
+			const uint8x16_t ql_a = vld1q_u8(ql + (h * 16));
+			const uint8x16_t ql_b = vld1q_u8(ql + 32 + (h * 16));
+			const uint8x16_t qhv  = vld1q_u8(qh + (h * 16));
+			const uint8x16_t u0 = vorrq_u8(vandq_u8(ql_a, m0f), vshlq_n_u8(vandq_u8(qhv, m03), 4));
+			const uint8x16_t u1 =
+				vorrq_u8(vandq_u8(ql_b, m0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), m03), 4));
+			const uint8x16_t u2 =
+				vorrq_u8(vshrq_n_u8(ql_a, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), m03), 4));
+			const uint8x16_t u3 = vorrq_u8(vshrq_n_u8(ql_b, 4), vshlq_n_u8(vshrq_n_u8(qhv, 6), 4));
+			const int		 j	= (n_iter * 8) + h;
+			sum = q6_k_group_accum(sum, vsubq_s8(vreinterpretq_s8_u8(u0), off), x->qs + (j * 16),
+								   b->scales[j]);
+			sum = q6_k_group_accum(sum, vsubq_s8(vreinterpretq_s8_u8(u1), off),
+								   x->qs + ((j + 2) * 16), b->scales[j + 2]);
+			sum = q6_k_group_accum(sum, vsubq_s8(vreinterpretq_s8_u8(u2), off),
+								   x->qs + ((j + 4) * 16), b->scales[j + 4]);
+			sum = q6_k_group_accum(sum, vsubq_s8(vreinterpretq_s8_u8(u3), off),
+								   x->qs + ((j + 6) * 16), b->scales[j + 6]);
 		}
-		p += 128;
 		ql += 64;
 		qh += 32;
 	}
-	const int8_t *sc   = b->scales;
-	const int8_t *q8   = x->qs;
-	int32_t		  acc0 = 0;
-	int32_t		  acc1 = 0;
-	for (int j = 0; j < 16; j++) {
-		const int s	 = sc[j];
-		int32_t	  l0 = 0;
-		int32_t	  l1 = 0;
-		for (int l = 0; l < 8; l++) {
-			l0 += (int)q8[l] * (int)a[(j * 16) + l];
-			l1 += (int)q8[l + 8] * (int)a[(j * 16) + l + 8];
-		}
-		acc0 += s * l0;
-		acc1 += s * l1;
-		q8 += 16;
-	}
-	return fmaf(f16_to_f32_fast(b->d) * x->d, (float)(acc0 + acc1), acc);
+	return fmaf(f16_to_f32_fast(b->d) * x->d, (float)vaddvq_s32(sum), acc);
+}
+
+static inline int8x16_t q5_k_with_high_bit(uint8x16_t nibbles, uint8x16_t qh, uint8_t bit) {
+	const uint8x16_t high = vandq_u8(vtstq_u8(qh, vdupq_n_u8(bit)), vdupq_n_u8(16));
+	return vreinterpretq_s8_u8(vaddq_u8(nibbles, high));
 }
 
 static inline float mk_a64_q4_k_acc(const void *wb, const void *xb, float acc) {
@@ -190,6 +199,7 @@ static inline float mk_a64_q4_k_acc(const void *wb, const void *xb, float acc) {
 	const uint8_t	 *sc	 = b->scales;
 	const int8_t	 *xq8	 = x->qs;
 	const int16_t	 *bs	 = x->bsums;
+	const uint8x16_t  m0f	 = vdupq_n_u8(0x0F);
 	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
@@ -201,18 +211,19 @@ static inline float mk_a64_q4_k_acc(const void *wb, const void *xb, float acc) {
 		const int s0 = scu8;
 		const int m0 = mu8;
 		get_scale_min_k4(is + 1, sc, &scu8, &mu8);
-		const int	   s1	= scu8;
-		const int	   m1	= mu8;
-		const uint8_t *qg	= qbytes + (ptrdiff_t)(g * 32);
-		const int8_t  *xq0	= xq8 + (ptrdiff_t)(g * 64);
-		const int8_t  *xq1	= xq8 + (ptrdiff_t)(g * 64) + 32;
-		int32_t		   dot0 = 0;
-		int32_t		   dot1 = 0;
-		for (int l = 0; l < 32; l++) {
-			const uint8_t byte = qg[l];
-			dot0 += (int32_t)(byte & 0xF) * (int32_t)xq0[l];
-			dot1 += (int32_t)(byte >> 4) * (int32_t)xq1[l];
-		}
+		const int		 s1	 = scu8;
+		const int		 m1	 = mu8;
+		const uint8_t	*qg	 = qbytes + (ptrdiff_t)(g * 32);
+		const int8_t	*xq0 = xq8 + (ptrdiff_t)(g * 64);
+		const int8_t	*xq1 = xq8 + (ptrdiff_t)(g * 64) + 32;
+		const uint8x16_t q0	 = vld1q_u8(qg);
+		const uint8x16_t q1	 = vld1q_u8(qg + 16);
+		const int32_t	 dot0 =
+			vaddvq_s32(dotprod2_s8(vreinterpretq_s8_u8(vandq_u8(q0, m0f)), vld1q_s8(xq0),
+								   vreinterpretq_s8_u8(vandq_u8(q1, m0f)), vld1q_s8(xq0 + 16)));
+		const int32_t dot1 =
+			vaddvq_s32(dotprod2_s8(vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), vld1q_s8(xq1),
+								   vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(xq1 + 16)));
 		sumi += (s0 * dot0) + (s1 * dot1);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
@@ -233,6 +244,9 @@ static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 	const uint8_t	 *sc	 = b->scales;
 	const int8_t	 *xq8	 = x->qs;
 	const int16_t	 *bs	 = x->bsums;
+	const uint8x16_t  m0f	 = vdupq_n_u8(0x0F);
+	const uint8x16_t  qh0	 = vld1q_u8(qh);
+	const uint8x16_t  qh1	 = vld1q_u8(qh + 16);
 	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
@@ -246,20 +260,19 @@ static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 		const int s0 = scu8;
 		const int m0 = mu8;
 		get_scale_min_k4(is + 1, sc, &scu8, &mu8);
-		const int	   s1	= scu8;
-		const int	   m1	= mu8;
-		const uint8_t *qsg	= qbytes + (ptrdiff_t)(g * 32);
-		const int8_t  *xq0	= xq8 + (ptrdiff_t)(g * 64);
-		const int8_t  *xq1	= xq8 + (ptrdiff_t)(g * 64) + 32;
-		int32_t		   dot0 = 0;
-		int32_t		   dot1 = 0;
-		for (int l = 0; l < 32; l++) {
-			const uint8_t byte = qsg[l];
-			const int	  hi0  = (qh[l] & u1) ? 16 : 0;
-			const int	  hi1  = (qh[l] & u2) ? 16 : 0;
-			dot0 += (int32_t)((byte & 0xF) + hi0) * (int32_t)xq0[l];
-			dot1 += (int32_t)((byte >> 4) + hi1) * (int32_t)xq1[l];
-		}
+		const int		 s1	  = scu8;
+		const int		 m1	  = mu8;
+		const uint8_t	*qsg  = qbytes + (ptrdiff_t)(g * 32);
+		const int8_t	*xq0  = xq8 + (ptrdiff_t)(g * 64);
+		const int8_t	*xq1  = xq8 + (ptrdiff_t)(g * 64) + 32;
+		const uint8x16_t q0	  = vld1q_u8(qsg);
+		const uint8x16_t q1	  = vld1q_u8(qsg + 16);
+		const int32_t	 dot0 = vaddvq_s32(
+			dotprod2_s8(q5_k_with_high_bit(vandq_u8(q0, m0f), qh0, u1), vld1q_s8(xq0),
+						q5_k_with_high_bit(vandq_u8(q1, m0f), qh1, u1), vld1q_s8(xq0 + 16)));
+		const int32_t dot1 = vaddvq_s32(
+			dotprod2_s8(q5_k_with_high_bit(vshrq_n_u8(q0, 4), qh0, u2), vld1q_s8(xq1),
+						q5_k_with_high_bit(vshrq_n_u8(q1, 4), qh1, u2), vld1q_s8(xq1 + 16)));
 		sumi += (s0 * dot0) + (s1 * dot1);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
@@ -666,7 +679,7 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 	return d;
 }
 
-#define MK_A64_MATMUL_F16(fn, load4_fn, finish_fn, dot_fn)                                         \
+#define MK_A64_MATMUL_F16(fn, finish_fn, dot_fn)                                                   \
 	void fn(const void *restrict w, const float *restrict x, float *restrict y, int n, int k) {    \
 		const uint16_t *Wb = w;                                                                    \
 		const int		mr = 4;                                                                    \
@@ -681,14 +694,18 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 			}                                                                                      \
 			int j = 0;                                                                             \
 			for (; j + 16 <= k; j += 16) {                                                         \
-				PREFETCH(x + j + PF_ELEMS(64));                                                    \
+				PREFETCH(x + j + PF_ELEMS(128));                                                   \
 				float32x4_t xv[4];                                                                 \
 				for (int q = 0; q < 4; q++)                                                        \
 					xv[q] = vld1q_f32(x + j + (4 * q));                                            \
 				for (int r = 0; r < mr; r++) {                                                     \
-					PREFETCH(rows[r] + j + PF_ELEMS(64));                                          \
-					for (int q = 0; q < 4; q++)                                                    \
-						acc[r][q] = vfmaq_f32(acc[r][q], xv[q], load4_fn(rows[r] + j + (4 * q)));  \
+					PREFETCH(rows[r] + j + PF_ELEMS(128));                                         \
+					const float16x8_t b0 = vld1q_f16((const float16_t *)(rows[r] + j));            \
+					const float16x8_t b1 = vld1q_f16((const float16_t *)(rows[r] + j + 8));        \
+					acc[r][0] = vfmaq_f32(acc[r][0], xv[0], vcvt_f32_f16(vget_low_f16(b0)));       \
+					acc[r][1] = vfmaq_f32(acc[r][1], xv[1], vcvt_high_f32_f16(b0));                \
+					acc[r][2] = vfmaq_f32(acc[r][2], xv[2], vcvt_f32_f16(vget_low_f16(b1)));       \
+					acc[r][3] = vfmaq_f32(acc[r][3], xv[3], vcvt_high_f32_f16(b1));                \
 				}                                                                                  \
 			}                                                                                      \
 			for (int r = 0; r < mr; r++)                                                           \
@@ -785,22 +802,7 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 		const int	   bpr		  = k / (elems);                                                   \
 		const size_t   row_stride = (size_t)bpr * sizeof(wblk_t);                                  \
 		const uint8_t *wb		  = w;                                                             \
-		int			   i		  = 0;                                                             \
-		for (; i + MR <= n; i += MR) {                                                             \
-			float acc[MR];                                                                         \
-			for (int r = 0; r < MR; r++)                                                           \
-				acc[r] = 0.0f;                                                                     \
-			for (int bi = 0; bi < bpr; bi++) {                                                     \
-				for (int r = 0; r < MR; r++) {                                                     \
-					const void *row =                                                              \
-						wb + ((size_t)(i + r) * row_stride) + ((size_t)bi * sizeof(wblk_t));       \
-					acc[r] = acc_fn(row, &xq[bi], acc[r]);                                         \
-				}                                                                                  \
-			}                                                                                      \
-			for (int r = 0; r < MR; r++)                                                           \
-				y[i + r] = acc[r];                                                                 \
-		}                                                                                          \
-		for (; i < n; i++) {                                                                       \
+		for (int i = 0; i < n; i++) {                                                              \
 			float acc = 0.0f;                                                                      \
 			for (int bi = 0; bi < bpr; bi++) {                                                     \
 				const void *row = wb + ((size_t)i * row_stride) + ((size_t)bi * sizeof(wblk_t));   \

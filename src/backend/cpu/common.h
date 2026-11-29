@@ -395,6 +395,7 @@ typedef struct {
 	int				n_groups, head_dim, hd_stride, n_pos, flash_attn;
 	int				n_heads;
 	int				decode_order;
+	int				group_kv;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;

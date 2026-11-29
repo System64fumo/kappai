@@ -2210,9 +2210,14 @@ status_code cpu_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t 
 		re_type = GGML_TYPE_Q5_K_REPACKED;
 	} else if (type == GGML_TYPE_Q6_K && (d0 % 256) == 0 && (d1 % Q6_K_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_Q6_K_REPACKED;
-#if !defined(__x86_64__)
-	} else if (type == GGML_TYPE_Q5_0 && (d0 % 32) == 0 && (d1 % 8) == 0) {
+	} else if (type == GGML_TYPE_Q5_0 && (d0 % 32) == 0 && (d1 % Q5_0_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_Q5_0_REPACKED;
+	} else if (type == GGML_TYPE_Q5_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
+		re_type = GGML_TYPE_Q5_1_REPACKED;
+#if !defined(__x86_64__)
+	} else if (type == GGML_TYPE_Q4_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
+		re_type = GGML_TYPE_Q4_1_REPACKED;
+#endif
 	} else if (type == GGML_TYPE_IQ2_XXS && (d0 % 256) == 0 && (d1 % 8) == 0) {
 		re_type = GGML_TYPE_IQ2_XXS_REPACKED;
 	} else if (type == GGML_TYPE_IQ2_S && (d0 % 256) == 0 && (d1 % 8) == 0) {
@@ -2221,7 +2226,6 @@ status_code cpu_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t 
 		re_type = GGML_TYPE_IQ3_XXS_REPACKED;
 	} else if (type == GGML_TYPE_IQ4_XS && (d0 % 256) == 0 && (d1 % 8) == 0) {
 		re_type = GGML_TYPE_IQ4_XS_REPACKED;
-#endif
 	}
 	if (!re_type)
 		return ERR_UNSUPPORTED;
@@ -2253,12 +2257,8 @@ status_code cpu_repack_weight(backend *self, uint32_t type, const void *src, voi
 	} else if (type == GGML_TYPE_Q6_K) {
 		job.rows_per_group = Q6_K_REPACKED_ROWS;
 		job.repack_fn	   = repack_q6_k_to_q6_k_repacked_rows;
-#if !defined(__x86_64__)
-	} else if (type == GGML_TYPE_Q4_1) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_q4_1_to_q4_1_repacked_rows;
 	} else if (type == GGML_TYPE_Q5_0) {
-		job.rows_per_group = 8;
+		job.rows_per_group = Q5_0_REPACKED_ROWS;
 		job.repack_fn	   = repack_q5_0_to_q5_0_repacked_rows;
 	} else if (type == GGML_TYPE_Q5_1) {
 		job.rows_per_group = 8;
@@ -2275,7 +2275,6 @@ status_code cpu_repack_weight(backend *self, uint32_t type, const void *src, voi
 	} else if (type == GGML_TYPE_IQ4_XS) {
 		job.rows_per_group = 8;
 		job.repack_fn	   = repack_iq4_xs_to_iq4_xs_repacked_rows;
-#endif
 	} else {
 		job.rows_per_group = 1;
 		job.repack_fn	   = repack_iq4_nl_to_q8_0_rows;

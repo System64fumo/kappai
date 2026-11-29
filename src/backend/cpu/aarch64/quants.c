@@ -1875,14 +1875,6 @@ static void matmul_q4_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
 							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
 							  int n, int k, int m) {
-	for (int i = 0; i < n; i++) {
-		const q4_1_block *row =
-			(const q4_1_block *)((const uint8_t *)w + (size_t)i * (k / 32) * sizeof(q4_1_block));
-		for (int t = 0; t < m; t++)
-			matmul_q4_1_q8_qonly_f32_row(row, xq + (size_t)t * xq_row_stride_blocks,
-										 y + (size_t)t * y_row_stride + i, 1, k);
-	}
-	return;
 #if defined(__ARM_FEATURE_MATMUL_INT8)
 	matmul_q4_1_q8_qonly_f32_i8mm(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m);
 	return;
@@ -4873,10 +4865,6 @@ static void matmul_q8_0_repacked_batch(const void *w, const q8_0_block *restrict
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m,
 									   const q8_x4_panel *panels) {
-	for (int t = 0; t < m; t++)
-		matmul_q8_0_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													 y + (size_t)t * y_row_stride, 0, n, k);
-	return;
 #if !defined(__ARM_FEATURE_DOTPROD)
 	(void)panels;
 #endif
@@ -5309,10 +5297,6 @@ void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m) {
-	for (int t = 0; t < m; t++)
-		matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													   y + (size_t)t * y_row_stride, 0, n, k);
-	return;
 	{
 		int n_full = n - (n % IQ4_NL_REPACKED_ROWS);
 		if (n_full < n) {
@@ -6149,7 +6133,7 @@ static inline float dot16_bf16(const float *restrict a, const uint16_t *restrict
 	return neon_dot16_finish_bf16(acc0, acc1, acc2, acc3, a, b, i, n);
 }
 
-MK_A64_MATMUL_F16(matmul_f16_f32, load4_f16, neon_dot16_finish_f16, dot16_f16)
+MK_A64_MATMUL_F16(matmul_f16_f32, neon_dot16_finish_f16, dot16_f16)
 
 void matmul_f16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y, int n,
 						  int k, int m, int x_row_stride, int y_row_stride) {
@@ -8059,10 +8043,6 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec(const void *w, const q8_k_bl
 void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m) {
-	for (int t = 0; t < m; t++)
-		matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													   y + (size_t)t * y_row_stride, 0, n, k);
-	return;
 	{
 		int n_full = n - (n % Q6_K_REPACKED_ROWS);
 		if (n_full < n) {
