@@ -364,6 +364,15 @@ int rkt_emit_matmul_f16_ewadd(uint64_t *ops, int m, int k, int n, uint32_t in_dm
 	return n_ops;
 }
 
+int rkt_emit_matmul_f16_ewmul(uint64_t *ops, int m, int k, int n, uint32_t in_dma, uint32_t w_dma,
+							  uint32_t out_dma, uint32_t operand_dma) {
+	int n_ops = add_ew_operand(ops, rkt_emit_matmul_f16(ops, m, k, n, in_dma, w_dma, out_dma), m, n,
+							   operand_dma);
+	if (n_ops)
+		set_op(ops, n_ops, OP_REG_DPU, DPU_EW_CFG, DPU_EW_CFG_MUL_F16);
+	return n_ops;
+}
+
 int rkt_emit_matmul_f16_ewmul_out16(uint64_t *ops, int m, int k, int n, uint32_t in_dma,
 									uint32_t w_dma, uint32_t out_dma, uint32_t operand_dma,
 									float mulc, int surface_groups) {

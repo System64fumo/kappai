@@ -80,6 +80,10 @@ typedef struct {
 	stage			  stage;
 	int				  recipe_index;
 	uint8_t			  w_idx;
+	uint8_t			  w_idx2;
+	uint8_t			  inner_kind;
+	uint8_t			  scratch;
+	float			  norm_eps;
 	uint8_t			  coalesce_run_len;
 	uint8_t			  fuse_next;
 	uint8_t			  impl;
@@ -191,6 +195,8 @@ int	 graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const
 int	 graph_refine_matmul_stages(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_output_scale(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_gate_up_multi(cg_graph *g, const cg_pass_ctx *ctx);
+int	 graph_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx);
+int	 graph_fuse_attn_gate_matmul(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_coalesce_matmul_runs(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_rmsnorm_add_norm(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_matmul_residual(cg_graph *g, const cg_pass_ctx *ctx);

@@ -52,15 +52,14 @@ static double bench_mul_batch_once(backend *b, const buffer *w, uint32_t w_type,
 	return (double)(time_us() - t0) / reps;
 }
 
-static double bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int m, int iters) {
+static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int m, int iters,
+							double *out) {
 	seed_test_rng((0xBEEFULL * (qt->type + 1) * 1000003ULL) + (uint64_t)n);
 
 	size_t weight_bytes = 0;
 	void  *weight_buf	= test_make_weight(b, qt, n, k, &weight_bytes);
-	if (!weight_buf) {
-		fprintf(stderr, "  [bench setup failed for %s]\n", qt->name);
-		return 0.0;
-	}
+	if (!weight_buf)
+		return 0;
 
 	float *x = xmalloc((size_t)k * (size_t)m * sizeof(float));
 	for (int t = 0; t < m; t++)
@@ -72,7 +71,6 @@ static double bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, i
 		b->buffer_alloc_scratch(b, (size_t)k * (size_t)m * sizeof(float), &xb) != OK ||
 		b->buffer_alloc_scratch(b, (size_t)n * (size_t)m * sizeof(float), &yb) != OK ||
 		b->buffer_write_f32(b, &xb, x, k * m) != OK) {
-		fprintf(stderr, "  [bench setup failed for %s]\n", qt->name);
 		if (w.owner)
 			b->buffer_free(b, &w);
 		if (xb.owner)
@@ -81,7 +79,7 @@ static double bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, i
 			b->buffer_free(b, &yb);
 		free(x);
 		free(weight_buf);
-		return 0.0;
+		return 0;
 	}
 
 	for (int i = 0; i < 2; i++)
@@ -100,7 +98,8 @@ static double bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, i
 	free(x);
 	free(weight_buf);
 
-	return (2.0 * (double)n * (double)k * (double)m) / best_us * 1e-3;
+	*out = (2.0 * (double)n * (double)k * (double)m) / best_us * 1e-3;
+	return 1;
 }
 
 static int bench_matmul_one(backend *b, const char *name, void *ud) {
@@ -134,11 +133,23 @@ static int bench_matmul_one(backend *b, const char *name, void *ud) {
 		uint32_t repack_base;
 		if (test_repack_base_type(QTYPES[qi].type, &repack_base) && u->n % 8 != 0)
 			continue;
+		double vals[8];
+		int	   ok = 1;
+		for (int mi = 0; mi < u->n_ms; mi++) {
+			ok = bench_mul_gflops(b, &QTYPES[qi], u->n, u->k, u->ms[mi], u->iters, &vals[mi]);
+			if (!ok)
+				break;
+		}
+		if (!ok) {
+			printf("  %-*s  SKIP (unsupported)\n", name_width, QTYPES[qi].name);
+			fflush(stdout);
+			continue;
+		}
 		printf("  %-*s", name_width, QTYPES[qi].name);
 		double g1	 = 0.0;
 		int	   have1 = 0;
 		for (int mi = 0; mi < u->n_ms; mi++) {
-			double g = bench_mul_gflops(b, &QTYPES[qi], u->n, u->k, u->ms[mi], u->iters);
+			double g = vals[mi];
 			printf("   %7.1f", g);
 			if (u->ms[mi] == 1) {
 				g1	  = g;

@@ -402,6 +402,21 @@ static status_code matmul_softcap_apply(exec_ctx *ctx, backend *a, float cap, in
 	return t->softcap(t, exec_slot(ctx, ctx->op->out), cap, n * ctx->rows.n_rows);
 }
 
+status_code op_matmul_gate(exec_ctx *ctx) {
+	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
+	backend		 *a	 = exec_layer_backend(ctx);
+	weight_ref	 *wr = exec_weight_ref(ctx, ctx->op->w_idx);
+	int			  n	 = ctx->op->u.matmul.n;
+	int			  k	 = ctx->op->u.matmul.k;
+	status_code	  st = ERR_UNSUPPORTED;
+	if (a->matmul_gate_batch)
+		st = a->matmul_gate_batch(a, &wr->buf, wr->type, exec_slot(ctx, ctx->op->in[0]),
+								  exec_slot(ctx, ctx->op->in[1]), exec_slot(ctx, ctx->op->out), n,
+								  k, ctx->rows.n_rows);
+	profile_end(&ctx->s->prof, &ps);
+	return st;
+}
+
 status_code op_matmul_plain(exec_ctx *ctx) {
 	const recipe_op *op	  = ctx->op;
 	weight_ref		*wref = exec_weight_ref(ctx, op->w_idx);
@@ -1215,4 +1230,97 @@ static status_code batch_copy_k_to_v(model *m, batch_scratch *bs, int n_tokens, 
 	buffer	*vb = &bs->pair[v_slot].b;
 
 	return copy_k_to_v_buffers(a, kb, vb, kv_row_stride, kv_row_stride, n_tokens, &bs->copy_tmp);
+}
+
+status_code op_rmsnorm_matmul(exec_ctx *ctx) {
+	profile_scope	 ps	   = profile_begin(&ctx->s->prof, ctx->op->stage);
+	backend			*a	   = exec_layer_backend(ctx);
+	const recipe_op *op	   = ctx->op;
+	const buffer	*x	   = exec_slot(ctx, op->in[0]);
+	const buffer	*gamma = exec_weight(ctx, op->w_idx2);
+	buffer			*tmp   = batch_slot(ctx->bs, op->in[3]);
+	const buffer	*ws[3];
+	uint32_t		 wts[3];
+	buffer			*ys[3];
+	int				 ns[3];
+	int				 n_mats = 1;
+	int				 k		= 0;
+	int				 n		= ctx->m->dim;
+	int				 rows	= ctx->rows.n_rows;
+
+	if (op->inner_kind == OP_MATMUL) {
+		weight_ref *wr = exec_weight_ref(ctx, op->w_idx);
+		ws[0]		   = &wr->buf;
+		wts[0]		   = wr->type;
+		ys[0]		   = batch_slot(ctx->bs, op->out);
+		ns[0]		   = op->u.matmul.n;
+		k			   = op->u.matmul.k;
+	} else if (op->inner_kind == OP_MATMUL_MULTI) {
+		const layer_weights *lw = &ctx->m->layers[ctx->li];
+		const int			*no = op->u.matmul_multi.n_out;
+		if (op->w_idx == WIDX_WQ) {
+			ws[0]  = &lw->wq.buf;
+			ws[1]  = &lw->wk.buf;
+			ws[2]  = &lw->wv.buf;
+			wts[0] = lw->wq.type;
+			wts[1] = lw->wk.type;
+			wts[2] = lw->wv.type;
+			ys[0]  = batch_slot(ctx->bs, op->out);
+			ys[1]  = batch_slot(ctx->bs, op->out1);
+			ys[2]  = batch_slot(ctx->bs, op->out2);
+			n_mats = op->u.matmul_multi.v_from_k ? 2 : 3;
+			k	   = op->u.matmul_multi.k;
+		} else if (op->w_idx == WIDX_GATE) {
+			ws[0]  = &lw->gate_w.buf;
+			ws[1]  = &lw->up_w.buf;
+			wts[0] = lw->gate_w.type;
+			wts[1] = lw->up_w.type;
+			ys[0]  = batch_slot(ctx->bs, op->out);
+			ys[1]  = batch_slot(ctx->bs, op->out1);
+			n_mats = 2;
+			k	   = op->u.matmul_multi.k;
+		} else {
+			profile_end(&ctx->s->prof, &ps);
+			return ERR_INVALID_ARG;
+		}
+		for (int i = 0; i < n_mats; i++)
+			ns[i] = no[i];
+	} else {
+		profile_end(&ctx->s->prof, &ps);
+		return ERR_INVALID_ARG;
+	}
+
+	status_code st = ERR_UNSUPPORTED;
+	if (a->rmsnorm_matmul_batch)
+		st = a->rmsnorm_matmul_batch(a, x, gamma, tmp, ws, wts, ys, ns, n_mats, n, k, op->norm_eps,
+									 rows);
+	if (st == ERR_UNSUPPORTED) {
+		backend *nb = a->rmsnorm_batch ? a : backend_host();
+		if (!nb || !nb->rmsnorm_batch) {
+			profile_end(&ctx->s->prof, &ps);
+			return ERR_UNSUPPORTED;
+		}
+		if (nb != a)
+			ensure_sync(a);
+		st = nb->rmsnorm_batch(nb, x, gamma, tmp, n, op->norm_eps, rows);
+		if (st == OK) {
+			recipe_op inner = *op;
+			inner.kind		= op->inner_kind;
+			inner.in[0]		= op->in[3];
+			exec_ctx ictx	= *ctx;
+			ictx.op			= &inner;
+			st = inner.kind == OP_MATMUL ? op_matmul_plain(&ictx) : matmul_multi_batch_body(&ictx);
+		}
+		profile_end(&ctx->s->prof, &ps);
+		return st;
+	}
+	if (st == OK && op->inner_kind == OP_MATMUL_MULTI) {
+		if (op->u.matmul_multi.v_from_k)
+			st = batch_copy_k_to_v(ctx->m, ctx->bs, rows, op->out1, op->out2,
+								   op->geom.kv_row_stride);
+		if (st == OK && op->u.matmul_multi.act_fuse)
+			st = matmul_multi_activate(ctx, a, ns[0], op->u.matmul_multi.act_fuse - 1);
+	}
+	profile_end(&ctx->s->prof, &ps);
+	return st;
 }

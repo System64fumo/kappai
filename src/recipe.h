@@ -65,8 +65,10 @@ typedef enum {
 	OP_RMSNORM_PER_HEAD,
 	OP_RMSNORM_NOWEIGHT,
 	OP_RMSNORM_ADD,
+	OP_RMSNORM_MATMUL,
 
 	OP_MATMUL,
+	OP_MATMUL_GATE,
 	OP_MATMUL_RESIDUAL,
 	OP_MATMUL_MULTI,
 	OP_MATMUL_FFN_DOWN,
@@ -342,6 +344,9 @@ typedef struct {
 	uint8_t		  out1;
 	uint8_t		  out2;
 	uint8_t		  w_idx;
+	uint8_t		  w_idx2;
+	uint8_t		  inner_kind;
+	float		  norm_eps;
 	uint8_t		  coalesce_run_len;
 	uint8_t		  fuse_next;
 	stage		  stage;
@@ -507,6 +512,7 @@ recipe_op mk_rmsnorm(uint8_t in, uint8_t out, uint8_t widx, float eps, stage sta
 recipe_op mk_rmsnorm_add(uint8_t in, uint8_t residual, uint8_t out, uint8_t widx, float eps,
 						 stage stage);
 recipe_op mk_matmul(uint8_t in, uint8_t out, uint8_t widx, int n, int k, stage stage);
+recipe_op mk_matmul_gate(uint8_t in, uint8_t gate, uint8_t out, uint8_t widx, int n, int k);
 recipe_op mk_copy_k_to_v(uint8_t k_slot, uint8_t v_slot);
 void recipe_build_layers(model_recipe *r, const struct model *m, int cap, const char *arch_name,
 						 void (*append_layer)(op_emitter *, const struct model *, int));

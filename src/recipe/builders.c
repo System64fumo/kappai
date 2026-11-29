@@ -39,6 +39,13 @@ recipe_op mk_matmul(uint8_t in, uint8_t out, uint8_t widx, int n, int k, stage s
 	return op;
 }
 
+recipe_op mk_matmul_gate(uint8_t in, uint8_t gate, uint8_t out, uint8_t widx, int n, int k) {
+	recipe_op op  = mk_op_base(OP_MATMUL_GATE, in, gate, RECIPE_SLOT_NONE, out, widx, STAGE_MATMUL);
+	op.u.matmul.n = n;
+	op.u.matmul.k = k;
+	return op;
+}
+
 recipe_op mk_copy_k_to_v(uint8_t k_slot, uint8_t v_slot) {
 	return mk_op_base(OP_COPY_K_TO_V, k_slot, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, v_slot,
 					  RECIPE_NO_WEIGHT, STAGE_MATMUL);

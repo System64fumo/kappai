@@ -10,6 +10,8 @@ static const graph_pass OPTIMIZE_PASSES[] = {
 	{"refine_matmul_stages", graph_refine_matmul_stages},
 	{"fuse_output_scale", graph_fuse_output_scale},
 	{"fuse_gate_up_multi", graph_fuse_gate_up_multi},
+	{"fuse_rmsnorm_matmul", graph_fuse_rmsnorm_matmul},
+	{"fuse_attn_gate_matmul", graph_fuse_attn_gate_matmul},
 	{"coalesce_matmul_runs", graph_coalesce_matmul_runs},
 	{"fuse_rmsnorm_add_norm", graph_fuse_rmsnorm_add_norm},
 	{"fuse_matmul_residual", graph_fuse_matmul_residual},
@@ -82,6 +84,14 @@ static int supports_coalescing(const backend *be) {
 
 static int has_add_norm(const backend *be) {
 	return be->rmsnorm_add_norm_batch != NULL;
+}
+
+static int has_norm_matmul(const backend *be) {
+	return backend_has_cap(be, BCAP_RMSNORM_MATMUL) && be->rmsnorm_matmul_batch != NULL;
+}
+
+static int has_matmul_gate(const backend *be) {
+	return backend_has_cap(be, BCAP_MATMUL_GATE) && be->matmul_gate_batch != NULL;
 }
 
 static int pass_backends_ok(const cg_pass_ctx *ctx, cg_section section, backend_pred pred) {
@@ -308,6 +318,104 @@ int graph_fuse_gate_up_multi(cg_graph *g, const cg_pass_ctx *ctx) {
 	return changed;
 }
 
+static int try_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx, int norm_index) {
+	cg_node *norm = &g->nodes[norm_index];
+	if (norm->kind != OP_RMSNORM || norm->n_in != 1 || norm->n_out != 1 ||
+		(norm->section != CG_SECTION_LAYER && norm->section != CG_SECTION_POST) ||
+		norm->w_idx == RECIPE_NO_WEIGHT)
+		return 0;
+	int		  norm_out = norm->out[0];
+	cg_value *outv	   = &g->values[norm_out];
+	if (outv->n_uses != 1 || outv->loop_carried || outv->view_of != CG_NONE ||
+		value_is_carry_out(g, norm_out))
+		return 0;
+	const int *consumers;
+	if (graph_consumers(g, norm_out, &consumers) != 1)
+		return 0;
+	int		 mm_index = consumers[0];
+	cg_node *mm		  = &g->nodes[mm_index];
+	if (mm_index <= norm_index || mm->section != norm->section || mm->n_in != 1 ||
+		mm->in[0] != norm_out || (mm->kind != OP_MATMUL && mm->kind != OP_MATMUL_MULTI) ||
+		mm->w_idx == RECIPE_NO_WEIGHT)
+		return 0;
+	if (in_coalesced_run(g, mm_index))
+		return 0;
+	int k = mm->kind == OP_MATMUL ? mm->params.matmul.k : mm->params.matmul_multi.k;
+	if (k <= 0 || (ctx && ctx->m && ctx->m->dim != k))
+		return 0;
+	int input = norm->in[0];
+	if (writes_slot_between(g, norm_index, mm_index, g->values[input].slot))
+		return 0;
+
+	uint8_t inner  = mm->kind;
+	mm->kind	   = OP_RMSNORM_MATMUL;
+	mm->in[0]	   = input;
+	mm->w_idx2	   = norm->w_idx;
+	mm->inner_kind = inner;
+	mm->scratch	   = g->values[norm_out].slot;
+	mm->norm_eps   = norm->params.rmsnorm.eps;
+	norm->kind	   = OP_NONE;
+	outv->n_uses   = 0;
+	outv->producer = CG_NONE;
+	return 1;
+}
+
+int graph_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx) {
+	int layer_ok = pass_backends_ok(ctx, CG_SECTION_LAYER, has_norm_matmul);
+	int post_ok	 = pass_backends_ok(ctx, CG_SECTION_POST, has_norm_matmul);
+	if (!layer_ok && !post_ok)
+		return 0;
+	int changed = 0;
+	for (int i = 0; i < g->n_nodes; i++) {
+		cg_section sec = g->nodes[i].section;
+		if ((sec == CG_SECTION_LAYER && !layer_ok) || (sec == CG_SECTION_POST && !post_ok))
+			continue;
+		changed += try_fuse_rmsnorm_matmul(g, ctx, i);
+	}
+	return changed;
+}
+
+static int try_fuse_attn_gate_matmul(cg_graph *g, int gate_index) {
+	cg_node *gate = &g->nodes[gate_index];
+	if (gate->kind != OP_ATTN_OUTPUT_GATE || gate->section != CG_SECTION_LAYER || gate->n_in != 2 ||
+		gate->n_out != 1)
+		return 0;
+	int		  gate_out = gate->out[0];
+	cg_value *gv	   = &g->values[gate_out];
+	if (gv->n_uses != 1 || gv->loop_carried || value_is_carry_out(g, gate_out))
+		return 0;
+	int input = gate->in[0];
+	if (g->values[input].n_uses != 1)
+		return 0;
+	const int *consumers;
+	if (graph_consumers(g, gate_out, &consumers) != 1)
+		return 0;
+	int		 mm_index = consumers[0];
+	cg_node *mm		  = &g->nodes[mm_index];
+	if (mm_index <= gate_index || mm->kind != OP_MATMUL || mm->section != gate->section ||
+		mm->n_in != 1 || mm->in[0] != gate_out)
+		return 0;
+	if (writes_slot_between(g, gate_index, mm_index, g->values[input].slot))
+		return 0;
+	mm->kind	 = OP_MATMUL_GATE;
+	mm->n_in	 = 2;
+	mm->in[0]	 = input;
+	mm->in[1]	 = gate->in[1];
+	gate->kind	 = OP_NONE;
+	gv->n_uses	 = 0;
+	gv->producer = CG_NONE;
+	return 1;
+}
+
+int graph_fuse_attn_gate_matmul(cg_graph *g, const cg_pass_ctx *ctx) {
+	if (!pass_backends_ok(ctx, CG_SECTION_LAYER, has_matmul_gate))
+		return 0;
+	int changed = 0;
+	for (int i = 0; i < g->n_nodes; i++)
+		changed += try_fuse_attn_gate_matmul(g, i);
+	return changed;
+}
+
 static int coalesce_run_at(const cg_graph *g, int index) {
 	const cg_node *head = &g->nodes[index];
 	int			   end	= g->section_begin[head->section + 1];
@@ -384,15 +492,44 @@ static recipe_op lower_multi_node(const cg_graph *g, const cg_node *n) {
 							n->params.matmul_multi.n_out[1], n->params.matmul_multi.k);
 }
 
+static recipe_op lower_norm_matmul_node(const cg_graph *g, const cg_node *n,
+										const recipe_op *orig) {
+	recipe_op op  = *orig;
+	op.kind		  = OP_RMSNORM_MATMUL;
+	op.in[0]	  = g->values[n->in[0]].slot;
+	op.in[1]	  = RECIPE_SLOT_NONE;
+	op.in[2]	  = RECIPE_SLOT_NONE;
+	op.in[3]	  = n->scratch;
+	op.w_idx	  = n->w_idx;
+	op.w_idx2	  = n->w_idx2;
+	op.inner_kind = n->inner_kind;
+	op.norm_eps	  = n->norm_eps;
+	return op;
+}
+
+static recipe_op lower_gate_node(const cg_graph *g, const cg_node *n) {
+	return mk_matmul_gate(node_in_slot(g, n, 0), node_in_slot(g, n, 1), g->values[n->out[0]].slot,
+						  n->w_idx, n->params.matmul.n, n->params.matmul.k);
+}
+
 static int lowerable_rewrite(op_kind lowered, op_kind original) {
 	return (lowered == OP_MATMUL_RESIDUAL && original == OP_ADD) ||
-		   (lowered == OP_MATMUL_MULTI && original == OP_MATMUL);
+		   (lowered == OP_MATMUL_MULTI && original == OP_MATMUL) ||
+		   (lowered == OP_MATMUL_GATE && original == OP_MATMUL) ||
+		   (lowered == OP_RMSNORM_MATMUL && (original == OP_MATMUL || original == OP_MATMUL_MULTI));
 }
 
 static recipe_op lower_node(const cg_graph *g, const cg_node *n, const recipe_op *orig) {
 	recipe_op op = *orig;
 	if (n->kind != orig->kind) {
-		op		= n->kind == OP_MATMUL_RESIDUAL ? lower_fused_node(g, n) : lower_multi_node(g, n);
+		if (n->kind == OP_MATMUL_RESIDUAL)
+			op = lower_fused_node(g, n);
+		else if (n->kind == OP_RMSNORM_MATMUL)
+			op = lower_norm_matmul_node(g, n, orig);
+		else if (n->kind == OP_MATMUL_GATE)
+			op = lower_gate_node(g, n);
+		else
+			op = lower_multi_node(g, n);
 		op.geom = orig->geom;
 	}
 	if (n->kind == orig->kind)

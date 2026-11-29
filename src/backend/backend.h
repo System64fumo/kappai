@@ -33,6 +33,8 @@ typedef enum {
 	BCAP_QK_NORM_ROPE		  = 1 << 14,
 	BCAP_REMOTE				  = 1 << 15,
 	BCAP_MEM_BANDWIDTH		  = 1 << 16,
+	BCAP_RMSNORM_MATMUL		  = 1 << 17,
+	BCAP_MATMUL_GATE		  = 1 << 18,
 } backend_cap;
 
 #define BACKEND_TOKEN_REGS 2
@@ -445,6 +447,13 @@ struct backend {
 								 float eps, int m);
 	status_code (*matmul_batch)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								buffer *y, int n, int k, int m);
+	status_code (*rmsnorm_matmul_batch)(backend *self, const buffer *x, const buffer *norm_w,
+										buffer *tmp, const buffer **w, const uint32_t *w_types,
+										buffer **y, const int *n_list, int n_matmuls, int n, int k,
+										float eps, int m);
+	status_code (*matmul_gate_batch)(backend *self, const buffer *w, uint32_t w_type,
+									 const buffer *x, const buffer *gate, buffer *y, int n, int k,
+									 int m);
 	status_code (*add_batch)(backend *self, buffer *x, const buffer *y, int n, int m);
 	status_code (*ffn_activate_batch)(backend *self, const buffer *gate, const buffer *up,
 									  buffer *out, int n, int activation, int m);
