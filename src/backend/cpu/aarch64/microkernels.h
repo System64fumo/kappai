@@ -679,11 +679,36 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 	return d;
 }
 
+static inline int cpu_has_llc(void) {
+	return g_cpu_cache.l3_bytes >= ((size_t)1 << 20) || g_cpu_cache.l2_bytes >= ((size_t)1 << 20);
+}
+
 #define MK_A64_MATMUL_F16(fn, finish_fn, dot_fn)                                                   \
 	void fn(const void *restrict w, const float *restrict x, float *restrict y, int n, int k) {    \
 		const uint16_t *Wb = w;                                                                    \
-		const int		mr = 4;                                                                    \
-		int				i  = 0;                                                                    \
+		if (!cpu_has_llc()) {                                                                      \
+			for (int i = 0; i < n; i++) {                                                          \
+				const uint16_t *row = Wb + ((size_t)i * k);                                        \
+				float32x4_t		a0	= vdupq_n_f32(0.0f);                                           \
+				float32x4_t		a1	= a0;                                                          \
+				float32x4_t		a2	= a0;                                                          \
+				float32x4_t		a3	= a0;                                                          \
+				int				j	= 0;                                                           \
+				for (; j + 16 <= k; j += 16) {                                                     \
+					PREFETCH(row + j + 256);                                                       \
+					const float16x8_t b0 = vld1q_f16((const float16_t *)(row + j));                \
+					const float16x8_t b1 = vld1q_f16((const float16_t *)(row + j + 8));            \
+					a0 = vfmaq_f32(a0, vld1q_f32(x + j), vcvt_f32_f16(vget_low_f16(b0)));          \
+					a1 = vfmaq_f32(a1, vld1q_f32(x + j + 4), vcvt_high_f32_f16(b0));               \
+					a2 = vfmaq_f32(a2, vld1q_f32(x + j + 8), vcvt_f32_f16(vget_low_f16(b1)));      \
+					a3 = vfmaq_f32(a3, vld1q_f32(x + j + 12), vcvt_high_f32_f16(b1));              \
+				}                                                                                  \
+				y[i] = finish_fn(a0, a1, a2, a3, x, row, j, k);                                    \
+			}                                                                                      \
+			return;                                                                                \
+		}                                                                                          \
+		const int mr = 4;                                                                          \
+		int		  i	 = 0;                                                                          \
 		for (; i + mr <= n; i += mr) {                                                             \
 			const uint16_t *rows[4];                                                               \
 			float32x4_t		acc[4][4];                                                             \
@@ -727,7 +752,7 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 			xrow[c] = xq + ((size_t)MIN(t + c, m - 1) * xq_row_stride_blocks);                     \
 		for (int bi = 0; bi < blocks_per_row; bi++) {                                              \
 			const uint8_t *blk = group + (size_t)bi * (group_bytes);                               \
-			PREFETCH(blk + (group_bytes));                                                         \
+			prefetch_ahead(blk, (group_bytes));                                                    \
 			int8x16_t xq_lo[NC];                                                                   \
 			int8x16_t xq_hi[NC];                                                                   \
 			float	  xd[NC];                                                                      \
@@ -806,7 +831,8 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 			float acc = 0.0f;                                                                      \
 			for (int bi = 0; bi < bpr; bi++) {                                                     \
 				const void *row = wb + ((size_t)i * row_stride) + ((size_t)bi * sizeof(wblk_t));   \
-				acc				= acc_fn(row, &xq[bi], acc);                                       \
+				prefetch_ahead(row, sizeof(wblk_t));                                               \
+				acc = acc_fn(row, &xq[bi], acc);                                                   \
 			}                                                                                      \
 			y[i] = acc;                                                                            \
 		}                                                                                          \
