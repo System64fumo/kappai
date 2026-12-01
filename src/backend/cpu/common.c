@@ -1381,12 +1381,13 @@ status_code cpu_init(backend *self, int device_index) {
 
 	char cpu_desc[128] = "";
 	detect_features(cpu_desc, sizeof(cpu_desc));
+	if (!cpu_desc[0])
+		snprintf(cpu_desc, sizeof(cpu_desc), "scalar");
 	char layout[96];
 	cpu_format_clusters(topo, tasks, layout, sizeof(layout));
-	if (topo->n_clusters > 1)
-		log_tag("CPU", "%s, %s", layout, cpu_desc);
-	else
-		log_tag("CPU", "%d threads, %s", p->n_threads > 0 ? p->n_threads : 1, cpu_desc);
+	if (!layout[0])
+		snprintf(layout, sizeof(layout), "%dx cores", p->n_threads > 0 ? p->n_threads : 1);
+	log_tag("CPU", "%s: %s | %s", cpu_arch_name(), layout, cpu_desc);
 
 	host_kernels_register(self->priority, matmul_generic_f32);
 

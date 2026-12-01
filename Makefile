@@ -76,7 +76,7 @@ PKG_LIBS   := $(call pkg_libs,$(PKG_ALL))
 DETECTED_ARCH_FLAGS = $(shell $(CC) -### -E - -march=native 2>&1 | sed -rn '/cc1/!d;s/(\")|(^.* - )//g;s/ -dumpbase -//g;p')
 
 ifeq ($(origin ARCH_FLAGS),undefined)
-  ARCH_FLAGS := $(or $(call cc_option,$(MACHINE_ARCH_FLAGS)),$(DETECTED_ARCH_FLAGS))
+  ARCH_FLAGS :=
 endif
 
 BASE_FLAGS := -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
@@ -141,6 +141,11 @@ BACKEND_LDFLAGS := $(SHLIB_LDFLAGS) -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_OR
 backend_objs = $(addprefix $(BACKEND_OBJ_DIR)/backend/,$(1))
 cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(1)/core.o cpu/$(1)/quants.o)
 
+A64_QUANT_VARIANTS := base dotprod i8mm sve
+A64_QUANT_OBJS     := $(foreach v,$(A64_QUANT_VARIANTS),$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(v).o)
+a64_cpu_objs       = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/aarch64/core.o \
+                                            cpu/aarch64/quants_dispatch.o) $(A64_QUANT_OBJS)
+
 BACKEND_LIBS :=
 BACKEND_OBJS :=
 
@@ -167,7 +172,13 @@ $(eval $(call use_backend,rpc))
 ifeq ($(ARCH_OPT),)
   $(eval $(call use_backend,cpu_scalar))
 else
-  $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call cpu_objs,$(CPU_ARCH)),))
+  ifeq ($(CPU_ARCH),aarch64)
+    $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call a64_cpu_objs),))
+  else
+    X86_CPU_OBJS := $(call cpu_objs,$(CPU_ARCH))
+    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(DETECTED_ARCH_FLAGS)
+    $(eval $(call add_backend,cpu_$(CPU_ARCH),$(X86_CPU_OBJS),))
+  endif
   $(eval $(call use_backend,cpu_$(CPU_ARCH)))
   $(OUT_DIR)/kappai-test: $(SCALAR_LIB)
 endif
@@ -361,12 +372,30 @@ $(BACKEND_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(CONFIG_FILE)
 	@echo "  CC(b)   $<"
 	@$(CC) $(BACKEND_CFLAGS) $(LTO_FLAGS) -fPIC -I$(SRC_DIR) -c $< -o $@
 
+A64_QUANT_FLAGS_base    := -march=armv8-a
+A64_QUANT_FLAGS_dotprod := -march=armv8.2-a+dotprod
+A64_QUANT_FLAGS_i8mm    := -march=armv8.2-a+dotprod+i8mm
+A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve
+
+define a64_quant_rule
+$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \
+		$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h $(CONFIG_FILE)
+	@mkdir -p $$(@D)
+	@echo "  CC(b)   $$< ($(1))"
+	@$$(CC) $$(BACKEND_CFLAGS) $$(A64_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
+		-include $$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h \
+		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
+
+endef
+
+$(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
+
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
                 $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
 
 config:
 	@mkdir -p $(OUT_DIR)
-	@printf 'BUILD = %s\nBACKENDS = %s\nCPU_ARCH_OPT = %s\nTSAN = %s\nTASK_BACKEND = %s\nMACHINE_ARCH_FLAGS = %s\n' \
+	@printf 'BUILD = %s\nBACKENDS = %s\nCPU_ARCH_OPT = %s\nTSAN = %s\nTASK_BACKEND = %s\nARCH_FLAGS = %s\n' \
 		'$(BUILD)' '$(BACKEND_LIST)' '$(CPU_ARCH_OPT)' '$(TSAN)' '$(TASK_BACKEND)' '$(ARCH_FLAGS)' > $(CONFIG_FILE).new
 	@if cmp -s $(CONFIG_FILE).new $(CONFIG_FILE) 2>/dev/null; then rm $(CONFIG_FILE).new; \
 		else mv $(CONFIG_FILE).new $(CONFIG_FILE); fi

@@ -525,14 +525,14 @@ static inline void q4_0_repacked_block_accum(const uint8_t *blk, float d_xq, con
 	const int8x16_t xh	   = vld1q_s8(xq_qs + 16);
 	const uint8_t  *qs_ptr = blk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
 	int8x16_t		lo[8], hi[8];
+	const int8x16_t bias = vdupq_n_s8(8);
 	for (int r = 0; r < 8; r++) {
 		const uint8x16_t q = vld1q_u8(qs_ptr + (size_t)r * 16);
-		lo[r]			   = vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F)));
-		hi[r]			   = vreinterpretq_s8_u8(vshrq_n_u8(q, 4));
+		lo[r]			   = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F))), bias);
+		hi[r]			   = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), bias);
 	}
-	const int32_t xsum = (int32_t)vaddlvq_s8(xl) + (int32_t)vaddlvq_s8(xh);
-	mk_a64_repacked_compute(lo, hi, xl, xh, vdupq_n_s32(xsum * 8), (const uint16_t *)blk, d_xq,
-							acc_lo, acc_hi);
+	mk_a64_repacked_compute(lo, hi, xl, xh, vdupq_n_s32(0), (const uint16_t *)blk, d_xq, acc_lo,
+							acc_hi);
 }
 
 static inline void iq4_nl_repacked_block_accum(const uint8_t *blk, const uint8x16_t kvalues_u,
@@ -741,7 +741,7 @@ static inline int cpu_has_llc(void) {
 			y[i] = dot_fn(x, Wb + ((size_t)i * k), k);                                             \
 	}
 
-#define MK_A64_I8MM_COL_TILES(NC, loop, group, group_bytes, decode_fn)                             \
+#define MK_A64_I8MM_COL_TILES(NC, loop, avec_cache, d_cache)                                       \
 	loop {                                                                                         \
 		float32x4_t facc[MR / 2][NC / 2];                                                          \
 		for (int p = 0; p < MR / 2; p++)                                                           \
@@ -751,8 +751,6 @@ static inline int cpu_has_llc(void) {
 		for (int c = 0; c < NC; c++)                                                               \
 			xrow[c] = xq + ((size_t)MIN(t + c, m - 1) * xq_row_stride_blocks);                     \
 		for (int bi = 0; bi < blocks_per_row; bi++) {                                              \
-			const uint8_t *blk = group + (size_t)bi * (group_bytes);                               \
-			prefetch_ahead(blk, (group_bytes));                                                    \
 			int8x16_t xq_lo[NC];                                                                   \
 			int8x16_t xq_hi[NC];                                                                   \
 			float	  xd[NC];                                                                      \
@@ -771,10 +769,9 @@ static inline int cpu_has_llc(void) {
 				bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));      \
 			}                                                                                      \
 			for (int p = 0; p < MR / 2; p++) {                                                     \
-				int8x16_t avec[4];                                                                 \
-				float	  dwa, dwb;                                                                \
-				decode_fn(blk, p, avec, &dwa, &dwb);                                               \
-				const float32x4_t srow = vcombine_f32(vdup_n_f32(dwa), vdup_n_f32(dwb));           \
+				const int8x16_t	 *avec = avec_cache[bi][p];                                        \
+				const float32x4_t srow =                                                           \
+					vcombine_f32(vdup_n_f32(d_cache[bi][p][0]), vdup_n_f32(d_cache[bi][p][1]));    \
 				for (int cp = 0; cp < NC / 2; cp++) {                                              \
 					const float32x4_t dcol =                                                       \
 						vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[(2 * cp) + 1]));        \
@@ -807,15 +804,43 @@ static inline int cpu_has_llc(void) {
 		const int	   blocks_per_row = k / 32;                                                    \
 		const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q4_0_block);               \
 		const uint8_t *Wb			  = w;                                                         \
-		int			   i			  = 0;                                                         \
+		static _Thread_local int8x16_t(*avec_cache)[MR / 2][4] = NULL;                             \
+		static _Thread_local float (*d_cache)[MR / 2][2]	   = NULL;                             \
+		static _Thread_local int cache_cap					   = 0;                                \
+		int						 i							   = 0;                                \
 		for (; i + MR <= n; i += MR) {                                                             \
 			const uint8_t *group = Wb + ((size_t)i * row_stride);                                  \
-			int			   t	 = 0;                                                              \
-			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + I8MM_NR <= m; t += I8MM_NR), group,          \
-								  group_bytes, decode_fn)                                          \
-			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + 3 == m; t += 3), group, group_bytes,         \
-								  decode_fn)                                                       \
-			MK_A64_I8MM_COL_TILES(2, for (; t + 2 <= m; t += 2), group, group_bytes, decode_fn)    \
+			if (m < 2) {                                                                           \
+				for (int t = 0; t < m; t++)                                                        \
+					row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                         \
+						   y + ((size_t)t * y_row_stride) + i, MR, k);                             \
+				continue;                                                                          \
+			}                                                                                      \
+			if (cache_cap < blocks_per_row || !avec_cache) {                                       \
+				int grew =                                                                         \
+					tls_realloc((void **)&avec_cache, sizeof(*avec_cache), blocks_per_row) &&      \
+					tls_realloc((void **)&d_cache, sizeof(*d_cache), blocks_per_row);              \
+				if (!grew) {                                                                       \
+					for (int t = 0; t < m; t++)                                                    \
+						row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                     \
+							   y + ((size_t)t * y_row_stride) + i, MR, k);                         \
+					continue;                                                                      \
+				}                                                                                  \
+				cache_cap = blocks_per_row;                                                        \
+				tlocal_register((void **)&avec_cache);                                             \
+				tlocal_register((void **)&d_cache);                                                \
+			}                                                                                      \
+			for (int bi = 0; bi < blocks_per_row; bi++) {                                          \
+				const uint8_t *blk = group + (size_t)bi * (group_bytes);                           \
+				prefetch_ahead(blk, (group_bytes));                                                \
+				for (int p = 0; p < MR / 2; p++)                                                   \
+					decode_fn(blk, p, avec_cache[bi][p], &d_cache[bi][p][0], &d_cache[bi][p][1]);  \
+			}                                                                                      \
+			int t = 0;                                                                             \
+			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + I8MM_NR <= m; t += I8MM_NR), avec_cache,     \
+								  d_cache)                                                         \
+			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + 3 == m; t += 3), avec_cache, d_cache)        \
+			MK_A64_I8MM_COL_TILES(2, for (; t + 2 <= m; t += 2), avec_cache, d_cache)              \
 			for (; t < m; t++)                                                                     \
 				row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                             \
 					   y + ((size_t)t * y_row_stride) + i, MR, k);                                 \

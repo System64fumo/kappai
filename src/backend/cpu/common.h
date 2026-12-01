@@ -18,6 +18,20 @@ struct cpu_cache_info {
 
 extern cpu_cache_info g_cpu_cache;
 
+typedef struct {
+	bool neon;
+	bool fma;
+	bool fp16;
+	bool dotprod;
+	bool i8mm;
+	bool sve;
+	bool avx2;
+	bool f16c;
+} cpu_features;
+
+const cpu_features *cpu_features_get(void);
+const char		   *cpu_arch_name(void);
+
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/vm_statistics.h>

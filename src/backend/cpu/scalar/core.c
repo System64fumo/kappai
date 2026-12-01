@@ -57,8 +57,18 @@ typedef struct {
 	float		 scale;
 } mla_job;
 
+static const cpu_features g_features;
+
+const cpu_features *cpu_features_get(void) {
+	return &g_features;
+}
+
+const char *cpu_arch_name(void) {
+	return "generic";
+}
+
 void detect_features(char *buf, size_t cap) {
-	snprintf(buf, cap, "generic");
+	snprintf(buf, cap, "scalar");
 }
 
 static void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos,

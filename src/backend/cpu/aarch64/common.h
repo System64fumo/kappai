@@ -7,9 +7,19 @@
 #include <arm_neon.h>
 #include <string.h>
 
-#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
-extern const cpu_matmul_packing cpu_q8_x4_packing;
-#endif
+typedef enum {
+	CPU_VARIANT_BASE = 0,
+	CPU_VARIANT_DOTPROD,
+	CPU_VARIANT_SVE,
+	CPU_VARIANT_I8MM,
+	CPU_VARIANT_COUNT,
+} cpu_variant;
+
+const char *cpu_variant_name(cpu_variant variant);
+cpu_variant cpu_variant_select(void);
+bool		cpu_variant_available(cpu_variant variant);
+
+const cpu_matmul_packing *cpu_q8_x4_packing_get(void);
 
 #define CACHE_LINE_BYTES (g_cpu_cache.line_bytes)
 #define L1D_SIZE_BYTES (g_cpu_cache.l1d_bytes)

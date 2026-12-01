@@ -1,12 +1,27 @@
+#define _GNU_SOURCE
 #include "backend/backend.h"
 #include "backend/cpu/common.h"
 #include "backend/cpu/quants.h"
 #include "common.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
 
 #define GQA_GROUP_SIZE 8
 
@@ -2359,27 +2374,134 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	return matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }
 
+static cpu_features	  g_features;
+static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
+
+static void detect_features_once(void) {
+#if defined(__linux__)
+	unsigned long hwcap	 = getauxval(AT_HWCAP);
+	unsigned long hwcap2 = getauxval(AT_HWCAP2);
+	g_features.neon		 = (hwcap & HWCAP_ASIMD) != 0;
+	g_features.fma		 = (hwcap & HWCAP_ASIMD) != 0;
+	g_features.fp16		 = (hwcap & HWCAP_ASIMDHP) != 0;
+	g_features.dotprod	 = (hwcap & HWCAP_ASIMDDP) != 0;
+	g_features.sve		 = (hwcap & HWCAP_SVE) != 0;
+	g_features.i8mm		 = (hwcap2 & HWCAP2_I8MM) != 0;
+#elif defined(__APPLE__)
+	int	   value = 0;
+	size_t len	 = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &len, NULL, 0) == 0)
+		g_features.dotprod = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &value, &len, NULL, 0) == 0)
+		g_features.i8mm = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_SVE", &value, &len, NULL, 0) == 0)
+		g_features.sve = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_FP16", &value, &len, NULL, 0) == 0)
+		g_features.fp16 = value != 0;
+	g_features.neon = true;
+	g_features.fma	= true;
+#else
+	g_features.neon = true;
+	g_features.fma	= true;
+#endif
+}
+
+const cpu_features *cpu_features_get(void) {
+	pthread_once(&g_features_once, detect_features_once);
+	return &g_features;
+}
+
+const char *cpu_arch_name(void) {
+	return "aarch64";
+}
+
+enum {
+	CPU_FEATURE_NEON	= 1u << 0,
+	CPU_FEATURE_FMA		= 1u << 1,
+	CPU_FEATURE_FP16	= 1u << 2,
+	CPU_FEATURE_DOTPROD = 1u << 3,
+	CPU_FEATURE_SVE		= 1u << 4,
+	CPU_FEATURE_I8MM	= 1u << 5,
+};
+
+typedef struct {
+	const char *name;
+	unsigned	need;
+	cpu_variant variant;
+} cpu_feature_desc;
+
+static const cpu_feature_desc k_aarch64_features[] = {
+	{"i8mm", CPU_FEATURE_I8MM | CPU_FEATURE_DOTPROD, CPU_VARIANT_I8MM},
+	{"sve", CPU_FEATURE_SVE, CPU_VARIANT_SVE},
+	{"dotprod", CPU_FEATURE_DOTPROD, CPU_VARIANT_DOTPROD},
+	{"neon", CPU_FEATURE_NEON, CPU_VARIANT_BASE},
+	{"fp16", CPU_FEATURE_FP16, CPU_VARIANT_COUNT},
+	{"fma", CPU_FEATURE_FMA, CPU_VARIANT_COUNT},
+};
+
+static unsigned cpu_feature_mask(const cpu_features *f) {
+	unsigned mask = 0;
+	if (f->neon)
+		mask |= CPU_FEATURE_NEON;
+	if (f->fma)
+		mask |= CPU_FEATURE_FMA;
+	if (f->fp16)
+		mask |= CPU_FEATURE_FP16;
+	if (f->dotprod)
+		mask |= CPU_FEATURE_DOTPROD;
+	if (f->sve)
+		mask |= CPU_FEATURE_SVE;
+	if (f->i8mm)
+		mask |= CPU_FEATURE_I8MM;
+	return mask;
+}
+
+const char *cpu_variant_name(cpu_variant variant) {
+	switch (variant) {
+	case CPU_VARIANT_DOTPROD:
+		return "dotprod";
+	case CPU_VARIANT_SVE:
+		return "sve";
+	case CPU_VARIANT_I8MM:
+		return "i8mm";
+	default:
+		return "base";
+	}
+}
+
+bool cpu_variant_available(cpu_variant variant) {
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		if (k_aarch64_features[i].variant == variant)
+			return (mask & k_aarch64_features[i].need) == k_aarch64_features[i].need;
+	}
+	return variant == CPU_VARIANT_BASE;
+}
+
+cpu_variant cpu_variant_select(void) {
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		const cpu_feature_desc *d = &k_aarch64_features[i];
+		if (d->variant < CPU_VARIANT_COUNT && (mask & d->need) == d->need)
+			return d->variant;
+	}
+	return CPU_VARIANT_BASE;
+}
+
 void detect_features(char *buf, size_t cap) {
-	buf[0] = '\0';
-	feat_add(buf, cap, "aarch64");
-#if defined(__ARM_FEATURE_FMA)
-	feat_add(buf, cap, "fma");
-#endif
-#if defined(__ARM_NEON)
-	feat_add(buf, cap, "neon");
-#endif
-#if defined(__ARM_FEATURE_DOTPROD)
-	feat_add(buf, cap, "dotprod");
-#endif
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-	feat_add(buf, cap, "fp16");
-#endif
-#if defined(__ARM_FEATURE_SVE)
-	feat_add(buf, cap, "sve");
-#endif
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-	feat_add(buf, cap, "i8mm");
-#endif
+	buf[0]		  = '\0';
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		const cpu_feature_desc *d = &k_aarch64_features[i];
+		if ((mask & d->need) == d->need)
+			feat_add(buf, cap, d->name);
+	}
 }
 static void shortconv_centered_neon(int begin, int end, int tid, void *ctx) {
 	(void)tid;
@@ -2424,9 +2546,7 @@ static status_code cpu_arch_init(backend *self, int device_index) {
 		return st;
 	cpu_priv *p					= self->priv;
 	p->shortconv_centered_chunk = shortconv_centered_neon;
-#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
-	p->matmul_packing = &cpu_q8_x4_packing;
-#endif
+	p->matmul_packing			= cpu_q8_x4_packing_get();
 	return OK;
 }
 

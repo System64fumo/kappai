@@ -2,7 +2,9 @@
 #include "backend/cpu/common.h"
 #include "backend/cpu/quants.h"
 #include "common.h"
+#include <cpuid.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1929,18 +1931,38 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	return matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }
 
+static cpu_features	  g_features;
+static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
+
+static void detect_features_once(void) {
+	unsigned int eax, ebx, ecx, edx;
+	if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+		g_features.avx2 = (ecx & (1U << 28)) != 0;
+		g_features.fma	= (ecx & (1U << 12)) != 0;
+		g_features.f16c = (ecx & (1U << 29)) != 0;
+	}
+	if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+		g_features.avx2 = (ebx & (1U << 5)) != 0;
+}
+
+const cpu_features *cpu_features_get(void) {
+	pthread_once(&g_features_once, detect_features_once);
+	return &g_features;
+}
+
+const char *cpu_arch_name(void) {
+	return "x86_64";
+}
+
 void detect_features(char *buf, size_t cap) {
-	buf[0] = '\0';
-	feat_add(buf, cap, "x86_64");
-#if defined(__AVX2__)
-	feat_add(buf, cap, "avx2");
-#endif
-#if defined(__FMA__)
-	feat_add(buf, cap, "fma");
-#endif
-#if defined(__F16C__)
-	feat_add(buf, cap, "f16c");
-#endif
+	const cpu_features *f = cpu_features_get();
+	buf[0]				  = '\0';
+	if (f->avx2)
+		feat_add(buf, cap, "avx2");
+	if (f->fma)
+		feat_add(buf, cap, "fma");
+	if (f->f16c)
+		feat_add(buf, cap, "f16c");
 }
 CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, "host x86_64 SIMD optimized", cpu_init)
 
