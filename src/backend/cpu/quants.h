@@ -570,8 +570,21 @@ static const int8_t kvalues_iq4nl[16] = {
 };
 
 static const int8_t iq3_xxs_repacked_decode[16] = {
-	0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1,
+	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
 };
+
+static inline uint8_t iq3_xxs_repacked_code(int v) {
+	return (uint8_t)(((((v < 0) ? -v : v) - 4) >> 3) | ((v < 0) ? 8 : 0));
+}
+
+static const int8_t iq2_repacked_decode[16] = {
+	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static inline uint8_t iq2_repacked_code(int v) {
+	const int a = (v < 0) ? -v : v;
+	return (uint8_t)(((a == 8) ? 0 : (a == 25) ? 1 : 2) | ((v < 0) ? 4 : 0));
+}
 
 typedef iq3_s_block iq3s_block;
 

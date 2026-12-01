@@ -2852,7 +2852,7 @@ void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *res
 											int y_row_stride, int n, int k, int m) {
 	for (int t = 0; t < m; t++)
 		iq_nk_repacked_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-								  y + (size_t)t * y_row_stride, 0, n, k, iq3_xxs_repacked_decode,
+								  y + (size_t)t * y_row_stride, 0, n, k, iq2_repacked_decode,
 								  0.125f, IQ2_XXS_REPACKED_ROW_BYTES, IQ2_XXS_REPACKED_OFF_SCALES,
 								  IQ2_XXS_REPACKED_OFF_QS, 8);
 }
@@ -2862,7 +2862,7 @@ void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 										  int y_row_stride, int n, int k, int m) {
 	for (int t = 0; t < m; t++)
 		iq_nk_repacked_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-								  y + (size_t)t * y_row_stride, 0, n, k, iq3_xxs_repacked_decode,
+								  y + (size_t)t * y_row_stride, 0, n, k, iq2_repacked_decode,
 								  0.125f, IQ2_S_REPACKED_ROW_BYTES, IQ2_S_REPACKED_OFF_SCALES,
 								  IQ2_S_REPACKED_OFF_QS, 16);
 }

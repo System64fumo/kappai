@@ -434,9 +434,8 @@ void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *res
 
 static void matmul_iq2_xxs_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
 													   float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq3_xxs_repacked_decode, 0.125f,
-					   IQ2_XXS_REPACKED_ROW_BYTES, IQ2_XXS_REPACKED_OFF_SCALES,
-					   IQ2_XXS_REPACKED_OFF_QS, 8);
+	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq2_repacked_decode, 0.125f, IQ2_XXS_REPACKED_ROW_BYTES,
+					   IQ2_XXS_REPACKED_OFF_SCALES, IQ2_XXS_REPACKED_OFF_QS, 8);
 }
 
 void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
@@ -449,7 +448,7 @@ void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *res
 
 static void matmul_iq2_s_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
 													 float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq3_xxs_repacked_decode, 0.125f, IQ2_S_REPACKED_ROW_BYTES,
+	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq2_repacked_decode, 0.125f, IQ2_S_REPACKED_ROW_BYTES,
 					   IQ2_S_REPACKED_OFF_SCALES, IQ2_S_REPACKED_OFF_QS, 16);
 }
 

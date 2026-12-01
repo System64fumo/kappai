@@ -2063,7 +2063,7 @@ void repack_iq2_s_to_iq2_s_repacked_rows(const void *src, void *dst, int row_beg
 						uint8_t		   sb	= signs[4 * ib + l];
 						for (int j = 0; j < 8; j++) {
 							int v			 = (sb & kmask_iq2xs[j]) ? -(int)grid[j] : (int)grid[j];
-							codes[l * 8 + j] = (uint8_t)(v & 0xF);
+							codes[l * 8 + j] = iq2_repacked_code(v);
 						}
 					}
 					for (int j = 0; j < 16; j++)
@@ -2106,7 +2106,7 @@ void repack_iq2_xxs_to_iq2_xxs_repacked_rows(const void *src, void *dst, int row
 							(const uint8_t *)&ggml_iq2xxs_grid[((const uint8_t *)aux)[l]];
 						for (int j = 0; j < 8; j++) {
 							int v = (signs & kmask_iq2xs[j]) ? -(int)grid[j] : (int)grid[j];
-							codes[l * 8 + j] = (uint8_t)(v & 0xF);
+							codes[l * 8 + j] = iq2_repacked_code(v);
 						}
 					}
 					for (int j = 0; j < 16; j++)
@@ -2146,13 +2146,14 @@ void repack_iq3_xxs_to_iq3_xxs_repacked_rows(const void *src, void *dst, int row
 					uint8_t codes[32];
 					for (int l = 0; l < 4; l++) {
 						uint8_t		   signs = ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127];
-						const uint8_t *g1	 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l]];
-						const uint8_t *g2	 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 1]];
+						const uint8_t *g1 = (const uint8_t *)&ggml_iq3xxs_grid[qs[8 * ib + 2 * l]];
+						const uint8_t *g2 =
+							(const uint8_t *)&ggml_iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
 						for (int j = 0; j < 4; j++) {
 							int v1 = (signs & kmask_iq2xs[j]) ? -(int)g1[j] : (int)g1[j];
 							int v2 = (signs & kmask_iq2xs[j + 4]) ? -(int)g2[j] : (int)g2[j];
-							codes[l * 8 + j]	 = (uint8_t)(v1 & 0xF);
-							codes[l * 8 + 4 + j] = (uint8_t)(v2 & 0xF);
+							codes[l * 8 + j]	 = iq3_xxs_repacked_code(v1);
+							codes[l * 8 + 4 + j] = iq3_xxs_repacked_code(v2);
 						}
 					}
 					for (int j = 0; j < 16; j++)

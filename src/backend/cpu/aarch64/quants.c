@@ -858,7 +858,7 @@ static void matmul_q4_1_repacked_q8_qonly_f32_rows_range(const void *w,
 	for (; i + 8 <= row_end; i += 8) {
 		const uint8_t *group  = Wb + (size_t)i * row_stride;
 		float32x4_t	   acc_lo = vdupq_n_f32(0.0f), acc_hi = vdupq_n_f32(0.0f);
-		int			   bi	  = 0;
+		int			   bi = 0;
 		for (; bi + 1 < bpr; bi += 2) {
 			const uint8_t *blk0 = group + (size_t)bi * Q4_1_REPACKED_GROUP_BYTES;
 			const uint8_t *blk1 = blk0 + Q4_1_REPACKED_GROUP_BYTES;
@@ -916,7 +916,7 @@ static void matmul_q5_0_repacked_q8_qonly_f32_rows_range(const void *w,
 	for (; i + 8 <= row_end; i += 8) {
 		const uint8_t *group  = Wb + (size_t)i * row_stride;
 		float32x4_t	   acc_lo = vdupq_n_f32(0.0f), acc_hi = vdupq_n_f32(0.0f);
-		int			   bi	  = 0;
+		int			   bi = 0;
 		for (; bi + 1 < bpr; bi += 2) {
 			const uint8_t *blk0 = group + (size_t)bi * Q5_0_REPACKED_GROUP_BYTES;
 			const uint8_t *blk1 = blk0 + Q5_0_REPACKED_GROUP_BYTES;
@@ -975,7 +975,7 @@ static void matmul_q5_1_repacked_q8_qonly_f32_rows_range(const void *w,
 	for (; i + 8 <= row_end; i += 8) {
 		const uint8_t *group  = Wb + (size_t)i * row_stride;
 		float32x4_t	   acc_lo = vdupq_n_f32(0.0f), acc_hi = vdupq_n_f32(0.0f);
-		int			   bi	  = 0;
+		int			   bi = 0;
 		for (; bi + 1 < bpr; bi += 2) {
 			const uint8_t *blk0 = group + (size_t)bi * Q5_1_REPACKED_GROUP_BYTES;
 			const uint8_t *blk1 = blk0 + Q5_1_REPACKED_GROUP_BYTES;
@@ -5343,7 +5343,7 @@ void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *res
 void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 											size_t		xq_row_stride_blocks, float *restrict y,
 											int y_row_stride, int n, int k, int m) {
-	iq4b_rp_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, iq3_xxs_repacked_decode,
+	iq4b_rp_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, iq2_repacked_decode,
 				   0.125f, IQ2_XXS_REPACKED_ROW_BYTES, IQ2_XXS_REPACKED_OFF_SCALES,
 				   IQ2_XXS_REPACKED_OFF_QS, 8);
 }
@@ -5351,7 +5351,7 @@ void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *res
 void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										  size_t	  xq_row_stride_blocks, float *restrict y,
 										  int y_row_stride, int n, int k, int m) {
-	iq4b_rp_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, iq3_xxs_repacked_decode,
+	iq4b_rp_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, iq2_repacked_decode,
 				   0.125f, IQ2_S_REPACKED_ROW_BYTES, IQ2_S_REPACKED_OFF_SCALES,
 				   IQ2_S_REPACKED_OFF_QS, 16);
 }
@@ -7753,10 +7753,10 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec_single(const void *w,
 #if defined(__ARM_FEATURE_DOTPROD)
 #pragma GCC unroll 8
 					for (int j = 0; j < 8; j++) {
-						int32x4_t s_v	= vdupq_n_s32((int32_t)sc8[j]);
-						int8x16_t q8_v	= vld1q_s8(xq8r);
-						int32x4_t d		= vdotq_s32(vdupq_n_s32(0), q8_v, wvec[j]);
-						acc				= vmlaq_s32(acc, s_v, d);
+						int32x4_t s_v  = vdupq_n_s32((int32_t)sc8[j]);
+						int8x16_t q8_v = vld1q_s8(xq8r);
+						int32x4_t d	   = vdotq_s32(vdupq_n_s32(0), q8_v, wvec[j]);
+						acc			   = vmlaq_s32(acc, s_v, d);
 						xq8r += 16;
 					}
 #else

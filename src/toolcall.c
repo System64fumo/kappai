@@ -586,6 +586,8 @@ static int payload_xmlfunc(const char *p, size_t len, size_t pos, char **name_ou
 			pos++;
 		}
 	}
+	if (pos + 11 <= len && memcmp(p + pos, "</function>", 11) == 0)
+		pos += 11;
 	*name_out = name;
 	*args_out = args;
 	*end_out  = pos;
