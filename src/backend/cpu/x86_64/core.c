@@ -4,6 +4,7 @@
 #include "common.h"
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1323,6 +1324,28 @@ void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx) {
 	}
 }
 
+static status_code x86_64_split_qgate(backend *self, const buffer *mixed, buffer *q, buffer *gate,
+									  int n_heads, int head_dim, int n_rows) {
+	if (n_rows <= 0 || n_heads <= 0 || head_dim <= 0)
+		return OK;
+	void	 *mp		= cpu_ptr(mixed);
+	void	 *qp		= cpu_ptr(q);
+	void	 *gp		= cpu_ptr(gate);
+	uintptr_t m			= (uintptr_t)mp;
+	uintptr_t q_addr	= (uintptr_t)qp;
+	uintptr_t g_addr	= (uintptr_t)gp;
+	size_t	  out_bytes = (size_t)n_rows * (size_t)n_heads * (size_t)head_dim * sizeof(float);
+	size_t	  in_bytes	= 2 * out_bytes;
+	if ((m < q_addr + out_bytes && q_addr < m + in_bytes) ||
+		(m < g_addr + out_bytes && g_addr < m + in_bytes)) {
+		cpu_split_qgate_job job = {
+			.mixed = mp, .q = qp, .gate = gp, .n_heads = n_heads, .head_dim = head_dim};
+		cpu_split_qgate_chunk(0, n_rows, 0, &job);
+		return OK;
+	}
+	return cpu_split_qgate(self, mixed, q, gate, n_heads, head_dim, n_rows);
+}
+
 void cpu_attn_output_gate_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
 	cpu_attn_output_gate_job *j = ctx;
@@ -1942,7 +1965,26 @@ void detect_features(char *buf, size_t cap) {
 	feat_add(buf, cap, "f16c");
 #endif
 }
-CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, "host x86_64 SIMD optimized", cpu_init)
+
+status_code x86_64_dequant_row(backend *self, uint32_t type, const void *src, int n_elems,
+							   float *dst);
+status_code x86_64_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
+							   uint32_t *re_type_out);
+status_code x86_64_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
+								 int n_rows, int k);
+
+static status_code x86_64_init(backend *self, int device_index) {
+	status_code st = cpu_init(self, device_index);
+	if (st != OK)
+		return st;
+	self->dequant_row	= x86_64_dequant_row;
+	self->repack_plan	= x86_64_repack_plan;
+	self->repack_weight = x86_64_repack_weight;
+	self->split_qgate	= x86_64_split_qgate;
+	return OK;
+}
+
+CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, "host x86_64 SIMD optimized", x86_64_init)
 
 status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffer *k,
 									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
