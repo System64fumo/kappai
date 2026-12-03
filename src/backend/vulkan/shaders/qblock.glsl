@@ -28,59 +28,6 @@
 #define RP_GROUP_BYTES 272u
 #endif
 
-#ifdef REPACKED
-uint rp_byte(uint bo) {
-	uint bpr		= uint(pc.kb);
-	uint row_stride = bpr * RP_BLOCK_BYTES;
-	uint row		= bo / row_stride;
-	uint rem		= bo - row * row_stride;
-	uint bi			= rem / RP_BLOCK_BYTES;
-	uint f			= rem - bi * RP_BLOCK_BYTES;
-	uint r			= row & 7u;
-	uint g			= (row >> 3u) * bpr * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
-	uint off;
-#if defined(Q8_0)
-	off = f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
-#elif defined(Q4_0) || defined(IQ4_NL)
-	off = f < 2u ? r * 2u + f : 16u + r * 16u + f - 2u;
-#elif defined(Q4_1)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 4u)
-		off = 16u + r * 2u + f - 2u;
-	else
-		off = 32u + r * 16u + f - 4u;
-#elif defined(Q5_0)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 6u)
-		off = 16u + r * 4u + f - 2u;
-	else
-		off = 48u + r * 16u + f - 6u;
-#elif defined(Q5_1)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 4u)
-		off = 16u + r * 2u + f - 2u;
-	else if (f < 8u)
-		off = 32u + r * 4u + f - 4u;
-	else
-		off = 64u + r * 16u + f - 8u;
-#endif
-	uint a = g + off;
-	return (uint(W16[a >> 1u]) >> ((a & 1u) * 8u)) & 0xFFu;
-}
-
-uint rp_u16(uint bo) {
-	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u);
-}
-
-uint rp_u32(uint bo) {
-	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u) | (rp_byte(bo + 2u) << 16u) |
-		   (rp_byte(bo + 3u) << 24u);
-}
-#endif
-
 #if defined(Q4_1) || defined(Q5_1)
 #define HAS_MIN
 #endif
@@ -125,22 +72,75 @@ uint spread4(uint h) {
 	return ((h & 1u) << 4u) | ((h & 2u) << 11u) | ((h & 4u) << 18u) | ((h & 8u) << 25u);
 }
 
+#ifndef REPACKED
 uint wq16(uint i) {
-#ifdef REPACKED
-	return rp_u16(i * 2u);
-#else
 	return uint(W16[i]);
-#endif
 }
 
 uint wq32(uint i) {
-#ifdef REPACKED
-	return rp_u32(i * 2u);
-#else
 	return wq16(i) | (wq16(i + 1u) << 16u);
+}
 #endif
+
+#ifdef REPACKED
+uint rp_w16(uint byte_off) {
+	return uint(W16[byte_off >> 1u]);
 }
 
+uint rp_w32(uint byte_off) {
+	uint i = byte_off >> 1u;
+	return uint(W16[i]) | (uint(W16[i + 1u]) << 16u);
+}
+
+void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+					out float mn) {
+	uint g = (row >> 3u) * uint(pc.kb) * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
+	uint r = row & 7u;
+	d	   = unpackHalf2x16(rp_w16(g + r * 2u)).x;
+#if defined(HAS_MIN)
+	mn = unpackHalf2x16(rp_w16(g + 16u + r * 2u)).x;
+#else
+	mn = 0.0;
+#endif
+#if defined(Q8_0)
+	wa = rp_w32(g + 16u + r * 32u + p * 8u);
+	wb = rp_w32(g + 16u + r * 32u + p * 8u + 4u);
+#elif defined(Q4_1)
+	uint q = rp_w32(g + 32u + r * 16u + p * 4u);
+	wa	   = q & 0x0F0F0F0Fu;
+	wb	   = (q >> 4u) & 0x0F0F0F0Fu;
+#elif defined(Q5_0) || defined(Q5_1)
+#if defined(Q5_0)
+	uint qh = rp_w32(g + 16u + r * 4u);
+	uint q	= rp_w32(g + 48u + r * 16u + p * 4u);
+#else
+	uint qh = rp_w32(g + 32u + r * 4u);
+	uint q	= rp_w32(g + 64u + r * 16u + p * 4u);
+#endif
+	uint lo = q & 0x0F0F0F0Fu;
+	uint hi = (q >> 4u) & 0x0F0F0F0Fu;
+	lo |= spread4((qh >> (4u * p)) & 0xFu);
+	hi |= spread4((qh >> (16u + 4u * p)) & 0xFu);
+#if defined(Q5_0)
+	wa = sub_bytes(lo, 0x10101010u);
+	wb = sub_bytes(hi, 0x10101010u);
+#else
+	wa = lo;
+	wb = hi;
+#endif
+#elif defined(IQ4_NL)
+	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
+	wa	   = kv4(q, 0u);
+	wb	   = kv4(q, 4u);
+#else
+	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
+	wa	   = sub_bytes(q & 0x0F0F0F0Fu, 0x08080808u);
+	wb	   = sub_bytes((q >> 4u) & 0x0F0F0F0Fu, 0x08080808u);
+#endif
+}
+#endif
+
+#ifndef REPACKED
 void load_wpart(uint b, uint p, out uint wa, out uint wb, out float d, out float mn) {
 	d = unpackHalf2x16(wq16(b)).x;
 #ifdef HAS_MIN
@@ -175,5 +175,11 @@ void load_wpart(uint b, uint p, out uint wa, out uint wb, out float d, out float
 #endif
 #endif
 }
+
+void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+					out float mn) {
+	load_wpart((row * uint(pc.kb) + bi) * BLOCK_U16, p, wa, wb, d, mn);
+}
+#endif
 
 #endif
