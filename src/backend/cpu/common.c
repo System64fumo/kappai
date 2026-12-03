@@ -7,6 +7,7 @@
 #include "hcs.h"
 #include "model.h"
 #include "moe/moe_stream.h"
+#include "quant_repack.h"
 #include "threadpool.h"
 #include <limits.h>
 #include <math.h>
@@ -1229,6 +1230,13 @@ void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *ds
 	fn(src, (size_t)(n_elems / divisor), dst);
 }
 
+static status_code dequant_dispatch_blocks(void *ctx, uint32_t type, const void *src, int n_elems,
+										   float *dst) {
+	(void)ctx;
+	dequant_row_dispatch(type, src, n_elems, dst);
+	return OK;
+}
+
 void quant_scratch_ensure(quant_scratch *qs, size_t need) {
 	if (qs->q8_buf_elems < need) {
 		free(qs->q8_buf);
@@ -1779,6 +1787,9 @@ status_code cpu_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_
 	size_t		   row_stride = ggml_row_size(tok_embd_type, dim);
 	const uint8_t *embd		  = (const uint8_t *)cpu_ptr(tok_embd) + ((size_t)token * row_stride);
 	float		  *dst		  = (float *)cpu_ptr(x_out);
+	if (quant_repack_supported(tok_embd_type))
+		return quant_repacked_row_f32(NULL, dequant_dispatch_blocks, tok_embd_type,
+									  cpu_ptr(tok_embd), token, dim, dst);
 	dequant_row_dispatch(tok_embd_type, embd, dim, dst);
 	return OK;
 }

@@ -223,9 +223,13 @@ typedef struct rkt_lut_state rkt_lut_state;
 typedef struct {
 	rkt_bo	  in;
 	rkt_bo	  out;
+	rkt_bo	  out2;
 	rkt_bo	  reg;
+	rkt_bo	  reg2;
 	uint32_t *n_ops;
+	uint32_t *n_ops2;
 	size_t	  n_ops_cap;
+	size_t	  n_ops2_cap;
 } rkt_quant_scratch;
 
 #define RKT_ROPE_CACHE 64
@@ -405,7 +409,7 @@ static inline void *rkt_ptr(const buffer *b) {
 	return ptr;
 }
 
-#define RKT_QUANT_NTILE 4096
+#define RKT_QUANT_NTILE 2048
 #define RKT_QUANT_HILO_MAX_K 512
 #define RKT_QUANT_HEAD_ROWS 65536
 #define RKT_MAX_FUSE 8
@@ -428,6 +432,8 @@ typedef struct {
 	size_t	 *w_off;
 	size_t	 *out_off;
 	uint32_t *n_ops;
+	uint32_t *w_amounts;
+	uint8_t	 *w_comp;
 	rkt_bo	  pf_reg;
 	uint32_t *pf_n_ops;
 	size_t	  pf_cap;
@@ -452,6 +458,10 @@ struct rkt_quant {
 
 int			rkt_ensure_bo(rkt_priv *p, int core, size_t bytes, rkt_bo *bo);
 int			rkt_quant_type_bits(uint32_t type);
+int			rkt_type_repack_supported(uint32_t type);
+uint32_t	rkt_repack_base_type(uint32_t type);
+status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
+							   float *dst);
 status_code rkt_weight_row_f32(const rkt_weight *w, int row, float *dst);
 int			rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem);
 status_code rkt_parallel_rows(int n, status_code (*fn)(void *ctx, int lo, int hi), void *ctx);

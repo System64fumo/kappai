@@ -82,7 +82,7 @@ int rkt_emit_matmul_f16(uint64_t *ops, int m, int k, int n, uint32_t in_dma, uin
 						uint32_t out_dma);
 
 int rkt_emit_quant(uint64_t *ops, int bits, int m, int k, int n, uint32_t in_dma, uint32_t w_dma,
-				   uint32_t out_dma);
+				   uint32_t out_dma, const uint32_t *dcomp_amounts);
 
 int rkt_emit_matmul_f16_act(uint64_t *ops, int m, int k, int n, uint32_t in_dma, uint32_t w_dma,
 							uint32_t out_dma, const rkt_post_cfg *post);

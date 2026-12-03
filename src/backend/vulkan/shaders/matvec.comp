@@ -208,6 +208,24 @@ int dot4(uvec4 w, uvec4 x) {
 	return dot2(w.x, w.y, x.x, x.y) + dot2(w.z, w.w, x.z, x.w);
 }
 
+#ifdef REPACKED
+uint rp_w32(uint off) {
+	return w128[off >> 4u][(off >> 2u) & 3u];
+}
+
+uint rp_u16(uint off) {
+	return (rp_w32(off & ~3u) >> ((off & 3u) * 8u)) & 0xFFFFu;
+}
+
+uint rp_u8(uint off) {
+	return (rp_w32(off & ~3u) >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+uvec4 rp_u128(uint off) {
+	return w128[off >> 4u];
+}
+#endif
+
 xpart load_xpart(uint xblock, uint g, uint qq2) {
 	xpart xp;
 	uint  xb4 = xblock * XQ_BLOCK_UVEC4 + 4u * g + qq2;
@@ -239,27 +257,90 @@ void scale_min(uvec3 s, uint g, out int sc0, out int sc1, out int mn0, out int m
 }
 
 float block_part(uint blk, uint part, xpart xp) {
-	uint  g	   = part >> 1u;
+	uint g = part >> 1u;
+#ifdef REPACKED
+	uint row = blk / uint(pc.kb);
+	uint bi	 = blk % uint(pc.kb);
+#ifdef Q5_K
+	uint rp_g = (row >> 3u) * uint(pc.kb) * 1440u + bi * 1440u;
+#else
+	uint rp_g = (row >> 3u) * uint(pc.kb) * 1152u + bi * 1152u;
+#endif
+	uint  r	  = row & 7u;
+	uint  dv  = rp_u16(rp_g + r * 2u);
+	uint  dmv = rp_u16(rp_g + 16u + r * 2u);
+	uvec4 hdr;
+#ifdef Q5_K
+	hdr		= uvec4(dv | (dmv << 16u), 0u, 0u, 0u);
+	uvec4 q = rp_u128(rp_g + 416u + r * 128u + part * 16u);
+	uvec4 e = rp_u128(rp_g + 160u + r * 32u + (part & 1u) * 16u);
+#else
+	hdr = uvec4(dv | (dmv << 16u), rp_w32(rp_g + 32u + r * 12u), rp_w32(rp_g + 32u + r * 12u + 4u),
+				rp_w32(rp_g + 32u + r * 12u + 8u));
+	uvec4 q = rp_u128(rp_g + 128u + r * 128u + part * 16u);
+#endif
+#else
 	uint  base = blk * BLOCK_U128;
 	uvec4 hdr  = w128[base];
 	uvec4 q	   = w128[base + QS_U128 + part];
-	uvec4 l	   = q & 0x0F0F0F0Fu;
-	uvec4 h	   = (q >> 4u) & 0x0F0F0F0Fu;
+#endif
+	uvec4 l = q & 0x0F0F0F0Fu;
+	uvec4 h = (q >> 4u) & 0x0F0F0F0Fu;
 #ifdef Q5_K
+#ifndef REPACKED
 	uvec4 e = w128[base + 1u + (part & 1u)];
+#endif
 	l |= ((e >> (2u * g)) & 0x01010101u) << 4u;
 	h |= ((e >> (2u * g + 1u)) & 0x01010101u) << 4u;
 #endif
 	int s0, s1, m0, m1;
+#ifdef REPACKED
+#ifdef Q5_K
+	uint qsw = rp_w32(rp_g + 32u + r * 16u + g * 4u);
+	s0		 = int(qsw & 0xFFu);
+	m0		 = int((qsw >> 8u) & 0xFFu);
+	s1		 = int((qsw >> 16u) & 0xFFu);
+	m1		 = int(qsw >> 24u);
+#else
 	scale_min(hdr.yzw, g, s0, s1, m0, m1);
+#endif
+#else
+	scale_min(hdr.yzw, g, s0, s1, m0, m1);
+#endif
 	int	 sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
 	int	 summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
 	vec2 dm	  = unpackHalf2x16(hdr.x);
 	return xp.d * (dm.x * float(sumi) - dm.y * float(summ));
 }
 #else
+#ifdef REPACKED
+uint rp_q6_byte(uint off) {
+	uint blk = off / 210u;
+	uint rem = off - blk * 210u;
+	uint row = blk / uint(pc.kb);
+	uint bi	 = blk % uint(pc.kb);
+	uint r	 = row & 7u;
+	uint g	 = (row >> 3u) * uint(pc.kb) * 1680u + bi * 1680u;
+	uint a;
+	if (rem < 128u)
+		a = g + r * 128u + rem;
+	else if (rem < 192u)
+		a = g + 1024u + r * 64u + rem - 128u;
+	else if (rem < 208u)
+		a = g + 1536u + r * 16u + rem - 192u;
+	else
+		a = g + 1664u + r * 2u + rem - 208u;
+	return (uint(w16[a >> 1u]) >> ((a & 1u) * 8u)) & 0xFFu;
+}
+#endif
+
 uint wq16(uint i) {
+#ifdef REPACKED
+	uint off = i * 2u;
+	return rp_q6_byte(off) | (rp_q6_byte(off + 1u) << 8u);
+#else
 	return uint(w16[i]);
+#endif
 }
 
 uint wq32(uint i) {

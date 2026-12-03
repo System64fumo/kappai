@@ -1,3 +1,5 @@
+#include "dcomp.h"
+#include "quant_repack.h"
 #include "rocket.h"
 
 static int quant_ncols(const rkt_quant_core *wc, int nt) {
@@ -16,19 +18,20 @@ static int quant_tile_len(const rkt_weight *w, int group, int kt) {
 
 static int quant_emit_regs(const rkt_quant *q, const rkt_weight *w, rkt_quant_core *wc,
 						   uint8_t *map, uint32_t *n_ops, int m, int tokens, uint32_t in_dma,
-						   uint32_t out_dma) {
+						   uint32_t out_dma, int kt_lo, int kt_hi) {
 	for (int t = 0; t < wc->n_tasks; t++) {
 		int kt = t % q->n_ktiles, nt = t / q->n_ktiles;
-		if (kt < wc->kt_lo || kt >= wc->kt_hi) {
+		if (kt < kt_lo || kt >= kt_hi || kt < wc->kt_lo || kt >= wc->kt_hi) {
 			n_ops[t] = 0;
 			continue;
 		}
-		n_ops[t] =
-			(uint32_t)rkt_emit_quant((uint64_t *)(map + (size_t)t * RKT_REGCMD_BYTES), q->bits, m,
-									 quant_tile_len(w, q->group, kt), quant_ncols(wc, nt),
-									 (uint32_t)(in_dma + (size_t)kt * q->group * tokens),
-									 (uint32_t)(wc->wt.dma_addr + wc->w_off[t]),
-									 (uint32_t)(out_dma + wc->out_off[t] * tokens));
+		n_ops[t] = (uint32_t)rkt_emit_quant(
+			(uint64_t *)(map + (size_t)t * RKT_REGCMD_BYTES), q->bits, m,
+			quant_tile_len(w, q->group, kt), quant_ncols(wc, nt),
+			(uint32_t)(in_dma + (size_t)kt * q->group * tokens),
+			(uint32_t)(wc->wt.dma_addr + wc->w_off[t]),
+			(uint32_t)(out_dma + wc->out_off[t] * tokens),
+			wc->w_comp[t] ? wc->w_amounts + (size_t)t * RKT_DCOMP_LANES : NULL);
 		if (n_ops[t] > RKT_REGCMD_MAX_OPS)
 			return 0;
 	}
@@ -49,6 +52,8 @@ void rkt_quant_free(rkt_priv *p, rkt_quant *q) {
 		free(q->core[c].w_off);
 		free(q->core[c].out_off);
 		free(q->core[c].n_ops);
+		free(q->core[c].w_amounts);
+		free(q->core[c].w_comp);
 		free(q->core[c].pf_n_ops);
 	}
 	free(q->s_w);
@@ -85,12 +90,14 @@ static int quant_alloc_cores(rkt_priv *p, rkt_weight *w, rkt_quant *q) {
 			n0 += wc->n;
 		wc->kt_lo = split ? kt_at : 0;
 		kt_at += split ? kt_base + (c < kt_rem ? 1 : 0) : q->n_ktiles;
-		wc->kt_hi	 = split ? kt_at : q->n_ktiles;
-		int n_ntiles = quant_ntiles(wc);
-		wc->n_tasks	 = n_ntiles * q->n_ktiles;
-		wc->w_off	 = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
-		wc->out_off	 = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
-		wc->n_ops	 = xcalloc((size_t)wc->n_tasks, sizeof(uint32_t));
+		wc->kt_hi	  = split ? kt_at : q->n_ktiles;
+		int n_ntiles  = quant_ntiles(wc);
+		wc->n_tasks	  = n_ntiles * q->n_ktiles;
+		wc->w_off	  = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
+		wc->out_off	  = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
+		wc->n_ops	  = xcalloc((size_t)wc->n_tasks, sizeof(uint32_t));
+		wc->w_amounts = xcalloc((size_t)wc->n_tasks, RKT_DCOMP_LANES * sizeof(uint32_t));
+		wc->w_comp	  = xcalloc((size_t)wc->n_tasks, sizeof(uint8_t));
 		size_t w_acc = 0, o_acc = 0;
 		for (int nt = 0; nt < n_ntiles; nt++) {
 			int ncols = quant_ncols(wc, nt);
@@ -115,6 +122,7 @@ static int quant_alloc_cores(rkt_priv *p, rkt_weight *w, rkt_quant *q) {
 }
 
 int rkt_quant_type_bits(uint32_t type) {
+	type = rkt_repack_base_type(type);
 	switch (type) {
 	case GGML_TYPE_Q4_0:
 	case GGML_TYPE_Q4_1:
@@ -285,6 +293,7 @@ static quant_act_class ref_activation_class(uint32_t type) {
 }
 
 static quant_spec quant_spec_for(uint32_t type, int k) {
+	type	  = rkt_repack_base_type(type);
 	int exact = k <= RKT_QUANT_HILO_MAX_K && source_block32_type(type);
 	return (quant_spec){
 		.group	   = exact ? 32 : RKT_QUANT_GROUP,
@@ -319,11 +328,14 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 	backend			  *host		 = job->host;
 	int				   bits		 = q->bits;
 	int				   atom_cols = 256 / bits;
+	int				   repacked	 = rkt_type_repack_supported(desc->type);
 	float			  *tmp		 = xmalloc((size_t)w->k * sizeof(float));
 	status_code		   s		 = OK;
 	for (int r = lo; r < hi && s == OK; r++) {
 		const uint8_t *src = (const uint8_t *)desc->host_data + (size_t)r * w->src_row_bytes;
-		if (desc->type == GGML_TYPE_F32) {
+		if (rkt_type_repack_supported(desc->type)) {
+			s = rkt_source_row_f32(host, desc->type, desc->host_data, r, w->k, tmp);
+		} else if (desc->type == GGML_TYPE_F32) {
 			memcpy(tmp, src, (size_t)w->k * sizeof(float));
 		} else if (desc->type == GGML_TYPE_F16) {
 			for (int i = 0; i < w->k; i++) {
@@ -368,23 +380,36 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 			for (; i < valid; i++)
 				if (fabsf(tmp[k0 + i]) > amax)
 					amax = fabsf(tmp[k0 + i]);
-			int	   qmax	 = (1 << (bits - 1)) - 1;
-			int	   qmin	 = bits == 4 ? -qmax - 1 : -qmax - 1;
-			float  scale = bits == 4 && amax > 0.0f ? quant_best_scale_i4(tmp + k0, valid, amax)
-													: amax / (float)qmax;
-			float  src_scale;
-			size_t block_bytes = w->src_row_bytes / (size_t)(w->k / 32);
+			int		qmax  = (1 << (bits - 1)) - 1;
+			int		qmin  = bits == 4 ? -qmax - 1 : -qmax - 1;
+			float	scale = bits == 4 && amax > 0.0f ? quant_best_scale_i4(tmp + k0, valid, amax)
+													 : amax / (float)qmax;
+			float	src_scale;
+			size_t	block_bytes = w->src_row_bytes / (size_t)(w->k / 32);
+			uint8_t blockbuf[64];
+			const uint8_t *exact_src  = NULL;
+			uint32_t	   exact_type = desc->type;
+			if (repacked && q->group == 32 && bits == 8 && valid == 32 &&
+				quant_repacked_block32(desc->host_data, desc->type, r, kt, w->k, blockbuf)) {
+				exact_src  = blockbuf;
+				exact_type = rkt_repack_base_type(desc->type);
+			}
+			const uint8_t *scale_src  = exact_src ? exact_src : src;
+			uint32_t	   scale_type = exact_src ? exact_type : desc->type;
 			if (q->group == 32 && bits == 8 && valid == 32 &&
-				source_block32_scale(src, desc->type, block_bytes, kt, &src_scale))
+				source_block32_scale(scale_src, scale_type, block_bytes, exact_src ? 0 : kt,
+									 &src_scale))
 				scale = src_scale;
 			float	 inv	= scale > 0.0f ? 1.0f / scale : 0.0f;
 			uint8_t *base	= (uint8_t *)wc->wt.map + wc->w_off[nt * q->n_ktiles + kt];
 			int		 blocks = kl / 32;
 			int		 sum	= 0;
 			if (q->s_bias && q->group == 32 && valid == 32) {
-				float d, m;
-				int	  codes[32];
-				if (source_min_codes(src + (size_t)kt * block_bytes, desc->type, &d, &m, codes)) {
+				float		   d, m;
+				int			   codes[32];
+				const uint8_t *min_src	= exact_src ? exact_src : src + (size_t)kt * block_bytes;
+				uint32_t	   min_type = exact_src ? exact_type : desc->type;
+				if (source_min_codes(min_src, min_type, &d, &m, codes)) {
 					for (int j = 0; j < 32; j++)
 						quant_put_weight(q, base, col, kl, 0, j, codes[j]);
 					q->s_w[(size_t)kt * q->n64 + r]	   = d;
@@ -452,6 +477,79 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 	return s;
 }
 
+static int quant_compress_core(rkt_priv *p, const rkt_weight *w, rkt_quant *q, rkt_quant_core *wc,
+							   int core, int bits) {
+	if (bits != 8 || wc->n_tasks <= 0 || !wc->wt.map)
+		return 1;
+	size_t	 raw_total	 = wc->wt.size;
+	size_t	 cap		 = raw_total + (size_t)wc->n_tasks * 64 + 4096;
+	uint8_t *packed		 = xmalloc(cap);
+	size_t	*raw_off	 = xmalloc((size_t)wc->n_tasks * sizeof(size_t));
+	uint8_t *scratch	 = NULL;
+	size_t	 scratch_cap = 0;
+	size_t	 used		 = 0;
+	int		 any		 = 0;
+	memcpy(raw_off, wc->w_off, (size_t)wc->n_tasks * sizeof(size_t));
+	for (int t = 0; t < wc->n_tasks; t++) {
+		int	   kt		= t % q->n_ktiles;
+		int	   nt		= t / q->n_ktiles;
+		int	   kl		= quant_tile_len(w, q->group, kt);
+		int	   ncols	= quant_ncols(wc, nt);
+		size_t raw_size = (t + 1 < wc->n_tasks ? wc->w_off[t + 1] : raw_total) - wc->w_off[t];
+		size_t need		= rkt_dcomp_bound(kl, ncols);
+		if (need > scratch_cap) {
+			scratch_cap = need;
+			scratch		= xrealloc(scratch, scratch_cap);
+		}
+		uint8_t *src	  = wc->wt.map + wc->w_off[t];
+		size_t	 enc_size = 0;
+		uint32_t amounts[RKT_DCOMP_LANES];
+		if (rkt_dcomp_encode(src, kl, ncols, scratch, scratch_cap, amounts, &enc_size) &&
+			enc_size < raw_size) {
+			used = (used + 63) & ~(size_t)63;
+			memcpy(packed + used, scratch, enc_size);
+			wc->w_off[t]  = used;
+			wc->w_comp[t] = 1;
+			memcpy(wc->w_amounts + (size_t)t * RKT_DCOMP_LANES, amounts, sizeof(amounts));
+			used += enc_size;
+			any = 1;
+		} else {
+			used = (used + 63) & ~(size_t)63;
+			memcpy(packed + used, src, raw_size);
+			wc->w_off[t]  = used;
+			wc->w_comp[t] = 0;
+			memset(wc->w_amounts + (size_t)t * RKT_DCOMP_LANES, 0,
+				   RKT_DCOMP_LANES * sizeof(uint32_t));
+			used += raw_size;
+		}
+	}
+	if (!any || used >= raw_total) {
+		memcpy(wc->w_off, raw_off, (size_t)wc->n_tasks * sizeof(size_t));
+		memset(wc->w_comp, 0, (size_t)wc->n_tasks);
+		free(raw_off);
+		free(scratch);
+		free(packed);
+		return 1;
+	}
+	rkt_bo bo = {0};
+	if (rkt_bo_create(&p->dev, core, used, &bo) != 0) {
+		memcpy(wc->w_off, raw_off, (size_t)wc->n_tasks * sizeof(size_t));
+		memset(wc->w_comp, 0, (size_t)wc->n_tasks);
+		free(raw_off);
+		free(scratch);
+		free(packed);
+		return 1;
+	}
+	memcpy(bo.map, packed, used);
+	rkt_bo_flush(&p->dev, &bo);
+	rkt_bo_destroy(&p->dev, &wc->wt);
+	wc->wt = bo;
+	free(raw_off);
+	free(scratch);
+	free(packed);
+	return 1;
+}
+
 static status_code quant_build(rkt_priv *p, rkt_weight *w, const tensor_desc *desc,
 							   const quant_spec *spec) {
 	if (w->n < 1 || w->k < 1 || p->dev.n_cores < 1)
@@ -490,11 +588,16 @@ static status_code quant_build(rkt_priv *p, rkt_weight *w, const tensor_desc *de
 		rkt_quant_core *wc = &q->core[c];
 		if (wc->n == 0)
 			continue;
+		if (!quant_compress_core(p, w, q, wc, c, q->bits))
+			s = ERR_OUT_OF_MEMORY;
+		if (s != OK)
+			break;
 		if (!quant_emit_regs(q, w, wc, wc->reg.map, wc->n_ops, quant_token_rows(q, 1), 1,
-							 wc->in.dma_addr, wc->out.dma_addr))
+							 wc->in.dma_addr, wc->out.dma_addr, wc->kt_lo, wc->kt_hi))
 			s = ERR_INTERNAL;
-		if (s == OK && !quant_emit_regs(q, w, wc, wc->reg2.map, wc->n_ops, quant_token_rows(q, 1),
-										1, wc->in.dma_addr, wc->out2.dma_addr))
+		if (s == OK &&
+			!quant_emit_regs(q, w, wc, wc->reg2.map, wc->n_ops, quant_token_rows(q, 1), 1,
+							 wc->in.dma_addr, wc->out2.dma_addr, wc->kt_lo, wc->kt_hi))
 			s = ERR_INTERNAL;
 		if (s == OK && (rkt_bo_flush(&p->dev, &wc->wt) || rkt_bo_flush(&p->dev, &wc->reg) ||
 						rkt_bo_flush(&p->dev, &wc->reg2)))
@@ -509,7 +612,8 @@ static status_code quant_build(rkt_priv *p, rkt_weight *w, const tensor_desc *de
 }
 
 status_code rkt_quant_build_best(rkt_priv *p, rkt_weight *w, const tensor_desc *desc) {
-	if (w->k <= RKT_QUANT_HILO_MAX_K && !source_block32_type(desc->type))
+	uint32_t base_type = rkt_repack_base_type(desc->type);
+	if (w->k <= RKT_QUANT_HILO_MAX_K && !source_block32_type(base_type))
 		return ERR_UNSUPPORTED;
 	quant_spec spec = quant_spec_for(desc->type, w->k);
 	if (spec.bits == 0)
@@ -557,7 +661,8 @@ static int quant_prefill_prepare(rkt_priv *p, const rkt_weight *w, int tokens, q
 			return 0;
 		if (reg != &wc->pf_reg || !quant_pf_valid(wc, tokens, sc)) {
 			if (!quant_emit_regs(w->quant, w, wc, reg->map, n_ops, m, tokens,
-								 (uint32_t)sc->in.dma_addr, (uint32_t)sc->out.dma_addr))
+								 (uint32_t)sc->in.dma_addr, (uint32_t)sc->out.dma_addr, wc->kt_lo,
+								 wc->kt_hi))
 				return 0;
 			if (rkt_bo_flush(&p->dev, reg))
 				return 0;
@@ -571,6 +676,81 @@ static int quant_prefill_prepare(rkt_priv *p, const rkt_weight *w, int tokens, q
 		io[c] = (quant_io){&sc->in, &sc->out, reg, n_ops};
 	}
 	return 1;
+}
+
+static int quant_prefill_prepare_waves(rkt_priv *p, const rkt_weight *w, int tokens,
+									   quant_io io0[RKT_MAX_CORES], quant_io io1[RKT_MAX_CORES],
+									   int *mid_out) {
+	int m		 = quant_token_rows(w->quant, tokens);
+	int n_ktiles = w->quant->n_ktiles;
+	int mid		 = n_ktiles / 2;
+	if (mid < 1 || mid >= n_ktiles)
+		return 0;
+	for (int c = 0; c < p->dev.n_cores; c++) {
+		rkt_quant_core	  *wc = &w->quant->core[c];
+		rkt_quant_scratch *sc = &p->quant_pf[c];
+		if (wc->n == 0)
+			continue;
+		size_t out_bytes = wc->out.size * (size_t)tokens;
+		size_t reg_bytes = (size_t)wc->n_tasks * RKT_REGCMD_BYTES;
+		if (!rkt_ensure_bo(p, c, (size_t)w->k_pad * tokens, &sc->in) ||
+			!rkt_ensure_bo(p, c, out_bytes, &sc->out) ||
+			!rkt_ensure_bo(p, c, out_bytes, &sc->out2) ||
+			!rkt_ensure_capacity((void **)&sc->n_ops, &sc->n_ops_cap, (size_t)wc->n_tasks,
+								 sizeof(uint32_t)) ||
+			!rkt_ensure_capacity((void **)&sc->n_ops2, &sc->n_ops2_cap, (size_t)wc->n_tasks,
+								 sizeof(uint32_t)) ||
+			!rkt_ensure_bo(p, c, reg_bytes, &sc->reg) || !rkt_ensure_bo(p, c, reg_bytes, &sc->reg2))
+			return 0;
+		if (!quant_emit_regs(w->quant, w, wc, sc->reg.map, sc->n_ops, m, tokens,
+							 (uint32_t)sc->in.dma_addr, (uint32_t)sc->out.dma_addr, 0, mid) ||
+			!quant_emit_regs(w->quant, w, wc, sc->reg2.map, sc->n_ops2, m, tokens,
+							 (uint32_t)sc->in.dma_addr, (uint32_t)sc->out2.dma_addr, mid,
+							 n_ktiles) ||
+			rkt_bo_flush(&p->dev, &sc->reg) || rkt_bo_flush(&p->dev, &sc->reg2))
+			return 0;
+		io0[c] = (quant_io){&sc->in, &sc->out, &sc->reg, sc->n_ops};
+		io1[c] = (quant_io){&sc->in, &sc->out2, &sc->reg2, sc->n_ops2};
+	}
+	*mid_out = mid;
+	return 1;
+}
+
+static status_code quant_submit_io_range(rkt_priv *p, const rkt_weight *w, int core,
+										 const quant_io *io, int kt_lo, int kt_hi) {
+	const rkt_quant_core *wc	   = &w->quant->core[core];
+	int					  n_ktiles = w->quant->n_ktiles;
+	int					  n_tasks  = 0;
+	for (int t = 0; t < wc->n_tasks; t++) {
+		int kt = t % n_ktiles;
+		if (kt >= kt_lo && kt < kt_hi && io->n_ops[t])
+			n_tasks++;
+	}
+	if (n_tasks == 0)
+		return OK;
+	int *list = xmalloc((size_t)n_tasks * sizeof(*list));
+	int	 at	  = 0;
+	for (int t = 0; t < wc->n_tasks; t++) {
+		int kt = t % n_ktiles;
+		if (kt >= kt_lo && kt < kt_hi && io->n_ops[t])
+			list[at++] = t;
+	}
+	status_code s = OK;
+	for (int start = 0; start < n_tasks && s == OK; start += RKT_MAX_TASKS) {
+		int			  chunk = n_tasks - start < RKT_MAX_TASKS ? n_tasks - start : RKT_MAX_TASKS;
+		uint32_t	  dma[RKT_MAX_TASKS], ops[RKT_MAX_TASKS];
+		const rkt_bo *in[2]	 = {io->in, io->reg};
+		const rkt_bo *out[1] = {io->out};
+		for (int j = 0; j < chunk; j++) {
+			int t  = list[start + j];
+			dma[j] = (uint32_t)(io->reg->dma_addr + (size_t)t * RKT_REGCMD_BYTES);
+			ops[j] = io->n_ops[t];
+		}
+		if (rkt_submit_bos(&p->dev, core, dma, ops, chunk, in, 2, out, 1))
+			s = ERR_COMPUTE_FAIL;
+	}
+	free(list);
+	return s;
 }
 
 static float quant_absmax(const float *x, int n) {
@@ -972,13 +1152,22 @@ static status_code quant_submit_core_tasks(quant_core_submit *job) {
 		for (int t = 0; wc->n > 0 && t < wc->n_tasks; t++)
 			n_list += wc->n_ops[t] ? 1 : 0;
 	}
-	quant_job_task *list = xmalloc((size_t)n_list * sizeof(*list));
-	int				at	 = 0;
+	quant_job_task *list  = xmalloc((size_t)n_list * sizeof(*list));
+	int				at	  = 0;
+	int				cores = job->p->dev.n_cores > 0 ? job->p->dev.n_cores : 1;
 	for (int i = 0; i < job->count; i++) {
-		const rkt_quant_core *wc = &job->ws[i]->quant->core[c];
-		for (int t = 0; wc->n > 0 && t < wc->n_tasks; t++)
-			if (wc->n_ops[t])
-				list[at++] = (quant_job_task){.io = &job->io[i][c], .task = t};
+		const rkt_quant_core *wc	 = &job->ws[i]->quant->core[c];
+		int					  nk	 = job->ws[i]->quant->n_ktiles;
+		int					  ntiles = wc->n > 0 && nk > 0 ? (wc->n_tasks + nk - 1) / nk : 0;
+		int					  rot	 = 0;
+		if (rkt_type_repack_supported(job->ws[i]->src_type) && nk > 0)
+			rot = (c * nk) / cores;
+		for (int nt = 0; nt < ntiles; nt++)
+			for (int kk = 0; kk < nk; kk++) {
+				int t = nt * nk + (kk + rot) % nk;
+				if (wc->n_ops[t])
+					list[at++] = (quant_job_task){.io = &job->io[i][c], .task = t};
+			}
 	}
 	status_code s = OK;
 	for (int start = 0; start < n_list && s == OK; start += RKT_MAX_TASKS) {
@@ -1071,6 +1260,47 @@ static status_code quant_execute_prepared(rkt_priv *p, rkt_weight **ws, float **
 
 	quant_io io[RKT_QUANT_MAX_CHILDREN][RKT_MAX_CORES] = {0};
 	if (tokens > 1) {
+		if (rkt_type_repack_supported(w0->src_type) && w0->quant->n_ktiles >= 2 &&
+			!w0->quant->cross_split) {
+			quant_io io0[RKT_MAX_CORES] = {0}, io1[RKT_MAX_CORES] = {0};
+			int		 mid = 0;
+			if (!quant_prefill_prepare_waves(p, w0, tokens, io0, io1, &mid))
+				return ERR_OUT_OF_MEMORY;
+			uint8_t	   *packed = b->packed[w0->quant->bits == 8];
+			status_code s	   = OK;
+			for (int c = 0; c < p->dev.n_cores && s == OK; c++) {
+				if (w0->quant->core[c].n == 0)
+					continue;
+				memcpy(io0[c].in->map, packed, (size_t)w0->k_pad * tokens);
+				if (rkt_bo_flush(&p->dev, io0[c].in))
+					s = ERR_IO;
+			}
+			for (int c = 0; c < p->dev.n_cores && s == OK; c++)
+				if (w0->quant->core[c].n > 0)
+					s = quant_submit_io_range(p, w0, c, &io0[c], 0, mid);
+			for (int c = 0; c < p->dev.n_cores && s == OK; c++)
+				if (w0->quant->core[c].n > 0)
+					s = quant_submit_io_range(p, w0, c, &io1[c], mid, w0->quant->n_ktiles);
+			for (int c = 0; c < p->dev.n_cores && s == OK; c++) {
+				if (w0->quant->core[c].n == 0)
+					continue;
+				if (rkt_bo_wait(&p->dev, io0[c].out))
+					s = ERR_COMPUTE_FAIL;
+				else
+					quant_accumulate_core(w0, io0[c].out, c, tokens, b->s_act, b->sum, ys[0], 0,
+										  mid, 0, 0, NULL);
+			}
+			for (int c = 0; c < p->dev.n_cores && s == OK; c++) {
+				if (w0->quant->core[c].n == 0)
+					continue;
+				if (rkt_bo_wait(&p->dev, io1[c].out))
+					s = ERR_COMPUTE_FAIL;
+				else
+					quant_accumulate_core(w0, io1[c].out, c, tokens, b->s_act, b->sum, ys[0], mid,
+										  w0->quant->n_ktiles, 1, 0, residual);
+			}
+			return s;
+		}
 		if (!quant_prefill_prepare(p, w0, tokens, io[0]))
 			return ERR_OUT_OF_MEMORY;
 	} else {
@@ -1096,7 +1326,8 @@ static status_code quant_execute_prepared(rkt_priv *p, rkt_weight **ws, float **
 		memcpy(jobs[n_active - 1].packed, b->packed, sizeof(b->packed));
 	}
 	int n_ktiles = w0->quant->n_ktiles;
-	if (tokens == 1 && n_ktiles >= 4 && w0->n >= 4096 && !w0->quant->cross_split) {
+	if (!rkt_type_repack_supported(w0->src_type) && tokens == 1 && n_ktiles >= 4 && w0->n >= 4096 &&
+		!w0->quant->cross_split) {
 		int			mid = n_ktiles / 2;
 		status_code st	= OK;
 		for (int i = 0; i < n_active && st == OK; i++)

@@ -1,0 +1,216 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+	uint w[];
+};
+layout(set = 0, binding = 1) readonly buffer X {
+	float x[];
+};
+layout(set = 0, binding = 2) buffer Y {
+	float y[];
+};
+layout(set = 0, binding = 3) readonly buffer R {
+	float res[];
+};
+
+layout(push_constant) uniform Params {
+	int n;
+	int kb;
+	int m;
+	int res_mode;
+}
+params;
+
+#include "common.glsl"
+
+const int TILE_K = 2048;
+const int BLOCK	 = 256;
+
+#ifndef REPACKED_BLOCK_BYTES
+#error "repacked IQ matmul requires REPACKED_BLOCK_BYTES"
+#endif
+
+shared float x_shared[TILE_K];
+shared uint	 xq_packed[TILE_K / 4];
+shared float xq_d[TILE_K / BLOCK];
+#define XQ_HAVE_BSUMS
+shared int xq_bsums[(TILE_K / BLOCK) * 16];
+
+#include "quant_x8_block.glsl"
+
+const int IQ2_DEC[16] = int[16](8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+const int IQ3_XXS_DEC[16] =
+	int[16](4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62);
+const int IQ3_S_DEC[16] = int[16](1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15);
+const int IQ4_XS_DEC[16] =
+	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint rd8(uint off) {
+	return (w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+uint rd16(uint off) {
+	return rd8(off) | (rd8(off + 1u) << 8u);
+}
+
+uint rd32(uint off) {
+	return rd8(off) | (rd8(off + 1u) << 8u) | (rd8(off + 2u) << 16u) | (rd8(off + 3u) << 24u);
+}
+
+int xq_at(uint block, uint j) {
+	uint word = xq_packed[(block * 256u + j) >> 2u];
+	return int(word << (24u - (j & 3u) * 8u)) >> 24;
+}
+
+float repacked_dot(uint row, uint bi, uint local_bi) {
+	uint bpr  = uint(params.kb) * 32u / 256u;
+	uint base = (row >> 3u) * bpr * REPACKED_GROUP_BYTES + bi * REPACKED_GROUP_BYTES;
+	uint r	  = row & 7u;
+#if defined(Q5_K)
+	uint d	  = rd16(base + r * 2u);
+	uint dm	  = rd16(base + 16u + r * 2u);
+	int	 sumi = 0, summ = 0;
+	int	 ib = 0;
+	for (int g = 0; g < 4; g++) {
+		uint se	  = base + 32u + r * 16u + uint(g) * 4u;
+		int	 s0	  = int(rd8(se));
+		int	 m0	  = int(rd8(se + 1u));
+		int	 s1	  = int(rd8(se + 2u));
+		int	 m1	  = int(rd8(se + 3u));
+		uint qh	  = base + 160u + r * 32u;
+		uint qb	  = base + 416u + r * 128u + uint(g) * 32u;
+		int	 dot0 = 0, dot1 = 0;
+		for (uint l = 0u; l < 32u; l++) {
+			uint q	 = rd8(qb + l);
+			uint h	 = rd8(qh + l);
+			int	 hi0 = (h & (1u << (2u * uint(g)))) != 0u ? 16 : 0;
+			int	 hi1 = (h & (2u << (2u * uint(g)))) != 0u ? 16 : 0;
+			dot0 += (int(q & 0xFu) + hi0) * xq_at(local_bi, uint(g) * 64u + l);
+			dot1 += (int(q >> 4u) + hi1) * xq_at(local_bi, uint(g) * 64u + 32u + l);
+		}
+		sumi += s0 * dot0 + s1 * dot1;
+		summ +=
+			m0 * (xq_bsums[local_bi * 16u + uint(ib)] + xq_bsums[local_bi * 16u + uint(ib + 1)]);
+		summ += m1 *
+				(xq_bsums[local_bi * 16u + uint(ib + 2)] + xq_bsums[local_bi * 16u + uint(ib + 3)]);
+		ib += 4;
+	}
+	return half_to_float(d) * float(sumi) - half_to_float(dm) * float(summ);
+#else
+	uint d	   = rd16(base + r * 2u);
+	int	 total = 0;
+#if defined(IQ2_S)
+	uint scales = base + 16u + r * 16u;
+#elif defined(IQ3_S)
+	uint scales = base + 16u + r * 4u;
+#else
+	uint scales = base + 16u + r * 8u;
+#endif
+	uint q = base + REPACKED_QS_OFFSET + r * 128u;
+	for (uint ib = 0u; ib < 8u; ib++) {
+		uint s = scales;
+#if defined(IQ2_S)
+		s += ib * 2u;
+#elif defined(IQ3_S)
+		s += ib >> 1u;
+#else
+		s += ib;
+#endif
+#if defined(IQ3_S)
+		uint sb = rd8(s);
+		int	 sc = int((ib & 1u) != 0u ? (1u + 2u * (sb >> 4u)) : (1u + 2u * (sb & 0xFu)));
+#elif defined(IQ2_S)
+		int sc0 = int(int8_t(rd8(s + 0u)));
+		int sc1 = int(int8_t(rd8(s + 1u)));
+#else
+		int sc = int(int8_t(rd8(s)));
+#endif
+		int	 sub_total = 0;
+		uint qrow	   = q + ib * 16u;
+		for (uint j = 0u; j < 16u; j++) {
+			uint b = rd8(qrow + j);
+#if defined(IQ4_XS)
+			int lo = IQ4_XS_DEC[b & 0xFu];
+			int hi = IQ4_XS_DEC[b >> 4u];
+#elif defined(IQ3_XXS)
+			int lo = IQ3_XXS_DEC[b & 0xFu];
+			int hi = IQ3_XXS_DEC[b >> 4u];
+#elif defined(IQ3_S)
+			int lo = IQ3_S_DEC[b & 0xFu];
+			int hi = IQ3_S_DEC[b >> 4u];
+#else
+			int lo = IQ2_DEC[b & 0xFu];
+			int hi = IQ2_DEC[b >> 4u];
+#endif
+#if defined(IQ3_S)
+			sub_total +=
+				lo * xq_at(local_bi, ib * 32u + j) + hi * xq_at(local_bi, ib * 32u + 16u + j);
+#elif defined(IQ2_S)
+			total += sc0 * lo * xq_at(local_bi, ib * 32u + j);
+			total += sc1 * hi * xq_at(local_bi, ib * 32u + 16u + j);
+#else
+			sub_total +=
+				lo * xq_at(local_bi, ib * 32u + j) + hi * xq_at(local_bi, ib * 32u + 16u + j);
+#endif
+		}
+#if defined(IQ3_S)
+		total += sc * sub_total;
+#elif !defined(IQ2_S)
+		total += sc * sub_total;
+#endif
+	}
+#if defined(IQ2_XXS) || defined(IQ2_S)
+	return half_to_float(d) * 0.125 * float(total);
+#elif defined(IQ3_XXS)
+	return half_to_float(d) * 0.25 * float(total);
+#else
+	return half_to_float(d) * float(total);
+#endif
+#endif
+}
+
+void main() {
+	uint col = gl_WorkGroupID.y;
+	uint row = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+	uint n	 = uint(params.n);
+	uint k	 = uint(params.kb) * 32u;
+
+	precise float acc = 0.0;
+	for (uint tile_start = 0u; tile_start < k; tile_start += uint(TILE_K)) {
+		uint tile_end = min(tile_start + uint(TILE_K), k);
+		uint tile_len = tile_end - tile_start;
+		for (uint j = gl_LocalInvocationID.x; j < tile_len; j += 64u)
+			x_shared[j] = x[col * k + tile_start + j];
+		barrier();
+
+		uint block_start = tile_start / 256u;
+		uint block_end	 = tile_end / 256u;
+		for (uint bi = block_start + gl_LocalInvocationID.x; bi < block_end; bi += 64u)
+			xq8_quant_superblock(int(bi), int(block_start), int(tile_start));
+		barrier();
+
+		if (row < n) {
+			for (uint bi = block_start; bi < block_end; bi++) {
+				uint local_bi = bi - block_start;
+				acc += repacked_dot(row, bi, local_bi) * float(xq_d[local_bi]);
+			}
+		}
+		barrier();
+	}
+
+	if (row < n) {
+		uint  yi = col * n + row;
+		float v	 = acc;
+		if (params.res_mode == 1)
+			v += res[row];
+		else if (params.res_mode == 2)
+			v += y[yi];
+		y[yi] = v;
+	}
+}
