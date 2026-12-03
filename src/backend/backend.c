@@ -156,6 +156,10 @@ void backend_set_fallback_warn(int enable) {
 
 void backend_fallback_report(void) {
 	pthread_mutex_lock(&g_hfb_mtx);
+	if (!g_hfb_warn) {
+		pthread_mutex_unlock(&g_hfb_mtx);
+		return;
+	}
 	g_hfb_reported = 1;
 	int n_new	   = 0;
 	for (int i = 0; i < g_hfb_n_entries; i++) {
@@ -778,6 +782,10 @@ status_code buffer_upload_f32(backend *a, const float *host, size_t floats, buff
 }
 
 void buffer_release(buffer *b) {
+	if (b->mem) {
+		memset(b, 0, sizeof(*b));
+		return;
+	}
 	if (b->owner)
 		b->owner->buffer_free(b->owner, b);
 	memset(b, 0, sizeof(*b));

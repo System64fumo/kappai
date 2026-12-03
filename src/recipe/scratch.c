@@ -105,6 +105,10 @@ static void bs_bind_views(batch_scratch *bs, backend *owner) {
 	}
 }
 
+size_t batch_scratch_bytes(const batch_scratch *bs) {
+	return bs ? bs->arena_bytes : 0;
+}
+
 void batch_scratch_free(batch_scratch *bs) {
 	if (!bs)
 		return;

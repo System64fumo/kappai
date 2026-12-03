@@ -205,6 +205,7 @@ typedef struct model {
 	layer_weights			*layers;
 	struct moe_stream_cache *moe_cache;
 	backend					*backend;
+	mem_store				*mem_store;
 	char					*model_path;
 	const char				*repack_config;
 	const char				*fuse_config;
@@ -247,6 +248,7 @@ typedef struct model {
 	bool owns_backend;
 	bool use_mmap;
 	bool mixed_backend_mode;
+	bool shares_weights;
 	bool full_sequence;
 	int	 output_size;
 
@@ -272,6 +274,7 @@ status_code model_load_parse_view(model *m, const char *path, backend *bk, int u
 								  model_gguf_view_fn view, void *view_ud);
 status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers);
 status_code model_upload_weights(model *m);
+status_code model_attach_weights(model *dst, const model *src, mem_role role);
 status_code model_build_recipe(model *m);
 void		model_free(model *m);
 

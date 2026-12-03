@@ -35,6 +35,7 @@ typedef struct {
 	bool				  quiet_progress;
 	int					  last_prompt_tokens;
 	backend				 *backend;
+	mem_store			 *mem_store;
 	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
 	int					  n_extra_backends;
 	bool				  borrows_backend;

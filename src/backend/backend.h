@@ -11,6 +11,19 @@
 
 typedef struct backend		  backend;
 typedef struct cpu_cache_info cpu_cache_info;
+struct mem_alloc;
+
+#define BACKEND_MEM_HOST_PTR (1u << 0)
+#define BACKEND_MEM_DMA_BUF (1u << 1)
+#define BACKEND_MEM_OPAQUE (1u << 2)
+#define BACKEND_MEM_NATIVE (1u << 3)
+
+typedef struct {
+	uint32_t access;
+	uint32_t alloc;
+	uint32_t stage;
+	int		 host_map;
+} backend_mem_caps;
 
 typedef status_code (*backend_ctor_fn)(backend *out);
 
@@ -79,11 +92,12 @@ static inline int device_sample_plan(int top_k, float top_p, float min_p, int vo
 #define TOKEN_REG_INDEX(token) (-1 - (token))
 
 typedef struct {
-	void	   *handle;
-	size_t		size;
-	const void *host_ptr;
-	size_t		offset;
-	backend	   *owner;
+	void			 *handle;
+	size_t			  size;
+	const void		 *host_ptr;
+	size_t			  offset;
+	backend			 *owner;
+	struct mem_alloc *mem;
 } buffer;
 
 typedef struct {
@@ -311,10 +325,11 @@ static inline size_t mla_absorbed_ws_floats(const mla_absorbed_desc *d) {
 }
 
 struct backend {
-	const char *name;
-	int			priority;
-	int			device_index;
-	uint64_t	caps;
+	const char		*name;
+	int				 priority;
+	int				 device_index;
+	uint64_t		 caps;
+	backend_mem_caps mem;
 	status_code (*probe)(void);
 	int (*device_count)(void);
 	status_code (*device_identity)(int device_index, char *out, size_t cap);
@@ -530,6 +545,10 @@ struct backend {
 									   const float *x, float *y, int n, int k, int tid);
 	status_code (*buffer_alloc_from_host)(backend *self, const void *host_data, size_t size,
 										  buffer *out);
+	status_code (*buffer_alloc_shared)(backend *self, size_t size, buffer *out, void **host);
+	status_code (*buffer_view_shared)(backend *self, const struct mem_alloc *alloc, size_t off,
+									  size_t size, buffer *out);
+	status_code (*buffer_flush_shared)(backend *self, const buffer *buf);
 	status_code (*moe_expert_ffn)(backend *self, const buffer *x, buffer *out,
 								  const moe_resident_expert *e, int dim, int inter);
 	status_code (*moe_experts_batch)(backend *self, const buffer *xb, buffer *out, int n_rows,

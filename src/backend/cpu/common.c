@@ -5,6 +5,7 @@
 #include "backend/backend.h"
 #include "cpu_topology.h"
 #include "hcs.h"
+#include "memory.h"
 #include "model.h"
 #include "moe/moe_stream.h"
 #include "quant_repack.h"
@@ -1462,6 +1463,24 @@ status_code cpu_buffer_alloc_weight(backend *self, const tensor_desc *desc, buff
 	return OK;
 }
 
+static status_code cpu_buffer_alloc_shared(backend *self, size_t size, buffer *out, void **host) {
+	void *ptr = xmalloc_aligned(size, 64);
+	*out	  = (buffer){.handle = ptr, .size = size, .offset = 0, .owner = self};
+	*host	  = ptr;
+	return OK;
+}
+
+static status_code cpu_buffer_view_shared(backend *self, const mem_alloc *a, size_t off,
+										  size_t size, buffer *out) {
+	*out = (buffer){.handle	  = a->host,
+					.size	  = size,
+					.host_ptr = (const char *)a->host + off,
+					.offset	  = off,
+					.owner	  = self,
+					.mem	  = (struct mem_alloc *)a};
+	return OK;
+}
+
 status_code cpu_buffer_alloc_scratch(backend *self, size_t size, buffer *out) {
 	out->handle	  = xmalloc(size);
 	out->size	  = size;
@@ -2510,11 +2529,16 @@ status_code cpu_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
 }
 
 status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) {
+	out->mem.access						 = BACKEND_MEM_HOST_PTR;
+	out->mem.alloc						 = BACKEND_MEM_HOST_PTR | BACKEND_MEM_NATIVE;
+	out->mem.host_map					 = 1;
 	out->probe							 = cpu_probe;
 	out->init							 = init;
 	out->free							 = cpu_free;
 	out->buffer_alloc_weight			 = cpu_buffer_alloc_weight;
 	out->buffer_alloc_scratch			 = cpu_buffer_alloc_scratch;
+	out->buffer_alloc_shared			 = cpu_buffer_alloc_shared;
+	out->buffer_view_shared				 = cpu_buffer_view_shared;
 	out->buffer_free					 = cpu_buffer_free;
 	out->copy_buffer					 = cpu_copy_buffer;
 	out->buffer_read_f32				 = cpu_buffer_read_f32;

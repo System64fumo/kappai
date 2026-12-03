@@ -49,15 +49,16 @@ config config_defaults(void) {
 	config c;
 	memset(&c, 0, sizeof(c));
 
-	c.device		= "auto";
-	c.use_mmap		= true;
-	c.flash_attn	= true;
-	c.reasoning		= true;
-	c.moe_stream	= false;
-	c.moe_cache_cap = 0;
-	c.ngl			= -1;
-	c.mtp_draft		= 2;
-	c.mtp_min_prob	= 0.0f;
+	c.device		 = "auto";
+	c.use_mmap		 = true;
+	c.flash_attn	 = true;
+	c.reasoning		 = true;
+	c.moe_stream	 = false;
+	c.moe_cache_cap	 = 0;
+	c.ngl			 = -1;
+	c.shared_weights = true;
+	c.mtp_draft		 = 2;
+	c.mtp_min_prob	 = 0.0f;
 
 	return c;
 }

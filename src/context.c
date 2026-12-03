@@ -393,6 +393,7 @@ status_code context_init(context *c, const config *cfg) {
 		return s;
 	}
 	backend_host_use(c->backend);
+	backend_set_fallback_warn(0);
 
 	monitor_emit_load_phase_backend(&c->monitor, cfg->device);
 
@@ -440,14 +441,26 @@ status_code context_init(context *c, const config *cfg) {
 			n_prefill_backends++;
 		}
 
+	if (cfg->shared_weights && cfg->n_layer_devices <= 1 && c->m.moe.n_experts == 0 &&
+		n_prefill_backends > 0) {
+		backend *members[CONFIG_MAX_LAYER_DEVICES + 1];
+		int		 n_members	 = 0;
+		members[n_members++] = c->backend;
+		for (int i = 0; i < n_prefill_backends; i++)
+			members[n_members++] = prefill_backends[i];
+		s = mem_store_open(&c->mem_store, members, n_members);
+		if (s != OK)
+			goto fail_model;
+		if (c->mem_store)
+			c->m.mem_store = c->mem_store;
+	}
+
 	c->backend->rope_neox = c->m.arch_info->uses_neox_rope;
 
 	if (cfg->fuse && cfg->fuse[0] && strcmp(cfg->fuse, "none") != 0)
 		c->m.fuse_config = cfg->fuse;
 
 	context_build_topology(c, context_assigns_host(c, cfg));
-	report_memory(&c->m, &c->topo, c->backend->kv_alloc ? c->backend : backend_host(),
-				  cfg->ctx_size, (kv_quant_type)cfg->kv_quant);
 	context_log_assignment(c, cfg);
 
 	s = apply_layer_split(c, cfg);
@@ -500,9 +513,6 @@ status_code context_init(context *c, const config *cfg) {
 		monitor_emit_load_phase_model_failed(&c->monitor, s);
 		goto fail_model;
 	}
-	if (c->m.qkv_fused_layers > 0)
-		INFO("fused qkv: %d layer(s) use a single concatenated QKV matmul", c->m.qkv_fused_layers);
-
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
 		ERROR("failed to build recipe for '%s'", cfg->model);
@@ -572,12 +582,49 @@ status_code context_init(context *c, const config *cfg) {
 		}
 		DEBUG("mixed backend mode: allocated host KV cache mirror");
 	}
-	context_log_devices(c);
-
 	compute_scratch_init(&c->scratch);
 	c->scratch.interrupt	 = &c->interrupt;
 	c->scratch.model.backend = c->backend;
 	coop_open(&c->coop, c, cfg, prefill_backends, n_prefill_backends);
+	coop_prepare_scratch(c->coop);
+	size_t kv_bytes = 0;
+	for (int d = 0; d < kvcache_device_count(&c->kv); d++)
+		kv_bytes += kvcache_device_bytes(&c->kv, &c->m, d);
+	size_t lane_weights = 0, lane_kv = 0, lane_scratch = 0;
+	coop_memory_usage(c->coop, &lane_weights, &lane_kv, &lane_scratch);
+	mem_store_summary store;
+	mem_store_summary_get(c->mem_store, &store);
+	memory_usage usage = {
+		.lane_weights = lane_weights,
+		.kv_cache	  = kv_bytes + lane_kv,
+		.scratch	  = batch_scratch_bytes(c->scratch.bs) + lane_scratch,
+		.store		  = store,
+	};
+	report_memory(&c->m, &c->topo, c->backend->kv_alloc ? c->backend : backend_host(),
+				  cfg->ctx_size, (kv_quant_type)cfg->kv_quant, &usage);
+	context_log_devices(c);
+	backend_set_fallback_warn(1);
+	backend_fallback_report();
+
+	if (c->m.qkv_fused_layers > 0)
+		INFO("fused qkv: %d layer(s) use a single concatenated QKV matmul", c->m.qkv_fused_layers);
+	if (n_prefill_backends > 0 && cfg->shared_weights) {
+		if (!c->mem_store && (cfg->n_layer_devices > 1 || c->m.moe.n_experts > 0))
+			WARN("shared weights disabled: %s",
+				 cfg->n_layer_devices > 1 ? "layer-split mode" : "mixture-of-experts");
+		else if (!c->mem_store)
+			WARN("shared weights unavailable: no memory provider for %d prefill device(s)",
+				 n_prefill_backends + 1);
+		else
+			for (int i = 0; i < n_prefill_backends; i++)
+				if (mem_store_role_of(c->mem_store, prefill_backends[i]) == MEM_ROLE_PRIVATE)
+					WARN("shared weights: device '%s' cannot import the store; using private "
+						 "weights",
+						 prefill_backends[i]->name);
+	}
+	coop_calibrate(c->coop, c->flash_attn);
+	coop_log_rates(c->coop);
+
 	sampler_init(&c->samp, cfg->seed);
 	sampler_set_vocab(&c->samp, c->m.vocab_size);
 	c->fed_ids.p   = xmalloc((size_t)n_ctx * sizeof(int32_t));
@@ -596,7 +643,11 @@ fail_chat:
 fail_tokenizer:
 	tokenizer_free(&c->tok);
 fail_model:
+	backend_set_fallback_warn(1);
+	backend_fallback_report();
 	model_free(&c->m);
+	mem_store_free(c->mem_store);
+	c->mem_store = NULL;
 fail_backend:
 	context_destroy_extra_backends(c);
 	monitor_free(&c->monitor);
@@ -619,6 +670,8 @@ void context_free(context *c) {
 	chat_template_free(&c->chat);
 	tokenizer_free(&c->tok);
 	model_free(&c->m);
+	mem_store_free(c->mem_store);
+	c->mem_store = NULL;
 	context_destroy_extra_backends(c);
 	context_release_backend(c);
 	free(c->ids_buf.p);

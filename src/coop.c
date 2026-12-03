@@ -5,6 +5,7 @@
 #include "coop.h"
 #include "compute.h"
 #include "kvcache.h"
+#include "memory.h"
 #include "model.h"
 #include "profile.h"
 #include "threadpool.h"
@@ -496,6 +497,16 @@ static status_code coop_prepare_lanes(coop *k, coop_board *b, int rows) {
 	return OK;
 }
 
+void coop_prepare_scratch(coop *k) {
+	if (!k)
+		return;
+	for (int i = 0; i < k->n_lanes; i++) {
+		coop_lane *lane = &k->lanes[i];
+		if (compute_scratch_ensure(lane->scratch, lane->m, lane->kv->n_ctx) == OK)
+			compute_scratch_reserve_rows(lane->m, lane->scratch, COOP_CALIB_ROWS);
+	}
+}
+
 static void coop_release_worker_lanes(coop *k) {
 	for (int i = 1; i < k->n_lanes; i++)
 		backend_release_thread(k->lanes[i].be);
@@ -579,6 +590,7 @@ status_code coop_prefill(coop *k, context *c, const int32_t *tokens, int n, int 
 	for (int layer = 0; layer < n_layers; layer++)
 		per_token += kvcache_range_bytes(&c->kv, &c->m, layer, 1);
 
+	base_rows			= MIN(base_rows, n);
 	const int avail		= MIN(pos, c->fed_ids.n);
 	int		  gap_start = pos;
 	for (int i = 1; i < k->n_lanes; i++) {
@@ -638,6 +650,22 @@ bool coop_usable(const coop *k, const context *c, int n_tokens) {
 	return k && !k->disabled && !c->yield && n_tokens >= COOP_MIN_TOKENS;
 }
 
+void coop_memory_usage(const coop *k, size_t *weights, size_t *kv, size_t *scratch) {
+	*weights = 0;
+	*kv		 = 0;
+	*scratch = 0;
+	if (!k)
+		return;
+	for (int i = 1; i < k->n_lanes; i++) {
+		const coop_lane *lane = &k->lanes[i];
+		if (!lane->m->shares_weights)
+			*weights += model_device_weight_bytes(lane->m, lane->be);
+		for (int d = 0; d < kvcache_device_count(lane->kv); d++)
+			*kv += kvcache_device_bytes(lane->kv, lane->m, d);
+		*scratch += batch_scratch_bytes(lane->scratch->bs);
+	}
+}
+
 static void coop_lane_free(coop_lane *lane) {
 	if (lane->owned) {
 		compute_scratch_free(&lane->own_scratch);
@@ -666,18 +694,32 @@ static status_code coop_lane_load(coop_lane *lane, const context *c, const confi
 	lane->scratch = &lane->own_scratch;
 	compute_scratch_init(&lane->own_scratch);
 
-	status_code st =
-		model_load_parse(&lane->own_m, cfg->model, be, cfg->use_mmap, cfg->repack, NULL);
-	if (st != OK)
+	int			use_mmap = c->m.mem_store ? 1 : cfg->use_mmap;
+	status_code st = model_load_parse(&lane->own_m, cfg->model, be, use_mmap, cfg->repack, NULL);
+	if (st != OK) {
+		*why = "model load";
 		return st;
+	}
 	lane->owned					 = true;
 	lane->own_m.skip_output_head = true;
 	if (cfg->fuse && cfg->fuse[0] && strcmp(cfg->fuse, "none") != 0)
 		lane->own_m.fuse_config = cfg->fuse;
-	be->rope_neox = lane->own_m.arch_info->uses_neox_rope;
-	st			  = model_upload_weights(&lane->own_m);
-	if (st == OK)
-		st = model_build_recipe(&lane->own_m);
+	be->rope_neox	   = lane->own_m.arch_info->uses_neox_rope;
+	mem_role	role   = mem_store_role_of(c->m.mem_store, be);
+	const char *attach = mem_role_label(role);
+	if (role == MEM_ROLE_SHARED || role == MEM_ROLE_STAGED)
+		st = model_attach_weights(&lane->own_m, &c->m, role);
+	else
+		st = model_upload_weights(&lane->own_m);
+	if (st != OK) {
+		*why = attach;
+		return st;
+	}
+	st = model_build_recipe(&lane->own_m);
+	if (st != OK) {
+		*why = "recipe build";
+		return st;
+	}
 	if (st == OK) {
 		*why = coop_model_blocker(&lane->own_m);
 		if (!*why)
@@ -687,8 +729,13 @@ static status_code coop_lane_load(coop_lane *lane, const context *c, const confi
 	}
 	if (st == OK)
 		st = kvcache_init(&lane->own_kv, &lane->own_m, c->n_ctx, c->kv.kv_quant);
-	if (st == OK)
-		st = kvcache_adopt_device_conv_state(&lane->own_kv, &lane->own_m);
+	if (st != OK) {
+		*why = "kv init";
+		return st;
+	}
+	st = kvcache_adopt_device_conv_state(&lane->own_kv, &lane->own_m);
+	if (st != OK)
+		*why = "conv state";
 	lane->own_scratch.interrupt		= &c->interrupt;
 	lane->own_scratch.model.backend = be;
 	return st;
@@ -754,7 +801,9 @@ static void *coop_calib_thread(void *arg) {
 	return NULL;
 }
 
-static void coop_calibrate(coop *k, int flash_attn) {
+void coop_calibrate(coop *k, int flash_attn) {
+	if (!k)
+		return;
 	for (int i = 0; i < k->n_lanes; i++)
 		coop_warm(&k->lanes[i], flash_attn);
 	coop_release_worker_lanes(k);
@@ -787,8 +836,14 @@ static void coop_calibrate(coop *k, int flash_attn) {
 		if (calib[i].compute_us == 0)
 			continue;
 		k->lanes[i].rate = (double)calib[i].tokens / ((double)calib[i].compute_us / 1e6);
-		INFO("prefill lane '%s': %.1f t/s", k->lanes[i].be->name, k->lanes[i].rate);
 	}
+}
+
+void coop_log_rates(const coop *k) {
+	if (!k)
+		return;
+	for (int i = 0; i < k->n_lanes; i++)
+		INFO("prefill lane '%s': %.1f t/s", k->lanes[i].be->name, k->lanes[i].rate);
 }
 
 status_code coop_open(coop **out, context *c, const config *cfg, backend *const *devices,
@@ -830,7 +885,6 @@ status_code coop_open(coop **out, context *c, const config *cfg, backend *const 
 		coop_close(k);
 		return OK;
 	}
-	coop_calibrate(k, c->flash_attn);
 	*out = k;
 	return OK;
 }

@@ -3,6 +3,7 @@
 #include "common.h"
 #include "gl_context.h"
 #include "log.h"
+#include "memory.h"
 #include "numeric.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
@@ -1873,6 +1874,23 @@ static status_code gl_buffer_alloc_weight(backend *self, const tensor_desc *desc
 	out->host_ptr = desc->host_data;
 	out->offset	  = 0;
 	out->owner	  = self;
+	out->mem	  = NULL;
+	return OK;
+}
+
+static status_code gl_buffer_view_shared(backend *self, const mem_alloc *a, size_t off, size_t size,
+										 buffer *out) {
+	gl_priv *p = self->priv;
+	GL_ENTER(p);
+	gl_buf *b = gl_buf_alloc_ex(p, size, GL_STATIC_DRAW, (const char *)a->host + off, false, NULL);
+	if (!b)
+		return ERR_OUT_OF_MEMORY;
+	out->handle	  = gl_buf_handle(b);
+	out->size	  = size;
+	out->host_ptr = NULL;
+	out->offset	  = 0;
+	out->owner	  = self;
+	out->mem	  = NULL;
 	return OK;
 }
 
@@ -6697,12 +6715,13 @@ static status_code gl_gated_delta_net(backend *self, const gdn_desc *d) {
 
 static status_code gl_ctor(backend *out) {
 	memset(out, 0, sizeof(*out));
-	out->name	  = "opengl";
-	out->priority = 80;
-	out->caps	  = BCAP_HOST_VISIBLE_BUFFERS | BCAP_RMSNORM_ADD | BCAP_KV_QUANT_Q8_0 |
-					BCAP_MATMUL_RESIDUAL | BCAP_MULTI_MATMUL | BCAP_MATMUL_FFN_DOWN |
-					BCAP_ROPE_QK_FUSED | BCAP_QK_NORM_ROPE | BCAP_MOE_EXPERT_RESIDENT |
-					BCAP_IN_ORDER_QUEUE | BCAP_KV_SHIFT;
+	out->name	   = "opengl";
+	out->priority  = 80;
+	out->mem.stage = BACKEND_MEM_HOST_PTR;
+	out->caps	   = BCAP_HOST_VISIBLE_BUFFERS | BCAP_RMSNORM_ADD | BCAP_KV_QUANT_Q8_0 |
+					 BCAP_MATMUL_RESIDUAL | BCAP_MULTI_MATMUL | BCAP_MATMUL_FFN_DOWN |
+					 BCAP_ROPE_QK_FUSED | BCAP_QK_NORM_ROPE | BCAP_MOE_EXPERT_RESIDENT |
+					 BCAP_IN_ORDER_QUEUE | BCAP_KV_SHIFT;
 
 	out->probe							 = gl_probe;
 	out->device_count					 = gl_device_count;
@@ -6713,6 +6732,7 @@ static status_code gl_ctor(backend *out) {
 	out->buffer_alloc_weight			 = gl_buffer_alloc_weight;
 	out->buffer_alloc_scratch			 = gl_buffer_alloc_scratch;
 	out->buffer_alloc_from_host			 = gl_buffer_alloc_from_host;
+	out->buffer_view_shared				 = gl_buffer_view_shared;
 	out->buffer_free					 = gl_buffer_free;
 	out->buffer_read_f32				 = gl_buffer_read_f32;
 	out->buffer_read_f32_x2				 = gl_buffer_read_f32_x2;

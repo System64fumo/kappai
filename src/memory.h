@@ -7,6 +7,43 @@
 typedef struct model  model;
 typedef struct config config;
 
+typedef struct mem_store mem_store;
+typedef struct mem_alloc mem_alloc;
+
+typedef enum {
+	MEM_ROLE_NONE = 0,
+	MEM_ROLE_SHARED,
+	MEM_ROLE_STAGED,
+	MEM_ROLE_PRIVATE,
+} mem_role;
+
+typedef struct {
+	const char *provider;
+	size_t		bytes;
+	int			covered;
+	int			total;
+} mem_store_summary;
+
+struct mem_alloc {
+	mem_store *store;
+	backend	  *provider;
+	buffer	   base;
+	void	  *host;
+	size_t	   size;
+};
+
+status_code mem_store_open(mem_store **out, backend *const *members, int n_members);
+mem_role	mem_store_role_of(const mem_store *s, const backend *be);
+const char *mem_role_label(mem_role role);
+void		mem_store_summary_get(const mem_store *s, mem_store_summary *out);
+status_code mem_store_alloc(mem_store *s, size_t size, mem_alloc **out, void **host);
+status_code mem_store_view(mem_store *s, const mem_alloc *a, size_t off, size_t size, backend *be,
+						   buffer *out);
+size_t		mem_store_bytes(const mem_store *s);
+status_code mem_store_flush(mem_store *s);
+void		mem_store_release_alloc(mem_store *s, mem_alloc *a);
+void		mem_store_free(mem_store *s);
+
 typedef struct {
 	backend *members[BACKEND_MAX];
 	int		 n_members;
@@ -37,7 +74,14 @@ size_t model_pending_weight_bytes(const model *m, const config *cfg);
 
 void model_mem_estimates_ensure(model *m);
 
+typedef struct {
+	size_t			  lane_weights;
+	size_t			  kv_cache;
+	size_t			  scratch;
+	mem_store_summary store;
+} memory_usage;
+
 void report_memory(const model *m, const mem_topology *t, backend *kv_backend, int n_ctx,
-				   kv_quant_type kv_quant);
+				   kv_quant_type kv_quant, const memory_usage *usage);
 
 #endif

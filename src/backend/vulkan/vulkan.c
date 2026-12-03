@@ -1,6 +1,7 @@
 #include "backend/backend.h"
 #include "common.h"
 #include "log.h"
+#include "memory.h"
 #include "profile.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
@@ -129,6 +130,7 @@ typedef struct {
 	VkDeviceMemory			  mem;
 	size_t					  size;
 	void					 *mapped;
+	VkMemoryPropertyFlags	  mem_flags;
 	struct vk_suballoc_block *sub_block;
 	VkDeviceSize			  sub_off;
 	VkDeviceSize			  sub_size;
@@ -924,6 +926,7 @@ static status_code vk_suballoc_place(vk_priv *p, VkBuffer buf, const VkMemoryReq
 		}
 		VK_CHECK(vkBindBufferMemory(p->dev, buf, blk->mem, used_off));
 		out->mem	   = blk->mem;
+		out->mem_flags = p->mem_props.memoryTypes[blk->memory_type].propertyFlags;
 		out->sub_block = blk;
 		out->sub_off   = used_off;
 		out->sub_size  = used_size;
@@ -972,6 +975,7 @@ static status_code vk_alloc_buffer(vk_priv *p, size_t size, VkBufferUsageFlags u
 	vkGetBufferMemoryRequirements(p->dev, out->buf, &req);
 
 	out->mapped	   = NULL;
+	out->mem_flags = 0;
 	out->sub_block = NULL;
 	out->sub_off   = 0;
 	out->sub_size  = 0;
@@ -1003,6 +1007,7 @@ static status_code vk_alloc_buffer(vk_priv *p, size_t size, VkBufferUsageFlags u
 	out->size = size;
 
 	VkMemoryPropertyFlags actual_flags = p->mem_props.memoryTypes[mt].propertyFlags;
+	out->mem_flags					   = actual_flags;
 	if (actual_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 		p->device_local_allocated += req.size;
 	if (actual_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
@@ -2631,8 +2636,12 @@ static status_code vk_init(backend *self, int device_index) {
 
 	p->caps.unified_memory = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
 							 props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-	if (p->caps.unified_memory)
+	self->mem.access	   = BACKEND_MEM_NATIVE;
+	if (p->caps.unified_memory) {
 		self->caps |= BCAP_UNIFIED_MEMORY;
+		self->mem.alloc	   = BACKEND_MEM_NATIVE | BACKEND_MEM_HOST_PTR;
+		self->mem.host_map = 1;
+	}
 
 	log_tag("VLK", "%.*s", (int)backend_name_brief_len(props.deviceName), props.deviceName);
 	DEBUG("vulkan: device: %s", props.deviceName);
@@ -3569,6 +3578,63 @@ static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *d
 }
 
 static void vk_drain_gpu(vk_priv *p);
+
+static status_code vk_buffer_alloc_shared(backend *self, size_t size, buffer *out, void **host) {
+	vk_priv *p = self->priv;
+	vk_buf	*b = xcalloc(1, sizeof(*b));
+
+	VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+							   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VkMemoryPropertyFlags cached =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	if (p->caps.unified_memory)
+		cached |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	status_code s = vk_alloc_buffer(p, size, usage, cached, b);
+	if (s != OK)
+		s = vk_alloc_buffer(p, size, usage, vk_host_visible_flags(p), b);
+	if (s != OK) {
+		s = vk_alloc_buffer(
+			p, size, usage,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, b);
+	}
+	if (s != OK || !b->mapped) {
+		if (s == OK)
+			vk_free_buffer(p, b);
+		free(b);
+		return s == OK ? ERR_UNSUPPORTED : s;
+	}
+
+	*out  = (buffer){.handle = b, .size = size, .offset = 0, .owner = self};
+	*host = b->mapped;
+	return OK;
+}
+
+static status_code vk_buffer_view_shared(backend *self, const mem_alloc *a, size_t off, size_t size,
+										 buffer *out) {
+	if (a->provider != self)
+		return ERR_UNSUPPORTED;
+	*out		  = a->base;
+	out->size	  = size;
+	out->offset	  = off;
+	out->host_ptr = NULL;
+	out->owner	  = self;
+	out->mem	  = (struct mem_alloc *)a;
+	return OK;
+}
+
+static status_code vk_buffer_flush_shared(backend *self, const buffer *buf) {
+	vk_priv *p = self->priv;
+	vk_buf	*b = as_vkbuf(buf);
+	if (!b->mapped || (b->mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		return OK;
+	VkMappedMemoryRange range = {
+		.sType	= VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+		.memory = b->mem,
+		.offset = 0,
+		.size	= VK_WHOLE_SIZE,
+	};
+	return vkFlushMappedMemoryRanges(p->dev, 1, &range) == VK_SUCCESS ? OK : ERR_INTERNAL;
+}
 
 static status_code vk_buffer_alloc_weight(backend *self, const tensor_desc *desc, buffer *out) {
 	vk_priv *p	  = self->priv;
@@ -8921,6 +8987,9 @@ static status_code vk_ctor(backend *out) {
 	out->init							 = vk_init;
 	out->free							 = vk_free;
 	out->buffer_alloc_weight			 = vk_buffer_alloc_weight;
+	out->buffer_alloc_shared			 = vk_buffer_alloc_shared;
+	out->buffer_view_shared				 = vk_buffer_view_shared;
+	out->buffer_flush_shared			 = vk_buffer_flush_shared;
 	out->repack_plan					 = vk_repack_plan;
 	out->repack_weight					 = vk_repack_weight;
 	out->buffer_alloc_scratch			 = vk_buffer_alloc_scratch;

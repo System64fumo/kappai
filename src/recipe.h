@@ -492,6 +492,7 @@ status_code compute_forward_decode_batch_recipe(struct model *m, struct kvcache 
 												int n_seqs, int flash_attn, float *logits_out);
 
 void	batch_scratch_free(struct batch_scratch *bs);
+size_t	batch_scratch_bytes(const struct batch_scratch *bs);
 void	compute_scratch_reserve_rows(struct model *m, struct compute_scratch *s, int n_rows);
 buffer *compute_logits_device(struct compute_scratch *s);
 
