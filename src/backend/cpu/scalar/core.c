@@ -234,7 +234,7 @@ static void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 			}
 		}
 		if (csp != cs)
-			free(csp);
+			xfree(csp);
 	}
 }
 
@@ -1501,12 +1501,12 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			out_h[2 * p + 1] = o1 * inv_l;
 		}
 	}
-	free(o_s);
-	free(l_s);
-	free(m_s);
-	free(o_g);
-	free(l_g);
-	free(scor);
-	free(etl);
-	free(red);
+	xfree(o_s);
+	xfree(l_s);
+	xfree(m_s);
+	xfree(o_g);
+	xfree(l_g);
+	xfree(scor);
+	xfree(etl);
+	xfree(red);
 }

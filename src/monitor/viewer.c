@@ -159,7 +159,7 @@ static int wrap_text(const char *text, int width, char *lines[], int max_lines) 
 
 static void free_lines(char *lines[], int n) {
 	for (int i = 0; i < n; i++)
-		free(lines[i]);
+		xfree(lines[i]);
 }
 
 static void pretty_phase(char *out, size_t n, const char *p) {
@@ -209,7 +209,7 @@ static void draw_ubar(WINDOW *win, int y, int x, int w, double pct) {
 			wattron(win, COLOR_PAIR(C_GOOD));
 			mvwprintw(win, y, x, "%s", fb);
 			wattroff(win, COLOR_PAIR(C_GOOD));
-			free(fb);
+			xfree(fb);
 		}
 	}
 	if (w - filled > 0) {
@@ -224,7 +224,7 @@ static void draw_ubar(WINDOW *win, int y, int x, int w, double pct) {
 			wattron(win, A_DIM);
 			mvwprintw(win, y, x + filled, "%s", ub);
 			wattroff(win, A_DIM);
-			free(ub);
+			xfree(ub);
 		}
 	}
 }

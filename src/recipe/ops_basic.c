@@ -643,7 +643,7 @@ static status_code attention_multi_run(exec_ctx *ctx, backend *a, buffer *q_all,
 		st = a->attention_batch_multi(a, q_all, o_all, calls, seg->n_calls, n_heads, n_kv_heads,
 									  head_dim, ctx->flash_attn, scale, n_kv_heads_active,
 									  use_swa ? sliding_window : 0);
-	free(calls);
+	xfree(calls);
 	return st;
 }
 

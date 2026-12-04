@@ -267,7 +267,7 @@ static void cpu_rope_ext_batch_chunk_avx(int begin, int end, int tid, void *ctx)
 			for (int h = 0; h < j->n_heads; h++)
 				cpu_rope_cs_one_avx(v + ((size_t)h * j->head_dim), half, csp, j->neox);
 			if (csp != cs_stack)
-				free(csp);
+				xfree(csp);
 		} else {
 			const float *rc = j->cos_base + ((size_t)pos * half);
 			const float *rs = j->sin_base + ((size_t)pos * half);

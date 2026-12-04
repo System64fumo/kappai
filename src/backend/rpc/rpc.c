@@ -561,7 +561,7 @@ static status_code upload_bytes(backend *self, const void *src, upload_read_fn r
 		if (s == OK)
 			s = rpc_send(&p->conn, RPC_CTL_UPLOAD_DATA, chunk, n);
 	}
-	free(chunk);
+	xfree(chunk);
 	return s;
 }
 
@@ -961,7 +961,7 @@ static status_code rpc_backend_init(backend *self, int device_index) {
 	rpc_endpoint_format(&eps[device_index], addr, sizeof(addr));
 	if (rpc_connect(&p->conn, &eps[device_index], RPC_CONNECT_TIMEOUT_MS) != OK) {
 		ERROR("rpc: cannot connect to worker %s", addr);
-		free(p);
+		xfree(p);
 		return ERR_IO;
 	}
 	self->priv						  = p;
@@ -971,7 +971,7 @@ static status_code rpc_backend_init(backend *self, int device_index) {
 		ERROR("rpc: handshake with worker %s failed (%s)", addr, status_str(s));
 		rpc_conn_close(&p->conn);
 		pthread_mutex_destroy(&p->table_mtx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return s;
 	}
@@ -989,7 +989,7 @@ static void rpc_backend_free(backend *self) {
 	if (p->stash_valid)
 		rpc_reply_free(&p->stash);
 	pthread_mutex_destroy(&p->table_mtx);
-	free(p);
+	xfree(p);
 	self->priv = NULL;
 }
 

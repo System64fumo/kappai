@@ -199,7 +199,7 @@ void compute_debug(const float *y_ref, const float *y_got, int n) {
 	float p90  = n_valid_diff > 0 ? diffs[(n_valid_diff * 90) / 100] : 0;
 	float p99  = n_valid_diff > 0 ? diffs[(n_valid_diff * 99) / 100] : 0;
 	float pmax = n_valid_diff > 0 ? diffs[n_valid_diff - 1] : 0;
-	free(diffs);
+	xfree(diffs);
 
 	const int dbg_cap = (int)sizeof(g_debug_buf);
 
@@ -765,13 +765,13 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 		size_t bytes = (size_t)n_pad * ggml_row_size(qt->type, (size_t)k);
 		void  *buf	 = xmalloc(bytes);
 		if (test_repack(b, base_type, base, buf, n_pad, k) != OK) {
-			free(base);
-			free(buf);
+			xfree(base);
+			xfree(buf);
 			if (out_bytes)
 				*out_bytes = 0;
 			return NULL;
 		}
-		free(base);
+		xfree(base);
 		if (out_bytes)
 			*out_bytes = bytes;
 		return buf;

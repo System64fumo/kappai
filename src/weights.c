@@ -33,7 +33,7 @@ status_code weight_upload(backend *be, uint32_t type, size_t k, size_t rows, con
 		host		  = xmalloc_huge(ggml_row_size(re_type, k) * rows);
 		status_code s = be->repack_weight(be, type, data, host, (int)rows, (int)k);
 		if (s != OK) {
-			free(host);
+			xfree(host);
 			return s;
 		}
 		type = re_type;
@@ -51,7 +51,7 @@ status_code weight_upload(backend *be, uint32_t type, size_t k, size_t rows, con
 	};
 	status_code s = be->buffer_alloc_weight(be, &desc, &out->buf);
 	if (s != OK) {
-		free(host);
+		xfree(host);
 		return s;
 	}
 	out->type  = type;
@@ -71,7 +71,7 @@ status_code weight_load(backend *be, const gguf_tensor *t, weight *out) {
 
 void weight_free(weight *w) {
 	buffer_release(&w->buf);
-	free(w->owned);
+	xfree(w->owned);
 	memset(w, 0, sizeof(*w));
 }
 
@@ -140,7 +140,7 @@ float *tensor_to_f32(backend *be, const gguf_tensor *t) {
 	if (!backend_has_cap(be, BCAP_IS_HOST))
 		be = backend_host();
 	if (be->dequant_row(be, t->type, t->data, (int)n, dst) != OK) {
-		free(dst);
+		xfree(dst);
 		return NULL;
 	}
 	return dst;
@@ -156,6 +156,6 @@ status_code tensor_upload_f32(backend *be, const gguf_tensor *t, size_t first, s
 	for (size_t i = 0; i < count; i++)
 		host[first + i] += offset;
 	status_code s = buffer_upload_f32(be, host + first, count, out);
-	free(host);
+	xfree(host);
 	return s;
 }

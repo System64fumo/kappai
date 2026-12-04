@@ -209,7 +209,7 @@ static int32_t orch_expected_delta_full(context *c, const char *role, const char
 			reuse++;
 		res = (int32_t)n_full - reuse;
 	}
-	free(full);
+	xfree(full);
 	return res;
 }
 
@@ -250,7 +250,7 @@ static void ref_free(ref_eng *r) {
 		return;
 	compute_scratch_free(&r->s);
 	kvcache_free(&r->kv);
-	free(r->logits);
+	xfree(r->logits);
 	model_free(&r->m);
 	backend_destroy(r->be);
 	r->ok = 0;
@@ -298,7 +298,7 @@ static void t_chunked_vs_unchunked(void) {
 
 	int ck	  = orch_chunk_size(&c);
 	int multi = (ck <= 512 && n > ck);
-	free(render);
+	xfree(render);
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
 	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
@@ -344,8 +344,8 @@ static void t_chunked_vs_unchunked(void) {
 	record_result(OPFAM_ORCHESTRATION, "chunked_greedy_chain_identical", chain_eq ? V_PASS : V_FAIL,
 				  detail);
 
-	free(ids);
-	free(lg_orch);
+	xfree(ids);
+	xfree(lg_orch);
 	ref_free(&r3);
 	ref_free(&r);
 	context_free(&c);
@@ -372,7 +372,7 @@ static void t_full_turn_greedy_matches_reference(void) {
 	sampler_params sp;
 	greedy_params(&sp);
 	int gen = context_chat_turn(&c, "user", prompt, true, 6, &sp, gen_capture_cb, &cap, "");
-	free(render);
+	xfree(render);
 
 	ref_eng r;
 	ref_load(&r, synth_chat_model_path, 400);
@@ -430,10 +430,10 @@ static void t_batch_boundary_lengths(void) {
 				}
 				ok = pf.rc == n && rst == OK && maxdiff <= 2e-3f;
 				ref_free(&r);
-				free(ids);
-				free(render);
+				xfree(ids);
+				xfree(render);
 			}
-			free(prompt);
+			xfree(prompt);
 			context_free(&t);
 		}
 		snprintf(detail, sizeof(detail),
@@ -462,7 +462,7 @@ static void t_batch_boundary_lengths(void) {
 			if (chat_template_preview_next_turn(&t.chat, "user", prompt, 1, &render, errbuf,
 												sizeof(errbuf)) != OK ||
 				!render) {
-				free(prompt);
+				xfree(prompt);
 				context_free(&t);
 				all_ok = 0;
 				continue;
@@ -470,7 +470,7 @@ static void t_batch_boundary_lengths(void) {
 			int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
 			int n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
-			free(render);
+			xfree(render);
 
 			prefill_result pf = context_prefill_tokens(&t, ids, n, "prefill", true);
 			ref_eng		   r;
@@ -490,8 +490,8 @@ static void t_batch_boundary_lengths(void) {
 					worst = maxdiff;
 			}
 			ref_free(&r);
-			free(ids);
-			free(prompt);
+			xfree(ids);
+			xfree(prompt);
 			context_free(&t);
 		}
 		if (all_ok) {
@@ -612,7 +612,7 @@ static void t_prefix_reuse_accounting(void) {
 					}
 					g_prefix_fworst = fworst;
 				}
-				free(lg);
+				xfree(lg);
 			}
 		}
 		ref_free(&r);
@@ -796,7 +796,7 @@ static void t_context_full_unit(void) {
 				 g1, (int)npos1, g2, !not_poisoned, render_restored, npos_unchanged, g3);
 		record_result(OPFAM_ORCHESTRATION, "context_full_refusal_clean", ok ? V_PASS : V_FAIL,
 					  detail);
-		free(render_snapshot);
+		xfree(render_snapshot);
 		context_free(&c);
 	}
 
@@ -937,7 +937,7 @@ static int range_read_matches(const gguf_ctx *ctx, const gguf_tensor *t, const g
 	gguf_tensor_source src = {(gguf_ctx *)ctx, t};
 	int				   ok  = gguf_tensor_read(&src, off, buf + 1, len) == OK &&
 							 memcmp(buf + 1, (const uint8_t *)ref->data + off, len) == 0;
-	free(buf);
+	xfree(buf);
 	return ok;
 }
 
@@ -1040,9 +1040,9 @@ static void t_shared_memory_roundtrip(void) {
 				diff = d;
 		}
 		ok = ok && diff <= 2e-4f;
-		free(x);
-		free(yh);
-		free(yd);
+		xfree(x);
+		xfree(yh);
+		xfree(yd);
 		buffer_release(&x_host);
 		buffer_release(&x_dev);
 		buffer_release(&y_host);

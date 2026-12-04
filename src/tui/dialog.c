@@ -464,7 +464,7 @@ bool ui_toggle(const char *title, const char *const choices[], int n, bool *sel)
 			break;
 		}
 	}
-	free(work);
+	xfree(work);
 	return result;
 }
 

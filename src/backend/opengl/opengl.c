@@ -796,7 +796,7 @@ static status_code gl_build_pipeline(const char *src, const char *name, gl_pipel
 	}
 	GLuint		shader;
 	status_code s = gl_compile_shader(src, GL_COMPUTE_SHADER, &shader);
-	free(spliced);
+	xfree(spliced);
 	if (s != OK) {
 		ERROR("gl: failed to compile shader for pipeline '%s'", name);
 		return s;
@@ -1046,7 +1046,7 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 		const char *chunk = staging;
 		if (staging) {
 			if (tensor_desc_read(desc, off, staging, len) != OK) {
-				free(staging);
+				xfree(staging);
 				return false;
 			}
 		} else {
@@ -1060,7 +1060,7 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 		if (!staging)
 			weight_source_release(chunk, len);
 	}
-	free(staging);
+	xfree(staging);
 	return true;
 }
 
@@ -1096,7 +1096,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 		ERROR("gl: glGenBuffers returned 0 (glErr=0x%04x) -- no current EGL context on "
 			  "this thread or the context was lost",
 			  (unsigned)glGetError());
-		free(b);
+		xfree(b);
 		return NULL;
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->name);
@@ -1107,7 +1107,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 		if (!gl_buf_fill_from_desc(b, src_desc, size)) {
 			glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 			glDeleteBuffers(1, &b->name);
-			free(b);
+			xfree(b);
 			return NULL;
 		}
 	} else if (initial_data && (alloc_size != size || size > WEIGHT_COPY_CHUNK_BYTES)) {
@@ -1120,7 +1120,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 	if (err != GL_NO_ERROR) {
 		ERROR("gl: glBufferData(%zu bytes) failed (glErr=0x%04x)", size, (unsigned)err);
 		glDeleteBuffers(1, &b->name);
-		free(b);
+		xfree(b);
 		return NULL;
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
@@ -1243,7 +1243,7 @@ static void gl_buf_free(gl_priv *p, gl_buf *b) {
 		b->name = 0;
 	}
 	p->device_local_allocated -= MIN(p->device_local_allocated, b->size_bytes);
-	free(b);
+	xfree(b);
 }
 
 static gl_buf *gl_scratch_pool_take(gl_priv *p, size_t size) {
@@ -1344,14 +1344,14 @@ static status_code gl_init(backend *self, int device_index) {
 		node = device_index;
 	status_code s = gl_context_init(&p->ctx, node);
 	if (s != OK) {
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return s;
 	}
 	if (!p->ctx.has_compute) {
 		ERROR("gl: GLES context up but compute shaders unavailable -- cannot use this backend");
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_UNSUPPORTED;
 	}
@@ -1372,10 +1372,10 @@ static status_code gl_init(backend *self, int device_index) {
 	p->attention_batch_src =
 		gl_shader_with_define(gl_shader_attention_batch_src, "TILE_T", p->attention_batch_tile_t);
 	if (!p->attention_src || !p->attention_batch_src) {
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_INTERNAL;
 	}
@@ -1616,44 +1616,44 @@ static status_code gl_init(backend *self, int device_index) {
 			char *with_repacked =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "REPACKED", 1);
 			if (!with_repacked) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_repacked;
 		}
 		if (p->has_dot && defs[i].src == gl_shader_matmul_q8_0_src) {
 			char *with_dot =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "HAS_DOT", 1);
 			if (!with_dot) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_dot;
 		}
 		if (defs[i].flags & GL_PIPE_F_REPACKED_LANE) {
 			char *with_rp =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "RP_WG", p->repack_wg);
 			if (!with_rp) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_rp;
 		}
 		if (defs[i].flags & GL_PIPE_F_TILED) {
 			char *with_cols =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "MT", GL_MATMUL_COLS);
 			if (!with_cols) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_cols;
 		}
 		if ((defs[i].flags & GL_PIPE_F_FUSED_ACT) && !tuned_src) {
@@ -1669,11 +1669,11 @@ static status_code gl_init(backend *self, int device_index) {
 			char *with_var = gl_shader_with_define(tuned_src ? tuned_src : defs[i].src,
 												   variant_defs[vi].define, 1);
 			if (!with_var) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_var;
 		}
 		if (s != OK)
@@ -1689,14 +1689,14 @@ static status_code gl_init(backend *self, int device_index) {
 									  ? 8
 									  : defs[i].rows_per_wg;
 		p->pipes[i].block_size	= defs[i].block_size;
-		free(tuned_src);
+		xfree(tuned_src);
 		if (s != OK) {
 			for (int j = 0; j < i; j++)
 				glDeleteProgram(p->pipes[j].program);
-			free(p->attention_src);
-			free(p->attention_batch_src);
+			xfree(p->attention_src);
+			xfree(p->attention_batch_src);
 			gl_context_free(&p->ctx);
-			free(p);
+			xfree(p);
 			self->priv = NULL;
 			return s;
 		}
@@ -1704,10 +1704,10 @@ static status_code gl_init(backend *self, int device_index) {
 	if (s != OK) {
 		for (int j = 0; j < GL_PIPE_COUNT; j++)
 			glDeleteProgram(p->pipes[j].program);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return s;
 	}
@@ -1749,10 +1749,10 @@ static status_code gl_init(backend *self, int device_index) {
 			gl_buf_free(p, p->iq4nl_pairs);
 		for (int i = 0; i < GL_PIPE_COUNT; i++)
 			glDeleteProgram(p->pipes[i].program);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_OUT_OF_MEMORY;
 	}
@@ -1783,12 +1783,12 @@ static void gl_free(backend *self) {
 
 	if (gl_ensure_context(p) != OK) {
 		WARN("gl: free could not make the GL context current; leaking GL objects");
-		free(p->all_bufs);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->all_bufs);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
 		gl_thread_current = NULL;
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return;
 	}
@@ -1812,11 +1812,11 @@ static void gl_free(backend *self) {
 	gl_buf_free(p, p->iq4nl_pairs);
 	gl_buf_free(p, p->iqx_grid);
 	for (int i = 0; i < GL_ROPE_CACHE_SLOTS; i++)
-		free(p->rope_cache[i].valid);
-	free(p->attention_src);
-	free(p->attention_batch_src);
-	free(p->fb_scores);
-	free(p->fb_rowbuf);
+		xfree(p->rope_cache[i].valid);
+	xfree(p->attention_src);
+	xfree(p->attention_batch_src);
+	xfree(p->fb_scores);
+	xfree(p->fb_rowbuf);
 
 	for (int i = 0; i < p->scratch_pool_count; i++)
 		gl_buf_free(p, p->scratch_pool[i]);
@@ -1824,12 +1824,12 @@ static void gl_free(backend *self) {
 
 	while (p->all_bufs_count > 0)
 		gl_buf_free(p, p->all_bufs[0]);
-	free(p->all_bufs);
+	xfree(p->all_bufs);
 
 	gl_context_free(&p->ctx);
 
 	gl_thread_current = NULL;
-	free(p);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -2232,7 +2232,7 @@ static status_code gl_mem_bandwidth_probe(backend *self, double *bytes_per_sec) 
 		glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len, pattern);
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-	free(pattern);
+	xfree(pattern);
 
 	uint32_t n_vec	= (uint32_t)(bytes / 16);
 	uint32_t groups = (n_vec + 4095u) / 4096u;
@@ -2503,7 +2503,7 @@ static status_code gl_read_token_reg(backend *self, int reg, int32_t *out_token)
 static gl_buf *gl_sample_buf(gl_priv *p, size_t bytes) {
 	void   *zeros = xcalloc(1, bytes);
 	gl_buf *b	  = gl_buf_alloc_ex(p, bytes, GL_DYNAMIC_COPY, zeros, false, NULL);
-	free(zeros);
+	xfree(zeros);
 	return b;
 }
 
@@ -2838,17 +2838,17 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 			return ERR_OUT_OF_MEMORY;
 		status_code rr = gl_buf_read_range(eb, row_off, row_stride, src);
 		if (rr != OK) {
-			free(src);
+			xfree(src);
 			return rr;
 		}
 		float	*dst  = (float *)((uint8_t *)ob->host_mirror + x_out->offset);
 		backend *host = backend_host();
 		if (!host || !host->dequant_row) {
-			free(src);
+			xfree(src);
 			return ERR_UNSUPPORTED;
 		}
 		status_code dq = host->dequant_row(host, tok_embd_type, src, dim, dst);
-		free(src);
+		xfree(src);
 		if (dq != OK)
 			return dq;
 		backend_report_host_fallback(self, "embd_lookup", HFB_WEIGHT_TYPE,
@@ -3527,7 +3527,7 @@ static void gl_rope_cache_release(gl_priv *p, gl_rope_cache *slot) {
 		gl_buf_free(p, slot->cos_buf);
 	if (slot->sin_buf)
 		gl_buf_free(p, slot->sin_buf);
-	free(slot->valid);
+	xfree(slot->valid);
 	*slot = (gl_rope_cache){0};
 }
 
@@ -3584,14 +3584,14 @@ static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, con
 				gl_buf_free(p, cos_buf);
 			if (sin_buf)
 				gl_buf_free(p, sin_buf);
-			free(valid);
+			xfree(valid);
 			return NULL;
 		}
 		if (slot->cos_buf)
 			gl_buf_free(p, slot->cos_buf);
 		if (slot->sin_buf)
 			gl_buf_free(p, slot->sin_buf);
-		free(slot->valid);
+		xfree(slot->valid);
 		slot->cos_buf  = cos_buf;
 		slot->sin_buf  = sin_buf;
 		slot->valid	   = valid;
@@ -3615,7 +3615,7 @@ static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, con
 							  last_missing - first_missing + 1, tbl, tbl + floats);
 			gl_upload_row(slot->cos_buf, offset, tbl, floats);
 			gl_upload_row(slot->sin_buf, offset, tbl + floats, floats);
-			free(tbl);
+			xfree(tbl);
 		} else {
 			gl_upload_row(slot->cos_buf, offset, cos_base + offset, floats);
 			gl_upload_row(slot->sin_buf, offset, sin_base + offset, floats);
@@ -4167,7 +4167,7 @@ static status_code gl_host_weight_view(gl_priv *p, const buffer *w, size_t bytes
 		return ERR_OUT_OF_MEMORY;
 	status_code rr = gl_buf_read_range(gb, w->offset, bytes, tmp);
 	if (rr != OK) {
-		free(tmp);
+		xfree(tmp);
 		return rr;
 	}
 	view->handle   = tmp;
@@ -4213,11 +4213,11 @@ host_fallback:
 				"weight type '%s' (type=%u)", ggml_type_name(w_type), w_type);
 			backend *host = backend_host();
 			if (!host || !host->matmul) {
-				free(w_heap);
+				xfree(w_heap);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul(host, &w_view, w_type, x, y, n, k);
-			free(w_heap);
+			xfree(w_heap);
 			gl_buffer_mark_host_written(y);
 			return hs;
 		}
@@ -4296,11 +4296,11 @@ host_fallback:
 				"weight type '%s' (type=%u) m=%d", ggml_type_name(w_type), w_type, m);
 			backend *host = backend_host();
 			if (!host || !host->matmul_batch) {
-				free(w_heap);
+				xfree(w_heap);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul_batch(host, &w_view, w_type, x, y, n, k, m);
-			free(w_heap);
+			xfree(w_heap);
 			gl_buffer_mark_host_written(y);
 			return hs;
 		}
@@ -4339,11 +4339,11 @@ static status_code gl_matmul_residual(backend *self, const buffer *w, uint32_t w
 								 "weight type '%s' (type=%u)", ggml_type_name(w_type), w_type);
 	backend *host = backend_host();
 	if (!host || !host->matmul_residual) {
-		free(w_heap);
+		xfree(w_heap);
 		return ERR_UNSUPPORTED;
 	}
 	status_code hs = host->matmul_residual(host, &w_view, w_type, x, residual, y, n, k);
-	free(w_heap);
+	xfree(w_heap);
 	gl_buffer_mark_host_written(y);
 	return hs;
 }
@@ -4427,7 +4427,7 @@ host_fallback:
 		for (int i = 0; i < n_matmuls; i++) {
 			if (gl_host_weight_view(p, w[i], w[i]->size, &w_view[i], &w_heap[i]) != OK) {
 				for (int j = 0; j < i; j++)
-					free(w_heap[j]);
+					xfree(w_heap[j]);
 				return ERR_UNSUPPORTED;
 			}
 			w_ptrs[i] = &w_view[i];
@@ -4439,12 +4439,12 @@ host_fallback:
 			backend *host = backend_host();
 			if (!host || !host->matmul_multi) {
 				for (int i = 0; i < n_matmuls; i++)
-					free(w_heap[i]);
+					xfree(w_heap[i]);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul_multi(host, w_ptrs, w_types, x, y, n_list, k, n_matmuls);
 			for (int i = 0; i < n_matmuls; i++)
-				free(w_heap[i]);
+				xfree(w_heap[i]);
 			for (int i = 0; i < n_matmuls; i++)
 				gl_buffer_mark_host_written(y[i]);
 			return hs;
@@ -4457,8 +4457,8 @@ static void gl_kv_store_free(gl_priv *p, gl_kv_store *st) {
 		return;
 	for (int i = 0; i < st->n_layers; i++)
 		gl_buf_free(p, st->layers[i]);
-	free(st->layers);
-	free((char *)st - offsetof(gl_kv_wrap, st));
+	xfree(st->layers);
+	xfree((char *)st - offsetof(gl_kv_wrap, st));
 }
 
 static gl_kv_store *gl_kv_store_new(gl_priv *p) {
@@ -5099,18 +5099,18 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 
 	int n_groups = (n_heads + n_active - 1) / n_active;
 	if (n_groups <= 0) {
-		free(k_host);
-		free(v_host);
+		xfree(k_host);
+		xfree(v_host);
 		return ERR_INVALID_ARG;
 	}
 
 	if (p->fb_scores_cap < (size_t)n_pos) {
-		free(p->fb_scores);
+		xfree(p->fb_scores);
 		p->fb_scores = xmalloc((size_t)n_pos * sizeof(float));
 		if (!p->fb_scores) {
 			p->fb_scores_cap = 0;
-			free(k_host);
-			free(v_host);
+			xfree(k_host);
+			xfree(v_host);
 			return ERR_OUT_OF_MEMORY;
 		}
 		p->fb_scores_cap = (size_t)n_pos;
@@ -5125,12 +5125,12 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 				? p->kv_row_bytes
 				: (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK * KV_Q8_0_BLOCK_BYTES);
 		if (p->fb_rowbuf_cap < (size_t)head_dim) {
-			free(p->fb_rowbuf);
+			xfree(p->fb_rowbuf);
 			p->fb_rowbuf = xmalloc((size_t)head_dim * sizeof(float));
 			if (!p->fb_rowbuf) {
 				p->fb_rowbuf_cap = 0;
-				free(k_host);
-				free(v_host);
+				xfree(k_host);
+				xfree(v_host);
 				return ERR_OUT_OF_MEMORY;
 			}
 			p->fb_rowbuf_cap = (size_t)head_dim;
@@ -5161,8 +5161,8 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 		}
 		as_glbuf(out)->host_dirty	= 1;
 		as_glbuf(out)->device_dirty = 0;
-		free(k_host);
-		free(v_host);
+		xfree(k_host);
+		xfree(v_host);
 		return OK;
 	}
 
@@ -5194,8 +5194,8 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 
 	as_glbuf(out)->host_dirty	= 1;
 	as_glbuf(out)->device_dirty = 0;
-	free(k_host);
-	free(v_host);
+	xfree(k_host);
+	xfree(v_host);
 	return OK;
 }
 

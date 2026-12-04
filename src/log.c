@@ -173,6 +173,13 @@ void progress_start(progress *p, const char *label, uint64_t total) {
 	progress_render(p);
 }
 
+void progress_set_label(progress *p, const char *label) {
+	if (!p->active)
+		return;
+	snprintf(p->label, sizeof(p->label), "%s", label ? label : "");
+	progress_render(p);
+}
+
 void progress_update(progress *p, uint64_t current) {
 	if (!p->active)
 		return;

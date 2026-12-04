@@ -159,7 +159,7 @@ static void kvcache_free_layer_states(kvcache_hybrid *q) {
 	for (int i = 0; i < 3; i++) {
 		for (int li = 0; sets[i] && li < q->n_layers; li++)
 			buffer_release(&sets[i][li]);
-		free(sets[i]);
+		xfree(sets[i]);
 	}
 }
 
@@ -299,9 +299,9 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 		kv_backend = backend_host();
 		s		   = kv_backend->kv_alloc(kv_backend, &desc, &c->k, &c->v);
 	}
-	free(layer_head_dim);
-	free(layer_n_kv_heads);
-	free(layer_pos_cap);
+	xfree(layer_head_dim);
+	xfree(layer_n_kv_heads);
+	xfree(layer_pos_cap);
 	if (s != OK)
 		return s;
 	if (m->mixed_backend_mode || kv_backend != c->backend) {
@@ -331,28 +331,28 @@ void kvcache_free(kvcache *c) {
 		for (int i = 0; i < c->n_mirrors; i++) {
 			kv_mirror *mir = &c->mirror[i];
 			kv_pair_free(mir->be, &mir->k, &mir->v, mla);
-			free(mir->remap);
+			xfree(mir->remap);
 		}
 		c->n_mirrors = 0;
 	}
 	c->is_mla = false;
 	if (c->hybrid) {
 		kvcache_free_layer_states(c->hybrid);
-		free(c->hybrid->conv_state);
-		free(c->hybrid->recurrent_state);
-		free(c->hybrid);
+		xfree(c->hybrid->conv_state);
+		xfree(c->hybrid->recurrent_state);
+		xfree(c->hybrid);
 		c->hybrid = NULL;
 	}
-	free(c->primary_remap);
+	xfree(c->primary_remap);
 	c->primary_remap   = NULL;
 	c->n_primary_remap = 0;
-	free(c->slot_devices);
+	xfree(c->slot_devices);
 	c->slot_devices	  = NULL;
 	c->n_slot_devices = 0;
-	free(c->kv_transfer_buf);
+	xfree(c->kv_transfer_buf);
 	c->kv_transfer_buf = NULL;
 	c->kv_transfer_cap = 0;
-	free(c->kv_native_buf);
+	xfree(c->kv_native_buf);
 	c->kv_native_buf = NULL;
 	c->kv_native_cap = 0;
 	memset(c, 0, sizeof(*c));
@@ -435,7 +435,7 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 	int		*remap	 = xcalloc((size_t)m->n_layers, sizeof(int));
 	int		 n_slots = kvcache_slot_remap(c, m, bit, remap);
 	if (n_slots == 0) {
-		free(remap);
+		xfree(remap);
 		ERROR("kvcache: backend '%s' holds no KV slots", be->name);
 		return ERR_INVALID_ARG;
 	}
@@ -443,7 +443,7 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 	if (c->is_mla) {
 		status_code s = kvcache_alloc_mla_buffer(c, m, be, n_slots, k);
 		if (s != OK) {
-			free(remap);
+			xfree(remap);
 			return s;
 		}
 		*remap_out	 = remap;
@@ -452,12 +452,12 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 	}
 
 	if (!be->kv_alloc) {
-		free(remap);
+		xfree(remap);
 		ERROR("kvcache: backend '%s' has no kv_alloc; cannot hold KV for its layers", be->name);
 		return ERR_UNSUPPORTED;
 	}
 	if (c->kv_quant == KV_QUANT_Q8_0 && !backend_has_cap(be, BCAP_KV_QUANT_Q8_0)) {
-		free(remap);
+		xfree(remap);
 		ERROR("kvcache: backend '%s' does not support Q8_0 quantized KV cache; "
 			  "use --kv-quant f16",
 			  be->name);
@@ -505,12 +505,12 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 		.layer_pos_cap	  = pos_cap,
 	};
 	status_code s = be->kv_alloc(be, &desc, k, v);
-	free(layer_head_dim);
-	free(layer_n_kv);
-	free(pos_cap);
-	free(slot_list);
+	xfree(layer_head_dim);
+	xfree(layer_n_kv);
+	xfree(pos_cap);
+	xfree(slot_list);
 	if (s != OK) {
-		free(remap);
+		xfree(remap);
 		return s;
 	}
 	*remap_out	 = remap;
@@ -833,7 +833,7 @@ status_code kvcache_shift(kvcache *c, const model *m, const kv_shift_chunk *chun
 			if (st == OK && be != c->backend)
 				ensure_sync(be);
 		}
-		free(tables);
+		xfree(tables);
 		if (st != OK)
 			return st;
 	}
@@ -971,7 +971,7 @@ status_code kvcache_adopt_device_conv_state(kvcache *c, const model *m) {
 	status_code s = kvcache_alloc_layer_state_bufs(q, m, kvcache_recurrent_layer);
 	if (s != OK)
 		return s;
-	free(q->conv_state);
+	xfree(q->conv_state);
 	q->conv_state = NULL;
 	return OK;
 }

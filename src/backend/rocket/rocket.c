@@ -20,7 +20,7 @@ static const char *device_path(void) {
 int rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem) {
 	if (*cap >= need)
 		return 1;
-	void *grown = realloc(*buf, need * elem);
+	void *grown = xrealloc(*buf, need * elem);
 	if (!grown)
 		return 0;
 	*buf = grown;
@@ -199,12 +199,12 @@ static void destroy_weight(rkt_priv *p, rkt_weight *w) {
 	if (w->host_copy) {
 		backend *host = backend_host();
 		host->buffer_free(host, w->host_copy);
-		free(w->host_copy);
+		xfree(w->host_copy);
 	}
-	free(w->host_source);
+	xfree(w->host_source);
 	rkt_quant_free(p, w->quant);
 	w->magic = 0;
-	free(w);
+	xfree(w);
 }
 
 static status_code row_to_f32(backend *host, uint32_t type, const void *src, int k, float *tmp) {
@@ -407,8 +407,8 @@ static status_code fill_rows(void *arg, int lo, int hi) {
 								r - pt->row_start, esz);
 		}
 	}
-	free(tmp);
-	free(row);
+	xfree(tmp);
+	xfree(row);
 	return s;
 }
 
@@ -472,7 +472,7 @@ static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
 		uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
 		rkt_convert_to_f16(hi, tmp, (size_t)q->k);
 		rkt_convert_to_f16_residual(dst, hi, tmp, (size_t)q->k);
-		free(hi);
+		xfree(hi);
 		return OK;
 	}
 	if (q->type == GGML_TYPE_F32) {
@@ -489,7 +489,7 @@ static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
 	uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
 	rkt_convert_to_f16(hi, src, (size_t)q->k);
 	rkt_convert_to_f16_residual(dst, hi, src, (size_t)q->k);
-	free(hi);
+	xfree(hi);
 	return OK;
 }
 
@@ -558,8 +558,8 @@ static status_code keep_on_host(rkt_weight *w, const tensor_desc *desc) {
 	status_code s			  = host->buffer_alloc_weight(host, &owned, w->host_copy);
 	if (s == OK)
 		return OK;
-	free(w->host_copy);
-	free(w->host_source);
+	xfree(w->host_copy);
+	xfree(w->host_source);
 	w->host_copy   = NULL;
 	w->host_source = NULL;
 	return s;
@@ -573,7 +573,7 @@ void rkt_release_npu_state(rkt_priv *p, rkt_weight *w) {
 		}
 		w->kchunks[ci].fold_ready = 0;
 	}
-	free(w->kchunks);
+	xfree(w->kchunks);
 	w->kchunks	 = NULL;
 	w->n_kchunks = 0;
 }
@@ -633,20 +633,20 @@ static rkt_weight *build_f16_weight_fill_ex(rkt_priv *p, int k, int rows, uint16
 		for (int r = 0; r < w->n; r++) {
 			const rkt_part *pt = rkt_part_for_row(kc, r);
 			if (!pt) {
-				free(row);
+				xfree(row);
 				goto fail;
 			}
 			tile_weight_row_esz(pt->bo.map, (const uint8_t *)row + (size_t)kc->k_off * 2, kc->k_len,
 								r - pt->row_start, 2);
 		}
 	}
-	free(row);
+	xfree(row);
 	if (!rkt_flush_weight(p, w))
 		goto fail;
 	return w;
 fail:
 	rkt_release_npu_state(p, w);
-	free(w);
+	xfree(w);
 	return NULL;
 }
 
@@ -736,7 +736,7 @@ static rkt_weight *kv_weight_build(rkt_priv *p, int n_rows, int k, int k_pad, in
 	w->src_row_bytes = (size_t)k * sizeof(uint16_t);
 	if (!rkt_build_layout_tiled(p, w, tile_k)) {
 		rkt_release_npu_state(p, w);
-		free(w);
+		xfree(w);
 		return NULL;
 	}
 	zero_weight_bos(p, w);
@@ -750,9 +750,9 @@ static void rkt_kv_destroy(rkt_priv *p, rkt_kv *kv) {
 		if (kv->slots[i].v)
 			destroy_weight(p, kv->slots[i].v);
 	}
-	free(kv->slots);
+	xfree(kv->slots);
 	kv->magic = 0;
-	free(kv);
+	xfree(kv);
 }
 
 static status_code rkt_buffer_alloc_weight(backend *self, const tensor_desc *desc, buffer *out) {
@@ -868,7 +868,7 @@ static void rkt_buffer_free(backend *self, buffer *buf) {
 	if (is_weight)
 		destroy_weight(p, w);
 	else
-		free(buf->handle);
+		xfree(buf->handle);
 	*buf = (buffer){0};
 }
 
@@ -1102,7 +1102,7 @@ static status_code rkt_ffn_activate_kind(backend *self, const buffer *gate, cons
 		WARN("rocket: npu ffn_activate failed (n=%d m=%d status=%d, errno=%d)", n, m, s, errno);
 	}
 	pthread_mutex_unlock(&p->lock);
-	free(ucopy);
+	xfree(ucopy);
 	if (s != OK)
 		return ffn_activate_host(self, gate, up, out, n, activation, m, gate_stride, up_stride,
 								 fused);
@@ -1227,9 +1227,9 @@ static status_code rope_rotation_prepare(rkt_priv *p, int head_dim, int rope_dim
 		weight_store_row_f16_chunk(w, 0, r, row);
 		weight_store_row_f16_chunk(w, 1, r, row_lo);
 	}
-	free(row_lo);
+	xfree(row_lo);
 	if (cs && cs != cs_stack)
-		free(cs);
+		xfree(cs);
 	if (!rkt_flush_weight(p, w)) {
 		destroy_weight(p, w);
 		return ERR_IO;
@@ -1312,7 +1312,7 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 				}
 			}
 			if (cs && cs != cs_stack)
-				free(cs);
+				xfree(cs);
 		}
 		size_t rows = (size_t)m * (size_t)n_heads;
 		return rkt_lut_rope_rows(p, &p->lut, base, p->rope_partner, p->rope_cos, p->rope_sin,
@@ -1691,7 +1691,7 @@ static status_code rkt_split_qgate(backend *self, const buffer *mixed, buffer *q
 				   (size_t)head_dim * sizeof(float));
 		}
 	}
-	free(tmp);
+	xfree(tmp);
 	return OK;
 }
 
@@ -1878,8 +1878,8 @@ static status_code rkt_kv_alloc(backend *self, const kv_desc *desc, buffer *k_ou
 			if (kv->slots[i].v)
 				destroy_weight(p, kv->slots[i].v);
 		}
-		free(kv->slots);
-		free(kv);
+		xfree(kv->slots);
+		xfree(kv);
 		return s;
 	}
 	int max_hd = desc->head_dim;
@@ -2409,8 +2409,8 @@ static status_code rkt_attention_batch_multi(backend *self, const buffer *q, buf
 	}
 	pthread_mutex_unlock(&p->lock);
 done:
-	free(bases);
-	free(jobs);
+	xfree(bases);
+	xfree(jobs);
 	return s;
 }
 
@@ -2605,8 +2605,8 @@ static void free_slots(rkt_priv *p) {
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].out2);
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].reg);
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].reg2);
-		free(p->quant_pf[c].n_ops);
-		free(p->quant_pf[c].n_ops2);
+		xfree(p->quant_pf[c].n_ops);
+		xfree(p->quant_pf[c].n_ops2);
 	}
 }
 
@@ -2643,8 +2643,8 @@ static void rkt_free(backend *self) {
 	if (p->combine_w)
 		destroy_weight(p, p->combine_w);
 	for (size_t i = 0; i < p->n_copies; i++)
-		free(p->copies[i]);
-	free(p->copies);
+		xfree(p->copies[i]);
+	xfree(p->copies);
 	if (p->fused_groups)
 		log_tag("RKT", "fused %d weights into %d larger job sets", p->fused_weights,
 				p->fused_groups);
@@ -2653,45 +2653,45 @@ static void rkt_free(backend *self) {
 	rkt_lut_state_reset(p, &p->lut);
 	rkt_device_close(&p->dev);
 	pthread_mutex_destroy(&p->lock);
-	free(p->weights);
+	xfree(p->weights);
 	rkt_native_free(p);
-	free(p->x16);
-	free(p->y16);
-	free(p->res16);
-	free(p->x_chunk);
-	free(p->y_tmp);
-	free(p->quant_pack[0]);
-	free(p->quant_pack[1]);
-	free(p->quant_s_act);
-	free(p->quant_sum);
-	free(p->ref_act);
-	free(p->scale_tmp);
-	free(p->attn_ws);
-	free(p->ffn_act_tmp);
-	free(p->gate_tmp);
-	free(p->rope_partner);
-	free(p->rope_cos);
-	free(p->rope_sin);
-	free(p->rope16);
+	xfree(p->x16);
+	xfree(p->y16);
+	xfree(p->res16);
+	xfree(p->x_chunk);
+	xfree(p->y_tmp);
+	xfree(p->quant_pack[0]);
+	xfree(p->quant_pack[1]);
+	xfree(p->quant_s_act);
+	xfree(p->quant_sum);
+	xfree(p->ref_act);
+	xfree(p->scale_tmp);
+	xfree(p->attn_ws);
+	xfree(p->ffn_act_tmp);
+	xfree(p->gate_tmp);
+	xfree(p->rope_partner);
+	xfree(p->rope_cos);
+	xfree(p->rope_sin);
+	xfree(p->rope16);
 	for (int i = 0; i < RKT_ROPE_CACHE; i++)
 		if (p->rope_cache[i].w)
 			destroy_weight(p, p->rope_cache[i].w);
-	free(p->rope_qk_tmp);
-	free(p->rms_sums);
-	free(p->rms_x_hi);
-	free(p->rms_x_lo);
-	free(p->rms_stage);
-	free(p->rms_prod);
-	free(p->rms_op);
-	free(p->rms_inv);
-	free(p->rms_weight);
+	xfree(p->rope_qk_tmp);
+	xfree(p->rms_sums);
+	xfree(p->rms_x_hi);
+	xfree(p->rms_x_lo);
+	xfree(p->rms_stage);
+	xfree(p->rms_prod);
+	xfree(p->rms_op);
+	xfree(p->rms_inv);
+	xfree(p->rms_weight);
 	for (size_t i = 0; i < p->n_sum_weights; i++)
 		destroy_weight(p, p->sum_weights[i]);
 	if (p->rms_dyn)
 		destroy_weight(p, p->rms_dyn);
-	free(p->sum_weights);
-	free(p->sum_ks);
-	free(p);
+	xfree(p->sum_weights);
+	xfree(p->sum_ks);
+	xfree(p);
 	self->priv = NULL;
 }
 

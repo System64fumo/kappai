@@ -180,7 +180,7 @@ void rpc_wr_init(rpc_wr *w) {
 
 void rpc_wr_free(rpc_wr *w) {
 	if (w->p != w->inline_buf)
-		free(w->p);
+		xfree(w->p);
 	rpc_wr_init(w);
 }
 
@@ -560,7 +560,7 @@ void rpc_conn_close(rpc_conn *c) {
 	shutdown(c->fd, SHUT_RDWR);
 	close(c->fd);
 	c->fd = -1;
-	free(c->out);
+	xfree(c->out);
 	c->out	   = NULL;
 	c->out_len = c->out_cap = 0;
 	pthread_mutex_destroy(&c->mtx);
@@ -632,7 +632,7 @@ static status_code conn_read_reply_locked(rpc_conn *c, rpc_reply *out) {
 	out->len	= len;
 	out->data	= len ? xmalloc(len) : NULL;
 	if (len && read_all(c->fd, out->data, len) != OK) {
-		free(out->data);
+		xfree(out->data);
 		out->data = NULL;
 		return conn_fail(c);
 	}
@@ -669,7 +669,7 @@ status_code rpc_call_end(rpc_conn *c, rpc_reply *out) {
 }
 
 void rpc_reply_free(rpc_reply *r) {
-	free(r->data);
+	xfree(r->data);
 	memset(r, 0, sizeof(*r));
 }
 
@@ -683,7 +683,7 @@ status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len)
 	*len	 = header[1];
 	*payload = xmalloc(header[1] + 1);
 	if (header[1] && read_all(fd, *payload, header[1]) != OK) {
-		free(*payload);
+		xfree(*payload);
 		*payload = NULL;
 		return ERR_IO;
 	}

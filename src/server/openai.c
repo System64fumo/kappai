@@ -460,7 +460,7 @@ static const char *parse_tool_choice(json_object *root, oa_req_params *p) {
 		const char *s = json_object_get_string(tc);
 		if (strcmp(s, "none") && strcmp(s, "auto") && strcmp(s, "required"))
 			return "'tool_choice' must be 'none', 'auto', 'required', or an object";
-		free(p->tool_choice);
+		xfree(p->tool_choice);
 		p->tool_choice = xstrdup(s);
 		return NULL;
 	}
@@ -471,7 +471,7 @@ static const char *parse_tool_choice(json_object *root, oa_req_params *p) {
 		const char	*n2 = f2 ? json_get_str(f2, "name", NULL) : NULL;
 		if (strcmp(t2, "function") || !f2 || !n2)
 			return "'tool_choice' object must be {type:'function', function:{name:...}}";
-		free(p->tool_choice);
+		xfree(p->tool_choice);
 		p->tool_choice	   = xstrdup("required");
 		p->forced_function = xstrdup(n2);
 		return NULL;
@@ -558,18 +558,18 @@ static const char *parse_completion_request(json_object *root, oa_req_params *p)
 
 static void free_req_params(oa_req_params *p) {
 	for (size_t i = 0; i < p->n_messages; i++) {
-		free(p->messages[i].role);
-		free(p->messages[i].content);
-		free(p->messages[i].reasoning_content);
-		free(p->messages[i].tool_call_id);
-		free(p->messages[i].name);
+		xfree(p->messages[i].role);
+		xfree(p->messages[i].content);
+		xfree(p->messages[i].reasoning_content);
+		xfree(p->messages[i].tool_call_id);
+		xfree(p->messages[i].name);
 	}
-	free(p->messages);
-	free(p->prompt);
-	free(p->tool_choice);
-	free(p->forced_function);
-	free(p->stop_needles);
-	free(p->stop_lens);
+	xfree(p->messages);
+	xfree(p->prompt);
+	xfree(p->tool_choice);
+	xfree(p->forced_function);
+	xfree(p->stop_needles);
+	xfree(p->stop_lens);
 	memset(p, 0, sizeof(*p));
 }
 
@@ -583,18 +583,18 @@ static void rc_unref(req_ctx *rc) {
 	sb_free(&rc->body);
 	json_object_put(rc->body_json);
 	for (size_t i = 0; i < rc->gen.q_len; i++)
-		free(rc->gen.queue[i].data);
-	free(rc->gen.queue);
-	free(rc->gen.content.p);
-	free(rc->gen.reasoning.p);
-	free(rc->gen.stop_window);
+		xfree(rc->gen.queue[i].data);
+	xfree(rc->gen.queue);
+	xfree(rc->gen.content.p);
+	xfree(rc->gen.reasoning.p);
+	xfree(rc->gen.stop_window);
 	toolcall_scanner_free(rc->gen.tsc);
 	pthread_mutex_destroy(&rc->gen.q_mtx);
 	pthread_cond_destroy(&rc->gen.q_cv);
 	free_req_params(&rc->params);
 	decision_request_free(&rc->decision);
 	json_object_put(rc->answers);
-	free(rc);
+	xfree(rc);
 }
 
 static req_ctx *rc_new(openai_state *st) {
@@ -860,7 +860,7 @@ static void sse_send_delta(oa_gen *g, bool reasoning, const char *piece, size_t 
 	memcpy(g->u8_pend[slot], buf + safe, total - safe);
 	if (safe)
 		sse_emit_delta(g, reasoning, (const char *)buf, safe);
-	free(buf);
+	xfree(buf);
 }
 
 static void sse_flush_utf8(oa_gen *g) {
@@ -1213,7 +1213,7 @@ static ssize_t sse_read_cb(void *cls, uint64_t pos, char *buf, size_t max) {
 		memcpy(buf, f + g->q_off, n);
 		g->q_off += n;
 		if (g->q_off == g->queue[0].len) {
-			free(f);
+			xfree(f);
 			memmove(g->queue, g->queue + 1, (g->q_len - 1) * sizeof(*g->queue));
 			g->q_len--;
 			g->q_off = 0;
@@ -1361,9 +1361,9 @@ static void job_free(openai_state *st, oa_job *j) {
 		return;
 	INFO("job_free j=%p chain=%p", (void *)j, (void *)j->chain);
 	if (j->chain)
-		free(j->chain);
+		xfree(j->chain);
 	rc_unref(j->rc);
-	free(j);
+	xfree(j);
 }
 
 static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
@@ -1372,7 +1372,7 @@ static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
 	for (size_t i = 0; i < cts->n_messages; i++)
 		h = oa_message_hash(h, &cts->messages[i]);
 	s->full_hash = h;
-	free(j->chain);
+	xfree(j->chain);
 	j->chain  = NULL;
 	s->n_msgs = cts->n_messages;
 }
@@ -1405,7 +1405,7 @@ static oa_slot *job_pick_slot(openai_state *st, oa_job *j, bool *matched) {
 	if (r > 0)
 		n += r;
 	oa_slot *slot = slot_pick_text(st, ids, n, matched);
-	free(ids);
+	xfree(ids);
 	return slot;
 }
 
@@ -1590,7 +1590,7 @@ static bool task_start(openai_state *st, oa_job *j) {
 	int rc	   = server_task_create(&t->runner, TASK_STACK_BYTES, task_main, t);
 	if (rc != 0) {
 		ERROR("server: failed to start generation task: %s", strerror(rc));
-		free(t);
+		xfree(t);
 		fail_job(st, j);
 		return true;
 	}
@@ -1612,7 +1612,7 @@ static void task_finish(openai_state *st, int idx) {
 	t->slot->sess.yield_ud		 = NULL;
 	t->slot->sess.decode_step	 = NULL;
 	t->slot->sess.decode_step_ud = NULL;
-	free(t);
+	xfree(t);
 	st->tasks[idx] = st->tasks[--st->n_tasks];
 }
 
@@ -2027,7 +2027,7 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 		st->decision = decision_open(&ctx->m.gctx, err, sizeof(err));
 		if (!st->decision) {
 			ERROR("openai: %s", err);
-			free(st);
+			xfree(st);
 			return NULL;
 		}
 	}
@@ -2047,14 +2047,14 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	if (context_slot_init(&st->slots[0].sess, st->ctx) != OK) {
 		ERROR("openai: failed to allocate base session slot");
 		context_slot_free(&st->slots[0].sess);
-		free(st->slots);
-		free(st->tasks);
-		free(st->model_id);
-		free(st->api_key);
+		xfree(st->slots);
+		xfree(st->tasks);
+		xfree(st->model_id);
+		xfree(st->api_key);
 		decision_close(st->decision);
 		pthread_mutex_destroy(&st->sch_mtx);
 		pthread_cond_destroy(&st->sch_cv);
-		free(st);
+		xfree(st);
 		return NULL;
 	}
 	st->slots[0].used	 = true;
@@ -2072,14 +2072,14 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 		ERROR("openai: failed to start scheduler worker");
 		context_slot_free(&st->slots[0].sess);
 		context_release_thread(st->ctx);
-		free(st->slots);
-		free(st->tasks);
-		free(st->model_id);
-		free(st->api_key);
+		xfree(st->slots);
+		xfree(st->tasks);
+		xfree(st->model_id);
+		xfree(st->api_key);
 		decision_close(st->decision);
 		pthread_mutex_destroy(&st->sch_mtx);
 		pthread_cond_destroy(&st->sch_cv);
-		free(st);
+		xfree(st);
 		return NULL;
 	}
 	INFO("openai: model=%s api-key=%s slots=%d tasks=%s", st->model_id,
@@ -2161,19 +2161,19 @@ void openai_free(openai_state *st) {
 	for (int i = 0; i < st->n_slots; i++)
 		if (st->slots[i].owns)
 			context_slot_free(&st->slots[i].sess);
-	free(st->slots);
-	free(st->tasks);
-	free(st->decode.tasks);
-	free(st->decode.tokens);
-	free(st->decode.positions);
-	free(st->decode.caches);
-	free(st->decode.logits);
+	xfree(st->slots);
+	xfree(st->tasks);
+	xfree(st->decode.tasks);
+	xfree(st->decode.tokens);
+	xfree(st->decode.positions);
+	xfree(st->decode.caches);
+	xfree(st->decode.logits);
 	jobs_cancel(st);
-	free(st->bind_addr);
-	free(st->model_id);
-	free(st->api_key);
+	xfree(st->bind_addr);
+	xfree(st->model_id);
+	xfree(st->api_key);
 	decision_close(st->decision);
 	pthread_mutex_destroy(&st->sch_mtx);
 	pthread_cond_destroy(&st->sch_cv);
-	free(st);
+	xfree(st);
 }

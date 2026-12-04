@@ -549,7 +549,7 @@ static void test_graph_slot_views(void) {
 				  ranges[mm->out[0]].end >= ranges[mm->out[k]].end;
 	}
 	record_plan("graph.slot_views_range_folded", ok, "");
-	free(ranges);
+	xfree(ranges);
 	graph_free(g);
 }
 
@@ -881,7 +881,7 @@ static float *parity_finish(float *out, int ok, int n_floats, int *count) {
 		*count = n_floats;
 		return out;
 	}
-	free(out);
+	xfree(out);
 	return NULL;
 }
 
@@ -949,8 +949,8 @@ static void test_graph_executor_runs(const char *arch, const char *path) {
 		char   label[96];
 		snprintf(label, sizeof(label), "graph.executor_%s_%s", arch, RUNS[i].name);
 		record_plan(label, ok, "first=%d second=%d", n_first, n_second);
-		free(first);
-		free(second);
+		xfree(first);
+		xfree(second);
 	}
 }
 
@@ -969,7 +969,7 @@ static int mem_plan_aliases_live(const mem_plan *mp, const cg_graph *g) {
 			ok			= !(overlap && mp->rep[sv] == mp->rep[sw]);
 		}
 	}
-	free(ranges);
+	xfree(ranges);
 	return ok;
 }
 

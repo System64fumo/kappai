@@ -155,6 +155,27 @@ static size_t calc_embeddings_bytes(const model *m) {
 	size_t total = ggml_row_size(m->tok_embd.type, m->dim) * m->vocab_size;
 	if (!m->tie_embeddings && m->output_w.host_ptr && !m->skip_output_head)
 		total += ggml_row_size(m->output_w.type, m->dim) * m->vocab_size;
+	if (m->has_per_layer_embeddings) {
+		size_t n_ple = (size_t)m->layer_dims.n_embd_per_layer * (size_t)m->n_layers;
+		total +=
+			ggml_row_size(m->layer_dims.per_layer_tok_embd.type, n_ple) * (size_t)m->vocab_size;
+		total += ggml_row_size(m->layer_dims.per_layer_model_proj.type, m->dim) * n_ple;
+		total +=
+			ggml_row_size(m->layer_dims.per_layer_proj_norm_w.type, m->layer_dims.n_embd_per_layer);
+	}
+	return total;
+}
+
+static size_t calc_ple_bytes(const model *m, int i) {
+	if (!m->has_per_layer_embeddings)
+		return 0;
+	const layer_weights *L	   = &m->layers[i];
+	size_t				 n_ple = (size_t)m->layer_dims.n_embd_per_layer;
+	size_t				 total = ggml_row_size(L->ple_inp_gate_w.type, m->dim) * n_ple;
+	total += ggml_row_size(L->ple_proj_w.type, n_ple) * (size_t)m->dim;
+	total += ggml_row_size(L->ple_post_norm_w.type, m->dim);
+	if (m->arch_info->has_layer_output_scale)
+		total += sizeof(float);
 	return total;
 }
 
@@ -368,6 +389,7 @@ static non_expert_breakdown calc_non_expert_breakdown(const model *m) {
 		b.dense_ffn += calc_dense_ffn_bytes(m, i);
 		b.shexp += calc_shared_expert_bytes(m, i);
 		b.router += calc_router_bytes(m, i);
+		b.embd += calc_ple_bytes(m, i);
 	}
 	b.total = b.embd + m->dim * sizeof(float) + b.attn + b.dense_ffn + b.shexp + b.router;
 	return b;
@@ -504,11 +526,13 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 	size_t weights_total = bd.total + expert_total + lane_weights;
 	if (usage && usage->store.bytes + lane_weights > weights_total)
 		weights_total = usage->store.bytes + lane_weights;
-	size_t kv_cache		   = usage && usage->kv_cache
-								 ? usage->kv_cache
-								 : model_kv_cache_bytes_quant(
-									   m, n_ctx, kv_quant, backend_has_cap(kv_backend, BCAP_KV_POS_CAP));
-	size_t scratch		   = usage ? usage->scratch : 0;
+	size_t kv_cache = usage && usage->kv_cache
+						  ? usage->kv_cache
+						  : model_kv_cache_bytes_quant(
+								m, n_ctx, kv_quant, backend_has_cap(kv_backend, BCAP_KV_POS_CAP));
+	size_t other	= mem_account_bytes(MEM_ALLOC_OTHER);
+	if (usage && usage->scratch > other)
+		other = usage->scratch;
 	size_t categories	   = bd.embd + bd.attn + bd.dense_ffn + bd.shexp + bd.router;
 	size_t norm_misc	   = bd.total > categories ? bd.total - categories : 0;
 	size_t layout_base	   = bd.total + expert_total + lane_weights;
@@ -534,9 +558,9 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 		log_tag_c("\x1b[35m", "MEM", "Model weights: %s", format_size(weights, sz, sizeof(sz)));
 
 	log_tag_c("\x1b[35m", "MEM", "KV cache: %s", format_size(kv_cache, sz, sizeof(sz)));
-	log_tag_c("\x1b[35m", "MEM", "Other: %s", format_size(scratch, sz, sizeof(sz)));
+	log_tag_c("\x1b[35m", "MEM", "Other: %s", format_size(other, sz, sizeof(sz)));
 	log_tag_c("\x1b[35m", "MEM", "Total: %s",
-			  format_size(weights + kv_cache + scratch, sz, sizeof(sz)));
+			  format_size(weights + kv_cache + other, sz, sizeof(sz)));
 
 	if (LOG_DEBUG >= log_get_level()) {
 		if (bd.embd > 0)
@@ -555,8 +579,8 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 			DEBUG("  Repack / padding: %s", format_size(layout_overhead, sz, sizeof(sz)));
 		if (usage && usage->lane_weights > 0)
 			DEBUG("  Lane weight copies: %s", format_size(usage->lane_weights, sz, sizeof(sz)));
-		if (scratch > 0)
-			DEBUG("  Prefill scratch: %s", format_size(scratch, sz, sizeof(sz)));
+		if (other > 0)
+			DEBUG("  Other allocations: %s", format_size(other, sz, sizeof(sz)));
 	}
 }
 struct mem_store {
@@ -602,7 +626,7 @@ status_code mem_store_open(mem_store **out, backend *const *members, int n_membe
 		if (members[i])
 			n_unique = mem_store_add_member(unique, n_unique, members[i]);
 	if (n_unique < 2) {
-		free(unique);
+		xfree(unique);
 		return OK;
 	}
 
@@ -631,7 +655,7 @@ status_code mem_store_open(mem_store **out, backend *const *members, int n_membe
 		}
 	}
 	if (!provider) {
-		free(unique);
+		xfree(unique);
 		return OK;
 	}
 
@@ -693,7 +717,7 @@ status_code mem_store_alloc(mem_store *s, size_t size, mem_alloc **out, void **h
 	a->provider	   = s->provider;
 	status_code rc = s->provider->buffer_alloc_shared(s->provider, size, &a->base, &a->host);
 	if (rc != OK || !a->host) {
-		free(a);
+		xfree(a);
 		return rc == OK ? ERR_UNSUPPORTED : rc;
 	}
 	a->size = size;
@@ -745,7 +769,7 @@ void mem_store_release_alloc(mem_store *s, mem_alloc *a) {
 	}
 	if (a->base.handle && a->provider->buffer_free)
 		a->provider->buffer_free(a->provider, &a->base);
-	free(a);
+	xfree(a);
 }
 
 void mem_store_free(mem_store *s) {
@@ -755,10 +779,10 @@ void mem_store_free(mem_store *s) {
 		mem_alloc *a = s->allocs[i];
 		if (a->base.handle && a->provider->buffer_free)
 			a->provider->buffer_free(a->provider, &a->base);
-		free(a);
+		xfree(a);
 	}
-	free(s->allocs);
-	free(s->members);
-	free(s->roles);
-	free(s);
+	xfree(s->allocs);
+	xfree(s->members);
+	xfree(s->roles);
+	xfree(s);
 }

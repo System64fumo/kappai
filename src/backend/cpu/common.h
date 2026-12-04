@@ -178,13 +178,13 @@ static inline status_code cpu_buf_grow(void **p, size_t *cap_bytes, size_t need_
 									   size_t align) {
 	if (*cap_bytes >= need_bytes)
 		return OK;
-	free(*p);
+	xfree(*p);
 	*p			 = NULL;
 	size_t bytes = align > 1 ? ((need_bytes + align - 1) / align) * align : need_bytes;
 	if (align > 1)
 		*p = aligned_alloc(align, bytes);
 	else
-		*p = malloc(bytes);
+		*p = xmalloc(bytes);
 	if (!*p) {
 		*cap_bytes = 0;
 		return ERR_OUT_OF_MEMORY;
@@ -210,7 +210,7 @@ static inline float *cpu_grow_scores(cpu_priv *p, int tid, int need) {
 	}
 	if (*cap < (size_t)need) {
 		size_t want = (size_t)need > p->scores_want ? (size_t)need : p->scores_want;
-		free(*buf);
+		xfree(*buf);
 		*buf = xmalloc(want * sizeof(float));
 		*cap = want;
 	}
@@ -385,7 +385,7 @@ static inline void cpu_kv_put_f16_head(uint16_t *kd, uint16_t *vd, const float *
 static inline int *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
 	if (p->bitrev_perm_cap == m_pow2 && p->bitrev_perm_cache)
 		return p->bitrev_perm_cache;
-	free(p->bitrev_perm_cache);
+	xfree(p->bitrev_perm_cache);
 	p->bitrev_perm_cache = xmalloc((size_t)m_pow2 * sizeof(int));
 	p->bitrev_perm_cap	 = m_pow2;
 	unsigned bits		 = 0;

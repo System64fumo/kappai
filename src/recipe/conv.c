@@ -37,7 +37,7 @@ void conv_free(backend *be, conv_layer *c) {
 	weight_free(&c->w);
 	buffer_release(&c->bias);
 	buffer_release(&c->col_scratch);
-	free(c->reordered);
+	xfree(c->reordered);
 	memset(c, 0, sizeof(*c));
 }
 

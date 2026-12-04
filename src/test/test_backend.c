@@ -174,10 +174,10 @@ static void test_op_matmul(backend *ref, backend *tgt, op_family fam, const qtyp
 		compute_debug(y_ref, y_got, n);
 	record_result(fam, label, v, detail);
 
-	free(y_ref);
-	free(y_got);
-	free(x);
-	free(blocks);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(x);
+	xfree(blocks);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &y_ref_b);
@@ -254,8 +254,8 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 			compute_debug(y_ref, y_got, dim);
 		record_result(OPFAM_EMBD_LOOKUP, label, v, detail);
 	}
-	free(y_ref);
-	free(y_got);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &out_ref);
 	tgt->buffer_free(tgt, &w_tgt);
@@ -314,9 +314,9 @@ static void test_op_embd_lookup_f32(backend *ref, backend *tgt) {
 		compute_debug(y_ref, y_got, dim);
 	record_result(OPFAM_EMBD_LOOKUP, label, v, detail);
 
-	free(tab);
-	free(y_ref);
-	free(y_got);
+	xfree(tab);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &out_ref);
 	tgt->buffer_free(tgt, &w_tgt);
@@ -377,10 +377,10 @@ static void test_op_rmsnorm(backend *ref, backend *tgt, int n) {
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM, label, v, detail);
 
-	free(x);
-	free(w);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(w);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &y_ref_b);
@@ -446,10 +446,10 @@ static void test_op_rmsnorm_per_head(backend *ref, backend *tgt, int n_heads, in
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_RMSNORM_PER_HEAD, label, v, detail);
 
-	free(x);
-	free(w);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(w);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &y_ref_b);
@@ -503,9 +503,9 @@ static void test_op_rmsnorm_noweight(backend *ref, backend *tgt, int n) {
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM_NOWEIGHT, label, v, detail);
 
-	free(x);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &y_ref_b);
 	tgt->buffer_free(tgt, &x_tgt);
@@ -582,11 +582,11 @@ static void test_op_rope(backend *ref, backend *tgt, int n_heads, int head_dim, 
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE, label, v, detail);
 
-	free(vec);
-	free(cos_v);
-	free(sin_v);
-	free(y_ref);
-	free(y_got);
+	xfree(vec);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &v_ref);
 	ref->buffer_free(ref, &kc_ref);
 	ref->buffer_free(ref, &vc_ref);
@@ -674,12 +674,12 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE_EXT, label, v, detail);
 
-	free(vec);
-	free(cos_v);
-	free(sin_v);
-	free(ff);
-	free(y_ref);
-	free(y_got);
+	xfree(vec);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(ff);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &v_ref);
 	ref->buffer_free(ref, &kc_ref);
 	ref->buffer_free(ref, &vc_ref);
@@ -736,10 +736,10 @@ static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 		compute_debug(r_ref, r_got, n);
 	record_result(OPFAM_ADD_INPLACE, label, v, detail);
 
-	free(x);
-	free(y);
-	free(r_ref);
-	free(r_got);
+	xfree(x);
+	xfree(y);
+	xfree(r_ref);
+	xfree(r_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &y_ref);
 	tgt->buffer_free(tgt, &x_tgt);
@@ -792,10 +792,10 @@ static void test_op_ple_combine(backend *ref, backend *tgt, int n) {
 		compute_debug(r_ref, r_got, n);
 	record_result(OPFAM_PLE_COMBINE, label, v, detail);
 
-	free(ple);
-	free(proj);
-	free(r_ref);
-	free(r_got);
+	xfree(ple);
+	xfree(proj);
+	xfree(r_ref);
+	xfree(r_got);
 	ref->buffer_free(ref, &ple_ref);
 	ref->buffer_free(ref, &proj_ref);
 	tgt->buffer_free(tgt, &ple_tgt);
@@ -854,10 +854,10 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 		compute_debug(r_ref, r_got, n);
 	record_result(OPFAM_RMSNORM_ADD, label, v, detail);
 
-	free(x);
-	free(residual);
-	free(r_ref);
-	free(r_got);
+	xfree(x);
+	xfree(residual);
+	xfree(r_ref);
+	xfree(r_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &r_ref_b);
@@ -927,10 +927,10 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 				compute_debug(r_bref, r_bgot, m * n);
 			record_result(OPFAM_RMSNORM_ADD, blabel, bv, bdetail);
 
-			free(xb);
-			free(rb);
-			free(r_bref);
-			free(r_bgot);
+			xfree(xb);
+			xfree(rb);
+			xfree(r_bref);
+			xfree(r_bgot);
 			ref->buffer_free(ref, &x_br);
 			ref->buffer_free(ref, &w_br);
 			ref->buffer_free(ref, &r_br);
@@ -941,7 +941,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 			tgt->buffer_free(tgt, &y_bt);
 		}
 	}
-	free(w);
+	xfree(w);
 }
 
 static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int k) {
@@ -1005,11 +1005,11 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 		compute_debug(r_ref, r_got, m * n);
 	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
 
-	free(w);
-	free(g);
-	free(u);
-	free(r_ref);
-	free(r_got);
+	xfree(w);
+	xfree(g);
+	xfree(u);
+	xfree(r_ref);
+	xfree(r_got);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &g_ref);
 	ref->buffer_free(ref, &u_ref);
@@ -1086,10 +1086,10 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 		compute_debug(y_ref, y_got, m * n);
 	record_result(OPFAM_MATMUL, label, v, detail);
 
-	free(y_ref);
-	free(y_got);
-	free(x);
-	free(blocks);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(x);
+	xfree(blocks);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &y_ref_b);
@@ -1157,10 +1157,10 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_BATCH_PARITY, label, vip, detail);
 
-	free(x);
-	free(w);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(w);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &xr);
 	ref->buffer_free(ref, &wr);
 	ref->buffer_free(ref, &yr);
@@ -1221,10 +1221,10 @@ static void test_op_ffn_activate(backend *ref, backend *tgt, int n) {
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE, label, v, detail);
 
-	free(g);
-	free(u);
-	free(y_ref);
-	free(y_got);
+	xfree(g);
+	xfree(u);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &g_ref);
 	ref->buffer_free(ref, &u_ref);
 	ref->buffer_free(ref, &o_ref);
@@ -1288,10 +1288,10 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
 
-	free(g);
-	free(u);
-	free(y_ref);
-	free(y_got);
+	xfree(g);
+	xfree(u);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &g_ref);
 	ref->buffer_free(ref, &u_ref);
 	ref->buffer_free(ref, &o_ref);
@@ -1395,14 +1395,14 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	record_result(OPFAM_ATTENTION, label, v, detail);
 
 	for (int t = 0; t < n_t; t++) {
-		free(k_all[t]);
-		free(v_all[t]);
+		xfree(k_all[t]);
+		xfree(v_all[t]);
 	}
-	free(k_all);
-	free(v_all);
-	free(q);
-	free(y_ref);
-	free(y_got);
+	xfree(k_all);
+	xfree(v_all);
+	xfree(q);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &ki_ref);
 	ref->buffer_free(ref, &vi_ref);
 	ref->buffer_free(ref, &q_ref);
@@ -1488,8 +1488,8 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 		tgt->buffer_free(tgt, &k_in_tgt);
 		tgt->buffer_free(tgt, &v_in_tgt);
 	}
-	free(kbuf);
-	free(vbuf);
+	xfree(kbuf);
+	xfree(vbuf);
 	ref->attention_swa(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads,
 					   head_dim, n_ctx, 0, scale, sliding_window, n_kv_heads);
 	if (ref && ref->synchronize)
@@ -1515,9 +1515,9 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION_SWA, label, v, detail);
 
-	free(q);
-	free(y_ref);
-	free(y_got);
+	xfree(q);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &q_ref);
 	ref->buffer_free(ref, &out_ref);
 	ref->buffer_free(ref, &kc_ref);
@@ -1607,18 +1607,18 @@ static void test_op_kv_batch_put_layers(backend *b, int compacted) {
 		}
 		if (lw > worst)
 			worst = lw;
-		free(r);
+		xfree(r);
 	}
 	char detail[192];
 	snprintf(detail, sizeof(detail), "max_abs=%.3e over %d layers (hd %d/%d/%d, window %d)", worst,
 			 n_layers, LHD[0], LHD[1], LHD[2], window);
 	record_result(OPFAM_KV_QUANT_PARITY, label, worst < 2e-2f ? V_PASS : V_FAIL, detail);
-	free(kf);
-	free(vf);
-	free(qf);
-	free(got);
-	free(krow);
-	free(vrow);
+	xfree(kf);
+	xfree(vf);
+	xfree(qf);
+	xfree(got);
+	xfree(krow);
+	xfree(vrow);
 	b->buffer_free(b, &kb);
 	b->buffer_free(b, &vb);
 	b->buffer_free(b, &qb);
@@ -1749,7 +1749,7 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 			float *r_ref = ref_softmax_attn(qf + (size_t)p * n, kf, vf, n_heads, n_kv_heads,
 											head_dim, t0, p + 1, scale);
 			memcpy(r, r_ref, (size_t)n * sizeof(float));
-			free(r_ref);
+			xfree(r_ref);
 		}
 		float ma = 0.0f;
 		for (int i = 0; i < n; i++) {
@@ -1763,7 +1763,7 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 			memcpy(y_ref, r, (size_t)n * sizeof(float));
 			memcpy(y_worst, y_all + (size_t)p * n, (size_t)n * sizeof(float));
 		}
-		free(r);
+		xfree(r);
 	}
 
 	if (worst_step < 0) {
@@ -1793,10 +1793,10 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 	if (y_out)
 		*y_out = y_all;
 	else
-		free(y_all);
-	free(y_ref);
-	free(y_worst);
-	free(base_at);
+		xfree(y_all);
+	xfree(y_ref);
+	xfree(y_worst);
+	xfree(base_at);
 	b->buffer_free(b, &ki);
 	b->buffer_free(b, &vi);
 	b->buffer_free(b, &qb);
@@ -1804,9 +1804,9 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 	b->buffer_free(b, &kc);
 	b->buffer_free(b, &vc);
 done_alloc:
-	free(qf);
-	free(kf);
-	free(vf);
+	xfree(qf);
+	xfree(kf);
+	xfree(vf);
 }
 
 static void test_op_attention_swa_compact_parity(backend *b, kv_quant_type kq, int n_heads,
@@ -1839,7 +1839,7 @@ static void test_op_attention_swa_compact_parity(backend *b, kv_quant_type kq, i
 		return;
 	test_op_attention_swa_slide(b, n_heads, n_kv_heads, head_dim, n_ctx, n_steps, sliding_window,
 								flash, n_prefill, 1, kq, y_full, NULL, 1);
-	free(y_full);
+	xfree(y_full);
 }
 
 static void test_op_attention_mla(backend *ref, backend *tgt, int n_heads, int qk_head, int qk_rope,
@@ -1925,16 +1925,16 @@ static void test_op_attention_mla(backend *ref, backend *tgt, int n_heads, int q
 	record_result(OPFAM_ATTENTION_MLA, label, v, detail);
 
 	for (int t = 0; t < n_t; t++)
-		free(kv_a_all[t]);
-	free(kv_a_all);
-	free(q);
-	free(norm_w);
-	free(k_b);
-	free(v_b);
-	free(rope_cos);
-	free(rope_sin);
-	free(y_ref);
-	free(y_got);
+		xfree(kv_a_all[t]);
+	xfree(kv_a_all);
+	xfree(q);
+	xfree(norm_w);
+	xfree(k_b);
+	xfree(v_b);
+	xfree(rope_cos);
+	xfree(rope_sin);
+	xfree(y_ref);
+	xfree(y_got);
 	{
 		backend *b = ref;
 		b->buffer_free(b, &ref_s.kc);
@@ -2061,16 +2061,16 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 			compute_debug(v_ref_f, v_got_f, n_kv);
 		record_result(OPFAM_KV_PUT, label, vv, detail);
 
-		free(k);
-		free(v);
-		free(k_ref);
-		free(v_ref);
-		free(k_got);
-		free(v_got);
-		free(k_ref_f);
-		free(k_got_f);
-		free(v_ref_f);
-		free(v_got_f);
+		xfree(k);
+		xfree(v);
+		xfree(k_ref);
+		xfree(v_ref);
+		xfree(k_got);
+		xfree(v_got);
+		xfree(k_ref_f);
+		xfree(k_got_f);
+		xfree(v_ref_f);
+		xfree(v_got_f);
 		ref->buffer_free(ref, &ki_ref);
 		ref->buffer_free(ref, &vi_ref);
 		ref->buffer_free(ref, &kc_ref);
@@ -2177,14 +2177,14 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	record_result(OPFAM_KV_PUT, label, v, detail);
 
 	for (int t = 0; t < n_t; t++) {
-		free(k_all[t]);
-		free(v_all[t]);
+		xfree(k_all[t]);
+		xfree(v_all[t]);
 	}
-	free(k_all);
-	free(v_all);
-	free(q);
-	free(y_ref);
-	free(y_got);
+	xfree(k_all);
+	xfree(v_all);
+	xfree(q);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &ki_ref);
 	ref->buffer_free(ref, &vi_ref);
 	ref->buffer_free(ref, &q_ref);
@@ -2336,9 +2336,9 @@ static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int
 		int dl = (int)strlen(detail);
 		snprintf(detail + dl, sizeof(detail) - dl,
 				 " | indirect: batch-written cache vs per-row cache, same backend");
-		free(q);
-		free(y_batch);
-		free(y_rows);
+		xfree(q);
+		xfree(y_batch);
+		xfree(y_rows);
 		tgt->buffer_free(tgt, &q_tgt);
 		tgt->buffer_free(tgt, &out_a);
 		tgt->buffer_free(tgt, &out_b);
@@ -2349,8 +2349,8 @@ static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int
 record:
 	record_result(OPFAM_KV_PUT, label, v, detail);
 
-	free(k_all);
-	free(v_all);
+	xfree(k_all);
+	xfree(v_all);
 	ref->buffer_free(ref, &ki_ref);
 	ref->buffer_free(ref, &vi_ref);
 	ref->buffer_free(ref, &kc_ref);
@@ -2470,8 +2470,8 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 	}
 	float *y_ref =
 		ref_softmax_attn(q, k_flat, v_flat, n_kv_heads, n_kv_heads, head_dim, 0, n_t, scale);
-	free(k_flat);
-	free(v_flat);
+	xfree(k_flat);
+	xfree(v_flat);
 
 	for (int fl = 0; fl < 2; fl++) {
 		status_code s_got = b->attention(b, &q_q8_b, &kc_q8, &vc_q8, &out_q8, 0, pos, n_kv_heads,
@@ -2497,11 +2497,11 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 					 " | kv cache quant parity: %s attention output vs f32 reference", qn[ci]);
 			record_result(OPFAM_KV_QUANT_PARITY, flabel, v, detail);
 		}
-		free(y_q8);
+		xfree(y_q8);
 	}
 	for (int fl = 0; fl < 2; fl++)
-		free(y_f16[fl]);
-	free(y_ref);
+		xfree(y_f16[fl]);
+	xfree(y_ref);
 	b->buffer_free(b, &ki_q8);
 	b->buffer_free(b, &vi_q8);
 	b->buffer_free(b, &q_q8_b);
@@ -2517,12 +2517,12 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 
 cleanup_ref:
 	for (int t = 0; t < n_t; t++) {
-		free(k_all[t]);
-		free(v_all[t]);
+		xfree(k_all[t]);
+		xfree(v_all[t]);
 	}
-	free(k_all);
-	free(v_all);
-	free(q);
+	xfree(k_all);
+	xfree(v_all);
+	xfree(q);
 	b->buffer_free(b, &ki_ref);
 	b->buffer_free(b, &vi_ref);
 	b->buffer_free(b, &q_ref_b);
@@ -2634,8 +2634,8 @@ static void test_model_kv_size_shared(void) {
 			: V_FAIL;
 	record_result(OPFAM_KV_PUT, label, v, detail);
 
-	free(m.layer_dims.is_global_layer);
-	free(m.layers);
+	xfree(m.layer_dims.is_global_layer);
+	xfree(m.layers);
 }
 
 static void test_kv_size_matches_alloc(backend *b, int compacted) {
@@ -2684,8 +2684,8 @@ static void test_kv_size_matches_alloc(backend *b, int compacted) {
 	record_result(OPFAM_KV_PUT, label, (sa == OK && alloc == expect) ? V_PASS : V_FAIL, detail);
 	if (sa == OK)
 		b->kv_free(b, &k, &v);
-	free(hd);
-	free(kvh);
+	xfree(hd);
+	xfree(kvh);
 }
 
 static void test_op_kv_packed_layers(backend *b, kv_quant_type kq) {
@@ -2781,7 +2781,7 @@ static void test_op_kv_packed_layers(backend *b, kv_quant_type kq) {
 			worst_reld2 = reld;
 			worst		= l;
 		}
-		free(ref);
+		xfree(ref);
 		if (s_got != OK) {
 			snprintf(worst_d, sizeof(worst_d), "attention layer %d -> %d", l, (int)s_got);
 			break;
@@ -2793,12 +2793,12 @@ static void test_op_kv_packed_layers(backend *b, kv_quant_type kq) {
 	if (v != V_PASS)
 		compute_debug(out, out, 1);
 
-	free(out);
-	free(k_store);
-	free(v_store);
-	free(q);
-	free(k_in);
-	free(v_in);
+	xfree(out);
+	xfree(k_store);
+	xfree(v_store);
+	xfree(q);
+	xfree(k_in);
+	xfree(v_in);
 	b->buffer_free(b, &kb);
 	b->buffer_free(b, &vb);
 	b->buffer_free(b, &qb);
@@ -2882,7 +2882,7 @@ static void test_op_argmax(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_ARGMAX, label, V_FAIL, detail);
 	}
 
-	free(logits);
+	xfree(logits);
 	ref->buffer_free(ref, &l_ref);
 	tgt->buffer_free(tgt, &l_tgt);
 }
@@ -2968,11 +2968,11 @@ static void test_op_matmul_residual(backend *ref, backend *tgt, const qtype_info
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_MATMUL_RESIDUAL, label, v, detail);
 
-	free(y_ref);
-	free(y_got);
-	free(x);
-	free(residual);
-	free(blocks);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(x);
+	xfree(residual);
+	xfree(blocks);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &r_ref);
@@ -3077,14 +3077,14 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 		compute_debug(k_ref, k_got, nk);
 	record_result(OPFAM_ROPE_QK, label, vk, detail);
 
-	free(q);
-	free(k);
-	free(cos_v);
-	free(sin_v);
-	free(q_ref);
-	free(k_ref);
-	free(q_got);
-	free(k_got);
+	xfree(q);
+	xfree(k);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(q_ref);
+	xfree(k_ref);
+	xfree(q_got);
+	xfree(k_got);
 	ref->buffer_free(ref, &q_ref_b);
 	ref->buffer_free(ref, &k_ref_b);
 	ref->buffer_free(ref, &kc_ref);
@@ -3177,14 +3177,14 @@ static void test_op_partial_rope_qk(backend *ref, backend *tgt, int n_heads, int
 
 	ref->rope_neox = saved_ref;
 	tgt->rope_neox = saved_tgt;
-	free(q);
-	free(k);
-	free(cos_v);
-	free(sin_v);
-	free(q_ref);
-	free(k_ref);
-	free(q_got);
-	free(k_got);
+	xfree(q);
+	xfree(k);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(q_ref);
+	xfree(k_ref);
+	xfree(q_got);
+	xfree(k_got);
 	ref->buffer_free(ref, &q_ref_b);
 	ref->buffer_free(ref, &k_ref_b);
 	tgt->buffer_free(tgt, &q_tgt_b);
@@ -3280,11 +3280,11 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 		tgt->buffer_free(tgt, &au);
 	}
 
-	free(mixed);
-	free(q_ref);
-	free(g_ref);
-	free(q_got);
-	free(g_got);
+	xfree(mixed);
+	xfree(q_ref);
+	xfree(g_ref);
+	xfree(q_got);
+	xfree(g_got);
 	ref->buffer_free(ref, &mb);
 	ref->buffer_free(ref, &qb);
 	ref->buffer_free(ref, &gb);
@@ -3337,10 +3337,10 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 		compute_debug(o_ref, o_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, v, detail);
 
-	free(o);
-	free(g);
-	free(o_ref);
-	free(o_got);
+	xfree(o);
+	xfree(g);
+	xfree(o_ref);
+	xfree(o_got);
 	ref->buffer_free(ref, &ob);
 	ref->buffer_free(ref, &gb);
 	tgt->buffer_free(tgt, &ob2);
@@ -3361,7 +3361,7 @@ static float *test_dequant_weight_rows(backend *ref, const buffer *w_ref, const 
 	ref->buffer_free(ref, &row);
 	if (st == OK)
 		return wf;
-	free(wf);
+	xfree(wf);
 	return NULL;
 }
 
@@ -3382,12 +3382,12 @@ static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
 	if (st == OK)
 		ref->buffer_read_f32(ref, &yb, y, n * m);
 	else {
-		free(y);
+		xfree(y);
 		y = NULL;
 	}
 	ref->buffer_free(ref, &wb);
 	ref->buffer_free(ref, &yb);
-	free(wf);
+	xfree(wf);
 	return y;
 }
 
@@ -3404,7 +3404,7 @@ static void test_batch_cross_compare(backend *ref, const buffer *w_ref, const bu
 	float *y_float_act = test_float_activation_reference(ref, w_ref, qt, x_ref, n, k, m);
 	test_parity_compare(OPFAM_BATCH_PARITY, label, y_float_act ? y_float_act : y_quant_act, y_tgt,
 						n * m, "loose");
-	free(y_float_act);
+	xfree(y_float_act);
 }
 
 static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_info *qt, int n, int k,
@@ -3472,16 +3472,16 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 			tgt->buffer_read_f32(tgt, &yb_tgt, y_tgt, n * m);
 		snprintf(label, sizeof(label), "%s batch cross N=%d K=%d M=%d", qt->name, n, k, m);
 		test_batch_cross_compare(ref, &w_ref, &xb_ref, label, qt, y_batch, y_tgt, n, k, m, s_tgt);
-		free(y_tgt);
+		xfree(y_tgt);
 		tgt->buffer_free(tgt, &w_tgt);
 		tgt->buffer_free(tgt, &xb_tgt);
 		tgt->buffer_free(tgt, &yb_tgt);
 	}
 
-	free(blocks);
-	free(x);
-	free(y_batch);
-	free(y_single);
+	xfree(blocks);
+	xfree(x);
+	xfree(y_batch);
+	xfree(y_single);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &xb_ref);
 	ref->buffer_free(ref, &yb_ref);
@@ -3585,7 +3585,7 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 						y_tgt[rr * n] - 500.0, y_tgt[rr * n + 1], y_batch[rr * n]);
 		}
 		test_parity_compare_status(OPFAM_BATCH_PARITY, label, y_batch, y_tgt, n * m, s_tgt);
-		free(y_tgt);
+		xfree(y_tgt);
 		tgt->buffer_free(tgt, &kc_tgt);
 		tgt->buffer_free(tgt, &vc_tgt);
 		tgt->buffer_free(tgt, &ki_tgt);
@@ -3594,11 +3594,11 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 		tgt->buffer_free(tgt, &yb_tgt);
 	}
 
-	free(q);
-	free(k_all);
-	free(v_all);
-	free(y_batch);
-	free(y_single);
+	xfree(q);
+	xfree(k_all);
+	xfree(v_all);
+	xfree(y_batch);
+	xfree(y_single);
 	ref->buffer_free(ref, &kc_ref);
 	ref->buffer_free(ref, &vc_ref);
 	ref->buffer_free(ref, &ki_ref);
@@ -3675,15 +3675,15 @@ static void test_batch_rope_parity(backend *ref, backend *tgt, int n_heads, int 
 		snprintf(label, sizeof(label), "rope batch cross h=%d d=%d pos=%d m=%d", n_heads, head_dim,
 				 pos_start, m);
 		test_parity_compare_status(OPFAM_BATCH_PARITY, label, y_batch, y_tgt, N * m, s_tgt);
-		free(y_tgt);
+		xfree(y_tgt);
 		tgt->buffer_free(tgt, &vb_tgt);
 	}
 
-	free(vec);
-	free(cos_v);
-	free(sin_v);
-	free(y_batch);
-	free(y_single);
+	xfree(vec);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(y_batch);
+	xfree(y_single);
 	ref->buffer_free(ref, &vb_ref);
 }
 
@@ -3737,10 +3737,10 @@ static void test_edge_rmsnorm_zeros(backend *ref, backend *tgt) {
 		record_result(OPFAM_EDGE_CASE, label, v, detail);
 	}
 
-	free(x);
-	free(w);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(w);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &x_ref);
 	ref->buffer_free(ref, &w_ref);
 	ref->buffer_free(ref, &y_ref_b);
@@ -3810,10 +3810,10 @@ static void test_edge_determinism(backend *ref, backend *tgt) {
 		record_result(OPFAM_EDGE_CASE, label, V_FAIL, detail);
 	}
 
-	free(y1);
-	free(y2);
-	free(x);
-	free(blocks);
+	xfree(y1);
+	xfree(y2);
+	xfree(x);
+	xfree(blocks);
 	tgt->buffer_free(tgt, &w_tgt);
 	tgt->buffer_free(tgt, &x_tgt);
 	tgt->buffer_free(tgt, &y1_tgt);
@@ -3858,7 +3858,7 @@ static void test_edge_argmax_all_equal(backend *ref, backend *tgt) {
 		record_result(OPFAM_EDGE_CASE, label, V_FAIL, detail);
 	}
 
-	free(logits);
+	xfree(logits);
 	ref->buffer_free(ref, &l_ref);
 	tgt->buffer_free(tgt, &l_tgt);
 }
@@ -3924,10 +3924,10 @@ static void test_edge_ffn_activate_extremes(backend *ref, backend *tgt) {
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_EDGE_CASE, label, v, detail);
 
-	free(g);
-	free(u);
-	free(y_ref);
-	free(y_got);
+	xfree(g);
+	xfree(u);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &g_ref);
 	ref->buffer_free(ref, &u_ref);
 	ref->buffer_free(ref, &o_ref);
@@ -4008,11 +4008,11 @@ static void test_edge_rope_identity_table(backend *ref, backend *tgt) {
 		}
 	}
 
-	free(x);
-	free(cos_v);
-	free(sin_v);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(cos_v);
+	xfree(sin_v);
+	xfree(y_ref);
+	xfree(y_got);
 	ref->buffer_free(ref, &kc_ref);
 	ref->buffer_free(ref, &vc_ref);
 	ref->buffer_free(ref, &x_ref);
@@ -4146,10 +4146,10 @@ static void test_multi_batch_shared_input(backend *ref, backend *tgt, uint32_t m
 					 &outputs[0], &outputs[1], &outputs[2]};
 	rs_free(tgt, all, 7);
 	for (int i = 0; i < 3; i++)
-		free(raw[i]);
-	free(x);
-	free(expected);
-	free(got);
+		xfree(raw[i]);
+	xfree(x);
+	xfree(expected);
+	xfree(got);
 }
 
 static void test_ffn_activate_fused_batch(backend *tgt, int n, int m, int activation) {
@@ -4196,9 +4196,9 @@ static void test_ffn_activate_fused_batch(backend *tgt, int n, int m, int activa
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
 	buffer *all[] = {&input, &reference, &output};
 	rs_free(tgt, all, 3);
-	free(x);
-	free(expected);
-	free(got);
+	xfree(x);
+	xfree(expected);
+	xfree(got);
 }
 
 static void rs_skip(const char *label, const char *why) {
@@ -4263,10 +4263,10 @@ static void test_rs_embd_fill_rows(backend *ref, backend *tgt, uint32_t type, in
 	status_code s =
 		rs_embd_fill_rows(tgt, qt, blocks, vocab, dim, tokens, n_rows, scale, junk, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, n, s);
-	free(blocks);
-	free(junk);
-	free(y_ref);
-	free(y_got);
+	xfree(blocks);
+	xfree(junk);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static void test_rs_ffn_inplace(backend *ref, backend *tgt, int n, int activation) {
@@ -4301,10 +4301,10 @@ static void test_rs_ffn_inplace(backend *ref, backend *tgt, int n, int activatio
 	buffer *tb[] = {&g_tgt, &u_tgt};
 	rs_free(ref, rb, 3);
 	rs_free(tgt, tb, 2);
-	free(g);
-	free(u);
-	free(y_ref);
-	free(y_got);
+	xfree(g);
+	xfree(u);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_ple_chain(backend *b, const qtype_info *qt, const void *gate_blocks,
@@ -4353,13 +4353,13 @@ static void test_rs_ple_chain(backend *ref, backend *tgt) {
 	rs_ple_chain(ref, qt, gate_blocks, proj_blocks, norm_w, x, slice, y_ref);
 	status_code s = rs_ple_chain(tgt, qt, gate_blocks, proj_blocks, norm_w, x, slice, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, RS_DIM, s);
-	free(gate_blocks);
-	free(proj_blocks);
-	free(norm_w);
-	free(x);
-	free(slice);
-	free(y_ref);
-	free(y_got);
+	xfree(gate_blocks);
+	xfree(proj_blocks);
+	xfree(norm_w);
+	xfree(x);
+	xfree(slice);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_ffn_chain(backend *b, const qtype_info *qt, const void *gate_blocks,
@@ -4430,12 +4430,12 @@ static void test_rs_ffn_chain(backend *ref, backend *tgt, int inter, int m) {
 	rs_ffn_chain(ref, qt, gate_blocks, up_blocks, down_blocks, inter, m, x, y_ref);
 	status_code s = rs_ffn_chain(tgt, qt, gate_blocks, up_blocks, down_blocks, inter, m, x, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, m * RS_DIM, s);
-	free(gate_blocks);
-	free(up_blocks);
-	free(down_blocks);
-	free(x);
-	free(y_ref);
-	free(y_got);
+	xfree(gate_blocks);
+	xfree(up_blocks);
+	xfree(down_blocks);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_qkv(backend *b, int fused, const qtype_info *const qt[3],
@@ -4498,10 +4498,10 @@ static void test_rs_qkv_multi(backend *ref, backend *tgt, int n_q, int n_kv, int
 	status_code s = rs_qkv(tgt, 1, qt, (const void *const *)blocks, n, k, x, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, total, s);
 	for (int i = 0; i < 3; i++)
-		free(blocks[i]);
-	free(x);
-	free(y_ref);
-	free(y_got);
+		xfree(blocks[i]);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_unary(backend *b, int softcap, int n, float param, const float *x,
@@ -4530,9 +4530,9 @@ static void test_rs_unary(backend *ref, backend *tgt, int softcap, int n, float 
 	rs_unary(ref, softcap, n, param, x, y_ref);
 	status_code s = rs_unary(tgt, softcap, n, param, x, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, n, s);
-	free(x);
-	free(y_ref);
-	free(y_got);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_copy_slices(backend *b, const float *dst_init, const float *src_init,
@@ -4574,10 +4574,10 @@ static void test_rs_copy_slices(backend *ref, backend *tgt, int total, int dst_o
 	rs_copy_slices(ref, d, s, total, dst_off, src_off, len, y_ref);
 	status_code st = rs_copy_slices(tgt, d, s, total, dst_off, src_off, len, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, total, st);
-	free(d);
-	free(s);
-	free(y_ref);
-	free(y_got);
+	xfree(d);
+	xfree(s);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static status_code rs_kv_mixed(backend *b, int n_kv, int n_steps, const float *kf, const float *vf,
@@ -4646,11 +4646,11 @@ static void test_rs_kv_mixed(backend *ref, backend *tgt, int n_kv) {
 	rs_kv_mixed(ref, n_kv, n_steps, kf, vf, qf, y_ref);
 	status_code s = rs_kv_mixed(tgt, n_kv, n_steps, kf, vf, qf, y_got);
 	test_parity_compare_status(RS_FAM, label, y_ref, y_got, (int)q_n, s);
-	free(kf);
-	free(vf);
-	free(qf);
-	free(y_ref);
-	free(y_got);
+	xfree(kf);
+	xfree(vf);
+	xfree(qf);
+	xfree(y_ref);
+	xfree(y_got);
 }
 
 static void run_real_shape_tests(backend *ref, backend *tgt) {
@@ -4722,7 +4722,7 @@ static buffer nop_scratch(backend *b, const float *data, int n) {
 static buffer nop_zeros(backend *b, int n) {
 	float *zeros = xcalloc((size_t)n, sizeof(float));
 	buffer buf	 = nop_scratch(b, zeros, n);
-	free(zeros);
+	xfree(zeros);
 	return buf;
 }
 
@@ -4849,7 +4849,7 @@ static void test_op_hc_pre(backend *ref, backend *tgt) {
 	nop_hc_pre_run(ref, dt, y_ref);
 	status_code st = nop_hc_pre_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_HC_PRE, label, y_ref, y_tgt, HCP_DIM + HCP_COEF, st);
-	free(dt);
+	xfree(dt);
 }
 
 static status_code nop_kda_run(backend *b, const nop_kda_data *dt, float *out) {
@@ -4942,7 +4942,7 @@ static void test_op_kda(backend *ref, backend *tgt) {
 	nop_kda_run(ref, dt, y_ref);
 	status_code st = nop_kda_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_KDA, label, y_ref, y_tgt, KDA_STEPS * KDA_DIM, st);
-	free(dt);
+	xfree(dt);
 }
 
 static status_code nop_mla_run(backend *b, const nop_mla_data *dt, float *out) {
@@ -5078,7 +5078,7 @@ static void test_op_gdn(backend *ref, backend *tgt) {
 	nop_gdn_run(ref, dt, y_ref);
 	status_code st = nop_gdn_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_GDN, label, y_ref, y_tgt, 3 * GDN_VALUE_DIM, st);
-	free(dt);
+	xfree(dt);
 }
 
 static void test_op_mla_absorbed(backend *ref, backend *tgt) {
@@ -5101,7 +5101,7 @@ static void test_op_mla_absorbed(backend *ref, backend *tgt) {
 	nop_mla_run(ref, dt, y_ref);
 	status_code st = nop_mla_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_MLA_ABSORBED, label, y_ref, y_tgt, MLA_STEPS * MLA_DIM, st);
-	free(dt);
+	xfree(dt);
 }
 
 static void run_native_exec_op_tests(backend *ref, backend *tgt) {

@@ -503,7 +503,7 @@ static char *read_file(const char *path, size_t *out_len, char *err, size_t errl
 	char *data = xmalloc((size_t)sz + 1);
 	if (fread(data, 1, (size_t)sz, fp) != (size_t)sz) {
 		snprintf(err, errlen, "cannot read '%s': %s", path, strerror(errno));
-		free(data);
+		xfree(data);
 		fclose(fp);
 		return NULL;
 	}
@@ -838,7 +838,7 @@ static int sc_load_impl(const char *path, saved_config *sc, bool lenient, ini_wa
 		memcpy(sc->name, base, bl);
 		sc->name[bl] = '\0';
 	}
-	free(data);
+	xfree(data);
 	return rc;
 }
 

@@ -247,10 +247,10 @@ status_code diffusion_generate(diffusion_model *dm, const diffusion_params *p,
 		if (s == OK)
 			image_drop_opaque_alpha(out);
 	}
-	free(x);
-	free(v);
-	free(v_uncond);
-	free(x0);
-	free(sigmas);
+	xfree(x);
+	xfree(v);
+	xfree(v_uncond);
+	xfree(x0);
+	xfree(sigmas);
 	return s;
 }

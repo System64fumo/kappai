@@ -223,7 +223,7 @@ static status_code coop_export_layer(coop_board *b, coop_lane *lane, coop_range 
 		buf			   = xmalloc(bytes);
 		status_code st = kvcache_export_range(lane->kv, lane->m, layer, r->pos_start, r->n, buf);
 		if (st != OK) {
-			free(buf);
+			xfree(buf);
 			return st;
 		}
 	}
@@ -233,8 +233,8 @@ static status_code coop_export_layer(coop_board *b, coop_lane *lane, coop_range 
 		state		   = xmalloc(state_bytes);
 		status_code st = kvcache_export_state(lane->kv, lane->m, layer, state);
 		if (st != OK) {
-			free(buf);
-			free(state);
+			xfree(buf);
+			xfree(state);
 			return st;
 		}
 	}
@@ -275,7 +275,7 @@ static status_code coop_wait_layer(coop_board *b, coop_lane *lane, coop_range *r
 static void coop_consume(coop_board *b, coop_range *r, int layer) {
 	pthread_mutex_lock(&b->mu);
 	if (--r->left[layer] == 0) {
-		free(r->stage[layer]);
+		xfree(r->stage[layer]);
 		r->stage[layer] = NULL;
 	}
 	pthread_mutex_unlock(&b->mu);
@@ -326,7 +326,7 @@ static status_code coop_after(void *ud, int layer) {
 	if (st == OK && g->range > 0) {
 		coop_range *prev = &g->board->ranges[g->range - 1];
 		pthread_mutex_lock(&g->board->mu);
-		free(prev->state[layer]);
+		xfree(prev->state[layer]);
 		prev->state[layer] = NULL;
 		pthread_mutex_unlock(&g->board->mu);
 	}
@@ -487,7 +487,7 @@ static status_code coop_prepare_lanes(coop *k, coop_board *b, int rows) {
 		lane->busy_until_us = 0;
 		atomic_store(&lane->flight_rows, 0);
 		atomic_store(&lane->flight_layers, 0);
-		free(lane->cursor);
+		xfree(lane->cursor);
 		lane->cursor   = xcalloc((size_t)b->n_layers, sizeof(int));
 		status_code st = compute_scratch_ensure(lane->scratch, lane->m, lane->kv->n_ctx);
 		if (st != OK)
@@ -535,16 +535,16 @@ static status_code coop_run_lanes(coop *k, coop_board *b) {
 static void coop_release_board(coop *k, coop_board *b) {
 	for (int i = 0; i < b->n_ranges; i++) {
 		for (int layer = 0; layer < b->n_layers; layer++) {
-			free(b->ranges[i].stage[layer]);
-			free(b->ranges[i].state[layer]);
+			xfree(b->ranges[i].stage[layer]);
+			xfree(b->ranges[i].state[layer]);
 		}
-		free(b->ranges[i].stage);
-		free(b->ranges[i].state);
-		free(b->ranges[i].left);
+		xfree(b->ranges[i].stage);
+		xfree(b->ranges[i].state);
+		xfree(b->ranges[i].left);
 	}
-	free(b->ranges);
+	xfree(b->ranges);
 	for (int i = 0; i < k->n_lanes; i++) {
-		free(k->lanes[i].cursor);
+		xfree(k->lanes[i].cursor);
 		k->lanes[i].cursor = NULL;
 	}
 	pthread_mutex_destroy(&b->mu);
@@ -672,8 +672,8 @@ static void coop_lane_free(coop_lane *lane) {
 		kvcache_free(&lane->own_kv);
 		model_free(&lane->own_m);
 	}
-	free(lane->ids);
-	free(lane->cursor);
+	xfree(lane->ids);
+	xfree(lane->cursor);
 	memset(lane, 0, sizeof(*lane));
 }
 
@@ -682,7 +682,7 @@ void coop_close(coop *k) {
 		return;
 	for (int i = 0; i < k->n_lanes; i++)
 		coop_lane_free(&k->lanes[i]);
-	free(k);
+	xfree(k);
 }
 
 static status_code coop_lane_load(coop_lane *lane, const context *c, const config *cfg, backend *be,
@@ -727,13 +727,16 @@ static status_code coop_lane_load(coop_lane *lane, const context *c, const confi
 		if (*why)
 			st = ERR_UNSUPPORTED;
 	}
+	mem_alloc_class kv_prev = mem_account_set_class(MEM_ALLOC_KV);
 	if (st == OK)
 		st = kvcache_init(&lane->own_kv, &lane->own_m, c->n_ctx, c->kv.kv_quant);
 	if (st != OK) {
+		mem_account_set_class(kv_prev);
 		*why = "kv init";
 		return st;
 	}
 	st = kvcache_adopt_device_conv_state(&lane->own_kv, &lane->own_m);
+	mem_account_set_class(kv_prev);
 	if (st != OK)
 		*why = "conv state";
 	lane->own_scratch.interrupt		= &c->interrupt;

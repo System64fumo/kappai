@@ -38,7 +38,7 @@ static status_code encode_one(context *ctx, const text_encoder_spec *spec, const
 	out->rows	= total - skip;
 	out->hidden = xmalloc((size_t)out->rows * dim * sizeof(float));
 	memcpy(out->hidden, all + (size_t)skip * dim, (size_t)out->rows * dim * sizeof(float));
-	free(all);
+	xfree(all);
 	return s;
 }
 
@@ -60,9 +60,9 @@ status_code text_encoder_open(const text_encoder_spec *spec, text_encoder **out)
 
 	status_code s = context_init(&enc->ctx, &cfg);
 	if (s != OK) {
-		free(enc->llm_path);
-		free(enc->device);
-		free(enc);
+		xfree(enc->llm_path);
+		xfree(enc->device);
+		xfree(enc);
 		return s;
 	}
 	enc->ids  = xmalloc((size_t)spec->ctx_tokens * sizeof(int32_t));
@@ -84,13 +84,13 @@ void text_encoder_close(text_encoder *enc) {
 	if (!enc)
 		return;
 	context_free(&enc->ctx);
-	free(enc->ids);
-	free(enc->llm_path);
-	free(enc->device);
-	free(enc);
+	xfree(enc->ids);
+	xfree(enc->llm_path);
+	xfree(enc->device);
+	xfree(enc);
 }
 
 void text_encoding_free(text_encoding *e) {
-	free(e->hidden);
+	xfree(e->hidden);
 	memset(e, 0, sizeof(*e));
 }

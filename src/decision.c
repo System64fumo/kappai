@@ -88,7 +88,7 @@ decision_model *decision_open(const gguf_ctx *g, char *err, size_t err_len) {
 	}
 	dm->tmpl = jinja_compile(tmpl_src, err, err_len);
 	if (!dm->tmpl) {
-		free(dm);
+		xfree(dm);
 		return NULL;
 	}
 	return dm;
@@ -98,7 +98,7 @@ void decision_close(decision_model *dm) {
 	if (!dm)
 		return;
 	jinja_program_free(dm->tmpl);
-	free(dm);
+	xfree(dm);
 }
 
 int32_t decision_single_token(tokenizer *tok, const char *text) {
@@ -148,16 +148,16 @@ static bool is_payload(json_object *v) {
 
 static void question_free(decision_question *q) {
 	for (int i = 0; i < q->n_options; i++)
-		free(q->options[i].key);
-	free(q->options);
+		xfree(q->options[i].key);
+	xfree(q->options);
 }
 
 void decision_request_free(decision_request *req) {
 	for (int i = 0; i < req->n_questions; i++)
 		question_free(&req->questions[i]);
-	free(req->questions);
-	free(req->span_cache.text);
-	free(req->span_cache.ids);
+	xfree(req->questions);
+	xfree(req->span_cache.text);
+	xfree(req->span_cache.ids);
 	jinja_value_free(req->state_value);
 	memset(req, 0, sizeof(*req));
 }
@@ -398,7 +398,7 @@ static char *escape_marks(const char *text) {
 static void escape_marks_values(jinja_value *v) {
 	if (v->type == JV_STRING) {
 		char *escaped = escape_marks(v->as.s);
-		free(v->as.s);
+		xfree(v->as.s);
 		v->as.s = escaped;
 	} else if (v->type == JV_LIST) {
 		for (uint32_t i = 0; i < v->as.list.n; i++)
@@ -406,7 +406,7 @@ static void escape_marks_values(jinja_value *v) {
 	} else if (v->type == JV_DICT) {
 		for (jinja_dict_entry *e = v->as.dict; e; e = e->next) {
 			char *key = escape_marks(e->key);
-			free(e->key);
+			xfree(e->key);
 			e->key = key;
 			escape_marks_values(e->val);
 		}
@@ -419,7 +419,7 @@ static status_code decision_encode(tokenizer *tok, const char *text, profile *pr
 	int32_t *ids = xmalloc(cap * sizeof(int32_t));
 	int		 n	 = tokenizer_encode_with_specials(tok, text, 0, ids, (int)cap, prof);
 	if (n < 0) {
-		free(ids);
+		xfree(ids);
 		return ERR_INVALID_ARG;
 	}
 	*out_ids = ids;
@@ -534,8 +534,8 @@ static status_code decision_assemble(tokenizer *tok, char *prompt, const decisio
 		*out_ids = ids;
 		ids		 = NULL;
 		if (cache && !hit) {
-			free(cache->text);
-			free(cache->ids);
+			xfree(cache->text);
+			xfree(cache->ids);
 			cache->n_prefix = n_prefix;
 			cache->n		= n_prefix + n_state;
 			cache->ids		= xmalloc((size_t)cache->n * sizeof(int32_t));
@@ -545,9 +545,9 @@ static status_code decision_assemble(tokenizer *tok, char *prompt, const decisio
 			cache->valid = true;
 		}
 	}
-	free(ids);
-	free(span);
-	free(pieces);
+	xfree(ids);
+	xfree(span);
+	xfree(pieces);
 	sb_free(&key);
 	return st;
 }
@@ -605,7 +605,7 @@ static status_code decision_build(const decision_model *dm, context *c, decision
 			st = ERR_INVALID_ARG;
 		}
 	}
-	free(prompt);
+	xfree(prompt);
 	return st;
 }
 
@@ -744,7 +744,7 @@ status_code decision_forward_masked(const decision_model *dm, context *c, const 
 			if (st == OK)
 				*n_tokens += n;
 		}
-		free(outputs);
+		xfree(outputs);
 	} else
 		ERROR("decision: score mark '%s' is not a single token", dm->ops->score_mark);
 	return st;
@@ -766,8 +766,8 @@ static status_code question_scores(const decision_model *dm, context *c, decisio
 	if (rc == OK)
 		rc = dm->ops->forward(dm, c, ids, n, q, labels, scores, n_tokens);
 out:
-	free(labels);
-	free(ids);
+	xfree(labels);
+	xfree(ids);
 	return rc;
 }
 
@@ -778,7 +778,7 @@ static void answer_question(const decision_model *dm, const decision_question *q
 	int		bucket = n <= 2 ? 0 : n <= 5 ? 1 : n <= 10 ? 2 : 3;
 	softmax_scores(scores, n, dm->temperatures[q->type][bucket], probs);
 	json_object_object_add(out, q->id, answer_json(q, probs));
-	free(probs);
+	xfree(probs);
 }
 
 typedef struct {
@@ -823,8 +823,8 @@ static void decision_snapshot_restore(context *c, const decision_state_snapshot 
 }
 
 static void decision_snapshot_free(decision_state_snapshot *snap) {
-	free(snap->conv);
-	free(snap->recurrent);
+	xfree(snap->conv);
+	xfree(snap->recurrent);
 }
 
 static status_code decision_answer_batched_tails(const decision_model *dm, context *c,
@@ -849,16 +849,16 @@ static status_code decision_answer_batched_tails(const decision_model *dm, conte
 									 scores);
 			*n_tokens += ns[i];
 			answer_question(dm, q, scores, out);
-			free(scores);
+			xfree(scores);
 		}
 		*done = true;
 	} else if (rc != ERR_INTERRUPTED) {
 		DEBUG("decision: batched tails unavailable (%s), running sequentially", status_str(rc));
 		rc = OK;
 	}
-	free(logits);
-	free(lens);
-	free(tails);
+	xfree(logits);
+	xfree(lens);
+	xfree(tails);
 	return rc;
 }
 
@@ -934,17 +934,17 @@ static status_code decision_run_prefill(const decision_model *dm, context *c, de
 		label_scores_from_logits(labels[i], q->n_options, c->scratch.logits_host, scores);
 		*n_tokens += ns[i];
 		answer_question(dm, q, scores, out);
-		free(scores);
+		xfree(scores);
 	}
 
 	decision_snapshot_free(&snap);
 	for (int i = 0; i < n_q; i++) {
-		free(labels[i]);
-		free(idss[i]);
+		xfree(labels[i]);
+		xfree(idss[i]);
 	}
-	free(labels);
-	free(idss);
-	free(ns);
+	xfree(labels);
+	xfree(idss);
+	xfree(ns);
 	return rc;
 }
 
@@ -974,7 +974,7 @@ status_code decision_run(const decision_model *dm, context *c, decision_request 
 			status_code				 qrc	= question_scores(dm, c, req, q, scores, n_tokens);
 			if (qrc == OK)
 				answer_question(dm, q, scores, out);
-			free(scores);
+			xfree(scores);
 			if (qrc != OK) {
 				rc = qrc;
 				break;

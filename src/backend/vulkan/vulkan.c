@@ -683,7 +683,7 @@ static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, si
 			for (uint32_t i = 0; i < ext_count; i++)
 				has_pci_ext |=
 					strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
-			free(exts);
+			xfree(exts);
 		}
 	}
 
@@ -709,7 +709,7 @@ static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, si
 	}
 	vkGetPhysicalDeviceProperties2(phys, &props2);
 	if (pci_tail)
-		free(pci_tail);
+		xfree(pci_tail);
 
 	if (has_pci_ext && (pci_props.pciDomain != 0 || pci_props.pciBus != 0 ||
 						pci_props.pciDevice != 0 || pci_props.pciFunction != 0)) {
@@ -763,7 +763,7 @@ static void vk_device_infos_init(void) {
 			g_device_infos[i].identity_rc = vk_device_identity_query(
 				devs[i], g_device_infos[i].identity, VK_DEVICE_IDENTITY_CAP);
 		}
-		free(devs);
+		xfree(devs);
 	}
 	g_device_total = (int)count;
 	vkDestroyInstance(inst, NULL);
@@ -1232,7 +1232,7 @@ static void vk_prof_resolve(vk_priv *p, int idx) {
 		p->prof.ns[k] += (uint64_t)((double)ticks * p->prof.ns_per_tick);
 		p->prof.calls[k]++;
 	}
-	free(ts);
+	xfree(ts);
 }
 
 static int vk_prof_begin(vk_priv *p, const char *name) {
@@ -1285,7 +1285,7 @@ static void vk_prof_report(vk_priv *p) {
 			 (double)p->prof.ns[k] / 1e3 / (double)p->prof.calls[k]);
 	}
 	vkDestroyQueryPool(p->dev, p->prof.pool, NULL);
-	free(p->prof.rec);
+	xfree(p->prof.rec);
 	p->prof.pool	= VK_NULL_HANDLE;
 	p->prof.enabled = 0;
 }
@@ -1301,7 +1301,7 @@ static void vk_set_gpu_profile(backend *self, int enable) {
 	VkQueueFamilyProperties *qf = xcalloc(nq ? nq : 1, sizeof(*qf));
 	vkGetPhysicalDeviceQueueFamilyProperties(p->phys, &nq, qf);
 	uint32_t bits = p->queue_family < nq ? qf[p->queue_family].timestampValidBits : 0;
-	free(qf);
+	xfree(qf);
 	if (bits == 0 || props.limits.timestampPeriod <= 0.0f) {
 		WARN("vk: queue has no timestamp support; per-kernel GPU timing disabled");
 		return;
@@ -2365,7 +2365,7 @@ static status_code vk_init(backend *self, int device_index) {
 				break;
 			}
 		}
-		free(layers);
+		xfree(layers);
 		if (!layer_found) {
 			WARN("vk: VK_VALIDATE=1 requested but %s not installed", validation_layer);
 			p->debug.validate = 0;
@@ -2421,7 +2421,7 @@ static status_code vk_init(backend *self, int device_index) {
 	VkPhysicalDevice *devs = xmalloc(count * sizeof(VkPhysicalDevice));
 	vkEnumeratePhysicalDevices(p->instance, &count, devs);
 	p->phys = devs[device_index];
-	free(devs);
+	xfree(devs);
 
 	vkGetPhysicalDeviceMemoryProperties(p->phys, &p->mem_props);
 
@@ -2437,7 +2437,7 @@ static status_code vk_init(backend *self, int device_index) {
 			break;
 		}
 	}
-	free(qfs);
+	xfree(qfs);
 	if (p->queue_family == UINT32_MAX)
 		return ERR_UNSUPPORTED;
 
@@ -2463,7 +2463,7 @@ static status_code vk_init(backend *self, int device_index) {
 #endif
 				}
 			}
-			free(exts);
+			xfree(exts);
 		}
 	}
 
@@ -3333,41 +3333,41 @@ static void vk_free(backend *self) {
 		for (int i = 0; i < 2; i++) {
 			if (p->xq_buf[i].handle) {
 				vk_free_buffer(p, (vk_buf *)p->xq_buf[i].handle);
-				free(p->xq_buf[i].handle);
+				xfree(p->xq_buf[i].handle);
 			}
 		}
 		if (p->attn_part_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->attn_part_buf.handle);
-			free(p->attn_part_buf.handle);
+			xfree(p->attn_part_buf.handle);
 		}
 
 		if (p->rope_cos_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->rope_cos_buf.handle);
-			free(p->rope_cos_buf.handle);
+			xfree(p->rope_cos_buf.handle);
 		}
 		if (p->rope_sin_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->rope_sin_buf.handle);
-			free(p->rope_sin_buf.handle);
+			xfree(p->rope_sin_buf.handle);
 		}
 		if (p->rope_cos_buf_alt.handle) {
 			vk_free_buffer(p, (vk_buf *)p->rope_cos_buf_alt.handle);
-			free(p->rope_cos_buf_alt.handle);
+			xfree(p->rope_cos_buf_alt.handle);
 		}
 		if (p->rope_sin_buf_alt.handle) {
 			vk_free_buffer(p, (vk_buf *)p->rope_sin_buf_alt.handle);
-			free(p->rope_sin_buf_alt.handle);
+			xfree(p->rope_sin_buf_alt.handle);
 		}
 		if (p->rope_ff_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->rope_ff_buf.handle);
-			free(p->rope_ff_buf.handle);
+			xfree(p->rope_ff_buf.handle);
 		}
 		if (p->attn_scores_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->attn_scores_buf.handle);
-			free(p->attn_scores_buf.handle);
+			xfree(p->attn_scores_buf.handle);
 		}
 		if (p->ffn_act_buf.handle) {
 			vk_free_buffer(p, (vk_buf *)p->ffn_act_buf.handle);
-			free(p->ffn_act_buf.handle);
+			xfree(p->ffn_act_buf.handle);
 		}
 		if (p->staging_buf.buf) {
 			p->wbatch_count = 0;
@@ -3419,18 +3419,18 @@ static void vk_free(backend *self) {
 
 		for (int i = 0; i < p->scratch_pool_count; i++) {
 			vk_free_buffer(p, p->scratch_pool[i]);
-			free(p->scratch_pool[i]);
+			xfree(p->scratch_pool[i]);
 		}
 		p->scratch_pool_count = 0;
 
-		free(p->kv_handles);
+		xfree(p->kv_handles);
 		vk_suballoc_block *blk = p->sub_blocks;
 		while (blk) {
 			vk_suballoc_block *next = blk->next;
 			if (blk->mem)
 				vkFreeMemory(p->dev, blk->mem, NULL);
-			free(blk->ranges);
-			free(blk);
+			xfree(blk->ranges);
+			xfree(blk);
 			blk = next;
 		}
 		p->sub_blocks	   = NULL;
@@ -3456,7 +3456,7 @@ static void vk_free(backend *self) {
 	}
 	if (p->instance)
 		vkDestroyInstance(p->instance, NULL);
-	free(p);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -3531,7 +3531,7 @@ static status_code vk_buffer_alloc_scratch(backend *self, size_t size, buffer *o
 		s = vk_alloc_buffer(p, size, usage, fallback, b);
 	}
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 	out->handle	  = b;
@@ -3600,7 +3600,7 @@ static status_code vk_buffer_alloc_shared(backend *self, size_t size, buffer *ou
 	if (s != OK || !b->mapped) {
 		if (s == OK)
 			vk_free_buffer(p, b);
-		free(b);
+		xfree(b);
 		return s == OK ? ERR_UNSUPPORTED : s;
 	}
 
@@ -3683,14 +3683,14 @@ static status_code vk_buffer_alloc_weight(backend *self, const tensor_desc *desc
 				  "per-BO size limit may be exceeded. Model may be too "
 				  "large for this device.",
 				  size);
-			free(bnew);
+			xfree(bnew);
 			return s;
 		}
 
 		status_code rs = tensor_desc_read(desc, 0, bnew->mapped, size);
 		if (rs != OK) {
 			vk_free_buffer(p, bnew);
-			free(bnew);
+			xfree(bnew);
 			return rs;
 		}
 	} else {
@@ -3702,14 +3702,14 @@ static status_code vk_buffer_alloc_weight(backend *self, const tensor_desc *desc
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bnew);
 		}
 		if (s != OK) {
-			free(bnew);
+			xfree(bnew);
 			return s;
 		}
 
 		s = vk_stage_upload(p, bnew, desc, size);
 		if (s != OK) {
 			vk_free_buffer(p, bnew);
-			free(bnew);
+			xfree(bnew);
 			return s;
 		}
 	}
@@ -3732,7 +3732,7 @@ static void vk_buffer_free(backend *self, buffer *buf) {
 		}
 		vk_kv_handle *kh = (vk_kv_handle *)buf->handle;
 		vk_kv_store_free(p, &kh->store);
-		free(kh);
+		xfree(kh);
 		buf->handle = NULL;
 		buf->size	= 0;
 		return;
@@ -3755,7 +3755,7 @@ static void vk_buffer_free(backend *self, buffer *buf) {
 		}
 	}
 	vk_free_buffer(p, b);
-	free(b);
+	xfree(b);
 	buf->handle = NULL;
 	buf->size	= 0;
 }
@@ -3804,7 +3804,7 @@ static status_code vk_buffer_alloc_from_host(backend *self, const void *host_dat
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, b);
 	}
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 
@@ -3816,14 +3816,14 @@ static status_code vk_buffer_alloc_from_host(backend *self, const void *host_dat
 			status_code fs = vk_wbatch_flush(p);
 			if (fs != OK) {
 				vk_free_buffer(p, b);
-				free(b);
+				xfree(b);
 				return fs;
 			}
 		}
 		s = vk_ensure_staging_cap(p, size);
 		if (s != OK) {
 			vk_free_buffer(p, b);
-			free(b);
+			xfree(b);
 			return s;
 		}
 		memcpy(p->staging_buf.mapped + p->wbatch_off, host_data, size);
@@ -4110,12 +4110,12 @@ static status_code vk_moe_experts_batch(backend *self, const buffer *xb, buffer 
 			break;
 	}
 
-	free(r_off);
-	free(w_off);
-	free(x_off);
-	free(gu_off);
-	free(act_off);
-	free(y_off);
+	xfree(r_off);
+	xfree(w_off);
+	xfree(x_off);
+	xfree(gu_off);
+	xfree(act_off);
+	xfree(y_off);
 
 	if (st == OK && p->timeline_supported && p->ring[p->ring_cur].has_work) {
 		status_code ss = vk_run_cmd(p);
@@ -4338,7 +4338,7 @@ static status_code vk_kv_store_alloc(vk_priv *p, size_t total, size_t per_layer_
 		if (s != OK) {
 			for (int j = 0; j < i; j++)
 				vk_free_buffer(p, &chunks[j]);
-			free(chunks);
+			xfree(chunks);
 			ERROR("kv_alloc: failed to allocate KV layer %d/%d (%zu bytes). "
 				  "Available device memory may be insufficient for this model "
 				  "and context length. Try a smaller --ctx-size or --device cpu.",
@@ -4349,7 +4349,7 @@ static status_code vk_kv_store_alloc(vk_priv *p, size_t total, size_t per_layer_
 		if (s != OK) {
 			for (int j = 0; j <= i; j++)
 				vk_free_buffer(p, &chunks[j]);
-			free(chunks);
+			xfree(chunks);
 			return s;
 		}
 	}
@@ -4363,15 +4363,15 @@ static void vk_kv_store_free(vk_priv *p, vk_kv_store *store) {
 	if (store->chunked) {
 		for (int i = 0; i < store->n_chunks; i++)
 			vk_free_buffer(p, &store->chunks[i]);
-		free(store->chunks);
+		xfree(store->chunks);
 	} else {
 		vk_free_buffer(p, &store->single);
 	}
-	free(store->layer_bytes);
+	xfree(store->layer_bytes);
 	store->layer_bytes = NULL;
-	free(store->layer_off_elems);
+	xfree(store->layer_off_elems);
 	store->layer_off_elems = NULL;
-	free(store->layer_off_bytes);
+	xfree(store->layer_off_bytes);
 	store->layer_off_bytes = NULL;
 }
 
@@ -4495,7 +4495,7 @@ static status_code vk_mem_bandwidth_probe(backend *self, double *bytes_per_sec) 
 							  vk_resident_flags(p), src);
 		if (s == OK)
 			break;
-		free(src);
+		xfree(src);
 		src = NULL;
 	}
 	if (!src)
@@ -4513,8 +4513,8 @@ static status_code vk_mem_bandwidth_probe(backend *self, double *bytes_per_sec) 
 						vk_resident_flags(p), dst);
 	if (s != OK) {
 		vk_free_buffer(p, src);
-		free(src);
-		free(dst);
+		xfree(src);
+		xfree(dst);
 		return s;
 	}
 
@@ -4546,8 +4546,8 @@ static status_code vk_mem_bandwidth_probe(backend *self, double *bytes_per_sec) 
 
 	vk_free_buffer(p, src);
 	vk_free_buffer(p, dst);
-	free(src);
-	free(dst);
+	xfree(src);
+	xfree(dst);
 	return s;
 }
 
@@ -4627,23 +4627,23 @@ static status_code vk_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out
 	status_code s = vk_kv_store_alloc(p, total, per_layer_uniform, n_kv_layers, layer_bytes,
 									  layer_off_elems, layer_off_bytes, &kh->store);
 	if (s != OK) {
-		free(layer_bytes);
-		free(layer_off_elems);
-		free(layer_off_bytes);
-		free(kh);
-		free(vh);
+		xfree(layer_bytes);
+		xfree(layer_off_elems);
+		xfree(layer_off_bytes);
+		xfree(kh);
+		xfree(vh);
 		return s;
 	}
 
 	s = vk_kv_store_alloc(p, total, 0, n_kv_layers, layer_bytes, layer_off_elems, layer_off_bytes,
 						  &vh->store);
-	free(layer_bytes);
-	free(layer_off_elems);
-	free(layer_off_bytes);
+	xfree(layer_bytes);
+	xfree(layer_off_elems);
+	xfree(layer_off_bytes);
 	if (s != OK) {
 		vk_kv_store_free(p, &kh->store);
-		free(kh);
-		free(vh);
+		xfree(kh);
+		xfree(vh);
 		return s;
 	}
 
@@ -4826,7 +4826,7 @@ static status_code vk_kv_export(backend *self, const buffer *k, const buffer *v,
 	vkCmdCopyBuffer(p->cmd, r.kb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 0);
 	vkCmdCopyBuffer(p->cmd, r.vb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
-	free(regions);
+	xfree(regions);
 
 	s = vk_run_cmd_sync(p);
 	if (s != OK)
@@ -4882,7 +4882,7 @@ static status_code vk_kv_import(backend *self, buffer *k, buffer *v, int layer, 
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.kb->buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 1);
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.vb->buf, (uint32_t)n_active, regions);
-	free(regions);
+	xfree(regions);
 	p->staging_read_recorded = 1;
 	return vk_run_cmd(p);
 }
@@ -5004,7 +5004,7 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 				host->embd_lookup(host, &embd_cpu_view, tok_embd_type, token, dim, &cpu_out_buf);
 			if (st == OK)
 				st = vk_buffer_write_f32(self, x_out, cpu_out, dim);
-			free(cpu_out);
+			xfree(cpu_out);
 			return st;
 		}
 		return ERR_UNSUPPORTED;
@@ -5116,17 +5116,17 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		 tok_embd_type != GGML_TYPE_IQ3_S && tok_embd_type != GGML_TYPE_IQ2_S &&
 		 tok_embd_type != GGML_TYPE_IQ2_XXS && tok_embd_type != GGML_TYPE_IQ3_XXS &&
 		 tok_embd_type != GGML_TYPE_IQ4_XS)) {
-		free(dst_host);
+		xfree(dst_host);
 		return ERR_UNSUPPORTED;
 	}
 	status_code dq = host->dequant_row(host, tok_embd_type, embd_host, dim, dst_host);
 	if (dq != OK) {
-		free(dst_host);
+		xfree(dst_host);
 		return dq;
 	}
 
 	status_code s = vk_buffer_write_f32(self, x_out, dst_host, dim);
-	free(dst_host);
+	xfree(dst_host);
 	return s;
 }
 
@@ -5197,7 +5197,7 @@ static status_code vk_matmul_host_fallback(backend *self, const buffer *w, uint3
 	float	   *x_host		 = xmalloc((size_t)k * sizeof(float));
 	status_code s			 = vk_buffer_read_f32(self, x, x_host, k);
 	if (s != OK) {
-		free(x_host);
+		xfree(x_host);
 		return s;
 	}
 	float *r_host = NULL;
@@ -5205,8 +5205,8 @@ static status_code vk_matmul_host_fallback(backend *self, const buffer *w, uint3
 		r_host = xmalloc((size_t)n * sizeof(float));
 		s	   = vk_buffer_read_f32(self, residual, r_host, n);
 		if (s != OK) {
-			free(x_host);
-			free(r_host);
+			xfree(x_host);
+			xfree(r_host);
 			return s;
 		}
 	}
@@ -5216,9 +5216,9 @@ static status_code vk_matmul_host_fallback(backend *self, const buffer *w, uint3
 		for (int i = 0; i < n; i++)
 			y_host[i] += r_host[i];
 	s = vk_buffer_write_f32(self, y, y_host, n);
-	free(x_host);
-	free(r_host);
-	free(y_host);
+	xfree(x_host);
+	xfree(r_host);
+	xfree(y_host);
 	return s;
 }
 
@@ -5239,7 +5239,7 @@ static status_code vk_ensure_scratch(backend *self, buffer *buf, size_t *cap, si
 	if (buf->handle) {
 		vk_drain_gpu(p);
 		vk_free_buffer(p, as_vkbuf(buf));
-		free(buf->handle);
+		xfree(buf->handle);
 		buf->handle = NULL;
 		*cap		= 0;
 	}
@@ -5718,7 +5718,7 @@ static status_code vk_ensure_ffn_act_buf(backend *self, int k, buffer *out) {
 	if (p->ffn_act_buf.handle) {
 		vk_drain_gpu(p);
 		vk_free_buffer(p, (vk_buf *)p->ffn_act_buf.handle);
-		free(p->ffn_act_buf.handle);
+		xfree(p->ffn_act_buf.handle);
 		p->ffn_act_buf.handle = NULL;
 		p->ffn_act_cap		  = 0;
 	}
@@ -5827,7 +5827,7 @@ static status_code vk_alloc_rope_buf(vk_priv *p, size_t size, buffer *out) {
 		s = vk_alloc_buffer(p, size, usage, fallback, b);
 	}
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 
@@ -5949,7 +5949,7 @@ static status_code vk_ensure_scores_buf_batch(backend *self, int n_heads, int n_
 	if (p->attn_scores_buf.handle) {
 		vk_drain_gpu(p);
 		vk_free_buffer(p, (vk_buf *)p->attn_scores_buf.handle);
-		free(p->attn_scores_buf.handle);
+		xfree(p->attn_scores_buf.handle);
 		p->attn_scores_buf.handle = NULL;
 	}
 
@@ -6791,7 +6791,7 @@ static status_code vk_sample_alloc(backend *self, vk_priv *p, vk_buf *buf, size_
 		return s;
 	void *zeros = xcalloc(1, bytes);
 	s			= vk_sample_upload(self, buf, 0, zeros, bytes);
-	free(zeros);
+	xfree(zeros);
 	return s;
 }
 
@@ -7519,7 +7519,7 @@ static status_code vk_rmsnorm_batch(backend *self, const buffer *x, const buffer
 			if (st == OK) {
 				backend *host = backend_host();
 				if (!host || !host->rmsnorm) {
-					free(x_host);
+					xfree(x_host);
 					return ERR_UNSUPPORTED;
 				}
 				buffer xb = {0}, wb = {0}, yb = {0};
@@ -7535,7 +7535,7 @@ static status_code vk_rmsnorm_batch(backend *self, const buffer *x, const buffer
 				if (st == OK)
 					st = vk_buffer_write_f32(self, &y_row, x_host, n);
 			}
-			free(x_host);
+			xfree(x_host);
 		}
 		return st;
 	}
@@ -7598,7 +7598,7 @@ static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, con
 			if (st == OK) {
 				backend *host = backend_host();
 				if (!host || !host->rmsnorm_per_head) {
-					free(x_host);
+					xfree(x_host);
 					return ERR_UNSUPPORTED;
 				}
 				buffer xb = {0}, wb = {0}, yb = {0};
@@ -7614,7 +7614,7 @@ static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, con
 				if (st == OK)
 					st = vk_buffer_write_f32(self, &y_row, x_host, row_stride);
 			}
-			free(x_host);
+			xfree(x_host);
 		}
 		return st;
 	}
@@ -7775,7 +7775,7 @@ static status_code vk_dequant_weight(backend *self, uint32_t type, const void *s
 	if (s != OK) {
 		if (dst->buf)
 			vk_free_buffer(p, dst);
-		free(dst);
+		xfree(dst);
 		return s;
 	}
 
@@ -7929,7 +7929,7 @@ static status_code vk_rope_tables_get(backend *self, int head_dim, const float *
 				rope_cs_row(cos_tab + ((size_t)pp * half), sin_tab + ((size_t)pp * half), 1, half,
 							(double)pp, theta_scale, freq_factors);
 			status_code s = vk_buffer_upload(self, &p->rope_ff_buf, tbl, need);
-			free(tbl);
+			xfree(tbl);
 			if (s != OK)
 				return s;
 			p->rope_ff_base		= freq_factors;
@@ -8618,7 +8618,7 @@ static status_code vk_kv_alloc_mla(backend *self, int n_layers, int n_ctx, int k
 	if (s != OK) {
 		ERROR("vk: kv_alloc_mla: failed to allocate %d MLA layer buffers of %zu bytes", n_layers,
 			  layer_bytes);
-		free(kh);
+		xfree(kh);
 		return ERR_OUT_OF_MEMORY;
 	}
 	if (p->n_ctx_stored < n_ctx)

@@ -79,11 +79,11 @@ void sampler_clone(sampler *dst, const sampler *src) {
 }
 
 void sampler_free(sampler *s) {
-	free(s->recent);
-	free(s->logits_buf);
-	free(s->cand_buf);
-	free(s->heap_scores);
-	free(s->heap_idx);
+	xfree(s->recent);
+	xfree(s->logits_buf);
+	xfree(s->cand_buf);
+	xfree(s->heap_scores);
+	xfree(s->heap_idx);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -104,7 +104,7 @@ void sampler_set_params(sampler *s, float temp, int top_k, float top_p, float mi
 			int32_t *grown = xmalloc((size_t)repeat_last_n * sizeof(int32_t));
 			for (int i = 0; i < s->recent_count; i++)
 				grown[i] = s->recent[(s->recent_head + i) % s->recent_capacity];
-			free(s->recent);
+			xfree(s->recent);
 			s->recent		   = grown;
 			s->recent_head	   = 0;
 			s->recent_capacity = repeat_last_n;

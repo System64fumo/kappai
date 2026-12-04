@@ -122,7 +122,7 @@ void context_prefill_progress_chunk(prefill_progress_handle *h, int chunk_offset
 void context_prefill_progress_end(context *c, prefill_progress_handle *h) {
 	compute_set_layer_progress_cb(&c->scratch, h->saved_cb, h->saved_ud);
 	progress_finish(&h->prog);
-	free(h);
+	xfree(h);
 }
 
 void context_set_debug_prompt(context *c, bool enabled) {
@@ -569,20 +569,23 @@ status_code context_init(context *c, const config *cfg) {
 
 	c->flash_attn = cfg->flash_attn ? 1 : 0;
 
-	s = kvcache_init(&c->kv, &c->m, n_ctx, kv_quant);
+	mem_alloc_class kv_prev = mem_account_set_class(MEM_ALLOC_KV);
+	s						= kvcache_init(&c->kv, &c->m, n_ctx, kv_quant);
 	if (s != OK) {
+		mem_account_set_class(kv_prev);
 		ERROR("failed to init KV cache");
 		goto fail_kv;
 	}
-
 	if (c->m.mixed_backend_mode && !c->m.full_sequence) {
 		s = kvcache_alloc_mirrors(&c->kv, &c->m);
 		if (s != OK) {
+			mem_account_set_class(kv_prev);
 			ERROR("failed to allocate host-side KV cache mirror for mixed backend mode");
 			goto fail_kv;
 		}
 		DEBUG("mixed backend mode: allocated host KV cache mirror");
 	}
+	mem_account_set_class(kv_prev);
 	compute_scratch_init(&c->scratch);
 	c->scratch.interrupt	 = &c->interrupt;
 	c->scratch.model.backend = c->backend;
@@ -676,10 +679,10 @@ void context_free(context *c) {
 	c->mem_store = NULL;
 	context_destroy_extra_backends(c);
 	context_release_backend(c);
-	free(c->ids_buf.p);
-	free(c->idle_ids_buf.p);
-	free(c->fed_ids.p);
-	free(c->sync_render);
+	xfree(c->ids_buf.p);
+	xfree(c->idle_ids_buf.p);
+	xfree(c->fed_ids.p);
+	xfree(c->sync_render);
 	memset(c, 0, sizeof(*c));
 }
 
@@ -751,16 +754,21 @@ status_code context_slot_init(context *s, const context *e) {
 	memset(&s->tok.bpe_sp, 0, sizeof(s->tok.bpe_sp));
 	memset(&s->tok.gpt2_scratch, 0, sizeof(s->tok.gpt2_scratch));
 
-	status_code s_st = kvcache_init(&s->kv, &s->m, s->n_ctx, s->kv.kv_quant);
-	if (s_st != OK)
+	mem_alloc_class kv_prev = mem_account_set_class(MEM_ALLOC_KV);
+	status_code		s_st	= kvcache_init(&s->kv, &s->m, s->n_ctx, s->kv.kv_quant);
+	if (s_st != OK) {
+		mem_account_set_class(kv_prev);
 		return s_st;
+	}
 	if (e->kv.n_mirrors > 0) {
 		s_st = kvcache_alloc_mirrors(&s->kv, &s->m);
 		if (s_st != OK) {
+			mem_account_set_class(kv_prev);
 			kvcache_free(&s->kv);
 			return s_st;
 		}
 	}
+	mem_account_set_class(kv_prev);
 	return OK;
 }
 
@@ -774,16 +782,16 @@ void context_slot_free(context *s) {
 	chat_template_free(&s->chat);
 	compute_scratch_free(&s->scratch);
 	str_arena_free(&s->tok.chunk_cache_pool);
-	free(s->tok.chunk_cache);
-	free(s->tok.bpe_work);
-	free(s->tok.bpe_arena);
-	free(s->tok.bpe_pcs_cache);
+	xfree(s->tok.chunk_cache);
+	xfree(s->tok.bpe_work);
+	xfree(s->tok.bpe_arena);
+	xfree(s->tok.bpe_pcs_cache);
 	sb_free(&s->tok.bpe_sp);
 	sb_free(&s->tok.gpt2_scratch);
-	free(s->fed_ids.p);
-	free(s->ids_buf.p);
-	free(s->idle_ids_buf.p);
-	free(s->sync_render);
+	xfree(s->fed_ids.p);
+	xfree(s->ids_buf.p);
+	xfree(s->idle_ids_buf.p);
+	xfree(s->sync_render);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -815,7 +823,7 @@ static int32_t fed_ids_common_prefix(const context *c, const int32_t *ids, int n
 }
 
 static void sync_set(context *c, const char *render, size_t len, int32_t tok) {
-	free(c->sync_render);
+	xfree(c->sync_render);
 	c->sync_render = render ? xstrndup(render, len) : NULL;
 	c->sync_tok	   = tok;
 }
@@ -855,7 +863,7 @@ static bool tail_boundary_is_clean(context *c, const char *suffix, const int32_t
 	int	 n_probe   = tokenizer_encode_with_specials(&c->tok, joined, 0, probe, n_suffix + 8, NULL);
 	bool ok		   = n_probe == n_suffix + 1 && probe[0] == last_id &&
 					 memcmp(probe + 1, suffix_ids, (size_t)n_suffix * sizeof(int32_t)) == 0;
-	free(block);
+	xfree(block);
 	return ok;
 }
 
@@ -1306,13 +1314,13 @@ status_code context_prefill_branches(context *c, const int32_t *const *seqs, con
 								  c->flash_attn, logits_out);
 
 	for (int i = 0; i < n_seq; i++)
-		free(states[i].conv_state);
-	free(states);
-	free(views);
-	free(caches);
-	free(seg_pos);
-	free(seg_rows);
-	free(tokens);
+		xfree(states[i].conv_state);
+	xfree(states);
+	xfree(views);
+	xfree(caches);
+	xfree(seg_pos);
+	xfree(seg_rows);
+	xfree(tokens);
 	return st;
 }
 
@@ -1637,7 +1645,7 @@ static void context_debug_print_feed(context *c, const char *phase, const int32_
 	} else {
 		snprintf(preview, sizeof(preview), "<decode failed>");
 	}
-	free(text);
+	xfree(text);
 
 	log_tag("PMT", "%-7s %3d tok  pos[%d..%d)  \"%s\"", phase, n_tokens, pos_start,
 			pos_start + n_tokens, preview);
@@ -1813,17 +1821,17 @@ static void rollback_unfed_turn(context *c, size_t n_messages, char *prev_render
 								bool prev_think_open) {
 	while (c->chat.n_messages > n_messages) {
 		chat_message *m = &c->chat.messages[--c->chat.n_messages];
-		free(m->role);
-		free(m->content);
-		free(m->reasoning_content);
+		xfree(m->role);
+		xfree(m->content);
+		xfree(m->reasoning_content);
 		if (m->tool_calls)
 			json_object_put(m->tool_calls);
-		free(m->tool_call_id);
-		free(m->name);
+		xfree(m->tool_call_id);
+		xfree(m->name);
 		memset(m, 0, sizeof(*m));
 	}
 	if (prev_render) {
-		free(c->chat.last_render);
+		xfree(c->chat.last_render);
 		c->chat.last_render = prev_render;
 	}
 	c->chat.think_open = prev_think_open;
@@ -1854,7 +1862,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 		return ERR_FORMAT;
 	}
 
-	free(turn_str);
+	xfree(turn_str);
 
 	int32_t *ids = context_ids_scratch(c, c->n_ctx + 1);
 
@@ -1890,7 +1898,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 	}
 
 	if (generated < 0 && !c->session_poisoned) {
-		free(c->chat.last_render);
+		xfree(c->chat.last_render);
 		c->chat.last_render = prev_render;
 		prev_render			= NULL;
 	} else if (add_generation_prompt && generated > 0) {
@@ -1903,17 +1911,17 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 						   .content			  = rec_content,
 						   .reasoning_content = rec_reasoning};
 		if (chat_template_add_turn_ex(&c->chat, &am, 0, &discard, errbuf, sizeof(errbuf)) == OK)
-			free(discard);
+			xfree(discard);
 		else if (!c->session_poisoned) {
 			ERROR("failed to record assistant turn; session poisoned");
 			c->session_poisoned = true;
 		}
-		free(rec_content);
-		free(rec_reasoning);
+		xfree(rec_content);
+		xfree(rec_reasoning);
 	}
 
-	free(prev_render);
-	free(acap.buf);
+	xfree(prev_render);
+	xfree(acap.buf);
 	return generated;
 
 restore_fail:
@@ -2040,15 +2048,15 @@ static void *idle_prefill_thread(void *arg) {
 		goto out;
 	}
 
-	free(sync_saved_render);
+	xfree(sync_saved_render);
 	sync_set(c, header, header_bytes, header_count);
 	DEBUG("idle-prefill: %d tokens [%d..%d)", to_prefill, reuse, header_count);
 
 out:
 	context_release_thread(c);
-	free(header);
-	free(r1);
-	free(r2);
+	xfree(header);
+	xfree(r1);
+	xfree(r2);
 	return NULL;
 }
 

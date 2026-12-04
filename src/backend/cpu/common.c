@@ -1240,7 +1240,7 @@ static status_code dequant_dispatch_blocks(void *ctx, uint32_t type, const void 
 
 void quant_scratch_ensure(quant_scratch *qs, size_t need) {
 	if (qs->q8_buf_elems < need) {
-		free(qs->q8_buf);
+		xfree(qs->q8_buf);
 		qs->q8_buf		 = xmalloc_aligned(need, 64);
 		qs->q8_buf_elems = need;
 	}
@@ -1434,28 +1434,28 @@ void cpu_free(backend *self) {
 	tlocal_free_all();
 	if (p->thread_scratch) {
 		for (int i = 0; i < p->n_threads; i++) {
-			free(p->thread_scratch[i].qscratch.q8_buf);
-			free(p->thread_scratch[i].scores);
+			xfree(p->thread_scratch[i].qscratch.q8_buf);
+			xfree(p->thread_scratch[i].scores);
 		}
-		free(p->thread_scratch);
+		xfree(p->thread_scratch);
 	}
-	free(p->qscratch.q8_buf);
-	free(p->matmul_packed);
-	free(p->xq8_buf);
-	free(p->scores);
+	xfree(p->qscratch.q8_buf);
+	xfree(p->matmul_packed);
+	xfree(p->xq8_buf);
+	xfree(p->scores);
 
 	for (int i = 0; i < 4; i++)
-		free(p->matmul_multi_scratch[i].q8_buf);
+		xfree(p->matmul_multi_scratch[i].q8_buf);
 
-	free(p->full_attn_kv.p);
-	free(p->mla_krot.buf);
-	free(p->residual_tmp);
-	free(p->bitrev_perm_cache);
-	free(p->rope_cs.cs);
-	free(p->kv_layer_off);
-	free(p->kv_pos_cap);
-	free(p->kv_base_pos);
-	free(p);
+	xfree(p->full_attn_kv.p);
+	xfree(p->mla_krot.buf);
+	xfree(p->residual_tmp);
+	xfree(p->bitrev_perm_cache);
+	xfree(p->rope_cs.cs);
+	xfree(p->kv_layer_off);
+	xfree(p->kv_pos_cap);
+	xfree(p->kv_base_pos);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -1502,7 +1502,7 @@ void cpu_buffer_free(backend *self, buffer *buf) {
 		return;
 	if (buf->host_ptr)
 		return;
-	free(buf->handle);
+	xfree(buf->handle);
 	buf->handle = NULL;
 	buf->size	= 0;
 	buf->offset = 0;
@@ -1532,18 +1532,18 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	p->kv_quant = desc->kv_quant;
 
 	if (k_out->handle) {
-		free(k_out->handle);
+		xfree(k_out->handle);
 		k_out->handle = NULL;
 	}
 	if (v_out->handle) {
-		free(v_out->handle);
+		xfree(v_out->handle);
 		v_out->handle = NULL;
 	}
-	free(p->kv_layer_off);
+	xfree(p->kv_layer_off);
 	p->kv_layer_off = NULL;
-	free(p->kv_pos_cap);
+	xfree(p->kv_pos_cap);
 	p->kv_pos_cap = NULL;
-	free(p->kv_base_pos);
+	xfree(p->kv_base_pos);
 	p->kv_base_pos	   = NULL;
 	int has_layer_dims = desc->layer_head_dim && desc->layer_n_kv_heads && desc->n_kv_layers > 0;
 	if (has_layer_dims) {
@@ -1552,8 +1552,8 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	}
 	{
 		int n = desc->n_kv_layers > 0 ? desc->n_kv_layers : 1;
-		free(p->kv_pos_cap);
-		free(p->kv_base_pos);
+		xfree(p->kv_pos_cap);
+		xfree(p->kv_base_pos);
 		p->kv_pos_cap  = xcalloc((size_t)n, sizeof(size_t));
 		p->kv_base_pos = xcalloc((size_t)n, sizeof(size_t));
 		for (int i = 0; i < n; i++)
@@ -1911,8 +1911,8 @@ status_code cpu_kv_shift(backend *self, buffer *k, buffer *v, int layer,
 							  n_ctx, n_kv_heads_active);
 		}
 	}
-	free(kt);
-	free(vt);
+	xfree(kt);
+	xfree(vt);
 	return st;
 }
 
@@ -2366,7 +2366,7 @@ static status_code cpu_hc_pre_buf(backend *self, const hc_pre_desc *d) {
 						   .ws			   = ws};
 	status_code		 st = cpu_hc_pre(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2378,7 +2378,7 @@ static status_code cpu_hc_post_buf(backend *self, const hc_post_desc *d) {
 	status_code		  st   = cpu_hc_post(self, &h);
 	if (st == OK)
 		memcpy(cur, next, n * sizeof(float));
-	free(next);
+	xfree(next);
 	return st;
 }
 
@@ -2419,7 +2419,7 @@ static status_code cpu_kda_buf(backend *self, const kda_desc *d) {
 						.ws				  = ws};
 	status_code	  st = cpu_kda(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2448,7 +2448,7 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 								 .ws		   = ws};
 	status_code			   st = cpu_mla_absorbed(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2526,7 +2526,7 @@ status_code cpu_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
 			if (bw > best)
 				best = bw;
 		}
-	free(buf);
+	xfree(buf);
 	if (best <= 0.0)
 		return ERR_UNSUPPORTED;
 	*bytes_per_sec = best;
@@ -3208,7 +3208,7 @@ status_code cpu_gated_delta_net(backend *self, const gdn_desc *d) {
 		tpool_parallel_for(pool, d->n_value_heads, 1, gdn_chunk, &job);
 	else
 		gdn_heads(0, d->n_value_heads, &job, scratch);
-	free(own_ws);
+	xfree(own_ws);
 	return OK;
 }
 

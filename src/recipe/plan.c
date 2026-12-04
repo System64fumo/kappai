@@ -195,8 +195,8 @@ static void collect_graph(interference *x, const cg_graph *g) {
 	for (int i = 0; i < g->n_nodes; i++)
 		if (g->nodes[i].kind == OP_SWAP)
 			pin_swapped_slots(x, g, &g->nodes[i]);
-	free(uses);
-	free(ranges);
+	xfree(uses);
+	xfree(ranges);
 }
 
 static int aliasable(const interference *x, uint8_t slot) {
@@ -286,12 +286,12 @@ mem_plan *mem_plan_build(const cg_set *graphs, const struct model *m) {
 	}
 	group_slots(p, x);
 	report(p, x != NULL);
-	free(x);
+	xfree(x);
 	return p;
 }
 
 void mem_plan_free(mem_plan *p) {
-	free(p);
+	xfree(p);
 }
 
 int mem_rows_bucket(int n_rows) {
@@ -391,8 +391,8 @@ part_plan *part_plan_build(const model *m) {
 void part_plan_free(part_plan *p) {
 	if (!p)
 		return;
-	free(p->nodes);
-	free(p);
+	xfree(p->nodes);
+	xfree(p);
 }
 
 int part_plan_n_transfers(const part_plan *p) {
@@ -439,7 +439,7 @@ static cg_range *vrange_roots(const cg_graph *c) {
 	for (int v = 0; v < c->n_values; v++)
 		if (ranges[v].end >= 0)
 			vrange_merge(&roots[cg_value_root(c, v)], ranges[v]);
-	free(ranges);
+	xfree(ranges);
 	return roots;
 }
 
@@ -509,12 +509,12 @@ void cg_arena_layout_plan(cg_arena_layout *l, const cg_graph *c, const cg_range 
 		l->offset[v]	= layout_first_fit(taken, n_taken, floats);
 		l->arena_floats = MAX(l->arena_floats, l->offset[v] + floats);
 	}
-	free(order);
-	free(taken);
+	xfree(order);
+	xfree(taken);
 }
 
 void cg_arena_layout_release(cg_arena_layout *l) {
-	free(l->offset);
+	xfree(l->offset);
 	l->offset = NULL;
 }
 
@@ -522,7 +522,7 @@ status_code cg_arena_layout_build(cg_arena_layout *l, const cg_graph *c) {
 	l->offset	= xmalloc((size_t)(c->n_values + 1) * sizeof(size_t));
 	cg_range *r = vrange_roots(c);
 	cg_arena_layout_plan(l, c, r);
-	free(r);
+	xfree(r);
 	return OK;
 }
 
@@ -633,9 +633,9 @@ void cg_plan_free(cg_plan *p) {
 	if (p->profiling)
 		cg_plan_report(p, stderr);
 	cg_builder_free(p->graph);
-	free(p->steps);
+	xfree(p->steps);
 	cg_arena_layout_release(&p->layout);
-	free(p);
+	xfree(p);
 }
 
 cg_plan *cg_plan_cache_get(const cg_plan_cache *c, uint64_t key) {

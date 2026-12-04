@@ -329,9 +329,10 @@ static _Thread_local size_t tl_bounce_align = 0;
 static void *bounce_buf_get(size_t align, size_t need) {
 	if (tl_bounce_buf && tl_bounce_align == align && tl_bounce_cap >= need)
 		return tl_bounce_buf;
-	free(tl_bounce_buf);
+	xfree(tl_bounce_buf);
 	tl_bounce_buf = NULL;
-	if (posix_memalign(&tl_bounce_buf, align, need) != 0) {
+	tl_bounce_buf = xmalloc_aligned(need, align);
+	if (!tl_bounce_buf) {
 		tl_bounce_buf	= NULL;
 		tl_bounce_cap	= 0;
 		tl_bounce_align = 0;
@@ -343,7 +344,7 @@ static void *bounce_buf_get(size_t align, size_t need) {
 }
 
 void moe_stream_thread_cleanup(void) {
-	free(tl_bounce_buf);
+	xfree(tl_bounce_buf);
 	tl_bounce_buf	= NULL;
 	tl_bounce_cap	= 0;
 	tl_bounce_align = 0;
@@ -540,8 +541,9 @@ static status_code moe_pin_prepare_slot(struct model *m, moe_stream_cache *c, in
 		buf = (uint8_t *)reuse_buf;
 	} else {
 		if (reuse_buf)
-			free(reuse_buf);
-		if (posix_memalign((void **)&buf, alloc_align, total) != 0)
+			xfree(reuse_buf);
+		buf = xmalloc_aligned(total, alloc_align);
+		if (!buf)
 			return ERR_OUT_OF_MEMORY;
 	}
 
@@ -639,7 +641,7 @@ static status_code moe_pin_prepare_slot(struct model *m, moe_stream_cache *c, in
 	}
 
 pin_fail:
-	free(buf);
+	xfree(buf);
 	s->gate_w = s->up_w = s->down_w = s->heap_buf = NULL;
 	s->heap_size								  = 0;
 	return ERR_OUT_OF_MEMORY;
@@ -660,7 +662,7 @@ static status_code moe_pin_copy_slot(struct model *m, moe_stream_cache *c, int l
 	moe_fill_chunk_run(0, n, 0, chunks);
 
 	if (atomic_load_explicit(&err, memory_order_relaxed)) {
-		free(s->heap_buf);
+		xfree(s->heap_buf);
 		s->heap_buf	 = NULL;
 		s->heap_size = 0;
 		s->gate_w = s->up_w = s->down_w = NULL;
@@ -905,9 +907,9 @@ static bool moe_plan_pins(const struct model *m, const config *cfg, int tier_par
 				ERROR("MoE: pinned expert id %d is out of range; the model has %d expert(s) "
 					  "per layer",
 					  e, n_exp);
-				free(used);
-				free(p->pin_be);
-				free(p->pin_ids);
+				xfree(used);
+				xfree(p->pin_be);
+				xfree(p->pin_ids);
 				p->pin_be	= NULL;
 				p->pin_ids	= NULL;
 				p->n_pinned = 0;
@@ -917,9 +919,9 @@ static bool moe_plan_pins(const struct model *m, const config *cfg, int tier_par
 				ERROR("MoE: expert %d is pinned more than once; remove the duplicate pin "
 					  "and re-save the config",
 					  e);
-				free(used);
-				free(p->pin_be);
-				free(p->pin_ids);
+				xfree(used);
+				xfree(p->pin_be);
+				xfree(p->pin_ids);
 				p->pin_be	= NULL;
 				p->pin_ids	= NULL;
 				p->n_pinned = 0;
@@ -953,11 +955,11 @@ static bool moe_plan_pins(const struct model *m, const config *cfg, int tier_par
 		p->pin_ids[n_head]	= seq++;
 		p->pin_be[n_head++] = NULL;
 	}
-	free(used);
+	xfree(used);
 	p->n_pinned = n_head;
 	if (n_head == 0) {
-		free(p->pin_be);
-		free(p->pin_ids);
+		xfree(p->pin_be);
+		xfree(p->pin_ids);
 		p->pin_be  = NULL;
 		p->pin_ids = NULL;
 		return true;
@@ -1162,13 +1164,13 @@ static status_code moe_upload_resident(struct model *m, moe_stream_cache *c) {
 	}
 
 	for (int j = 0; j < window; j++)
-		free(bufs[j]);
-	free(bufs);
-	free(buf_sz);
-	free(items);
-	free(chunks);
-	free(layer_dev);
-	free(layer_partial);
+		xfree(bufs[j]);
+	xfree(bufs);
+	xfree(buf_sz);
+	xfree(items);
+	xfree(chunks);
+	xfree(layer_dev);
+	xfree(layer_partial);
 	return OK;
 }
 
@@ -1353,7 +1355,7 @@ status_code moe_stream_cache_init(struct model *m) {
 			}
 		}
 	}
-	free(pin_list);
+	xfree(pin_list);
 	m->moe_cache = c;
 
 	{
@@ -1476,8 +1478,8 @@ status_code moe_stream_cache_init(struct model *m) {
 				monitor_emit_load_pin_copy_done(g_monitor, n_copied, mb, elapsed_us / 1000);
 			}
 
-			free((void *)slots);
-			free((void *)layers);
+			xfree((void *)slots);
+			xfree((void *)layers);
 		}
 	}
 	if (dev_upload) {
@@ -1497,31 +1499,31 @@ void moe_stream_cache_free(moe_stream_cache *c) {
 		for (int s = 0; s < c->layers[i].n_pinned; s++)
 			moe_slot_free_dev_buffers(&c->layers[i].pinned_slots[s]);
 		for (int s = 0; s < c->layers[i].n_pinned; s++) {
-			free(c->layers[i].pinned_slots[s].heap_buf);
+			xfree(c->layers[i].pinned_slots[s].heap_buf);
 		}
 		for (int s = 0; s < c->layers[i].n_lru; s++) {
-			free(c->layers[i].lru_slots[s].heap_buf);
+			xfree(c->layers[i].lru_slots[s].heap_buf);
 		}
 		for (int s = 0; s < c->layers[i].tier_cap; s++)
 			moe_slot_free_dev_buffers(&c->layers[i].tier_slots[s]);
-		free(c->layers[i].tier_slots);
-		free(c->layers[i].eid_to_tier);
-		free(c->layers[i].tstate);
-		free(c->layers[i].lru_slots);
-		free(c->layers[i].lru_freq);
-		free(c->layers[i].pinned_slots);
-		free(c->layers[i].eid_to_lru);
-		free(c->layers[i].eid_to_pinned);
-		free(c->layers[i].heap_idx);
-		free(c->layers[i].heap_pos);
+		xfree(c->layers[i].tier_slots);
+		xfree(c->layers[i].eid_to_tier);
+		xfree(c->layers[i].tstate);
+		xfree(c->layers[i].lru_slots);
+		xfree(c->layers[i].lru_freq);
+		xfree(c->layers[i].pinned_slots);
+		xfree(c->layers[i].eid_to_lru);
+		xfree(c->layers[i].eid_to_pinned);
+		xfree(c->layers[i].heap_idx);
+		xfree(c->layers[i].heap_pos);
 		pthread_mutex_destroy(&c->layers[i].mtx);
 	}
-	free(c->layers);
-	free(c->pin_be);
-	free(c->pin_ids);
+	xfree(c->layers);
+	xfree(c->pin_be);
+	xfree(c->pin_ids);
 	moe_direct_io_close(c);
 	moe_nomap_close(c);
-	free(c);
+	xfree(c);
 }
 
 static void fault_hint(const moe_stream_cache *c, const void *ptr, size_t bytes) {
@@ -1698,7 +1700,7 @@ static moe_expert_slot *layer_insert_lru(struct model *m, moe_stream_cache *c, i
 				*out_freed_buf	= victim->heap_buf;
 				*out_freed_size = victim->heap_size;
 			} else {
-				free(victim->heap_buf);
+				xfree(victim->heap_buf);
 			}
 		} else if (victim->eid >= 0 && m && c) {
 			moe_expert_bytes eb = moe_calc_expert_bytes(m, layer, victim->eid);
@@ -1870,7 +1872,7 @@ static void miss_commit(moe_expert_slot *out_slot, moe_miss_entry *me, struct mo
 	pthread_mutex_lock(&L->mtx);
 	if (fetch_st != OK || !tmp->heap_buf) {
 		if (tmp->heap_buf) {
-			free(tmp->heap_buf);
+			xfree(tmp->heap_buf);
 			tmp->heap_buf = NULL;
 		}
 		if (s && atomic_load_explicit(&s->gen, memory_order_acquire) == my_gen) {
@@ -1881,7 +1883,7 @@ static void miss_commit(moe_expert_slot *out_slot, moe_miss_entry *me, struct mo
 						L->eid_to_lru[s->eid] = -1;
 					s->eid = -1;
 				}
-				free(s->heap_buf);
+				xfree(s->heap_buf);
 				s->heap_buf	 = NULL;
 				s->heap_size = 0;
 				s->gate_w = s->up_w = s->down_w = NULL;
@@ -1897,7 +1899,7 @@ static void miss_commit(moe_expert_slot *out_slot, moe_miss_entry *me, struct mo
 	if (s && atomic_load_explicit(&s->gen, memory_order_acquire) == my_gen &&
 		atomic_load_explicit(&s->inuse, memory_order_acquire) == 0) {
 		if (s->heap_buf && s->heap_buf != tmp->heap_buf)
-			free(s->heap_buf);
+			xfree(s->heap_buf);
 		*s = *tmp;
 		atomic_store_explicit(&s->io_ready, 1, memory_order_release);
 		*out_slot		= *tmp;
@@ -1986,7 +1988,7 @@ static void lru_slot_clear(moe_stream_cache *c, struct moe_stream_layer *L, int 
 static void tier_evict(moe_stream_cache *c, struct moe_stream_layer *L, int idx) {
 	moe_expert_slot *s = &L->lru_slots[idx];
 	tier_note_move(L, s->eid);
-	free(s->heap_buf);
+	xfree(s->heap_buf);
 	lru_slot_clear(c, L, idx);
 }
 
@@ -2074,7 +2076,7 @@ static int tier_promote(struct model *m, moe_stream_cache *c, int layer, struct 
 	}
 
 	if (victim < 0) {
-		free(host->heap_buf);
+		xfree(host->heap_buf);
 		lru_slot_clear(c, L, idx);
 	} else {
 		int victim_eid = L->tier_slots[victim].eid;
@@ -2315,7 +2317,7 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 	resolve_scan_hits(c, L, m, expert_ids, n_k, now, out_slots, need_fetch, &n_need, 0);
 
 	if (n_need == 0) {
-		free(resolve_heap);
+		xfree(resolve_heap);
 		return OK;
 	}
 
@@ -2381,7 +2383,7 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 			if (n_chunks > 0)
 				tpool_parallel_for(pool, n_chunks, 1, moe_fill_chunk_run, chunks);
 
-			free(chunks);
+			xfree(chunks);
 
 			for (int i = 0; i < n_misses; i++) {
 				if (misses[i].st == OK &&
@@ -2452,7 +2454,7 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 		}
 		pthread_mutex_unlock(&L->mtx);
 	}
-	free(resolve_heap);
+	xfree(resolve_heap);
 	return rc;
 }
 
@@ -2511,7 +2513,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 	resolve_scan_hits(c, L, m, expert_ids, n_k, now, out_slots, need_fetch, &n_need, 1);
 
 	if (n_need == 0) {
-		free(prep_heap);
+		xfree(prep_heap);
 		return NULL;
 	}
 
@@ -2534,7 +2536,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 	resolve_collect_misses(c, L, m, layer, expert_ids, op->now, out_slots, need_fetch, n_need,
 						   op->misses, &op->n_misses, NULL, NULL);
 
-	free(prep_heap);
+	xfree(prep_heap);
 	need_fetch = NULL;
 
 	if (op->n_misses == 0) {
@@ -2610,7 +2612,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 			op->items[it++] = (moe_op_item){.chunk = ci, .k = -1};
 
 		op->n_items = it;
-		free(pending_heap);
+		xfree(pending_heap);
 	}
 	return op;
 }
@@ -2680,11 +2682,11 @@ status_code moe_stream_op_finish(moe_stream_op *op) {
 void moe_stream_op_free(moe_stream_op *op) {
 	if (!op)
 		return;
-	free(op->chunks);
-	free(op->chunk_miss_idx);
-	free(op->items);
-	free(op->misses);
-	free(op);
+	xfree(op->chunks);
+	xfree(op->chunk_miss_idx);
+	xfree(op->items);
+	xfree(op->misses);
+	xfree(op);
 }
 
 static int moe_slot_ready_pred(void *ud) {
@@ -2906,7 +2908,7 @@ status_code moe_stream_preload_all(struct model *m) {
 		}
 	}
 
-	free(regions);
+	xfree(regions);
 
 	INFO("moe_stream: preloaded %d experts across %d layers", total_experts, total_layers);
 	return OK;

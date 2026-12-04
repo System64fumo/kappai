@@ -77,8 +77,8 @@ static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int 
 			b->buffer_free(b, &xb);
 		if (yb.owner)
 			b->buffer_free(b, &yb);
-		free(x);
-		free(weight_buf);
+		xfree(x);
+		xfree(weight_buf);
 		return 0;
 	}
 
@@ -95,8 +95,8 @@ static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int 
 	b->buffer_free(b, &w);
 	b->buffer_free(b, &xb);
 	b->buffer_free(b, &yb);
-	free(x);
-	free(weight_buf);
+	xfree(x);
+	xfree(weight_buf);
 
 	*out = (2.0 * (double)n * (double)k * (double)m) / best_us * 1e-3;
 	return 1;
@@ -262,7 +262,7 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 					b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &ob) != OK) {
 					printf("  h=%d kv=%d d=%d pos=%d %s fl=%d  SETUP-FAIL\n", c.heads, c.kv_heads,
 						   c.head_dim, c.pos, qn, c.flash);
-					free(q);
+					xfree(q);
 					continue;
 				}
 				float *kv_one = xmalloc((size_t)nkv * sizeof(float));
@@ -274,9 +274,9 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 					b->kv_put(b, &kc, &vc, 0, t, &ki, &vi, c.kv_heads, c.head_dim, c.n_ctx,
 							  c.kv_heads);
 				}
-				free(kv_one);
+				xfree(kv_one);
 				b->buffer_write_f32(b, &qb, q, n);
-				free(q);
+				xfree(q);
 
 				for (int i = 0; i < 2; i++)
 					bench_attn_once(b, &qb, &kc, &vc, &ob, &c);
@@ -333,8 +333,8 @@ static int bench_dequant_one(backend *b, const char *name, void *ud) {
 		fill_random_blocks(blocks, n_blocks, qt->bytes, qt->type);
 		if (b->dequant_row(b, qt->type, blocks, n_elems, dst) != OK) {
 			printf("  %-*s  SKIPPED (no native dequant)\n", name_width, qt->name);
-			free(blocks);
-			free(dst);
+			xfree(blocks);
+			xfree(dst);
 			continue;
 		}
 		for (int i = 0; i < 2; i++)
@@ -356,8 +356,8 @@ static int bench_dequant_one(backend *b, const char *name, void *ud) {
 		double gels		= best_us > 0 ? (double)n_elems / (double)best_us / 1e3 : 0.0;
 		printf("  %-*s %10.1f %10.1f\n", name_width, qt->name, gbs, gels);
 		fflush(stdout);
-		free(blocks);
-		free(dst);
+		xfree(blocks);
+		xfree(dst);
 	}
 	return 0;
 }
@@ -406,7 +406,7 @@ static int bench_tok_corpus(tokenizer *tok, const char *label, const char *corpu
 	int		 n	 = tokenizer_encode_with_specials(tok, corpus, 0, ids, (int)(at * 2 + 16), NULL);
 	if (n <= 0) {
 		fprintf(stderr, "tokenizer bench: encode failed\n");
-		free(ids);
+		xfree(ids);
 		return 1;
 	}
 	uint64_t enc_best = UINT64_MAX;
@@ -433,8 +433,8 @@ static int bench_tok_corpus(tokenizer *tok, const char *label, const char *corpu
 		label, (double)at / 1024.0, n, (double)enc_best, (double)at / (double)enc_best,
 		(double)n / (double)enc_best * 1e6, (double)dec_best, (double)at / (double)dec_best,
 		(dl == (int)at && memcmp(rt, corpus, at) == 0) ? "exact" : "MISMATCH");
-	free(ids);
-	free(rt);
+	xfree(ids);
+	xfree(rt);
 	return 0;
 }
 
@@ -459,7 +459,7 @@ static int bench_tokenizer(int iters) {
 	rc |= bench_tok_corpus(&tok, "high-entropy", corpus, tok_corpus_high_entropy(corpus, need),
 						   iters);
 
-	free(corpus);
+	xfree(corpus);
 	tokenizer_free(&tok);
 	gguf_free(&g);
 	return rc;

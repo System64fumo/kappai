@@ -420,7 +420,7 @@ static void cpu_rope_ext_batch_chunk_neon(int begin, int end, int tid, void *ctx
 		for (int h = 0; h < j->n_heads; h++)
 			cpu_rope_cs_one_neon(v + ((size_t)h * j->head_dim), half, cs, j->neox);
 		if (cs != cs_stack)
-			free(cs);
+			xfree(cs);
 	}
 }
 

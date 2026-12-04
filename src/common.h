@@ -58,8 +58,18 @@ void *xmalloc_aligned(size_t n, size_t align);
 void *xmalloc_huge(size_t n);
 void *xcalloc(size_t n, size_t sz);
 void *xrealloc(void *p, size_t n);
-char *xstrdup(const char *s);
-char *xstrndup(const char *s, size_t n);
+void  xfree(void *p);
+
+typedef enum {
+	MEM_ALLOC_OTHER = 0,
+	MEM_ALLOC_WEIGHTS,
+	MEM_ALLOC_KV,
+} mem_alloc_class;
+
+mem_alloc_class mem_account_set_class(mem_alloc_class cls);
+size_t			mem_account_bytes(mem_alloc_class cls);
+char		   *xstrdup(const char *s);
+char		   *xstrndup(const char *s, size_t n);
 
 typedef int (*spin_until_fn)(void *ud);
 

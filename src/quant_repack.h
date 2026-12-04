@@ -190,12 +190,12 @@ static inline status_code quant_repacked_row_f32(void *ctx, quant_dequant_blocks
 			break;
 		}
 		default:
-			free(rowbuf);
+			xfree(rowbuf);
 			return ERR_UNSUPPORTED;
 		}
 	}
 	status_code s = dequant(ctx, info->base, rowbuf, k, dst);
-	free(rowbuf);
+	xfree(rowbuf);
 	return s;
 }
 

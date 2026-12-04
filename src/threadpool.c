@@ -117,11 +117,11 @@ static void tlocal_cleanup(void *v) {
 	tlocal_slot *s = v;
 	while (s) {
 		if (s->ptr && *s->ptr) {
-			free(*s->ptr);
+			xfree(*s->ptr);
 			*s->ptr = NULL;
 		}
 		tlocal_slot *n = s->next;
-		free(s);
+		xfree(s);
 		s = n;
 	}
 }
@@ -374,7 +374,7 @@ static void *tpool_worker_main(void *arg) {
 	tpool_thread_arg *a	   = (tpool_thread_arg *)arg;
 	tpool			 *pool = a->pool;
 	int				  tid  = (int)a->tid;
-	free(a);
+	xfree(a);
 
 	tpool_worker_affinity();
 
@@ -469,7 +469,7 @@ tpool *tpool_create(const tpool_member *members, int n_threads) {
 		arg->tid			  = i;
 		int rc				  = pthread_create(&pool->threads[i], NULL, tpool_worker_main, arg);
 		if (rc != 0) {
-			free(arg);
+			xfree(arg);
 			atomic_store_explicit(&pool->sync.shutdown, 1, memory_order_release);
 			pthread_mutex_lock(&pool->wake_mtx);
 			pthread_cond_broadcast(&pool->wake_cv);
@@ -541,8 +541,8 @@ void tpool_destroy(tpool *pool) {
 	pthread_mutex_destroy(&pool->done_mtx);
 	pthread_cond_destroy(&pool->wake_cv);
 	pthread_cond_destroy(&pool->done_cv);
-	free(pool->slot);
-	free(pool);
+	xfree(pool->slot);
+	xfree(pool);
 }
 
 int tpool_n_threads(const tpool *pool) {

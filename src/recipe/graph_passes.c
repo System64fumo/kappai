@@ -45,7 +45,7 @@ static void graph_compact(cg_graph *g) {
 				g->nodes[i].state_dep[k] = remap[g->nodes[i].state_dep[k]];
 	g->n_nodes = kept;
 	graph_index_consumers(g);
-	free(remap);
+	xfree(remap);
 }
 
 int graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const cg_pass_ctx *ctx,
@@ -571,7 +571,7 @@ static void lower_into(const cg_graph *g, cg_section section, recipe_op *ops, in
 		WARN("graph: could not lower the optimized graph; keeping the recipe ops unchanged");
 	else
 		memcpy(ops, lowered, (size_t)n_ops * sizeof(recipe_op));
-	free(lowered);
+	xfree(lowered);
 }
 
 static void log_pass_totals(const int *totals) {

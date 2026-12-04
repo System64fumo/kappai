@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define GGUF_LOAD_CHUNK_TARGET_BYTES ((size_t)(8 * 1024 * 1024))
+#define GGUF_LOAD_CHUNK_TARGET_BYTES ((size_t)(16 * 1024 * 1024))
 #define GGUF_LOAD_MAX_THREADS 64
 
 typedef struct {
@@ -357,7 +357,7 @@ static int parse_kv_value(gguf_reader *r, kv_entry *e, uint32_t type, str_arena 
 			for (uint64_t i = 0; i < n; i++) {
 				gguf_str s;
 				if (gguf_reader_str(r, &s)) {
-					free(arr);
+					xfree(arr);
 					return -1;
 				}
 				arr[i] = str_arena_dup(sa, s.data, s.len);
@@ -376,9 +376,9 @@ static int parse_kv_value(gguf_reader *r, kv_entry *e, uint32_t type, str_arena 
 static void free_kv(kv_entry *e, size_t n) {
 	for (size_t i = 0; i < n; i++) {
 		if (e[i].type == GGUF_TYPE_ARRAY)
-			free(e[i].arr_data);
+			xfree(e[i].arr_data);
 	}
-	free(e);
+	xfree(e);
 }
 
 const uint32_t ggml_iq3s_grid[512] = {
@@ -1037,7 +1037,7 @@ static status_code gguf_parse_common(gguf_ctx *ctx, void *data, size_t fsize, in
 		ctx->kv_arr_len[i]	= kv[i].arr_len;
 		ctx->kv_arr_data[i] = kv[i].arr_data;
 	}
-	free(kv);
+	xfree(kv);
 
 	ctx->tensors  = ts;
 	ctx->fd		  = fd;
@@ -1049,14 +1049,14 @@ static status_code gguf_parse_common(gguf_ctx *ctx, void *data, size_t fsize, in
 
 bad_kv_ts:
 	free_kv(kv, ctx->n_kv);
-	free(ts);
+	xfree(ts);
 bad:
 	str_arena_free(&ctx->strs);
-	free(ctx->tensor_hash);
-	free(ctx->kv_hash);
+	xfree(ctx->tensor_hash);
+	xfree(ctx->kv_hash);
 	if (map_ptr) {
 		if (ctx->map_is_heap)
-			free(map_ptr);
+			xfree(map_ptr);
 		else if (map_ptr != MAP_FAILED)
 			munmap(map_ptr, fsize);
 	}
@@ -1143,15 +1143,15 @@ static int gguf_range_read(int plain_fd, int direct_fd, size_t align, uint64_t f
 			size_t	  aligned_len = (head_slop + len + align - 1) & ~(align - 1);
 
 			void *bounce = NULL;
-			if (posix_memalign(&bounce, align, aligned_len) == 0 && bounce) {
+			if ((bounce = xmalloc_aligned(aligned_len, align)) != NULL) {
 				uint8_t *bp	   = bounce;
 				ssize_t	 total = gguf_pread_full(direct_fd, bp, aligned_len, aligned_off);
 				if (total >= 0 && (size_t)total >= head_slop + len) {
 					memcpy(dst, bp + head_slop, len);
-					free(bounce);
+					xfree(bounce);
 					return 0;
 				}
-				free(bounce);
+				xfree(bounce);
 			}
 		}
 	}
@@ -1258,14 +1258,9 @@ status_code direct_io_probe_fd(int fd, const char *tag, size_t max_align, int ad
 	size_t align = direct_io_alignment(fd);
 	if (max_align > 0 && align > max_align)
 		align = max_align;
-	void *probe_buf;
-	if (posix_memalign(&probe_buf, align, align) != 0 || !probe_buf) {
-		close(fd);
-		DEBUG("%s: O_DIRECT probe alloc failed, using buffered reads", tag);
-		return ERR_OUT_OF_MEMORY;
-	}
-	ssize_t rc = pread(fd, probe_buf, align, 0);
-	free(probe_buf);
+	void   *probe_buf = xmalloc_aligned(align, align);
+	ssize_t rc		  = pread(fd, probe_buf, align, 0);
+	xfree(probe_buf);
 	if (rc < 0) {
 		close(fd);
 		DEBUG("%s: O_DIRECT probe failed (%s), using buffered reads", tag, strerror(errno));
@@ -1356,8 +1351,8 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 		void *buf = NULL;
 		if (tbytes + pad >= HUGE_PAGE_BYTES && align <= HUGE_PAGE_BYTES)
 			buf = xmalloc_huge(tbytes + pad);
-		else if (posix_memalign(&buf, align > 0 ? align : sizeof(void *), tbytes + pad) != 0)
-			buf = NULL;
+		else
+			buf = xmalloc_aligned(tbytes + pad, align > 0 ? align : sizeof(void *));
 		if (!buf) {
 			ERROR("gguf_load_sparse: OOM allocating %zu bytes for tensor '%s'", tbytes, t->name);
 			ret = ERR_OUT_OF_MEMORY;
@@ -1369,7 +1364,7 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 
 	if (ret != OK) {
 		for (size_t i = 0; i < ctx->n_tensors; i++) {
-			free(ctx->tensors[i].data_alloc);
+			xfree(ctx->tensors[i].data_alloc);
 			ctx->tensors[i].data_alloc = NULL;
 			ctx->tensors[i].data	   = NULL;
 		}
@@ -1467,8 +1462,8 @@ static status_code gguf_sparse_read_matching(gguf_ctx *ctx, int layer, const ggu
 	for (int t = 0; t < n_started; t++)
 		pthread_join(threads[t], NULL);
 
-	free(chunks);
-	free(chunk_remaining);
+	xfree(chunks);
+	xfree(chunk_remaining);
 
 	status_code err = (status_code)atomic_load(&job.first_err);
 	if (err != OK)
@@ -1500,28 +1495,28 @@ status_code gguf_tensor_read(void *source, size_t off, void *dst, size_t len) {
 void gguf_free(gguf_ctx *ctx) {
 	if (ctx && ctx->valid && ctx->owns_tensor_data) {
 		for (size_t i = 0; i < ctx->n_tensors; i++)
-			free(ctx->tensors[i].data_alloc);
+			xfree(ctx->tensors[i].data_alloc);
 	}
 	if (!ctx || !ctx->valid)
 		return;
 	for (size_t i = 0; i < ctx->n_kv; i++) {
 		if (ctx->kv_types[i] == GGUF_TYPE_ARRAY)
-			free(ctx->kv_arr_data[i]);
+			xfree(ctx->kv_arr_data[i]);
 	}
 	str_arena_free(&ctx->strs);
-	free((void *)ctx->kv_keys);
-	free(ctx->kv_types);
-	free(ctx->kv_vals);
-	free(ctx->kv_strs);
-	free(ctx->kv_arr_type);
-	free(ctx->kv_arr_len);
-	free((void *)ctx->kv_arr_data);
-	free(ctx->tensors);
-	free(ctx->tensor_hash);
-	free(ctx->kv_hash);
+	xfree((void *)ctx->kv_keys);
+	xfree(ctx->kv_types);
+	xfree(ctx->kv_vals);
+	xfree(ctx->kv_strs);
+	xfree(ctx->kv_arr_type);
+	xfree(ctx->kv_arr_len);
+	xfree((void *)ctx->kv_arr_data);
+	xfree(ctx->tensors);
+	xfree(ctx->tensor_hash);
+	xfree(ctx->kv_hash);
 	if (ctx->map) {
 		if (ctx->map_is_heap)
-			free(ctx->map);
+			xfree(ctx->map);
 		else if (ctx->map != MAP_FAILED)
 			munmap(ctx->map, ctx->map_size);
 	}
@@ -1563,7 +1558,7 @@ status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value) {
 	c->kv_arr_len[i]  = 0;
 	c->kv_arr_data[i] = NULL;
 	c->n_kv			  = n;
-	free(c->kv_hash);
+	xfree(c->kv_hash);
 	c->kv_hash = NULL;
 	strtab_build(&c->kv_hash, &c->kv_hash_cap, c->n_kv, c->n_kv * 2 + 1, kv_key_at, c->kv_keys,
 				 "metadata key");
@@ -1582,7 +1577,7 @@ status_code gguf_rename_tensors(gguf_ctx *c,
 		if (to && to != c->tensors[i].name)
 			snprintf(c->tensors[i].name, sizeof(c->tensors[i].name), "%s", to);
 	}
-	free(c->tensor_hash);
+	xfree(c->tensor_hash);
 	c->tensor_hash = NULL;
 	strtab_build(&c->tensor_hash, &c->tensor_hash_cap, c->n_tensors, c->n_tensors * 2,
 				 tensor_name_at, c->tensors, "tensor name");

@@ -175,7 +175,7 @@ static void attention_items(int begin, int end, int tid, void *ctx) {
 				o[e] += w * v[e];
 		}
 	}
-	free(scores);
+	xfree(scores);
 }
 
 status_code cpu_attention_dense(backend *self, const dense_attention_desc *d) {

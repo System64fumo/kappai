@@ -171,7 +171,7 @@ void diffusion_vae_close(diffusion_vae *v) {
 		conv_free(v->be, &v->stages[i].resample);
 	}
 	gguf_free(&v->g);
-	free(v);
+	xfree(v);
 }
 
 #define VAE_INPUT 0
@@ -286,7 +286,7 @@ status_code diffusion_vae_decode(diffusion_vae *v, cg_arena *arena, const float 
 		for (size_t i = 0; i < n; i++)
 			out->pixels[i] = image_unit_to_byte((host[i] + 1.0f) * 0.5f);
 	}
-	free(z);
-	free(host);
+	xfree(z);
+	xfree(host);
 	return s;
 }

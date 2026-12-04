@@ -37,7 +37,7 @@ static inline void *grow_avx_cache(void *old, size_t count, size_t item_size) {
 	if (count > SIZE_MAX / item_size)
 		oom_abort(SIZE_MAX);
 	void *p = xmalloc_aligned(count * item_size, 32);
-	free(old);
+	xfree(old);
 	return p;
 }
 

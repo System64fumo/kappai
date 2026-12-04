@@ -798,7 +798,7 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		dequant_row_dispatch(w_type, row, k, row_buf);
 		y[i] = dot_f32(row_buf, x, k);
 	}
-	free(row_buf);
+	xfree(row_buf);
 }
 
 static void quantize_q8_32block(const float *x, uint16_t *d_out, int8_t *qs_out, int32_t *sum_out,

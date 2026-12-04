@@ -254,7 +254,7 @@ typedef struct {
 typedef void (*iq_unpack_fn)(const void *b, int8_t *vals, float *sc);
 
 static inline int tls_realloc(void **ptr, size_t elem_size, int n_elems) {
-	void *tmp = realloc(*ptr, elem_size * (size_t)n_elems);
+	void *tmp = xrealloc(*ptr, elem_size * (size_t)n_elems);
 	if (!tmp)
 		return 0;
 	*ptr = tmp;
@@ -5763,19 +5763,19 @@ static void matmul_iq3_s_repacked_q8_k_qonly_f32_i8mm(const void *w, const q8_k_
 	float (*d_w_cache)[MR]				 = NULL;
 
 	if (blocks_per_row > 0 && m >= I8MM_NR) {
-		decoded_cache = malloc(sizeof(*decoded_cache) * blocks_per_row);
-		pdec_cache	  = malloc(sizeof(*pdec_cache) * blocks_per_row);
-		sc0_cache	  = malloc(sizeof(*sc0_cache) * blocks_per_row);
-		sc1_cache	  = malloc(sizeof(*sc1_cache) * blocks_per_row);
-		sv_cache	  = malloc(sizeof(*sv_cache) * blocks_per_row);
-		d_w_cache	  = malloc(sizeof(*d_w_cache) * blocks_per_row);
+		decoded_cache = xmalloc(sizeof(*decoded_cache) * blocks_per_row);
+		pdec_cache	  = xmalloc(sizeof(*pdec_cache) * blocks_per_row);
+		sc0_cache	  = xmalloc(sizeof(*sc0_cache) * blocks_per_row);
+		sc1_cache	  = xmalloc(sizeof(*sc1_cache) * blocks_per_row);
+		sv_cache	  = xmalloc(sizeof(*sv_cache) * blocks_per_row);
+		d_w_cache	  = xmalloc(sizeof(*d_w_cache) * blocks_per_row);
 		if (!decoded_cache || !pdec_cache || !sc0_cache || !sc1_cache || !sv_cache || !d_w_cache) {
-			free(decoded_cache);
-			free(pdec_cache);
-			free(sc0_cache);
-			free(sc1_cache);
-			free(sv_cache);
-			free(d_w_cache);
+			xfree(decoded_cache);
+			xfree(pdec_cache);
+			xfree(sc0_cache);
+			xfree(sc1_cache);
+			xfree(sv_cache);
+			xfree(d_w_cache);
 			decoded_cache = NULL;
 		}
 	}
@@ -5951,12 +5951,12 @@ static void matmul_iq3_s_repacked_q8_k_qonly_f32_i8mm(const void *w, const q8_k_
 		}
 	}
 
-	free(decoded_cache);
-	free(pdec_cache);
-	free(sc0_cache);
-	free(sc1_cache);
-	free(sv_cache);
-	free(d_w_cache);
+	xfree(decoded_cache);
+	xfree(pdec_cache);
+	xfree(sc0_cache);
+	xfree(sc1_cache);
+	xfree(sv_cache);
+	xfree(d_w_cache);
 }
 #endif
 
@@ -8999,9 +8999,9 @@ static void iq_qonly_batch(const void *w, size_t wb_row, int bpr, iq_unpack_fn u
 		if (need > cap || !vc || !sc || !dwv) {
 			if (!vc || !sc || !dwv)
 				cap = 0;
-			int8_t *nv = realloc(vc, (size_t)need * 256);
-			float  *ns = realloc(sc, (size_t)need * 16 * sizeof(float));
-			float  *nd = realloc(dwv, (size_t)need * sizeof(float));
+			int8_t *nv = xrealloc(vc, (size_t)need * 256);
+			float  *ns = xrealloc(sc, (size_t)need * 16 * sizeof(float));
+			float  *nd = xrealloc(dwv, (size_t)need * sizeof(float));
 			if (!nv || !ns || !nd) {
 				for (int t = 0; t < m; t++)
 					iq_qonly_rows((const uint8_t *)w + (size_t)i * wb_row, wb_row, bpr, unpack, nsc,

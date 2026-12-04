@@ -160,13 +160,13 @@ static int moe_grouped_topk_select(const float *scores, int E, int K, int n_grou
 			top_idx[k] = cand_eid[top_idx[k]];
 
 	if (group_sum != group_sum_stack) {
-		free(group_sum);
-		free(group_kept);
-		free(group_sel);
+		xfree(group_sum);
+		xfree(group_kept);
+		xfree(group_sel);
 	}
 	if (cand_score != cand_score_stack) {
-		free(cand_score);
-		free(cand_eid);
+		xfree(cand_score);
+		xfree(cand_eid);
 	}
 	return sel;
 }
@@ -261,7 +261,7 @@ int moe_router_emit_ex(int E, int K, int use_softmax, int norm_topk, float route
 			scores[e] = num_sigmoidf(logits[e]) + (bias ? bias[e] : 0.0f);
 		K = moe_grouped_topk_select(scores, E, K, n_group, topk_group, top_idx, top_score);
 		if (scores != scores_scratch && scores != scores_stack)
-			free(scores);
+			xfree(scores);
 		for (int k = 0; k < K; k++)
 			weight[k] = (top_idx[k] >= 0) ? top_score[k] - (bias ? bias[top_idx[k]] : 0.0f) : 0.0f;
 	}
@@ -668,7 +668,7 @@ static moe_pack moe_pack_get(batch_scratch *bs, int n_union, int n_rows, int K) 
 	size_t o_own	= o_w + moe_pack_align(n_pack * sizeof(float));
 	size_t total	= o_own + (size_t)n_union * sizeof(backend *);
 	if (bs->moe_pack_cap < total) {
-		free(bs->moe_pack);
+		xfree(bs->moe_pack);
 		bs->moe_pack	 = xmalloc_aligned(total, 16);
 		bs->moe_pack_cap = total;
 	}
@@ -845,7 +845,7 @@ static void moe_release_batch_slots(model *m, int li, batch_scratch *bs, int n_r
 	for (int i = 0; i < n_union; i++) {
 		moe_expert_slot *us = &bs->moe_union_slots[i];
 		if (us->owned && us->heap_buf) {
-			free(us->heap_buf);
+			xfree(us->heap_buf);
 			us->heap_buf = NULL;
 			us->eid		 = -1;
 		}

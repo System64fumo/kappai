@@ -111,7 +111,7 @@ status_code engine_prepare_system(context *c, const char *system, bool warmup) {
 	status_code rc =
 		chat_template_add_turn(&c->chat, "system", sys, 0, &render, errbuf, sizeof(errbuf));
 	if (rc != OK) {
-		free(prev_render);
+		xfree(prev_render);
 		return OK;
 	}
 
@@ -139,13 +139,13 @@ status_code engine_prepare_system(context *c, const char *system, bool warmup) {
 	goto out;
 
 restore:
-	free(c->chat.last_render);
+	xfree(c->chat.last_render);
 	c->chat.last_render = prev_render;
 	prev_render			= NULL;
 
 out:
-	free(render);
-	free(prev_render);
+	xfree(render);
+	xfree(prev_render);
 	return ret;
 }
 

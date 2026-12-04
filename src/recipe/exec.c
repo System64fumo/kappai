@@ -379,13 +379,13 @@ static void exec_resolve_steps(exec_schedule *sch, const cg_set *gs, int variant
 void exec_plan_free(struct exec_plan *p) {
 	if (!p)
 		return;
-	free(p->pre.steps);
-	free(p->post.steps);
+	xfree(p->pre.steps);
+	xfree(p->post.steps);
 	for (int v = 0; v < p->n_variants; v++)
-		free(p->layer[v].steps);
-	free(p->layer);
-	free(p->wtab);
-	free(p);
+		xfree(p->layer[v].steps);
+	xfree(p->layer);
+	xfree(p->wtab);
+	xfree(p);
 }
 
 status_code exec_plan_build(model_recipe *r, const struct model *m) {
@@ -983,7 +983,7 @@ status_code compute_forward_segments_recipe(struct model *m, struct kvcache **ca
 						.seg_pos	  = seg_pos,
 						.n_segs		  = n_segs};
 	status_code st	 = compute_forward_rows(m, &rows, s, tokens, flash_attn, logits_out, NULL);
-	free(needs_logits);
+	xfree(needs_logits);
 	return st;
 }
 

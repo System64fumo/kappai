@@ -145,24 +145,24 @@ static bool mtp_arch_supported(const model *m) {
 }
 
 static void mtp_free_buffers(mtp_state *st) {
-	free(st->pending_hidden);
-	free(st->hid_main);
-	free(st->hid_head);
-	free(st->x_buf);
-	free(st->cat_buf);
-	free(st->norm_buf);
-	free(st->head_logits);
-	free(st->verify_logits);
-	free(st->tok_buf);
-	free(st->queue_hid);
-	free(st->queue_tok);
+	xfree(st->pending_hidden);
+	xfree(st->hid_main);
+	xfree(st->hid_head);
+	xfree(st->x_buf);
+	xfree(st->cat_buf);
+	xfree(st->norm_buf);
+	xfree(st->head_logits);
+	xfree(st->verify_logits);
+	xfree(st->tok_buf);
+	xfree(st->queue_hid);
+	xfree(st->queue_tok);
 	for (int i = 0; st->snapshot && i < st->snap_n; i++)
-		free(st->snapshot[i]);
-	free(st->snapshot);
-	free(st->snapshot_bytes);
+		xfree(st->snapshot[i]);
+	xfree(st->snapshot);
+	xfree(st->snapshot_bytes);
 	for (int i = 0; st->ckpt && i < st->snap_n; i++)
-		free(st->ckpt[i]);
-	free(st->ckpt);
+		xfree(st->ckpt[i]);
+	xfree(st->ckpt);
 }
 
 static void mtp_destroy(mtp_state *st) {
@@ -173,7 +173,7 @@ static void mtp_destroy(mtp_state *st) {
 	kvcache_free(&st->kv);
 	model_free(&st->head.m);
 	mtp_free_buffers(st);
-	free(st);
+	xfree(st);
 }
 
 static status_code mtp_alloc_buffers(mtp_state *st, const context *c) {
@@ -228,7 +228,7 @@ status_code mtp_init(context *c, const config *cfg, backend *be) {
 											 mtp_apply_view, &view);
 	if (s != OK) {
 		ERROR("mtp: failed to parse head from '%s'", path);
-		free(st);
+		xfree(st);
 		return s;
 	}
 	model *h = &st->head.m;
@@ -280,7 +280,7 @@ fail_kv:
 	kvcache_free(&st->kv);
 fail:
 	model_free(h);
-	free(st);
+	xfree(st);
 	return s;
 }
 
@@ -565,7 +565,7 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 				int32_t *nx = xmalloc((size_t)m * sizeof(int32_t));
 				memcpy(nx, st->tok_buf, (size_t)m * sizeof(int32_t));
 				status_code hs = mtp_head_run(st, c, nx, st->hid_head, m, q0, false, NULL);
-				free(nx);
+				xfree(nx);
 				if (hs != OK)
 					mtp_disable(st, "head prefill failed");
 			}
@@ -584,7 +584,7 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 		context_fed_ids_append(c, tokens[i]);
 	if (status == OK && carry)
 		mtp_set_pending(st, c, carry_h, carry_pos);
-	free(carry_h);
+	xfree(carry_h);
 	return status == OK ? pos + n : status;
 }
 

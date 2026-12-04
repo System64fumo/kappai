@@ -372,18 +372,18 @@ static status_code make_backend(backend_reg_entry *e, int device_index, backend 
 	backend	   *b = xcalloc(1, sizeof(backend));
 	status_code s = e->ctor(b);
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 
 	if (b->probe && b->probe() != OK) {
-		free(b);
+		xfree(b);
 		return ERR_UNSUPPORTED;
 	}
 
 	s = b->init(b, device_index);
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 
@@ -458,16 +458,16 @@ status_code backend_create_host(backend **out) {
 	backend	   *b = xcalloc(1, sizeof(backend));
 	status_code s = backend_host_template(b);
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 	if (b->probe && b->probe() != OK) {
-		free(b);
+		xfree(b);
 		return ERR_UNSUPPORTED;
 	}
 	s = b->init(b, 0);
 	if (s != OK) {
-		free(b);
+		xfree(b);
 		return s;
 	}
 	log_op_homes(b);
@@ -649,7 +649,7 @@ void backend_destroy(backend *b) {
 	backend_destroyed(b);
 	if (b->free)
 		b->free(b);
-	free(b);
+	xfree(b);
 }
 
 static backend			 *g_host_backend	= NULL;
@@ -899,12 +899,12 @@ static void backends_init(void) {
 	const char *env	   = getenv("KAPPAI_BACKEND_PATH");
 	g_backend_path_env = (env && *env);
 	if (env && *env) {
-		char *dup = strdup(env);
+		char *dup = xstrdup(env);
 		if (dup) {
 			char *save = NULL;
 			for (char *dir = strtok_r(dup, ":", &save); dir; dir = strtok_r(NULL, ":", &save))
 				load_from_dir_dedup(dir);
-			free(dup);
+			xfree(dup);
 			return;
 		}
 	}

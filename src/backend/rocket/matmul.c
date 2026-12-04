@@ -49,17 +49,17 @@ void rkt_quant_free(rkt_priv *p, rkt_quant *q) {
 		rkt_bo_destroy(&p->dev, &q->core[c].reg);
 		rkt_bo_destroy(&p->dev, &q->core[c].reg2);
 		rkt_bo_destroy(&p->dev, &q->core[c].pf_reg);
-		free(q->core[c].w_off);
-		free(q->core[c].out_off);
-		free(q->core[c].n_ops);
-		free(q->core[c].w_amounts);
-		free(q->core[c].w_comp);
-		free(q->core[c].pf_n_ops);
+		xfree(q->core[c].w_off);
+		xfree(q->core[c].out_off);
+		xfree(q->core[c].n_ops);
+		xfree(q->core[c].w_amounts);
+		xfree(q->core[c].w_comp);
+		xfree(q->core[c].pf_n_ops);
 	}
-	free(q->s_w);
-	free(q->s_bias);
-	free(q->corr);
-	free(q);
+	xfree(q->s_w);
+	xfree(q->s_bias);
+	xfree(q->corr);
+	xfree(q);
 }
 
 static void quant_put_nibble(uint8_t *row16, int j, int v) {
@@ -473,7 +473,7 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 				q->corr[(size_t)kt * q->n64 + r] = (int16_t)(8 * sum);
 		}
 	}
-	free(tmp);
+	xfree(tmp);
 	return s;
 }
 
@@ -526,27 +526,27 @@ static int quant_compress_core(rkt_priv *p, const rkt_weight *w, rkt_quant *q, r
 	if (!any || used >= raw_total) {
 		memcpy(wc->w_off, raw_off, (size_t)wc->n_tasks * sizeof(size_t));
 		memset(wc->w_comp, 0, (size_t)wc->n_tasks);
-		free(raw_off);
-		free(scratch);
-		free(packed);
+		xfree(raw_off);
+		xfree(scratch);
+		xfree(packed);
 		return 1;
 	}
 	rkt_bo bo = {0};
 	if (rkt_bo_create(&p->dev, core, used, &bo) != 0) {
 		memcpy(wc->w_off, raw_off, (size_t)wc->n_tasks * sizeof(size_t));
 		memset(wc->w_comp, 0, (size_t)wc->n_tasks);
-		free(raw_off);
-		free(scratch);
-		free(packed);
+		xfree(raw_off);
+		xfree(scratch);
+		xfree(packed);
 		return 1;
 	}
 	memcpy(bo.map, packed, used);
 	rkt_bo_flush(&p->dev, &bo);
 	rkt_bo_destroy(&p->dev, &wc->wt);
 	wc->wt = bo;
-	free(raw_off);
-	free(scratch);
-	free(packed);
+	xfree(raw_off);
+	xfree(scratch);
+	xfree(packed);
 	return 1;
 }
 
@@ -749,7 +749,7 @@ static status_code quant_submit_io_range(rkt_priv *p, const rkt_weight *w, int c
 		if (rkt_submit_bos(&p->dev, core, dma, ops, chunk, in, 2, out, 1))
 			s = ERR_COMPUTE_FAIL;
 	}
-	free(list);
+	xfree(list);
 	return s;
 }
 
@@ -1140,7 +1140,7 @@ static status_code quant_submit_core_wave(quant_core_submit *job, int kt_lo, int
 			s = ERR_COMPUTE_FAIL;
 		job->submitted = 1;
 	}
-	free(list);
+	xfree(list);
 	return s;
 }
 
@@ -1192,7 +1192,7 @@ static status_code quant_submit_core_tasks(quant_core_submit *job) {
 			s = ERR_COMPUTE_FAIL;
 		job->submitted = 1;
 	}
-	free(list);
+	xfree(list);
 	return s;
 }
 
@@ -1578,7 +1578,7 @@ static status_code quant_cpu_rows(void *arg, int lo, int hi) {
 			j->y[(size_t)t * j->n + r] = acc;
 		}
 	}
-	free(row);
+	xfree(row);
 	return OK;
 }
 
@@ -2156,7 +2156,7 @@ static status_code enqueue_kchunks(rkt_priv *p, const rkt_weight *w, int row0, i
 			}
 			b.m_done	  = done;
 			status_code s = queue_block(p, &b, blk, src);
-			free(padded);
+			xfree(padded);
 			if (s != OK)
 				return s;
 			done += blk;
@@ -2561,7 +2561,7 @@ static rkt_weight *fuse_weights(rkt_priv *p, rkt_weight **ws, int count) {
 	f->src_row_bytes = ws[0]->src_row_bytes;
 	if (!rkt_build_layout(p, f)) {
 		rkt_release_npu_state(p, f);
-		free(f);
+		xfree(f);
 		return NULL;
 	}
 
@@ -2585,7 +2585,7 @@ static rkt_weight *fuse_weights(rkt_priv *p, rkt_weight **ws, int count) {
 	}
 	if (!ok || !rkt_flush_weight(p, f)) {
 		rkt_release_npu_state(p, f);
-		free(f);
+		xfree(f);
 		return NULL;
 	}
 
@@ -2852,7 +2852,7 @@ static status_code residual_ew_matmul(rkt_priv *p, rkt_weight *wt, int row0, int
 			rkt_native_settle();
 	}
 	pthread_mutex_unlock(&p->lock);
-	free(rcopy);
+	xfree(rcopy);
 	return s;
 }
 
@@ -2908,7 +2908,7 @@ status_code rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 			for (int i = 0; i < n; i++)
 				y2[i] += rr[i];
 		}
-		free(rc);
+		xfree(rc);
 		return s2;
 	}
 
@@ -2984,6 +2984,6 @@ status_code rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 		s = OK;
 	}
 	pthread_mutex_unlock(&p->lock);
-	free(rcopy);
+	xfree(rcopy);
 	return s;
 }

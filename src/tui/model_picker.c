@@ -381,7 +381,7 @@ static model_pick_result browse(bool manage, const char *title, const char *sugg
 
 	model_pick_result r = run_loop(&b, title, out, cap);
 	model_lib_free(&b.lib);
-	free(b.visible);
+	xfree(b.visible);
 	return r;
 }
 

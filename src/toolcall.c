@@ -159,7 +159,7 @@ static int cc_dict(cc_lex *s, int depth, json_object **out) {
 			goto fail;
 		char *key = xstrndup(s->p + kstart, kend - kstart);
 		json_object_object_add(dict, key, val);
-		free(key);
+		xfree(key);
 		cc_ws(s);
 		if (cc_lit(s, ",")) {
 			cc_ws(s);
@@ -265,7 +265,7 @@ static int payload_callcolon(const char *p, size_t len, size_t pos, char **name_
 	char		*name = xstrndup(p + nstart, nend - nstart);
 	json_object *args = NULL;
 	if (!cc_dict(&s, 0, &args)) {
-		free(name);
+		xfree(name);
 		return 0;
 	}
 	*name_out = name;
@@ -470,7 +470,7 @@ static int payload_funcargs(const char *p, size_t len, size_t pos, char **name_o
 			if (parse_funcarg_value(p + vstart, pos - vstart, &val)) {
 				json_object_object_add(args, key, val);
 			}
-			free(key);
+			xfree(key);
 			key = NULL;
 			if (pos < len && p[pos] == ',') {
 				pos++;
@@ -568,9 +568,9 @@ static int payload_xmlfunc(const char *p, size_t len, size_t pos, char **name_ou
 			}
 			long vend = find_marker(p, len, pos, close_tag);
 			if (vend < 0) {
-				free(key);
-				free(tag_heap);
-				free(close_heap);
+				xfree(key);
+				xfree(tag_heap);
+				xfree(close_heap);
 				break;
 			}
 			size_t vlen		 = (size_t)vend - vstart;
@@ -578,9 +578,9 @@ static int payload_xmlfunc(const char *p, size_t len, size_t pos, char **name_ou
 			str_span	 vs	 = span_trim(p + vstart, vlen);
 			json_object *val = coerce_arg_value(vs.p, vs.len);
 			json_object_object_add(args, key, val);
-			free(key);
-			free(tag_heap);
-			free(close_heap);
+			xfree(key);
+			xfree(tag_heap);
+			xfree(close_heap);
 			pos += clen;
 		} else {
 			pos++;
@@ -624,20 +624,20 @@ static int payload_xmlargs(const char *p, size_t len, size_t pos, char **name_ou
 			pos		  = (size_t)kend + strlen("</arg_key>");
 
 			if (pos + 11 > len || memcmp(p + pos, "<arg_value>", 11) != 0) {
-				free(key);
+				xfree(key);
 				break;
 			}
 			pos += 11;
 			size_t vstart = pos;
 			long   vend	  = find_marker(p, len, pos, "</arg_value>");
 			if (vend < 0) {
-				free(key);
+				xfree(key);
 				break;
 			}
 			size_t		 vraw = (size_t)vend - vstart;
 			json_object *val  = coerce_arg_value(p + vstart, vraw);
 			json_object_object_add(args, key, val);
-			free(key);
+			xfree(key);
 			pos = (size_t)vend + strlen("</arg_value>");
 			continue;
 		}
@@ -687,10 +687,10 @@ toolcall_scanner *toolcall_scanner_new(const marker_pair *fmt, str_builder *cont
 void toolcall_scanner_free(toolcall_scanner *sc) {
 	if (!sc)
 		return;
-	free(sc->buf.p);
+	xfree(sc->buf.p);
 	if (sc->calls)
 		json_object_put(sc->calls);
-	free(sc);
+	xfree(sc);
 }
 
 bool toolcall_scanner_in_capture(const toolcall_scanner *sc) {
@@ -762,7 +762,7 @@ static void record_call(toolcall_scanner *sc, const char *name, json_object *arg
 
 static void salvage_record(toolcall_scanner *sc, char *name, json_object *args) {
 	record_call(sc, name, args);
-	free(name);
+	xfree(name);
 	json_object_put(args);
 }
 
@@ -1000,7 +1000,7 @@ void toolcall_scanner_finish(toolcall_scanner *sc) {
 				emit_content(sc, before, sc->content->len);
 			}
 		}
-		free(name);
+		xfree(name);
 		json_object_put(args);
 		sb_reset(&sc->buf);
 		sc->in_call = false;

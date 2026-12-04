@@ -307,7 +307,7 @@ static void qwen_image_close(diffusion_model *dm) {
 	cg_plan_cache_free(&m->step_plans);
 	cg_plan_cache_free(&m->prefix_plans);
 	cg_arena_free(&m->arena);
-	free(m->layer_params);
+	xfree(m->layer_params);
 	for (size_t i = 0; i < ARRAY_LEN(qwen_global_tensors); i++) {
 		void *p = (char *)m + qwen_global_tensors[i].off;
 		if (qwen_global_tensors[i].kind == GW_WEIGHT)
@@ -327,14 +327,14 @@ static void qwen_image_close(diffusion_model *dm) {
 				weight_free((weight *)((char *)l + qwen_layer_tensors[i].off2));
 		}
 	}
-	free(m->layers);
+	xfree(m->layers);
 	diffusion_vae_close(m->vae);
 	gguf_free(&m->dit);
 	text_encoder_close(m->encoder);
-	free(m->device);
+	xfree(m->device);
 	if (m->be)
 		backend_destroy(m->be);
-	free(m);
+	xfree(m);
 }
 
 static diffusion_model *qwen_image_open(const diffusion_files *files, gguf_ctx *dit);
@@ -342,7 +342,7 @@ static diffusion_model *qwen_image_open(const diffusion_files *files, gguf_ctx *
 static void qwen_image_cond_free(diffusion_cond *c) {
 	buffer_release(&c->k);
 	buffer_release(&c->v);
-	free(c);
+	xfree(c);
 }
 
 typedef struct {
@@ -491,7 +491,7 @@ static float *rope_from_positions(const qwen_image *m, int *pos, int rows) {
 			idx += axis_half;
 		}
 	}
-	free(pos);
+	xfree(pos);
 	return table;
 }
 
@@ -533,7 +533,7 @@ static status_code build_prefix(qwen_image *m, const float *hidden, int rows,
 			.host_in   = {[BIND_TIME] = emb, [BIND_INPUT] = hidden, [BIND_ROPE] = rope},
 			.layer_ext = {[BIND_COND_K] = c->k, [BIND_COND_V] = c->v}};
 		s = cg_graph_run(m->be, &m->arena, plan, &args);
-		free(rope);
+		xfree(rope);
 	}
 	if (s == OK)
 		*out = c;
@@ -573,7 +573,7 @@ static status_code qwen_image_predict(diffusion_model *dm, const float *latent, 
 						 .host_out = {[BIND_VELOCITY] = velocity},
 						 .layer_ext = {[BIND_COND_K] = cond->k, [BIND_COND_V] = cond->v}};
 	s				  = cg_graph_run(m->be, &m->arena, plan, &args);
-	free(rope);
+	xfree(rope);
 	return s;
 }
 
