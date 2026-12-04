@@ -4060,29 +4060,6 @@ void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
-void repack_iq4_nl_to_q8_0_rows(const void *src, void *dst, int row_begin, int row_end, int k) {
-	const int	 blocks_per_row = k / 32;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(iq4_nl_block);
-	const size_t dst_stride		= (size_t)blocks_per_row * sizeof(q8_0_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	for (int r = row_begin; r < row_end; r++) {
-		const iq4_nl_block *srow = (const iq4_nl_block *)(sp + (size_t)r * src_stride);
-		q8_0_block		   *drow = (q8_0_block *)(dp + (size_t)r * dst_stride);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			drow[bi].d = srow[bi].d;
-			for (int j = 0; j < 16; j++) {
-				uint8_t byte		= srow[bi].qs[j];
-				drow[bi].qs[j]		= kvalues_iq4nl[byte & 0xF];
-				drow[bi].qs[j + 16] = kvalues_iq4nl[byte >> 4];
-			}
-		}
-	}
-}
-
 static float f16_to_f32_table[65536];
 
 static inline uint32_t f32_to_bits(float f) {

@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include "memory.h"
 #include "config.h"
-#include "gguf.h"
 #include "kvcache.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "model.h"
 #include "moe/moe_stream.h"

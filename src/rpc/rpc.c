@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "rpc/rpc.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "log.h"
 
 #include <arpa/inet.h>

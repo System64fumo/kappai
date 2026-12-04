@@ -2,7 +2,7 @@
 #define ARCH_H
 
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 
 typedef enum {
 	ARCH_UNKNOWN = 0,

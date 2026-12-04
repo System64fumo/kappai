@@ -3,8 +3,8 @@
 
 #include "common.h"
 #include "context.h"
-#include "gguf.h"
 #include "jinja.h"
+#include "loader/gguf.h"
 #include "tokenizer.h"
 
 #include <json-c/json.h>

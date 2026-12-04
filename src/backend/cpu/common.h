@@ -713,10 +713,6 @@ status_code cpu_rmsnorm_noweight_per_head(backend *self, const buffer *x, buffer
 status_code cpu_argmax(backend *self, const buffer *logits, int n, int32_t *out_idx);
 status_code cpu_gated_delta_net(backend *self, const gdn_desc *d);
 status_code cpu_shortconv(backend *self, const shortconv_desc *d);
-status_code cpu_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
-							uint32_t *re_type_out);
-status_code cpu_repack_weight(backend *self, uint32_t type, const void *src, void *dst, int n_rows,
-							  int k);
 status_code cpu_dequant_row(backend *self, uint32_t type, const void *src, int n_elems, float *dst);
 status_code cpu_moe_activate(backend *self, const buffer *gate, const buffer *up, buffer *out,
 							 int n, float gate_scale, float up_scale, int use_gelu);

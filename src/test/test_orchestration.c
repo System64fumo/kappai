@@ -1,3 +1,4 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
@@ -948,7 +949,7 @@ static void t_no_mmap_tensor_range_reads(void) {
 	memset(&m, 0, sizeof(m));
 	if (backend_create("cpu", 0, &be) != OK ||
 		model_load_backend_ex_repack(&m, synth_chat_model_path, be, 0, NULL) != OK ||
-		gguf_load(&ref, synth_chat_model_path) != OK) {
+		loader_load(&ref, synth_chat_model_path) != OK) {
 		record_result(OPFAM_ORCHESTRATION, "no_mmap_tensor_range_reads", V_FAIL, "load failed");
 		return;
 	}

@@ -1,5 +1,6 @@
 #include "diffusion/vae.h"
 #include "diffusion/image.h"
+#include "loader/loader.h"
 #include "log.h"
 #include "recipe/exec.h"
 
@@ -143,7 +144,7 @@ diffusion_vae *diffusion_vae_open(backend *be, const char *path, const vae_laten
 	diffusion_vae *v = xcalloc(1, sizeof(*v));
 	v->be			 = be;
 	v->stats		 = stats;
-	if (gguf_load(&v->g, path) != OK || load_all(v) != OK) {
+	if (loader_load(&v->g, path) != OK || load_all(v) != OK) {
 		ERROR("failed to load vae '%s'", path);
 		diffusion_vae_close(v);
 		return NULL;

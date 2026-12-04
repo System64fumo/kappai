@@ -83,7 +83,6 @@
 #define quantize_q8_0 CPU_QUANTS_RENAME(quantize_q8_0)
 #define quantize_q8_1 CPU_QUANTS_RENAME(quantize_q8_1)
 #define quantize_q8_k CPU_QUANTS_RENAME(quantize_q8_k)
-#define repack_iq4_nl_to_q8_0_rows CPU_QUANTS_RENAME(repack_iq4_nl_to_q8_0_rows)
 #define rmsnorm CPU_QUANTS_RENAME(rmsnorm)
 #define rmsnorm_noweight CPU_QUANTS_RENAME(rmsnorm_noweight)
 #define rmsnorm_per_head CPU_QUANTS_RENAME(rmsnorm_per_head)

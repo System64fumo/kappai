@@ -2,6 +2,7 @@
 #include "model.h"
 #include "config.h"
 #include "decision.h"
+#include "loader/loader.h"
 #include "log.h"
 #include "memory.h"
 #include "moe/moe_stream.h"
@@ -2393,11 +2394,11 @@ static status_code model_load_open(model *m, const char *path, int use_mmap,
 	model_repack_table_build(m);
 	status_code s = OK;
 	if (use_mmap)
-		s = gguf_load(&m->gctx, path);
+		s = loader_load(&m->gctx, path);
 	else if (preparsed && preparsed->valid)
 		gguf_move(&m->gctx, preparsed);
 	else
-		s = gguf_load_metadata(&m->gctx, path);
+		s = loader_load_metadata(&m->gctx, path);
 	mem_alloc_class prev = mem_account_set_class(MEM_ALLOC_WEIGHTS);
 	if (s == OK && !use_mmap)
 		s = gguf_sparse_alloc_tensors(&m->gctx, path);
@@ -2435,7 +2436,7 @@ static status_code metadata_layer_counts(const gguf_ctx *g, const char *prefix, 
 
 status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers) {
 	gguf_ctx	g;
-	status_code s = gguf_load_metadata(&g, path);
+	status_code s = loader_load_metadata(&g, path);
 	if (s != OK)
 		return s;
 

@@ -5,8 +5,8 @@
 #include "common.h"
 #include "device.h"
 #include "emit.h"
-#include "gguf.h"
 #include "hw.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "threadpool.h"
 #include <arm_neon.h>
@@ -458,8 +458,6 @@ struct rkt_quant {
 
 int			rkt_ensure_bo(rkt_priv *p, int core, size_t bytes, rkt_bo *bo);
 int			rkt_quant_type_bits(uint32_t type);
-int			rkt_type_repack_supported(uint32_t type);
-uint32_t	rkt_repack_base_type(uint32_t type);
 status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
 							   float *dst);
 status_code rkt_weight_row_f32(const rkt_weight *w, int row, float *dst);

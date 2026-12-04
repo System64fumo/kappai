@@ -1,4 +1,5 @@
 #include "decision.h"
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
@@ -110,7 +111,7 @@ static void test_encoder(const char *path, backend *b, int use_mmap) {
 
 static void test_decision_parse(const char *path) {
 	gguf_ctx g;
-	if (gguf_load_metadata(&g, path) != OK)
+	if (loader_load_metadata(&g, path) != OK)
 		return;
 	char			err[256];
 	decision_model *dm = decision_open(&g, err, sizeof(err));

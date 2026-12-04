@@ -3,7 +3,7 @@
 
 #include "backend/backend.h"
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "model.h"
 #include "profile.h"

@@ -1,4 +1,4 @@
-#include "weights.h"
+#include "loader/weights.h"
 #include "log.h"
 #include "model.h"
 

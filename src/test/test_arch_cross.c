@@ -1,7 +1,8 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "recipe/internal.h"
 
 #define CROSS_DEFAULT_PREFILL 24
@@ -303,7 +304,7 @@ static void cross_quant_summary(const char *path, char *out, size_t sz) {
 	gguf_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	snprintf(out, sz, "unknown");
-	if (gguf_load_metadata(&ctx, path) != OK)
+	if (loader_load_metadata(&ctx, path) != OK)
 		return;
 	size_t weights	 = 0;
 	size_t quantized = 0;

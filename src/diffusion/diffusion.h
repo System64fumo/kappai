@@ -2,7 +2,7 @@
 #define DIFFUSION_H
 
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 
 #include <signal.h>
 

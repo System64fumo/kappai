@@ -4,7 +4,7 @@
 #include "arch.h"
 #include "backend/backend.h"
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "memory.h"
 
 #define MODEL_MAX_EXPERT_PARTS 8

@@ -2,7 +2,7 @@
 #define WEIGHTS_H
 
 #include "backend/backend.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 
 typedef struct {
 	buffer	 buf;

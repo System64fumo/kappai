@@ -119,7 +119,8 @@ TASK_CFLAGS := $(if $(HAVE_UCONTEXT),-DKAPPAI_TASK_UCONTEXT=1)
 objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
-                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c) $(SRC_DIR)/backend/backend.c
+                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
+                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))

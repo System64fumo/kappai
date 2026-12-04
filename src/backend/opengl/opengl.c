@@ -2,6 +2,7 @@
 #include "backend/cpu/quants.h"
 #include "common.h"
 #include "gl_context.h"
+#include "loader/repack.h"
 #include "log.h"
 #include "memory.h"
 #include "numeric.h"
@@ -3791,17 +3792,6 @@ static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 	return OK;
 }
 
-static status_code gl_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
-									int n_rows, int k) {
-	(void)self;
-	if (!src || !dst || n_rows <= 0 || k <= 0)
-		return ERR_INVALID_ARG;
-	backend *host = backend_host();
-	if (!host || !host->repack_weight)
-		return ERR_UNSUPPORTED;
-	return host->repack_weight(host, type, src, dst, n_rows, k);
-}
-
 static int gl_matmul_type_native(backend *self, uint32_t w_type) {
 	const gl_priv *p = self->priv;
 	for (int i = 0; i < GL_PIPE_COUNT; i++)
@@ -6762,7 +6752,7 @@ static status_code gl_ctor(backend *out) {
 	out->matmul							 = gl_matmul;
 	out->matmul_type_native				 = gl_matmul_type_native;
 	out->repack_plan					 = gl_repack_plan;
-	out->repack_weight					 = gl_repack_weight;
+	out->repack_weight					 = repack_weight;
 	out->matmul_residual				 = gl_matmul_residual;
 	out->matmul_multi					 = gl_matmul_multi;
 	out->matmul_batch					 = gl_matmul_batch;

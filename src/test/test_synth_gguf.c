@@ -1,6 +1,6 @@
 #include "test_synth_gguf.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "numeric.h"
 
 #include <math.h>

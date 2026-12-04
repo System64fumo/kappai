@@ -6850,32 +6850,6 @@ void moe_activate_gelu(float *restrict act, const float *restrict gate, const fl
 		act[i] = gelu_tanh(gate[i] * gs) * (up[i] * us);
 }
 
-void repack_iq4_nl_to_q8_0_rows(const void *src, void *dst, int row_begin, int row_end, int k) {
-	const int	 blocks_per_row = k / 32;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(iq4_nl_block);
-	const size_t dst_stride		= (size_t)blocks_per_row * sizeof(q8_0_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	const uint8x16_t kvalues_u = vreinterpretq_u8_s8(vld1q_s8(kvalues_iq4nl));
-	const uint8x16_t lo_mask   = vdupq_n_u8(0x0F);
-
-	for (int r = row_begin; r < row_end; r++) {
-		const iq4_nl_block *srow = (const iq4_nl_block *)(sp + (size_t)r * src_stride);
-		q8_0_block		   *drow = (q8_0_block *)(dp + (size_t)r * dst_stride);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			drow[bi].d				= srow[bi].d;
-			const uint8x16_t qs		= vld1q_u8(srow[bi].qs);
-			const uint8x16_t lo_idx = vandq_u8(qs, lo_mask);
-			const uint8x16_t hi_idx = vshrq_n_u8(qs, 4);
-			vst1q_s8(drow[bi].qs, vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, lo_idx)));
-			vst1q_s8(drow[bi].qs + 16, vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, hi_idx)));
-		}
-	}
-}
-
 static void matmul_q4_k_repacked_q8_k_qonly_f32_vec_single(const void *w,
 														   const q8_k_block *restrict xq,
 														   float *restrict y, int n, int k) {

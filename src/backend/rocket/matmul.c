@@ -1,5 +1,5 @@
 #include "dcomp.h"
-#include "quant_repack.h"
+#include "loader/repack.h"
 #include "rocket.h"
 
 static int quant_ncols(const rkt_quant_core *wc, int nt) {
@@ -122,7 +122,7 @@ static int quant_alloc_cores(rkt_priv *p, rkt_weight *w, rkt_quant *q) {
 }
 
 int rkt_quant_type_bits(uint32_t type) {
-	type = rkt_repack_base_type(type);
+	type = repack_base_type(type);
 	switch (type) {
 	case GGML_TYPE_Q4_0:
 	case GGML_TYPE_Q4_1:
@@ -293,7 +293,7 @@ static quant_act_class ref_activation_class(uint32_t type) {
 }
 
 static quant_spec quant_spec_for(uint32_t type, int k) {
-	type	  = rkt_repack_base_type(type);
+	type	  = repack_base_type(type);
 	int exact = k <= RKT_QUANT_HILO_MAX_K && source_block32_type(type);
 	return (quant_spec){
 		.group	   = exact ? 32 : RKT_QUANT_GROUP,
@@ -328,12 +328,12 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 	backend			  *host		 = job->host;
 	int				   bits		 = q->bits;
 	int				   atom_cols = 256 / bits;
-	int				   repacked	 = rkt_type_repack_supported(desc->type);
+	int				   repacked	 = repack_supported(desc->type);
 	float			  *tmp		 = xmalloc((size_t)w->k * sizeof(float));
 	status_code		   s		 = OK;
 	for (int r = lo; r < hi && s == OK; r++) {
 		const uint8_t *src = (const uint8_t *)desc->host_data + (size_t)r * w->src_row_bytes;
-		if (rkt_type_repack_supported(desc->type)) {
+		if (repack_supported(desc->type)) {
 			s = rkt_source_row_f32(host, desc->type, desc->host_data, r, w->k, tmp);
 		} else if (desc->type == GGML_TYPE_F32) {
 			memcpy(tmp, src, (size_t)w->k * sizeof(float));
@@ -390,9 +390,9 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 			const uint8_t *exact_src  = NULL;
 			uint32_t	   exact_type = desc->type;
 			if (repacked && q->group == 32 && bits == 8 && valid == 32 &&
-				quant_repacked_block32(desc->host_data, desc->type, r, kt, w->k, blockbuf)) {
+				repack_block32(desc->host_data, desc->type, r, kt, w->k, blockbuf)) {
 				exact_src  = blockbuf;
-				exact_type = rkt_repack_base_type(desc->type);
+				exact_type = repack_base_type(desc->type);
 			}
 			const uint8_t *scale_src  = exact_src ? exact_src : src;
 			uint32_t	   scale_type = exact_src ? exact_type : desc->type;
@@ -612,7 +612,7 @@ static status_code quant_build(rkt_priv *p, rkt_weight *w, const tensor_desc *de
 }
 
 status_code rkt_quant_build_best(rkt_priv *p, rkt_weight *w, const tensor_desc *desc) {
-	uint32_t base_type = rkt_repack_base_type(desc->type);
+	uint32_t base_type = repack_base_type(desc->type);
 	if (w->k <= RKT_QUANT_HILO_MAX_K && !source_block32_type(base_type))
 		return ERR_UNSUPPORTED;
 	quant_spec spec = quant_spec_for(desc->type, w->k);
@@ -1160,7 +1160,7 @@ static status_code quant_submit_core_tasks(quant_core_submit *job) {
 		int					  nk	 = job->ws[i]->quant->n_ktiles;
 		int					  ntiles = wc->n > 0 && nk > 0 ? (wc->n_tasks + nk - 1) / nk : 0;
 		int					  rot	 = 0;
-		if (rkt_type_repack_supported(job->ws[i]->src_type) && nk > 0)
+		if (repack_supported(job->ws[i]->src_type) && nk > 0)
 			rot = (c * nk) / cores;
 		for (int nt = 0; nt < ntiles; nt++)
 			for (int kk = 0; kk < nk; kk++) {
@@ -1260,8 +1260,7 @@ static status_code quant_execute_prepared(rkt_priv *p, rkt_weight **ws, float **
 
 	quant_io io[RKT_QUANT_MAX_CHILDREN][RKT_MAX_CORES] = {0};
 	if (tokens > 1) {
-		if (rkt_type_repack_supported(w0->src_type) && w0->quant->n_ktiles >= 2 &&
-			!w0->quant->cross_split) {
+		if (repack_supported(w0->src_type) && w0->quant->n_ktiles >= 2 && !w0->quant->cross_split) {
 			quant_io io0[RKT_MAX_CORES] = {0}, io1[RKT_MAX_CORES] = {0};
 			int		 mid = 0;
 			if (!quant_prefill_prepare_waves(p, w0, tokens, io0, io1, &mid))
@@ -1326,7 +1325,7 @@ static status_code quant_execute_prepared(rkt_priv *p, rkt_weight **ws, float **
 		memcpy(jobs[n_active - 1].packed, b->packed, sizeof(b->packed));
 	}
 	int n_ktiles = w0->quant->n_ktiles;
-	if (!rkt_type_repack_supported(w0->src_type) && tokens == 1 && n_ktiles >= 4 && w0->n >= 4096 &&
+	if (!repack_supported(w0->src_type) && tokens == 1 && n_ktiles >= 4 && w0->n >= 4096 &&
 		!w0->quant->cross_split) {
 		int			mid = n_ktiles / 2;
 		status_code st	= OK;

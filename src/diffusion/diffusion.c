@@ -1,5 +1,6 @@
 #include "diffusion/diffusion.h"
 #include "diffusion/image.h"
+#include "loader/loader.h"
 #include "log.h"
 #include "profile.h"
 
@@ -31,7 +32,7 @@ static bool diffusion_probe_file(const char *path) {
 	gguf_ctx  dit;
 	log_level saved = log_get_level();
 	log_set_level((log_level)(LOG_ERROR + 1));
-	status_code s = gguf_load_metadata(&dit, path);
+	status_code s = loader_load_metadata(&dit, path);
 	log_set_level(saved);
 	if (s != OK)
 		return false;
@@ -92,7 +93,7 @@ const char *diffusion_params_error(const diffusion_params *p) {
 
 diffusion_model *diffusion_open(const diffusion_files *files, char *err, size_t err_len) {
 	gguf_ctx dit;
-	if (gguf_load(&dit, files->diffusion_model) != OK) {
+	if (loader_load(&dit, files->diffusion_model) != OK) {
 		snprintf(err, err_len, "cannot load '%s'", files->diffusion_model);
 		return NULL;
 	}

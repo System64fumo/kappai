@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "backend/cpu/common.h"
 #include "log.h"
 #include "profile.h"
@@ -66,7 +66,7 @@ static inline size_t align_up_bytes(size_t v, size_t a) {
 	return (v + a - 1) & ~(a - 1);
 }
 
-static inline void gguf_ctx_init(gguf_ctx *ctx) {
+void gguf_ctx_init(gguf_ctx *ctx) {
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->fd				  = -1;
 	ctx->sparse_fd		  = -1;
@@ -76,19 +76,6 @@ static inline void gguf_ctx_init(gguf_ctx *ctx) {
 void gguf_move(gguf_ctx *dst, gguf_ctx *src) {
 	*dst = *src;
 	gguf_ctx_init(src);
-}
-
-static int gguf_open_ro(const char *path, size_t *fsize) {
-	int fd = open(path, O_RDONLY);
-	if (fd < 0)
-		return -1;
-	struct stat st;
-	if (fstat(fd, &st) < 0) {
-		close(fd);
-		return -1;
-	}
-	*fsize = (size_t)st.st_size;
-	return fd;
 }
 
 static const ggml_type_info *ggml_type_lookup(uint32_t t) {
@@ -901,10 +888,8 @@ void gguf_ctx_build_index(gguf_ctx *ctx) {
 				 ctx->kv_keys, "metadata key");
 }
 
-static status_code gguf_parse_common(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *map_ptr,
-									 int header_only) {
-	if (safetensors_detect(data, fsize))
-		return safetensors_parse(ctx, data, fsize, fd, map_ptr, header_only);
+status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *map_ptr,
+					   int header_only) {
 	gguf_reader r = {(const uint8_t *)data, (const uint8_t *)data + fsize};
 	str_arena_init(&ctx->strs);
 
@@ -1067,27 +1052,6 @@ bad:
 	return ERR_FORMAT;
 }
 
-status_code gguf_load(gguf_ctx *ctx, const char *path) {
-	gguf_ctx_init(ctx);
-
-	size_t fsize;
-	int	   fd = gguf_open_ro(path, &fsize);
-	if (fd < 0)
-		return ERR_IO;
-
-	void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (map == MAP_FAILED) {
-		close(fd);
-		return ERR_IO;
-	}
-#ifdef MADV_DONTDUMP
-	madvise(map, fsize, MADV_DONTDUMP);
-#endif
-	madvise_hugepage(map, fsize);
-
-	return gguf_parse_common(ctx, map, fsize, fd, map, 0);
-}
-
 ssize_t gguf_pread_full(int fd, void *dst, size_t len, uint64_t file_off) {
 	if (len == 0)
 		return 0;
@@ -1199,36 +1163,6 @@ static int gguf_affinity_thread_count(void) {
 	if (n < 8)
 		n = 8;
 	return n;
-}
-
-status_code gguf_load_metadata(gguf_ctx *ctx, const char *path) {
-	gguf_ctx_init(ctx);
-
-	size_t fsize;
-	int	   fd = gguf_open_ro(path, &fsize);
-	if (fd < 0)
-		return ERR_IO;
-	if (fsize == 0) {
-		close(fd);
-		return ERR_IO;
-	}
-
-	void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (map == MAP_FAILED) {
-		close(fd);
-		return ERR_IO;
-	}
-
-	status_code s = gguf_parse_common(ctx, map, fsize, -1, NULL, 1);
-	munmap(map, fsize);
-	if (s == OK)
-		file_advise(fd, 0, (off_t)ctx->data_file_offset, FILE_ADVICE_RELEASE);
-	close(fd);
-	if (s != OK)
-		return s;
-
-	ctx->data_start = NULL;
-	return OK;
 }
 
 #ifdef O_DIRECT

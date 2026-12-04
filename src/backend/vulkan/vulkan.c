@@ -1,5 +1,6 @@
 #include "backend/backend.h"
 #include "common.h"
+#include "loader/repack.h"
 #include "log.h"
 #include "memory.h"
 #include "profile.h"
@@ -8964,15 +8965,6 @@ static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 	return OK;
 }
 
-static status_code vk_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
-									int n_rows, int k) {
-	(void)self;
-	backend *host = backend_host();
-	if (!host || !host->repack_weight)
-		return ERR_UNSUPPORTED;
-	return host->repack_weight(host, type, src, dst, n_rows, k);
-}
-
 static status_code vk_ctor(backend *out) {
 	memset(out, 0, sizeof(*out));
 	out->name	  = "vulkan";
@@ -8991,7 +8983,7 @@ static status_code vk_ctor(backend *out) {
 	out->buffer_view_shared				 = vk_buffer_view_shared;
 	out->buffer_flush_shared			 = vk_buffer_flush_shared;
 	out->repack_plan					 = vk_repack_plan;
-	out->repack_weight					 = vk_repack_weight;
+	out->repack_weight					 = repack_weight;
 	out->buffer_alloc_scratch			 = vk_buffer_alloc_scratch;
 	out->buffer_free					 = vk_buffer_free;
 	out->buffer_read_f32				 = vk_buffer_read_f32;

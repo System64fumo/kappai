@@ -1,6 +1,6 @@
 #include "rpc/server/session.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "log.h"
 
 #include <pthread.h>

@@ -1,6 +1,7 @@
 #include "config.h"
 #include "context.h"
-#include "gguf.h"
+#include "loader/gguf.h"
+#include "loader/loader.h"
 #include "sampler.h"
 #include "test_core.h"
 #include "tokenizer.h"
@@ -445,7 +446,7 @@ static int bench_tokenizer(int iters) {
 	tokenizer tok;
 	memset(&g, 0, sizeof(g));
 	memset(&tok, 0, sizeof(tok));
-	if (gguf_load(&g, synth_chat_model_path) != OK || tokenizer_init(&tok, &g) != OK) {
+	if (loader_load(&g, synth_chat_model_path) != OK || tokenizer_init(&tok, &g) != OK) {
 		fprintf(stderr, "tokenizer bench: failed to load %s\n", synth_chat_model_path);
 		return 1;
 	}

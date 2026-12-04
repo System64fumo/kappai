@@ -1,4 +1,5 @@
 #include "mtp.h"
+#include "loader/loader.h"
 
 #include "context.h"
 #include "log.h"
@@ -51,7 +52,7 @@ int mtp_probe(const char *path) {
 	if (!path || !path[0])
 		return -1;
 	gguf_ctx g;
-	if (gguf_load_metadata(&g, path) != OK)
+	if (loader_load_metadata(&g, path) != OK)
 		return -1;
 	int block = mtp_head_block(&g);
 	gguf_free(&g);

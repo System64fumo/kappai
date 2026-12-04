@@ -110,8 +110,6 @@
 	X(quantize_q8_0, (const float *x, q8_0_block *dst, int n), (x, dst, n))                        \
 	X(quantize_q8_1, (const float *x, void *dst, int n), (x, dst, n))                              \
 	X(quantize_q8_k, (const float *x, q8_k_block *y, int n), (x, y, n))                            \
-	X(repack_iq4_nl_to_q8_0_rows, (const void *src, void *dst, int row_begin, int row_end, int k), \
-	  (src, dst, row_begin, row_end, k))                                                           \
 	X(rmsnorm, (const float *x, const float *w, float *y, int n, float eps), (x, w, y, n, eps))    \
 	X(rmsnorm_noweight, (const float *x, float *y, int n, float eps), (x, y, n, eps))              \
 	X(rmsnorm_per_head,                                                                            \

@@ -1,3 +1,4 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
@@ -22,7 +23,7 @@ static tokenizer load_vocab(tokenizer *t, gguf_ctx *g, const char *path) {
 	memset(t, 0, sizeof(*t));
 	memset(g, 0, sizeof(*g));
 	tok_silence();
-	status_code lrs = gguf_load(g, path);
+	status_code lrs = loader_load(g, path);
 	status_code tis = (lrs == OK) ? tokenizer_init(t, g) : lrs;
 	tok_restore();
 	if (lrs != OK || tis != OK)

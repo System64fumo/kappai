@@ -1,3 +1,4 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
@@ -35,7 +36,7 @@ void run_gguf_tests(void) {
 			size_t count = empty ? 0 : 3;
 			tsg_build_array_file(path, cases[ci].type, count, data, count * width);
 			gguf_ctx	ctx;
-			status_code st = gguf_load(&ctx, path);
+			status_code st = loader_load(&ctx, path);
 			int			ok = st == OK;
 			if (ok)
 				ok = ctx.n_kv == 1 && ctx.kv_arr_type[0] == cases[ci].type &&
@@ -56,7 +57,7 @@ void run_gguf_tests(void) {
 	for (size_t i = 0; i < ARRAY_LEN(invalid); i++) {
 		tsg_build_array_file(path, invalid[i].type, invalid[i].count, data, sizeof(data));
 		gguf_ctx	ctx;
-		status_code st = gguf_load(&ctx, path);
+		status_code st = loader_load(&ctx, path);
 		record_resultf(OPFAM_EDGE_CASE, "gguf.invalid_array", st == ERR_FORMAT, "type=%u",
 					   invalid[i].type);
 		gguf_free(&ctx);
@@ -92,7 +93,7 @@ void run_gguf_tests(void) {
 			continue;
 		}
 		gguf_ctx	ctx;
-		status_code st = gguf_load(&ctx, path);
+		status_code st = loader_load(&ctx, path);
 		int			ok = st == headers[i].expected;
 		if (st == OK)
 			ok = ok && ctx.n_tensors == headers[i].tensors && ctx.n_kv == headers[i].metadata;

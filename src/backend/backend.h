@@ -2,7 +2,7 @@
 #define BACKEND_H
 
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "threadpool.h"
 
 #define BACKEND_MAX 8

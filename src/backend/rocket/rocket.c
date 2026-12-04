@@ -1,6 +1,6 @@
 #include "rocket.h"
+#include "loader/repack.h"
 #include "numeric_neon.h"
-#include "quant_repack.h"
 
 #include <sys/sysinfo.h>
 
@@ -250,18 +250,10 @@ static status_code rkt_dequant_blocks(void *ctx, uint32_t type, const void *src,
 	return host->dequant_row(host, type, src, n_elems, dst);
 }
 
-int rkt_type_repack_supported(uint32_t type) {
-	return quant_repack_supported(type);
-}
-
-uint32_t rkt_repack_base_type(uint32_t type) {
-	return quant_repack_base_type(type);
-}
-
 status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
 							   float *dst) {
-	if (quant_repack_supported(type))
-		return quant_repacked_row_f32(host, rkt_dequant_blocks, type, data, row, k, dst);
+	if (repack_supported(type))
+		return repack_row_f32(host, rkt_dequant_blocks, type, data, row, k, dst);
 	const uint8_t *src = (const uint8_t *)data + (size_t)row * ggml_row_size(type, (size_t)k);
 	return row_to_f32(host, type, src, k, dst);
 }
@@ -289,7 +281,7 @@ static int type_is_repacked(uint32_t type) {
 }
 
 static int type_is_group_repacked(uint32_t type) {
-	return type_is_repacked(type) && !rkt_type_repack_supported(type);
+	return type_is_repacked(type) && !repack_supported(type);
 }
 
 static int weight_shape_supported(const rkt_priv *p, const rkt_weight *w) {
@@ -433,7 +425,7 @@ typedef struct {
 static status_code gguf_row_source(void *ctx, int row, void *dst, float *tmp) {
 	gguf_rows	  *q   = ctx;
 	const uint8_t *src = q->data + (size_t)row * q->row_bytes;
-	if (rkt_type_repack_supported(q->type)) {
+	if (repack_supported(q->type)) {
 		status_code s = rkt_source_row_f32(q->host, q->type, q->data, row, q->k, tmp);
 		if (s != OK)
 			return s;
@@ -465,7 +457,7 @@ static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
 	const gguf_rows *q	  = ctx;
 	const uint8_t	*rowp = q->data + (size_t)row * q->row_bytes;
 	const float		*src;
-	if (rkt_type_repack_supported(q->type)) {
+	if (repack_supported(q->type)) {
 		status_code s = rkt_source_row_f32(q->host, q->type, q->data, row, q->k, tmp);
 		if (s != OK)
 			return s;
@@ -814,27 +806,12 @@ static status_code rkt_buffer_alloc_weight(backend *self, const tensor_desc *des
 
 static status_code rkt_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								   uint32_t *re_type_out) {
-	(void)self;
-	backend *host = backend_host();
-	if (!host || !host->repack_plan)
-		return ERR_UNSUPPORTED;
 	uint32_t	re_type = 0;
-	status_code s		= host->repack_plan(host, type, d0, d1, &re_type);
-	if (s != OK || !rkt_type_repack_supported(re_type))
+	status_code s		= repack_plan(self, type, d0, d1, &re_type);
+	if (s != OK || !repack_supported(re_type))
 		return ERR_UNSUPPORTED;
 	*re_type_out = re_type;
 	return OK;
-}
-
-static status_code rkt_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
-									 int n_rows, int k) {
-	(void)self;
-	if (!src || !dst || n_rows <= 0 || k <= 0)
-		return ERR_INVALID_ARG;
-	backend *host = backend_host();
-	if (!host || !host->repack_weight)
-		return ERR_UNSUPPORTED;
-	return host->repack_weight(host, type, src, dst, n_rows, k);
 }
 
 static int rkt_matmul_type_native(backend *self, uint32_t w_type) {
@@ -2735,7 +2712,7 @@ static status_code rkt_ctor(backend *out) {
 	out->mem_bandwidth_probe			 = rkt_mem_bandwidth_probe;
 	out->matmul_type_native				 = rkt_matmul_type_native;
 	out->repack_plan					 = rkt_repack_plan;
-	out->repack_weight					 = rkt_repack_weight;
+	out->repack_weight					 = repack_weight;
 	out->buffer_alloc_weight			 = rkt_buffer_alloc_weight;
 	out->buffer_alloc_scratch			 = rkt_buffer_alloc_scratch;
 	out->buffer_free					 = rkt_buffer_free;
