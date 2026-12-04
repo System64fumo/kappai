@@ -38,8 +38,21 @@ static status_code ple_ensure_norm_w(backend *a, compute_scratch *s, model *m,
 										   (size_t)n_embd_per_layer * sizeof(float));
 	if (st != OK)
 		return st;
-	st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w,
-							 m->layer_dims.per_layer_proj_norm_w.host_ptr, n_embd_per_layer);
+	const weight_ref *norm = &m->layer_dims.per_layer_proj_norm_w;
+	if (norm->host_ptr) {
+		st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w, norm->host_ptr, n_embd_per_layer);
+	} else if (a->copy_buffer && norm->buf.handle && norm->buf.owner == a) {
+		st = a->copy_buffer(a, &norm->buf, &s->model.ple_proj_norm_w, n_embd_per_layer);
+	} else if (a->buffer_read_f32 && a->buffer_write_f32 && norm->buf.handle &&
+			   norm->buf.owner == a) {
+		float *tmp = xmalloc((size_t)n_embd_per_layer * sizeof(float));
+		st		   = a->buffer_read_f32(a, &norm->buf, tmp, n_embd_per_layer);
+		if (st == OK)
+			st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w, tmp, n_embd_per_layer);
+		xfree(tmp);
+	} else {
+		st = ERR_UNSUPPORTED;
+	}
 	if (st != OK)
 		return st;
 	s->model.ple_proj_norm_w_uploaded = 1;
@@ -62,7 +75,7 @@ static void ple_build_plan_fill(ple_build_plan *p, struct model *m, backend *dev
 static int ple_build_dev_caps_ok(backend *a, const struct model *m, int batched) {
 	int has_proj = batched ? (a->matmul_batch != NULL) : (a->matmul != NULL);
 	int has_norm = batched ? (a->rmsnorm_batch != NULL) : (a->rmsnorm != NULL);
-	return a->embd_lookup && has_proj && a->scale_inplace && has_norm && a->ple_combine &&
+	return has_proj && a->scale_inplace && has_norm && a->ple_combine &&
 		   matmul_type_ok(a, m->layer_dims.per_layer_model_proj.type);
 }
 

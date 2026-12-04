@@ -2,8 +2,8 @@
 #define CHAT_TEMPLATE_H
 
 #include "common.h"
-#include "gguf.h"
 #include "jinja.h"
+#include "loader/gguf.h"
 #include "markers.h"
 #include "tokenizer.h"
 

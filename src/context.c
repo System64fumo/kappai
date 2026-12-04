@@ -122,7 +122,7 @@ void context_prefill_progress_chunk(prefill_progress_handle *h, int chunk_offset
 void context_prefill_progress_end(context *c, prefill_progress_handle *h) {
 	compute_set_layer_progress_cb(&c->scratch, h->saved_cb, h->saved_ud);
 	progress_finish(&h->prog);
-	free(h);
+	xfree(h);
 }
 
 void context_set_debug_prompt(context *c, bool enabled) {
@@ -348,6 +348,7 @@ void context_release_thread(context *c) {
 	backend_release_thread(c->backend);
 	for (int i = 0; i < c->n_extra_backends; i++)
 		backend_release_thread(c->extra_backends[i]);
+	backend_host_release_thread();
 }
 
 static int g_next_hist_slot;
@@ -393,6 +394,7 @@ status_code context_init(context *c, const config *cfg) {
 		return s;
 	}
 	backend_host_use(c->backend);
+	backend_set_fallback_warn(0);
 
 	monitor_emit_load_phase_backend(&c->monitor, cfg->device);
 
@@ -440,14 +442,26 @@ status_code context_init(context *c, const config *cfg) {
 			n_prefill_backends++;
 		}
 
+	if (cfg->shared_weights && cfg->n_layer_devices <= 1 && c->m.moe.n_experts == 0 &&
+		n_prefill_backends > 0) {
+		backend *members[CONFIG_MAX_LAYER_DEVICES + 1];
+		int		 n_members	 = 0;
+		members[n_members++] = c->backend;
+		for (int i = 0; i < n_prefill_backends; i++)
+			members[n_members++] = prefill_backends[i];
+		s = mem_store_open(&c->mem_store, members, n_members);
+		if (s != OK)
+			goto fail_model;
+		if (c->mem_store)
+			c->m.mem_store = c->mem_store;
+	}
+
 	c->backend->rope_neox = c->m.arch_info->uses_neox_rope;
 
 	if (cfg->fuse && cfg->fuse[0] && strcmp(cfg->fuse, "none") != 0)
 		c->m.fuse_config = cfg->fuse;
 
 	context_build_topology(c, context_assigns_host(c, cfg));
-	report_memory(&c->m, &c->topo, c->backend->kv_alloc ? c->backend : backend_host(),
-				  cfg->ctx_size, (kv_quant_type)cfg->kv_quant);
 	context_log_assignment(c, cfg);
 
 	s = apply_layer_split(c, cfg);
@@ -500,9 +514,6 @@ status_code context_init(context *c, const config *cfg) {
 		monitor_emit_load_phase_model_failed(&c->monitor, s);
 		goto fail_model;
 	}
-	if (c->m.qkv_fused_layers > 0)
-		INFO("fused qkv: %d layer(s) use a single concatenated QKV matmul", c->m.qkv_fused_layers);
-
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
 		ERROR("failed to build recipe for '%s'", cfg->model);
@@ -558,26 +569,66 @@ status_code context_init(context *c, const config *cfg) {
 
 	c->flash_attn = cfg->flash_attn ? 1 : 0;
 
-	s = kvcache_init(&c->kv, &c->m, n_ctx, kv_quant);
+	mem_alloc_class kv_prev = mem_account_set_class(MEM_ALLOC_KV);
+	s						= kvcache_init(&c->kv, &c->m, n_ctx, kv_quant);
 	if (s != OK) {
+		mem_account_set_class(kv_prev);
 		ERROR("failed to init KV cache");
 		goto fail_kv;
 	}
-
 	if (c->m.mixed_backend_mode && !c->m.full_sequence) {
 		s = kvcache_alloc_mirrors(&c->kv, &c->m);
 		if (s != OK) {
+			mem_account_set_class(kv_prev);
 			ERROR("failed to allocate host-side KV cache mirror for mixed backend mode");
 			goto fail_kv;
 		}
 		DEBUG("mixed backend mode: allocated host KV cache mirror");
 	}
-	context_log_devices(c);
-
+	mem_account_set_class(kv_prev);
 	compute_scratch_init(&c->scratch);
 	c->scratch.interrupt	 = &c->interrupt;
 	c->scratch.model.backend = c->backend;
 	coop_open(&c->coop, c, cfg, prefill_backends, n_prefill_backends);
+	coop_prepare_scratch(c->coop);
+	size_t kv_bytes = 0;
+	for (int d = 0; d < kvcache_device_count(&c->kv); d++)
+		kv_bytes += kvcache_device_bytes(&c->kv, &c->m, d);
+	size_t lane_weights = 0, lane_kv = 0, lane_scratch = 0;
+	coop_memory_usage(c->coop, &lane_weights, &lane_kv, &lane_scratch);
+	mem_store_summary store;
+	mem_store_summary_get(c->mem_store, &store);
+	memory_usage usage = {
+		.lane_weights = lane_weights,
+		.kv_cache	  = kv_bytes + lane_kv,
+		.scratch	  = batch_scratch_bytes(c->scratch.bs) + lane_scratch,
+		.store		  = store,
+	};
+	report_memory(&c->m, &c->topo, c->backend->kv_alloc ? c->backend : backend_host(),
+				  cfg->ctx_size, (kv_quant_type)cfg->kv_quant, &usage);
+	context_log_devices(c);
+	backend_set_fallback_warn(1);
+	backend_fallback_report();
+
+	if (c->m.qkv_fused_layers > 0)
+		INFO("fused qkv: %d layer(s) use a single concatenated QKV matmul", c->m.qkv_fused_layers);
+	if (n_prefill_backends > 0 && cfg->shared_weights) {
+		if (!c->mem_store && (cfg->n_layer_devices > 1 || c->m.moe.n_experts > 0))
+			WARN("shared weights disabled: %s",
+				 cfg->n_layer_devices > 1 ? "layer-split mode" : "mixture-of-experts");
+		else if (!c->mem_store)
+			WARN("shared weights unavailable: no memory provider for %d prefill device(s)",
+				 n_prefill_backends + 1);
+		else
+			for (int i = 0; i < n_prefill_backends; i++)
+				if (mem_store_role_of(c->mem_store, prefill_backends[i]) == MEM_ROLE_PRIVATE)
+					WARN("shared weights: device '%s' cannot import the store; using private "
+						 "weights",
+						 prefill_backends[i]->name);
+	}
+	coop_calibrate(c->coop, c->flash_attn);
+	coop_log_rates(c->coop);
+
 	sampler_init(&c->samp, cfg->seed);
 	sampler_set_vocab(&c->samp, c->m.vocab_size);
 	c->fed_ids.p   = xmalloc((size_t)n_ctx * sizeof(int32_t));
@@ -596,7 +647,11 @@ fail_chat:
 fail_tokenizer:
 	tokenizer_free(&c->tok);
 fail_model:
+	backend_set_fallback_warn(1);
+	backend_fallback_report();
 	model_free(&c->m);
+	mem_store_free(c->mem_store);
+	c->mem_store = NULL;
 fail_backend:
 	context_destroy_extra_backends(c);
 	monitor_free(&c->monitor);
@@ -609,6 +664,7 @@ void context_free(context *c) {
 	if (!c)
 		return;
 	context_idle_prefill_wait(c);
+	context_release_thread(c);
 	monitor_free(&c->monitor);
 	atomic_store(&g_monitor, NULL);
 	sampler_free(&c->samp);
@@ -619,12 +675,14 @@ void context_free(context *c) {
 	chat_template_free(&c->chat);
 	tokenizer_free(&c->tok);
 	model_free(&c->m);
+	mem_store_free(c->mem_store);
+	c->mem_store = NULL;
 	context_destroy_extra_backends(c);
 	context_release_backend(c);
-	free(c->ids_buf.p);
-	free(c->idle_ids_buf.p);
-	free(c->fed_ids.p);
-	free(c->sync_render);
+	xfree(c->ids_buf.p);
+	xfree(c->idle_ids_buf.p);
+	xfree(c->fed_ids.p);
+	xfree(c->sync_render);
 	memset(c, 0, sizeof(*c));
 }
 
@@ -696,16 +754,21 @@ status_code context_slot_init(context *s, const context *e) {
 	memset(&s->tok.bpe_sp, 0, sizeof(s->tok.bpe_sp));
 	memset(&s->tok.gpt2_scratch, 0, sizeof(s->tok.gpt2_scratch));
 
-	status_code s_st = kvcache_init(&s->kv, &s->m, s->n_ctx, s->kv.kv_quant);
-	if (s_st != OK)
+	mem_alloc_class kv_prev = mem_account_set_class(MEM_ALLOC_KV);
+	status_code		s_st	= kvcache_init(&s->kv, &s->m, s->n_ctx, s->kv.kv_quant);
+	if (s_st != OK) {
+		mem_account_set_class(kv_prev);
 		return s_st;
+	}
 	if (e->kv.n_mirrors > 0) {
 		s_st = kvcache_alloc_mirrors(&s->kv, &s->m);
 		if (s_st != OK) {
+			mem_account_set_class(kv_prev);
 			kvcache_free(&s->kv);
 			return s_st;
 		}
 	}
+	mem_account_set_class(kv_prev);
 	return OK;
 }
 
@@ -713,21 +776,22 @@ void context_slot_free(context *s) {
 	if (!s)
 		return;
 	context_idle_prefill_wait(s);
+	context_release_thread(s);
 	kvcache_free(&s->kv);
 	sampler_free(&s->samp);
 	chat_template_free(&s->chat);
 	compute_scratch_free(&s->scratch);
 	str_arena_free(&s->tok.chunk_cache_pool);
-	free(s->tok.chunk_cache);
-	free(s->tok.bpe_work);
-	free(s->tok.bpe_arena);
-	free(s->tok.bpe_pcs_cache);
+	xfree(s->tok.chunk_cache);
+	xfree(s->tok.bpe_work);
+	xfree(s->tok.bpe_arena);
+	xfree(s->tok.bpe_pcs_cache);
 	sb_free(&s->tok.bpe_sp);
 	sb_free(&s->tok.gpt2_scratch);
-	free(s->fed_ids.p);
-	free(s->ids_buf.p);
-	free(s->idle_ids_buf.p);
-	free(s->sync_render);
+	xfree(s->fed_ids.p);
+	xfree(s->ids_buf.p);
+	xfree(s->idle_ids_buf.p);
+	xfree(s->sync_render);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -759,7 +823,7 @@ static int32_t fed_ids_common_prefix(const context *c, const int32_t *ids, int n
 }
 
 static void sync_set(context *c, const char *render, size_t len, int32_t tok) {
-	free(c->sync_render);
+	xfree(c->sync_render);
 	c->sync_render = render ? xstrndup(render, len) : NULL;
 	c->sync_tok	   = tok;
 }
@@ -799,7 +863,7 @@ static bool tail_boundary_is_clean(context *c, const char *suffix, const int32_t
 	int	 n_probe   = tokenizer_encode_with_specials(&c->tok, joined, 0, probe, n_suffix + 8, NULL);
 	bool ok		   = n_probe == n_suffix + 1 && probe[0] == last_id &&
 					 memcmp(probe + 1, suffix_ids, (size_t)n_suffix * sizeof(int32_t)) == 0;
-	free(block);
+	xfree(block);
 	return ok;
 }
 
@@ -1168,8 +1232,12 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 				status = ERR_COMPUTE_FAIL;
 				goto fail;
 			}
-			if (c->yield && chunk_offset + chunk_size < n)
-				c->yield(c->yield_ud);
+			if (chunk_offset + chunk_size < n) {
+				if (c->backend && c->backend->synchronize)
+					c->backend->synchronize(c->backend);
+				if (c->yield)
+					c->yield(c->yield_ud);
+			}
 		}
 
 	if (show_progress) {
@@ -1246,13 +1314,13 @@ status_code context_prefill_branches(context *c, const int32_t *const *seqs, con
 								  c->flash_attn, logits_out);
 
 	for (int i = 0; i < n_seq; i++)
-		free(states[i].conv_state);
-	free(states);
-	free(views);
-	free(caches);
-	free(seg_pos);
-	free(seg_rows);
-	free(tokens);
+		xfree(states[i].conv_state);
+	xfree(states);
+	xfree(views);
+	xfree(caches);
+	xfree(seg_pos);
+	xfree(seg_rows);
+	xfree(tokens);
 	return st;
 }
 
@@ -1577,7 +1645,7 @@ static void context_debug_print_feed(context *c, const char *phase, const int32_
 	} else {
 		snprintf(preview, sizeof(preview), "<decode failed>");
 	}
-	free(text);
+	xfree(text);
 
 	log_tag("PMT", "%-7s %3d tok  pos[%d..%d)  \"%s\"", phase, n_tokens, pos_start,
 			pos_start + n_tokens, preview);
@@ -1753,17 +1821,17 @@ static void rollback_unfed_turn(context *c, size_t n_messages, char *prev_render
 								bool prev_think_open) {
 	while (c->chat.n_messages > n_messages) {
 		chat_message *m = &c->chat.messages[--c->chat.n_messages];
-		free(m->role);
-		free(m->content);
-		free(m->reasoning_content);
+		xfree(m->role);
+		xfree(m->content);
+		xfree(m->reasoning_content);
 		if (m->tool_calls)
 			json_object_put(m->tool_calls);
-		free(m->tool_call_id);
-		free(m->name);
+		xfree(m->tool_call_id);
+		xfree(m->name);
 		memset(m, 0, sizeof(*m));
 	}
 	if (prev_render) {
-		free(c->chat.last_render);
+		xfree(c->chat.last_render);
 		c->chat.last_render = prev_render;
 	}
 	c->chat.think_open = prev_think_open;
@@ -1794,7 +1862,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 		return ERR_FORMAT;
 	}
 
-	free(turn_str);
+	xfree(turn_str);
 
 	int32_t *ids = context_ids_scratch(c, c->n_ctx + 1);
 
@@ -1830,7 +1898,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 	}
 
 	if (generated < 0 && !c->session_poisoned) {
-		free(c->chat.last_render);
+		xfree(c->chat.last_render);
 		c->chat.last_render = prev_render;
 		prev_render			= NULL;
 	} else if (add_generation_prompt && generated > 0) {
@@ -1843,17 +1911,17 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 						   .content			  = rec_content,
 						   .reasoning_content = rec_reasoning};
 		if (chat_template_add_turn_ex(&c->chat, &am, 0, &discard, errbuf, sizeof(errbuf)) == OK)
-			free(discard);
+			xfree(discard);
 		else if (!c->session_poisoned) {
 			ERROR("failed to record assistant turn; session poisoned");
 			c->session_poisoned = true;
 		}
-		free(rec_content);
-		free(rec_reasoning);
+		xfree(rec_content);
+		xfree(rec_reasoning);
 	}
 
-	free(prev_render);
-	free(acap.buf);
+	xfree(prev_render);
+	xfree(acap.buf);
 	return generated;
 
 restore_fail:
@@ -1980,15 +2048,15 @@ static void *idle_prefill_thread(void *arg) {
 		goto out;
 	}
 
-	free(sync_saved_render);
+	xfree(sync_saved_render);
 	sync_set(c, header, header_bytes, header_count);
 	DEBUG("idle-prefill: %d tokens [%d..%d)", to_prefill, reuse, header_count);
 
 out:
 	context_release_thread(c);
-	free(header);
-	free(r1);
-	free(r2);
+	xfree(header);
+	xfree(r1);
+	xfree(r2);
 	return NULL;
 }
 

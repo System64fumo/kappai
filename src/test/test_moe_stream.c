@@ -38,7 +38,7 @@ static void moe_free(moe_sess *r) {
 		return;
 	compute_scratch_free(&r->s);
 	kvcache_free(&r->kv);
-	free(r->logits);
+	xfree(r->logits);
 	model_free(&r->m);
 	backend_destroy(r->be);
 	r->ok = 0;
@@ -170,7 +170,7 @@ void run_moe_stream_tests(void) {
 			moe_stream_release_slots(&streamed.m, last_moe_layer, slots, n_k);
 			for (int k = 0; k < n_k; k++) {
 				if (slots[k].owned && slots[k].heap_buf) {
-					free(slots[k].heap_buf);
+					xfree(slots[k].heap_buf);
 					slots[k].heap_buf = NULL;
 				}
 			}
@@ -197,8 +197,8 @@ void run_moe_stream_tests(void) {
 			record_result(OPFAM_MOE_STREAM, "moe_stream.union_over_max_topk_nocache",
 						  ok_nocache ? V_PASS : V_FAIL, detail);
 
-			free(ids);
-			free(slots);
+			xfree(ids);
+			xfree(slots);
 		}
 	}
 

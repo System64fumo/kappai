@@ -98,7 +98,7 @@ static bool write_png_file(FILE *fp, const diffusion_image *img) {
 	}
 	size_t	 z_len;
 	uint8_t *z = zlib_stored(raw, raw_len, &z_len);
-	free(raw);
+	xfree(raw);
 
 	uint8_t ihdr[13] = {0};
 	put_be32(ihdr, (uint32_t)img->width);
@@ -107,7 +107,7 @@ static bool write_png_file(FILE *fp, const diffusion_image *img) {
 	ihdr[9] = img->channels == 4 ? 6 : 2;
 	bool ok = fwrite(sig, 1, sizeof(sig), fp) == sizeof(sig) && write_chunk(fp, "IHDR", ihdr, 13) &&
 			  write_chunk(fp, "IDAT", z, z_len) && write_chunk(fp, "IEND", NULL, 0);
-	free(z);
+	xfree(z);
 	return ok;
 }
 
@@ -133,6 +133,6 @@ status_code diffusion_image_write_png(const char *path, const diffusion_image *i
 }
 
 void diffusion_image_free(diffusion_image *img) {
-	free(img->pixels);
+	xfree(img->pixels);
 	memset(img, 0, sizeof(*img));
 }

@@ -29,6 +29,8 @@ typedef struct {
 	char llm[SC_PATH_MAX];
 	char mtp_model[SC_PATH_MAX];
 	char mtp_device[SC_TEXT_MAX];
+	char diffusion_vae_device[SC_TEXT_MAX];
+	char diffusion_llm_device[SC_TEXT_MAX];
 	char negative_prompt[SC_SYSTEM_MAX];
 	char output_dir[SC_PATH_MAX];
 	char preview_path[SC_PATH_MAX];

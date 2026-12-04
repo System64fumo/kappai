@@ -157,7 +157,7 @@ typedef struct {
 
 static void fetch_abort(hf_proc *p, char *buf, char *err, size_t errlen) {
 	proc_kill(p);
-	free(buf);
+	xfree(buf);
 	ui_install_interrupt();
 	snprintf(err, errlen, "cancelled");
 }
@@ -232,7 +232,7 @@ static int fetch(const char *url, size_t cap, int max_time, const fetch_hooks *h
 		etext[eused] = '\0';
 		trim_text(etext);
 		if (fetch_finish(&p, etext, err, errlen) < 0) {
-			free(buf);
+			xfree(buf);
 			return -1;
 		}
 	}
@@ -248,7 +248,7 @@ static json_object *fetch_json(const char *url, json_type type, char *err, size_
 	if (fetch(url, HF_BODY_MAX, HF_JSON_TIMEOUT, NULL, &body, &len, err, errlen) < 0)
 		return NULL;
 	json_object *root = json_tokener_parse(body);
-	free(body);
+	xfree(body);
 	if (!root || !json_object_is_type(root, type)) {
 		snprintf(err, errlen, "unexpected response from Hugging Face");
 		if (root)
@@ -488,7 +488,7 @@ static int fetch_meta(const char *repo, const char *file, bool (*tick)(size_t, v
 		return -1;
 	hf_meta_init(meta);
 	int rc = hf_meta_scan((const unsigned char *)body, len, meta);
-	free(body);
+	xfree(body);
 	if (meta->kv_ok)
 		return 0;
 	snprintf(err, errlen,
@@ -1463,7 +1463,7 @@ void hf_page_run(void) {
 		if (ch == KBD_INTERRUPT || !handle_key(pg, ch))
 			break;
 	}
-	free(pg->models);
-	free(pg->files);
-	free(pg);
+	xfree(pg->models);
+	xfree(pg->files);
+	xfree(pg);
 }

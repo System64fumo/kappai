@@ -1,9 +1,11 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
 #include "config.h"
 #include "context.h"
 #include "engine.h"
+#include "memory.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -208,7 +210,7 @@ static int32_t orch_expected_delta_full(context *c, const char *role, const char
 			reuse++;
 		res = (int32_t)n_full - reuse;
 	}
-	free(full);
+	xfree(full);
 	return res;
 }
 
@@ -249,7 +251,7 @@ static void ref_free(ref_eng *r) {
 		return;
 	compute_scratch_free(&r->s);
 	kvcache_free(&r->kv);
-	free(r->logits);
+	xfree(r->logits);
 	model_free(&r->m);
 	backend_destroy(r->be);
 	r->ok = 0;
@@ -297,7 +299,7 @@ static void t_chunked_vs_unchunked(void) {
 
 	int ck	  = orch_chunk_size(&c);
 	int multi = (ck <= 512 && n > ck);
-	free(render);
+	xfree(render);
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
 	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
@@ -343,8 +345,8 @@ static void t_chunked_vs_unchunked(void) {
 	record_result(OPFAM_ORCHESTRATION, "chunked_greedy_chain_identical", chain_eq ? V_PASS : V_FAIL,
 				  detail);
 
-	free(ids);
-	free(lg_orch);
+	xfree(ids);
+	xfree(lg_orch);
 	ref_free(&r3);
 	ref_free(&r);
 	context_free(&c);
@@ -371,7 +373,7 @@ static void t_full_turn_greedy_matches_reference(void) {
 	sampler_params sp;
 	greedy_params(&sp);
 	int gen = context_chat_turn(&c, "user", prompt, true, 6, &sp, gen_capture_cb, &cap, "");
-	free(render);
+	xfree(render);
 
 	ref_eng r;
 	ref_load(&r, synth_chat_model_path, 400);
@@ -429,10 +431,10 @@ static void t_batch_boundary_lengths(void) {
 				}
 				ok = pf.rc == n && rst == OK && maxdiff <= 2e-3f;
 				ref_free(&r);
-				free(ids);
-				free(render);
+				xfree(ids);
+				xfree(render);
 			}
-			free(prompt);
+			xfree(prompt);
 			context_free(&t);
 		}
 		snprintf(detail, sizeof(detail),
@@ -461,7 +463,7 @@ static void t_batch_boundary_lengths(void) {
 			if (chat_template_preview_next_turn(&t.chat, "user", prompt, 1, &render, errbuf,
 												sizeof(errbuf)) != OK ||
 				!render) {
-				free(prompt);
+				xfree(prompt);
 				context_free(&t);
 				all_ok = 0;
 				continue;
@@ -469,7 +471,7 @@ static void t_batch_boundary_lengths(void) {
 			int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
 			int n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
-			free(render);
+			xfree(render);
 
 			prefill_result pf = context_prefill_tokens(&t, ids, n, "prefill", true);
 			ref_eng		   r;
@@ -489,8 +491,8 @@ static void t_batch_boundary_lengths(void) {
 					worst = maxdiff;
 			}
 			ref_free(&r);
-			free(ids);
-			free(prompt);
+			xfree(ids);
+			xfree(prompt);
 			context_free(&t);
 		}
 		if (all_ok) {
@@ -611,7 +613,7 @@ static void t_prefix_reuse_accounting(void) {
 					}
 					g_prefix_fworst = fworst;
 				}
-				free(lg);
+				xfree(lg);
 			}
 		}
 		ref_free(&r);
@@ -795,7 +797,7 @@ static void t_context_full_unit(void) {
 				 g1, (int)npos1, g2, !not_poisoned, render_restored, npos_unchanged, g3);
 		record_result(OPFAM_ORCHESTRATION, "context_full_refusal_clean", ok ? V_PASS : V_FAIL,
 					  detail);
-		free(render_snapshot);
+		xfree(render_snapshot);
 		context_free(&c);
 	}
 
@@ -936,7 +938,7 @@ static int range_read_matches(const gguf_ctx *ctx, const gguf_tensor *t, const g
 	gguf_tensor_source src = {(gguf_ctx *)ctx, t};
 	int				   ok  = gguf_tensor_read(&src, off, buf + 1, len) == OK &&
 							 memcmp(buf + 1, (const uint8_t *)ref->data + off, len) == 0;
-	free(buf);
+	xfree(buf);
 	return ok;
 }
 
@@ -947,7 +949,7 @@ static void t_no_mmap_tensor_range_reads(void) {
 	memset(&m, 0, sizeof(m));
 	if (backend_create("cpu", 0, &be) != OK ||
 		model_load_backend_ex_repack(&m, synth_chat_model_path, be, 0, NULL) != OK ||
-		gguf_load(&ref, synth_chat_model_path) != OK) {
+		loader_load(&ref, synth_chat_model_path) != OK) {
 		record_result(OPFAM_ORCHESTRATION, "no_mmap_tensor_range_reads", V_FAIL, "load failed");
 		return;
 	}
@@ -975,6 +977,137 @@ static void t_no_mmap_tensor_range_reads(void) {
 	backend_destroy(be);
 }
 
+static void t_shared_memory_roundtrip(void) {
+	backend	  *host = NULL, *dev = NULL;
+	backend	  *members[2];
+	mem_store *store = NULL;
+	int ok = backend_create("cpu", 0, &host) == OK && backend_create("vulkan", 0, &dev) == OK;
+	if (!ok) {
+		record_result(OPFAM_ORCHESTRATION, "shared_memory_roundtrip", V_SKIP,
+					  "cpu/vulkan unavailable");
+		if (host)
+			backend_destroy(host);
+		if (dev)
+			backend_destroy(dev);
+		return;
+	}
+	members[0] = host;
+	members[1] = dev;
+	ok		   = mem_store_open(&store, members, 2) == OK && store != NULL;
+
+	int	  n = 32, k = 64;
+	float diff = 9e9f;
+	if (ok) {
+		mem_alloc *a	 = NULL;
+		void	  *base	 = NULL;
+		size_t	   bytes = (size_t)n * k * sizeof(float);
+		ok				 = mem_store_alloc(store, bytes, &a, &base) == OK;
+		float *w		 = base;
+		for (int i = 0; i < n * k; i++)
+			w[i] = (float)((i * 37) % 101 - 50) * 0.001f;
+		ok = ok && mem_store_flush(store) == OK;
+
+		buffer w_host, w_dev, x_host, x_dev, y_host, y_dev;
+		memset(&w_host, 0, sizeof(w_host));
+		memset(&w_dev, 0, sizeof(w_dev));
+		ok = ok && mem_store_view(store, a, 0, bytes, host, &w_host) == OK &&
+			 mem_store_view(store, a, 0, bytes, dev, &w_dev) == OK;
+		mem_store_summary summary;
+		mem_store_summary_get(store, &summary);
+		ok = ok && summary.provider && summary.bytes == bytes && summary.total == 2 &&
+			 summary.covered == 2 && mem_store_role_of(store, host) == MEM_ROLE_SHARED &&
+			 mem_store_role_of(store, dev) == MEM_ROLE_SHARED;
+
+		float *x = xmalloc((size_t)k * sizeof(float));
+		for (int i = 0; i < k; i++)
+			x[i] = (float)((i * 13) % 29 - 14) * 0.01f;
+		buffer_alloc_f32(host, k, &x_host);
+		buffer_alloc_f32(dev, k, &x_dev);
+		buffer_alloc_f32(host, n, &y_host);
+		buffer_alloc_f32(dev, n, &y_dev);
+		host->buffer_write_f32(host, &x_host, x, k);
+		dev->buffer_write_f32(dev, &x_dev, x, k);
+
+		float *yh = xmalloc((size_t)n * sizeof(float));
+		float *yd = xmalloc((size_t)n * sizeof(float));
+		ok	 = ok && host->matmul(host, &w_host, GGML_TYPE_F32, &x_host, &y_host, n, k) == OK &&
+			   dev->matmul(dev, &w_dev, GGML_TYPE_F32, &x_dev, &y_dev, n, k) == OK &&
+			   host->buffer_read_f32(host, &y_host, yh, n) == OK &&
+			   dev->buffer_read_f32(dev, &y_dev, yd, n) == OK;
+		diff = 0;
+		for (int i = 0; i < n; i++) {
+			float d = fabsf(yh[i] - yd[i]);
+			if (d > diff)
+				diff = d;
+		}
+		ok = ok && diff <= 2e-4f;
+		xfree(x);
+		xfree(yh);
+		xfree(yd);
+		buffer_release(&x_host);
+		buffer_release(&x_dev);
+		buffer_release(&y_host);
+		buffer_release(&y_dev);
+		buffer_release(&w_host);
+		buffer_release(&w_dev);
+	}
+	char detail[128];
+	snprintf(detail, sizeof(detail), "store=%d max|d|=%.3e", store != NULL, diff);
+	record_result(OPFAM_ORCHESTRATION, "shared_memory_roundtrip", ok ? V_PASS : V_FAIL, detail);
+	mem_store_free(store);
+	backend_destroy(dev);
+	backend_destroy(host);
+}
+
+static void t_shared_store_cpu_prefill(void) {
+	if (!backend_device_uma("vulkan0")) {
+		record_result(OPFAM_ORCHESTRATION, "shared_store_cpu_prefill", V_SKIP,
+					  "vulkan0 is not a unified-memory device");
+		return;
+	}
+
+	config base				 = config_defaults();
+	base.device				 = "cpu0";
+	base.model				 = synth_chat_model_path;
+	base.use_mmap			 = false;
+	base.flash_attn			 = true;
+	base.ctx_size			 = 1200;
+	base.seed				 = 7;
+	config shared			 = base;
+	shared.n_prefill_devices = 1;
+	snprintf(shared.prefill_devices[0], sizeof(shared.prefill_devices[0]), "vulkan0");
+
+	context one, two;
+	memset(&one, 0, sizeof(one));
+	memset(&two, 0, sizeof(two));
+	int		n = 32;
+	int32_t ids[32];
+	float	diff = 9e9f;
+	int		rc1 = 0, rc2 = 0;
+	int		ok = context_init(&one, &base) == OK && context_init(&two, &shared) == OK;
+	if (ok) {
+		for (int i = 0; i < n; i++)
+			ids[i] = (int32_t)(i % one.m.vocab_size);
+		prefill_result r1 = context_prefill_tokens(&one, ids, n, "prefill", true);
+		prefill_result r2 = context_prefill_tokens(&two, ids, n, "prefill", true);
+		rc1				  = r1.rc;
+		rc2				  = r2.rc;
+		diff			  = 0;
+		for (int i = 0; i < one.m.vocab_size; i++) {
+			float d = fabsf(one.scratch.logits_host[i] - two.scratch.logits_host[i]);
+			if (d > diff)
+				diff = d;
+		}
+	}
+	ok = ok && rc1 == n && rc2 == n && two.mem_store != NULL && diff <= 2e-3f;
+	char detail[160];
+	snprintf(detail, sizeof(detail), "store=%d max|d|=%.3e rc=%d/%d", two.mem_store != NULL, diff,
+			 rc1, rc2);
+	record_result(OPFAM_ORCHESTRATION, "shared_store_cpu_prefill", ok ? V_PASS : V_FAIL, detail);
+	context_free(&one);
+	context_free(&two);
+}
+
 void run_orchestration_tests(void) {
 	synth_suite_common_init();
 	t_full_turn_greedy_matches_reference();
@@ -987,4 +1120,6 @@ void run_orchestration_tests(void) {
 	t_engine_exit_code_context_full();
 	t_tied_embedding_flow();
 	t_no_mmap_tensor_range_reads();
+	t_shared_memory_roundtrip();
+	t_shared_store_cpu_prefill();
 }

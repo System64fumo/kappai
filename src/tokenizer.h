@@ -1,7 +1,7 @@
 #ifndef TOKENIZER_H
 #define TOKENIZER_H
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "profile.h"
 
 enum {

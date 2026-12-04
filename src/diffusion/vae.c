@@ -1,5 +1,6 @@
 #include "diffusion/vae.h"
 #include "diffusion/image.h"
+#include "loader/loader.h"
 #include "log.h"
 #include "recipe/exec.h"
 
@@ -143,7 +144,7 @@ diffusion_vae *diffusion_vae_open(backend *be, const char *path, const vae_laten
 	diffusion_vae *v = xcalloc(1, sizeof(*v));
 	v->be			 = be;
 	v->stats		 = stats;
-	if (gguf_load(&v->g, path) != OK || load_all(v) != OK) {
+	if (loader_load(&v->g, path) != OK || load_all(v) != OK) {
 		ERROR("failed to load vae '%s'", path);
 		diffusion_vae_close(v);
 		return NULL;
@@ -171,7 +172,7 @@ void diffusion_vae_close(diffusion_vae *v) {
 		conv_free(v->be, &v->stages[i].resample);
 	}
 	gguf_free(&v->g);
-	free(v);
+	xfree(v);
 }
 
 #define VAE_INPUT 0
@@ -266,6 +267,7 @@ static int output_scale(const diffusion_vae *v) {
 
 status_code diffusion_vae_decode(diffusion_vae *v, cg_arena *arena, const float *latent,
 								 latent_shape shape, diffusion_image *out) {
+	backend_host_use(v->be);
 	cg_plan	   *plan;
 	status_code s = cg_plan_build(vae_graph(v, shape.lh, shape.lw), v->be, "vae", &plan);
 	if (s != OK)
@@ -286,7 +288,7 @@ status_code diffusion_vae_decode(diffusion_vae *v, cg_arena *arena, const float 
 		for (size_t i = 0; i < n; i++)
 			out->pixels[i] = image_unit_to_byte((host[i] + 1.0f) * 0.5f);
 	}
-	free(z);
-	free(host);
+	xfree(z);
+	xfree(host);
 	return s;
 }

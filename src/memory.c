@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include "memory.h"
 #include "config.h"
-#include "gguf.h"
 #include "kvcache.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "model.h"
 #include "moe/moe_stream.h"
@@ -142,11 +142,6 @@ size_t mem_topology_total(const mem_topology *t) {
 	return total;
 }
 
-typedef enum {
-	MEM_UNIT_MB,
-	MEM_UNIT_GB,
-} mem_unit;
-
 typedef struct {
 	size_t embd;
 	size_t attn;
@@ -160,6 +155,27 @@ static size_t calc_embeddings_bytes(const model *m) {
 	size_t total = ggml_row_size(m->tok_embd.type, m->dim) * m->vocab_size;
 	if (!m->tie_embeddings && m->output_w.host_ptr && !m->skip_output_head)
 		total += ggml_row_size(m->output_w.type, m->dim) * m->vocab_size;
+	if (m->has_per_layer_embeddings) {
+		size_t n_ple = (size_t)m->layer_dims.n_embd_per_layer * (size_t)m->n_layers;
+		total +=
+			ggml_row_size(m->layer_dims.per_layer_tok_embd.type, n_ple) * (size_t)m->vocab_size;
+		total += ggml_row_size(m->layer_dims.per_layer_model_proj.type, m->dim) * n_ple;
+		total +=
+			ggml_row_size(m->layer_dims.per_layer_proj_norm_w.type, m->layer_dims.n_embd_per_layer);
+	}
+	return total;
+}
+
+static size_t calc_ple_bytes(const model *m, int i) {
+	if (!m->has_per_layer_embeddings)
+		return 0;
+	const layer_weights *L	   = &m->layers[i];
+	size_t				 n_ple = (size_t)m->layer_dims.n_embd_per_layer;
+	size_t				 total = ggml_row_size(L->ple_inp_gate_w.type, m->dim) * n_ple;
+	total += ggml_row_size(L->ple_proj_w.type, n_ple) * (size_t)m->dim;
+	total += ggml_row_size(L->ple_post_norm_w.type, m->dim);
+	if (m->arch_info->has_layer_output_scale)
+		total += sizeof(float);
 	return total;
 }
 
@@ -313,10 +329,29 @@ size_t model_kv_cache_bytes_quant(const model *m, int n_ctx, kv_quant_type kv_qu
 	return kv_cache;
 }
 
-static double to_unit(size_t bytes, mem_unit unit) {
-	const double k		 = 1024.0;
-	double		 divisor = (unit == MEM_UNIT_GB) ? k * k * k : k * k;
-	return bytes / divisor;
+static const char *format_size(size_t bytes, char *buf, size_t cap) {
+	if (bytes < 1024) {
+		snprintf(buf, cap, "%zu B", bytes);
+		return buf;
+	}
+	double		value;
+	const char *unit;
+	if (bytes < 1024u * 1024u) {
+		value = (double)bytes / 1024.0;
+		unit  = "KB";
+	} else if (bytes < 1024u * 1024u * 1024u) {
+		value = (double)bytes / (1024.0 * 1024.0);
+		unit  = "MB";
+	} else {
+		value = (double)bytes / (1024.0 * 1024.0 * 1024.0);
+		unit  = "GB";
+	}
+	snprintf(buf, cap,
+			 value < 10.0	 ? "%.2f %s"
+			 : value < 100.0 ? "%.1f %s"
+							 : "%.0f %s",
+			 value, unit);
+	return buf;
 }
 
 static int moe_layer_count(const model *m) {
@@ -354,6 +389,7 @@ static non_expert_breakdown calc_non_expert_breakdown(const model *m) {
 		b.dense_ffn += calc_dense_ffn_bytes(m, i);
 		b.shexp += calc_shared_expert_bytes(m, i);
 		b.router += calc_router_bytes(m, i);
+		b.embd += calc_ple_bytes(m, i);
 	}
 	b.total = b.embd + m->dim * sizeof(float) + b.attn + b.dense_ffn + b.shexp + b.router;
 	return b;
@@ -380,6 +416,8 @@ void model_mem_estimates_ensure(model *m) {
 }
 
 size_t model_device_weight_bytes(const model *m, const backend *b) {
+	if (m->mem_store && b == m->backend)
+		return mem_store_bytes(m->mem_store);
 	size_t total = 0;
 	if (m->full_sequence) {
 		for (size_t i = 0; i < m->gctx.n_tensors; i++) {
@@ -464,41 +502,287 @@ static void log_pools(const mem_topology *t) {
 	pool_names[0]	 = '\0';
 	for (int i = 0; i < t->n_pools; i++) {
 		char users[256];
+		char size[32];
 		format_pool_users(&t->pools[i], users, sizeof(users));
-		log_tag_c("\x1b[35m", "MEM", "pool%d: %.4g GB | Users: %s", i,
-				  to_unit(mem_pool_available(&t->pools[i]), MEM_UNIT_GB), users);
+		log_tag_c("\x1b[35m", "MEM", "pool%d: %s | Users: %s", i,
+				  format_size(mem_pool_available(&t->pools[i]), size, sizeof(size)), users);
 		names_len += (size_t)snprintf(pool_names + names_len, sizeof(pool_names) - names_len,
 									  "%spool%d", i ? ", " : "", i);
 	}
-	log_tag_c("\x1b[35m", "MEM", "Available memory: %.4g GB (%s)",
-			  to_unit(mem_topology_available(t), MEM_UNIT_GB), pool_names);
+	char size[32];
+	log_tag_c("\x1b[35m", "MEM", "Available memory: %s (%s)",
+			  format_size(mem_topology_available(t), size, sizeof(size)), pool_names);
 }
 
 void report_memory(const model *m, const mem_topology *t, backend *kv_backend, int n_ctx,
-				   kv_quant_type kv_quant) {
+				   kv_quant_type kv_quant, const memory_usage *usage) {
 	if (n_ctx <= 0 || n_ctx > m->n_ctx)
 		n_ctx = m->n_ctx;
 
 	non_expert_breakdown bd			= calc_non_expert_breakdown(m);
 	size_t				 per_expert = model_cached_per_expert_size(m);
-	size_t expert_total = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layer_count(m);
-	size_t kv_cache		= model_kv_cache_bytes_quant(m, n_ctx, kv_quant,
-													 backend_has_cap(kv_backend, BCAP_KV_POS_CAP));
+	size_t expert_total	 = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layer_count(m);
+	size_t lane_weights	 = usage ? usage->lane_weights : 0;
+	size_t weights_total = bd.total + expert_total + lane_weights;
+	if (usage && usage->store.bytes + lane_weights > weights_total)
+		weights_total = usage->store.bytes + lane_weights;
+	size_t kv_cache = usage && usage->kv_cache
+						  ? usage->kv_cache
+						  : model_kv_cache_bytes_quant(
+								m, n_ctx, kv_quant, backend_has_cap(kv_backend, BCAP_KV_POS_CAP));
+	size_t other	= mem_account_bytes(MEM_ALLOC_OTHER);
+	if (usage && usage->scratch > other)
+		other = usage->scratch;
+	size_t categories	   = bd.embd + bd.attn + bd.dense_ffn + bd.shexp + bd.router;
+	size_t norm_misc	   = bd.total > categories ? bd.total - categories : 0;
+	size_t layout_base	   = bd.total + expert_total + lane_weights;
+	size_t layout_overhead = weights_total > layout_base ? weights_total - layout_base : 0;
+	bool   shared		   = usage && usage->store.bytes > 0 && usage->lane_weights == 0;
 
 	log_pools(t);
-	DEBUG("memory breakdown:");
-	DEBUG("  embeddings:        %.1f MB", to_unit(bd.embd, MEM_UNIT_MB));
-	DEBUG("  attention weights: %.1f MB", to_unit(bd.attn, MEM_UNIT_MB));
-	if (bd.dense_ffn > 0)
-		DEBUG("  dense FFN weights: %.1f MB", to_unit(bd.dense_ffn, MEM_UNIT_MB));
-	if (bd.shexp > 0)
-		DEBUG("  shared experts:    %.1f MB", to_unit(bd.shexp, MEM_UNIT_MB));
-	if (bd.router > 0)
-		DEBUG("  MoE routers:       %.1f MB", to_unit(bd.router, MEM_UNIT_MB));
-	log_tag_c("\x1b[35m", "MEM", "Non expert weights: %.4g GB", to_unit(bd.total, MEM_UNIT_GB));
-	if (expert_total > 0)
-		log_tag_c("\x1b[35m", "MEM", "Expert weights: %.4g GB", to_unit(expert_total, MEM_UNIT_GB));
-	log_tag_c("\x1b[35m", "MEM", "KV cache: %.4g GB", to_unit(kv_cache, MEM_UNIT_GB));
-	log_tag_c("\x1b[35m", "MEM", "Required: %.4g GB",
-			  to_unit(bd.total + expert_total + kv_cache, MEM_UNIT_GB));
+	if (usage && usage->store.provider)
+		log_tag_c("\x1b[35m", "MEM", "Weight provider: %s (%d/%d devices)", usage->store.provider,
+				  usage->store.covered, usage->store.total);
+	bool   moe	   = m->arch_info->is_moe;
+	size_t weights = weights_total;
+	char   sz[32];
+
+	if (shared)
+		log_tag_c("\x1b[35m", "MEM", "Model weights: %s (shared)",
+				  format_size(weights, sz, sizeof(sz)));
+	else if (moe) {
+		log_tag_c("\x1b[35m", "MEM", "Dense weights: %s", format_size(bd.total, sz, sizeof(sz)));
+		log_tag_c("\x1b[35m", "MEM", "Expert weights: %s",
+				  format_size(expert_total, sz, sizeof(sz)));
+	} else
+		log_tag_c("\x1b[35m", "MEM", "Model weights: %s", format_size(weights, sz, sizeof(sz)));
+
+	log_tag_c("\x1b[35m", "MEM", "KV cache: %s", format_size(kv_cache, sz, sizeof(sz)));
+	log_tag_c("\x1b[35m", "MEM", "Other: %s", format_size(other, sz, sizeof(sz)));
+	log_tag_c("\x1b[35m", "MEM", "Total: %s",
+			  format_size(weights + kv_cache + other, sz, sizeof(sz)));
+
+	if (LOG_DEBUG >= log_get_level()) {
+		if (bd.embd > 0)
+			DEBUG("  Embeddings: %s", format_size(bd.embd, sz, sizeof(sz)));
+		if (bd.attn > 0)
+			DEBUG("  Attention: %s", format_size(bd.attn, sz, sizeof(sz)));
+		if (bd.dense_ffn > 0)
+			DEBUG("  Feed-forward: %s", format_size(bd.dense_ffn, sz, sizeof(sz)));
+		if (bd.shexp > 0)
+			DEBUG("  Shared experts: %s", format_size(bd.shexp, sz, sizeof(sz)));
+		if (bd.router > 0)
+			DEBUG("  MoE routers: %s", format_size(bd.router, sz, sizeof(sz)));
+		if (norm_misc > 0)
+			DEBUG("  Norms / misc: %s", format_size(norm_misc, sz, sizeof(sz)));
+		if (layout_overhead > 0)
+			DEBUG("  Repack / padding: %s", format_size(layout_overhead, sz, sizeof(sz)));
+		if (usage && usage->lane_weights > 0)
+			DEBUG("  Lane weight copies: %s", format_size(usage->lane_weights, sz, sizeof(sz)));
+		if (other > 0)
+			DEBUG("  Other allocations: %s", format_size(other, sz, sizeof(sz)));
+	}
+}
+struct mem_store {
+	backend			 *provider;
+	mem_alloc		**allocs;
+	int				  n_allocs;
+	int				  cap_allocs;
+	size_t			  bytes;
+	int				  n_members;
+	backend			**members;
+	mem_role		 *roles;
+	mem_store_summary summary;
+};
+
+static mem_role mem_role_for(const backend *provider, const backend *be) {
+	if (!provider || !be)
+		return MEM_ROLE_NONE;
+	if (be == provider)
+		return MEM_ROLE_SHARED;
+	if (be->buffer_view_shared && (be->mem.access & provider->mem.alloc))
+		return MEM_ROLE_SHARED;
+	if (be->buffer_view_shared && (be->mem.stage & provider->mem.alloc))
+		return MEM_ROLE_STAGED;
+	return MEM_ROLE_PRIVATE;
+}
+
+static int mem_store_add_member(backend **members, int n_members, backend *be) {
+	for (int i = 0; i < n_members; i++)
+		if (members[i] == be)
+			return n_members;
+	members[n_members] = be;
+	return n_members + 1;
+}
+
+status_code mem_store_open(mem_store **out, backend *const *members, int n_members) {
+	*out = NULL;
+	if (n_members < 2)
+		return OK;
+
+	backend **unique   = xmalloc((size_t)n_members * sizeof(*unique));
+	int		  n_unique = 0;
+	for (int i = 0; i < n_members; i++)
+		if (members[i])
+			n_unique = mem_store_add_member(unique, n_unique, members[i]);
+	if (n_unique < 2) {
+		xfree(unique);
+		return OK;
+	}
+
+	backend *provider = NULL;
+	int		 best	  = 0;
+	for (int i = 0; i < n_unique; i++) {
+		backend *cand = unique[i];
+		if (!cand->buffer_alloc_shared || !(cand->mem.alloc & BACKEND_MEM_HOST_PTR))
+			continue;
+		int count  = 0;
+		int shared = 0;
+		for (int j = 0; j < n_unique; j++) {
+			mem_role role = mem_role_for(cand, unique[j]);
+			if (role == MEM_ROLE_SHARED) {
+				shared++;
+				count++;
+			} else if (role == MEM_ROLE_STAGED)
+				count++;
+		}
+		if (count < 2)
+			continue;
+		int score = count * 256 + shared * 16 + cand->priority;
+		if (!provider || score > best) {
+			provider = cand;
+			best	 = score;
+		}
+	}
+	if (!provider) {
+		xfree(unique);
+		return OK;
+	}
+
+	mem_store *s		= xcalloc(1, sizeof(*s));
+	s->provider			= provider;
+	s->members			= unique;
+	s->roles			= xcalloc((size_t)n_unique, sizeof(*s->roles));
+	s->n_members		= n_unique;
+	s->summary.provider = provider->name;
+	s->summary.total	= n_unique;
+	for (int i = 0; i < n_unique; i++) {
+		mem_role role = mem_role_for(provider, s->members[i]);
+		s->roles[i]	  = role;
+		if (role == MEM_ROLE_SHARED || role == MEM_ROLE_STAGED)
+			s->summary.covered++;
+	}
+	DEBUG("shared weight store: provider '%s' for %d/%d device(s)", provider->name,
+		  s->summary.covered, s->summary.total);
+	*out = s;
+	return OK;
+}
+
+mem_role mem_store_role_of(const mem_store *s, const backend *be) {
+	if (!s || !be)
+		return MEM_ROLE_NONE;
+	for (int i = 0; i < s->n_members; i++)
+		if (s->members[i] == be)
+			return s->roles[i];
+	return MEM_ROLE_NONE;
+}
+
+const char *mem_role_label(mem_role role) {
+	switch (role) {
+	case MEM_ROLE_SHARED:
+		return "shared weights";
+	case MEM_ROLE_STAGED:
+		return "staged weights";
+	default:
+		return "private weights";
+	}
+}
+
+void mem_store_summary_get(const mem_store *s, mem_store_summary *out) {
+	if (!out)
+		return;
+	*out = s ? s->summary : (mem_store_summary){0};
+	if (s)
+		out->bytes = s->bytes;
+}
+
+status_code mem_store_alloc(mem_store *s, size_t size, mem_alloc **out, void **host) {
+	*out  = NULL;
+	*host = NULL;
+	if (!s || !size)
+		return ERR_INVALID_ARG;
+
+	mem_alloc *a   = xcalloc(1, sizeof(*a));
+	a->store	   = s;
+	a->provider	   = s->provider;
+	status_code rc = s->provider->buffer_alloc_shared(s->provider, size, &a->base, &a->host);
+	if (rc != OK || !a->host) {
+		xfree(a);
+		return rc == OK ? ERR_UNSUPPORTED : rc;
+	}
+	a->size = size;
+
+	arr_reserve((void **)&s->allocs, s->n_allocs, &s->cap_allocs, sizeof(*s->allocs));
+	s->allocs[s->n_allocs++] = a;
+	s->bytes += size;
+	*out  = a;
+	*host = a->host;
+	return OK;
+}
+
+status_code mem_store_view(mem_store *s, const mem_alloc *a, size_t off, size_t size, backend *be,
+						   buffer *out) {
+	mem_role role = mem_store_role_of(s, be);
+	if (role != MEM_ROLE_SHARED && role != MEM_ROLE_STAGED)
+		return ERR_UNSUPPORTED;
+	if (!a || a->store != s || !be->buffer_view_shared)
+		return ERR_UNSUPPORTED;
+	if (off > a->size || size > a->size - off)
+		return ERR_INVALID_ARG;
+	return be->buffer_view_shared(be, a, off, size, out);
+}
+
+size_t mem_store_bytes(const mem_store *s) {
+	return s ? s->bytes : 0;
+}
+
+status_code mem_store_flush(mem_store *s) {
+	if (!s || !s->provider->buffer_flush_shared)
+		return OK;
+	for (int i = 0; i < s->n_allocs; i++) {
+		status_code rc = s->provider->buffer_flush_shared(s->provider, &s->allocs[i]->base);
+		if (rc != OK)
+			return rc;
+	}
+	return OK;
+}
+
+void mem_store_release_alloc(mem_store *s, mem_alloc *a) {
+	if (!s || !a)
+		return;
+	for (int i = 0; i < s->n_allocs; i++) {
+		if (s->allocs[i] != a)
+			continue;
+		s->allocs[i] = s->allocs[--s->n_allocs];
+		s->bytes -= a->size;
+		break;
+	}
+	if (a->base.handle && a->provider->buffer_free)
+		a->provider->buffer_free(a->provider, &a->base);
+	xfree(a);
+}
+
+void mem_store_free(mem_store *s) {
+	if (!s)
+		return;
+	for (int i = 0; i < s->n_allocs; i++) {
+		mem_alloc *a = s->allocs[i];
+		if (a->base.handle && a->provider->buffer_free)
+			a->provider->buffer_free(a->provider, &a->base);
+		xfree(a);
+	}
+	xfree(s->allocs);
+	xfree(s->members);
+	xfree(s->roles);
+	xfree(s);
 }

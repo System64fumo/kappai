@@ -61,7 +61,7 @@ static void bs_release_slot(batch_scratch *bs, uint8_t slot) {
 	bs_pair *p = &bs->pair[slot];
 	if (bs->own[slot] && p->b.owner && !backend_has_cap(p->b.owner, BCAP_IS_HOST))
 		buffer_release(&p->b);
-	free(p->fb.p);
+	xfree(p->fb.p);
 	memset(p, 0, sizeof(*p));
 	bs->own[slot] = 0;
 }
@@ -105,6 +105,10 @@ static void bs_bind_views(batch_scratch *bs, backend *owner) {
 	}
 }
 
+size_t batch_scratch_bytes(const batch_scratch *bs) {
+	return bs ? bs->arena_bytes : 0;
+}
+
 void batch_scratch_free(batch_scratch *bs) {
 	if (!bs)
 		return;
@@ -112,48 +116,48 @@ void batch_scratch_free(batch_scratch *bs) {
 		bs_release_slot(bs, (uint8_t)slot);
 	if (bs->arena.owner)
 		buffer_release(&bs->arena);
-	free(bs->arena_host.p);
-	free(bs->moe_pack);
-	free(bs->copy_tmp.p);
-	free(bs->moe_router_ids);
-	free(bs->moe_router_w);
-	free(bs->moe_union_ids);
-	free(bs->moe_union_rows);
-	free(bs->moe_union_kidx);
-	free(bs->moe_union_offsets);
-	free(bs->moe_union_cursor);
-	free(bs->moe_union_count);
-	free(bs->moe_expert_union_idx);
-	free(bs->moe_expert_seen_gen);
-	free(bs->moe_union_order);
-	free(bs->moe_union_sorted_ids);
-	free(bs->moe_order_pairs);
-	free(bs->moe_expert_out.p);
-	free(bs->moe_out.p);
-	free(bs->moe_router_logits.p);
-	free(bs->moe_router_inp.p);
+	xfree(bs->arena_host.p);
+	xfree(bs->moe_pack);
+	xfree(bs->copy_tmp.p);
+	xfree(bs->moe_router_ids);
+	xfree(bs->moe_router_w);
+	xfree(bs->moe_union_ids);
+	xfree(bs->moe_union_rows);
+	xfree(bs->moe_union_kidx);
+	xfree(bs->moe_union_offsets);
+	xfree(bs->moe_union_cursor);
+	xfree(bs->moe_union_count);
+	xfree(bs->moe_expert_union_idx);
+	xfree(bs->moe_expert_seen_gen);
+	xfree(bs->moe_union_order);
+	xfree(bs->moe_union_sorted_ids);
+	xfree(bs->moe_order_pairs);
+	xfree(bs->moe_expert_out.p);
+	xfree(bs->moe_out.p);
+	xfree(bs->moe_router_logits.p);
+	xfree(bs->moe_router_inp.p);
 	buffer_release(&bs->moe_router_logits_dev);
 	buffer_release(&bs->moe_router_inp_dev);
 	buffer_release(&bs->moe_router_bias_dev);
 	buffer_release(&bs->moe_router_out_dev);
-	free(bs->moe_router_out.p);
-	free(bs->moe_xb_f.p);
-	free(bs->moe_gather_x.p);
-	free(bs->moe_exp_gu.p);
-	free(bs->moe_up_scratch.p);
-	free(bs->moe_exp_act.p);
-	free(bs->moe_exp_y.p);
-	free(bs->moe_fused_host.p);
-	free(bs->moe_fact_out.p);
-	free(bs->moe_zeros.p);
-	free(bs->moe_per_token_slots);
-	free(bs->moe_union_slots);
-	free(bs->ple_buf[0].p);
-	free(bs->ple_buf[1].p);
+	xfree(bs->moe_router_out.p);
+	xfree(bs->moe_xb_f.p);
+	xfree(bs->moe_gather_x.p);
+	xfree(bs->moe_exp_gu.p);
+	xfree(bs->moe_up_scratch.p);
+	xfree(bs->moe_exp_act.p);
+	xfree(bs->moe_exp_y.p);
+	xfree(bs->moe_fused_host.p);
+	xfree(bs->moe_fact_out.p);
+	xfree(bs->moe_zeros.p);
+	xfree(bs->moe_per_token_slots);
+	xfree(bs->moe_union_slots);
+	xfree(bs->ple_buf[0].p);
+	xfree(bs->ple_buf[1].p);
 	buffer_release(&bs->ple_all);
-	free(bs->ple_inp.p);
-	free(bs->ple_proj.p);
-	free(bs->ple_slice.p);
+	xfree(bs->ple_inp.p);
+	xfree(bs->ple_proj.p);
+	xfree(bs->ple_slice.p);
 	buffer_release(&bs->ple_inp_dev);
 	buffer_release(&bs->ple_slice_dev);
 	buffer_release(&bs->ple_proj_dev);

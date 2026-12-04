@@ -2,7 +2,9 @@
 #include "backend/cpu/quants.h"
 #include "common.h"
 #include "gl_context.h"
+#include "loader/repack.h"
 #include "log.h"
+#include "memory.h"
 #include "numeric.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
@@ -43,7 +45,7 @@
 #define GL_ATTENTION_Q_CHUNK 4
 #define GL_ATTENTION_WG 64
 #define GL_ATTENTION_MAX_SPLITS 64
-#define GL_ATTENTION_MIN_CHUNK 16
+#define GL_ATTENTION_MIN_CHUNK 64
 #define GL_ATTENTION_TARGET_WORKGROUPS 256
 #define GL_MATMUL_COLS 4
 #define GL_MM_TILE 64
@@ -68,6 +70,7 @@ static const struct {
 	const char *src;
 } gl_shader_includes[] = {
 	{"numeric.glsl", gl_shader_numeric_src},
+	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
 };
 
 #define GL_SAMPLE_CHUNK 2048
@@ -151,6 +154,9 @@ typedef enum {
 	GL_PIPE_MATMUL_Q4_K_REPACKED,
 	GL_PIPE_MATMUL_Q5_K_REPACKED,
 	GL_PIPE_MATMUL_Q6_K_REPACKED,
+	GL_PIPE_MATMUL_Q4_1_REPACKED,
+	GL_PIPE_MATMUL_Q5_0_REPACKED,
+	GL_PIPE_MATMUL_Q5_1_REPACKED,
 	GL_PIPE_MATMUL_Q4_0_REPACKED_TILED,
 	GL_PIPE_MATMUL_Q8_0_REPACKED_TILED,
 	GL_PIPE_MATMUL_IQ4_NL_REPACKED_TILED,
@@ -393,6 +399,8 @@ struct gl_priv {
 
 	int device_lost;
 	int matmul_wg;
+	int repack_wg;
+	int has_dot;
 
 	char *attention_src;
 	int	  attention_batch_tile_t;
@@ -588,6 +596,10 @@ static int gl_attention_batch_tile_t(const gl_context *ctx) {
 	return tile_t;
 }
 
+static int gl_is_mali(const gl_context *ctx) {
+	return strstr(ctx->renderer, "Mali") || strstr(ctx->renderer, "Panfrost");
+}
+
 static int gl_matmul_wg(const gl_context *ctx) {
 	const char *override = getenv("KAPPAI_GL_MATMUL_WG");
 	if (override) {
@@ -597,9 +609,22 @@ static int gl_matmul_wg(const gl_context *ctx) {
 		WARN("gl: ignoring KAPPAI_GL_MATMUL_WG=%s (need a power of two in [4, %d])", override,
 			 ctx->max_wg_size);
 	}
-	if (strstr(ctx->renderer, "Mali") || strstr(ctx->renderer, "Panfrost"))
+	if (gl_is_mali(ctx))
 		return 4;
 	return 32;
+}
+
+static int gl_repack_wg(const gl_context *ctx) {
+	const char *override = getenv("KAPPAI_GL_REPACK_WG");
+	if (override) {
+		int wg = atoi(override);
+		if (wg >= 8 && wg <= ctx->max_wg_size && (wg & (wg - 1)) == 0)
+			return wg;
+	}
+	int wg = gl_is_mali(ctx) ? 8 : 64;
+	if (ctx->max_wg_size > 0 && wg > ctx->max_wg_size)
+		wg = ctx->max_wg_size;
+	return wg;
 }
 
 static char *gl_shader_with_define(const char *src, const char *name, int value) {
@@ -772,7 +797,7 @@ static status_code gl_build_pipeline(const char *src, const char *name, gl_pipel
 	}
 	GLuint		shader;
 	status_code s = gl_compile_shader(src, GL_COMPUTE_SHADER, &shader);
-	free(spliced);
+	xfree(spliced);
 	if (s != OK) {
 		ERROR("gl: failed to compile shader for pipeline '%s'", name);
 		return s;
@@ -1022,7 +1047,7 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 		const char *chunk = staging;
 		if (staging) {
 			if (tensor_desc_read(desc, off, staging, len) != OK) {
-				free(staging);
+				xfree(staging);
 				return false;
 			}
 		} else {
@@ -1036,7 +1061,7 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 		if (!staging)
 			weight_source_release(chunk, len);
 	}
-	free(staging);
+	xfree(staging);
 	return true;
 }
 
@@ -1072,7 +1097,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 		ERROR("gl: glGenBuffers returned 0 (glErr=0x%04x) -- no current EGL context on "
 			  "this thread or the context was lost",
 			  (unsigned)glGetError());
-		free(b);
+		xfree(b);
 		return NULL;
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->name);
@@ -1083,7 +1108,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 		if (!gl_buf_fill_from_desc(b, src_desc, size)) {
 			glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 			glDeleteBuffers(1, &b->name);
-			free(b);
+			xfree(b);
 			return NULL;
 		}
 	} else if (initial_data && (alloc_size != size || size > WEIGHT_COPY_CHUNK_BYTES)) {
@@ -1096,7 +1121,7 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 	if (err != GL_NO_ERROR) {
 		ERROR("gl: glBufferData(%zu bytes) failed (glErr=0x%04x)", size, (unsigned)err);
 		glDeleteBuffers(1, &b->name);
-		free(b);
+		xfree(b);
 		return NULL;
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
@@ -1219,7 +1244,7 @@ static void gl_buf_free(gl_priv *p, gl_buf *b) {
 		b->name = 0;
 	}
 	p->device_local_allocated -= MIN(p->device_local_allocated, b->size_bytes);
-	free(b);
+	xfree(b);
 }
 
 static gl_buf *gl_scratch_pool_take(gl_priv *p, size_t size) {
@@ -1320,17 +1345,20 @@ static status_code gl_init(backend *self, int device_index) {
 		node = device_index;
 	status_code s = gl_context_init(&p->ctx, node);
 	if (s != OK) {
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return s;
 	}
 	if (!p->ctx.has_compute) {
 		ERROR("gl: GLES context up but compute shaders unavailable -- cannot use this backend");
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_UNSUPPORTED;
 	}
+	const char *gl_ext = (const char *)glGetString(GL_EXTENSIONS);
+	p->has_dot		   = gl_ext && (strstr(gl_ext, "GL_EXT_shader_integer_dot_product") != NULL ||
+									strstr(gl_ext, "GL_EXT_integer_dot_product") != NULL);
 
 	GLint max_invocations = 0, max_shared = 0;
 	glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &max_invocations);
@@ -1339,15 +1367,16 @@ static status_code gl_init(backend *self, int device_index) {
 		max_invocations >= 256 && max_shared >= 16384 ? GL_SAMPLE_CHUNK * GL_SAMPLE_MAX_GROUPS : 0;
 
 	p->matmul_wg	 = gl_matmul_wg(&p->ctx);
+	p->repack_wg	 = gl_repack_wg(&p->ctx);
 	p->attention_src = gl_shader_with_define(gl_shader_attention_src, "ATTN_WG", GL_ATTENTION_WG);
 	p->attention_batch_tile_t = gl_attention_batch_tile_t(&p->ctx);
 	p->attention_batch_src =
 		gl_shader_with_define(gl_shader_attention_batch_src, "TILE_T", p->attention_batch_tile_t);
 	if (!p->attention_src || !p->attention_batch_src) {
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_INTERNAL;
 	}
@@ -1448,7 +1477,7 @@ static status_code gl_init(backend *self, int device_index) {
 										  GGML_TYPE_Q4_0_REPACKED, 8, 32},
 		[GL_PIPE_MATMUL_Q8_0_REPACKED] = {"matmul_q8_0_repacked", gl_shader_matmul_q8_0_src,
 										  GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
-										  GGML_TYPE_Q8_0_REPACKED, 8, 32},
+										  GGML_TYPE_Q8_0_REPACKED, 32, 32},
 		[GL_PIPE_MATMUL_IQ4_NL_REPACKED] = {"matmul_iq4_nl_repacked", gl_shader_matmul_iq4_nl_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ |
 												GL_PIPE_F_IQ4NL_LUT,
@@ -1465,6 +1494,15 @@ static status_code gl_init(backend *self, int device_index) {
 											GL_PIPE_F_MATMUL_WG | GL_PIPE_F_REPACKED |
 												GL_PIPE_F_USES_XQK,
 											GGML_TYPE_Q6_K_REPACKED, 4, 256},
+		[GL_PIPE_MATMUL_Q4_1_REPACKED]	 = {"matmul_q4_1_repacked", gl_shader_matmul_q4_1_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q4_1_REPACKED, 32, 32},
+		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_q5_0_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q5_0_REPACKED, 16, 32},
+		[GL_PIPE_MATMUL_Q5_1_REPACKED]	 = {"matmul_q5_1_repacked", gl_shader_matmul_q5_1_src,
+											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
+											GGML_TYPE_Q5_1_REPACKED, 16, 32},
 		[GL_PIPE_MATMUL_Q4_0_REPACKED_TILED]   = {"matmul_q4_0_repacked_tiled",
 												  gl_shader_matmul_q4_0_src,
 												  GL_PIPE_F_MATMUL_WG |
@@ -1476,7 +1514,7 @@ static status_code gl_init(backend *self, int device_index) {
 												  GL_PIPE_F_MATMUL_WG |
 													  GL_PIPE_F_TILED | GL_PIPE_F_REPACKED_LANE |
 													  GL_PIPE_F_USES_XQ,
-												  UINT32_MAX, 8, 32},
+												  UINT32_MAX, 32, 32},
 		[GL_PIPE_MATMUL_IQ4_NL_REPACKED_TILED] = {"matmul_iq4_nl_repacked_tiled",
 												  gl_shader_matmul_iq4_nl_src,
 												  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED |
@@ -1567,7 +1605,9 @@ static status_code gl_init(backend *self, int device_index) {
 	for (int i = 0; i < GL_PIPE_COUNT; i++) {
 		char *tuned_src = NULL;
 		if (defs[i].flags & GL_PIPE_F_MATMUL_WG) {
-			tuned_src = gl_shader_with_define(defs[i].src, "WG", p->matmul_wg);
+			int wg	  = ((defs[i].flags & GL_PIPE_F_REPACKED) && p->repack_wg > 8) ? p->repack_wg
+																				   : p->matmul_wg;
+			tuned_src = gl_shader_with_define(defs[i].src, "WG", wg);
 			if (!tuned_src) {
 				s = ERR_INTERNAL;
 				break;
@@ -1577,22 +1617,44 @@ static status_code gl_init(backend *self, int device_index) {
 			char *with_repacked =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "REPACKED", 1);
 			if (!with_repacked) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_repacked;
+		}
+		if (p->has_dot && defs[i].src == gl_shader_matmul_q8_0_src) {
+			char *with_dot =
+				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "HAS_DOT", 1);
+			if (!with_dot) {
+				xfree(tuned_src);
+				s = ERR_INTERNAL;
+				break;
+			}
+			xfree(tuned_src);
+			tuned_src = with_dot;
+		}
+		if (defs[i].flags & GL_PIPE_F_REPACKED_LANE) {
+			char *with_rp =
+				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "RP_WG", p->repack_wg);
+			if (!with_rp) {
+				xfree(tuned_src);
+				s = ERR_INTERNAL;
+				break;
+			}
+			xfree(tuned_src);
+			tuned_src = with_rp;
 		}
 		if (defs[i].flags & GL_PIPE_F_TILED) {
 			char *with_cols =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "MT", GL_MATMUL_COLS);
 			if (!with_cols) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_cols;
 		}
 		if ((defs[i].flags & GL_PIPE_F_FUSED_ACT) && !tuned_src) {
@@ -1608,11 +1670,11 @@ static status_code gl_init(backend *self, int device_index) {
 			char *with_var = gl_shader_with_define(tuned_src ? tuned_src : defs[i].src,
 												   variant_defs[vi].define, 1);
 			if (!with_var) {
-				free(tuned_src);
+				xfree(tuned_src);
 				s = ERR_INTERNAL;
 				break;
 			}
-			free(tuned_src);
+			xfree(tuned_src);
 			tuned_src = with_var;
 		}
 		if (s != OK)
@@ -1624,16 +1686,18 @@ static status_code gl_init(backend *self, int device_index) {
 		p->pipes[i].src			= defs[i].src;
 		p->pipes[i].flags		= defs[i].flags;
 		p->pipes[i].w_type		= defs[i].w_type;
-		p->pipes[i].rows_per_wg = defs[i].rows_per_wg;
+		p->pipes[i].rows_per_wg = ((defs[i].flags & GL_PIPE_F_REPACKED_LANE) && p->repack_wg > 8)
+									  ? 8
+									  : defs[i].rows_per_wg;
 		p->pipes[i].block_size	= defs[i].block_size;
-		free(tuned_src);
+		xfree(tuned_src);
 		if (s != OK) {
 			for (int j = 0; j < i; j++)
 				glDeleteProgram(p->pipes[j].program);
-			free(p->attention_src);
-			free(p->attention_batch_src);
+			xfree(p->attention_src);
+			xfree(p->attention_batch_src);
 			gl_context_free(&p->ctx);
-			free(p);
+			xfree(p);
 			self->priv = NULL;
 			return s;
 		}
@@ -1641,10 +1705,10 @@ static status_code gl_init(backend *self, int device_index) {
 	if (s != OK) {
 		for (int j = 0; j < GL_PIPE_COUNT; j++)
 			glDeleteProgram(p->pipes[j].program);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return s;
 	}
@@ -1686,10 +1750,10 @@ static status_code gl_init(backend *self, int device_index) {
 			gl_buf_free(p, p->iq4nl_pairs);
 		for (int i = 0; i < GL_PIPE_COUNT; i++)
 			glDeleteProgram(p->pipes[i].program);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return ERR_OUT_OF_MEMORY;
 	}
@@ -1700,9 +1764,11 @@ static status_code gl_init(backend *self, int device_index) {
 	p->device_local_total_estimate = p->ctx.video_memory_bytes;
 
 	log_tag("OGL", "%.*s", (int)backend_name_brief_len(p->ctx.renderer), p->ctx.renderer);
-	DEBUG("opengl: %s (max_wg=%d, shared=%dKB, ssbo_bindings=%d, attn_wg=%d, matmul_wg=%d)",
-		  p->ctx.renderer, p->ctx.max_wg_size, p->ctx.max_shared_bytes / 1024,
-		  p->ctx.max_ssbo_bindings, GL_ATTENTION_WG, p->matmul_wg);
+	DEBUG("opengl: %s (max_wg=%d, max_dispatch=%d, shared=%dKB, ssbo_bindings=%d, attn_wg=%d, "
+		  "matmul_wg=%d, repack_wg=%d, int_dot=%d)",
+		  p->ctx.renderer, p->ctx.max_wg_size, p->ctx.max_dispatch[0],
+		  p->ctx.max_shared_bytes / 1024, p->ctx.max_ssbo_bindings, GL_ATTENTION_WG, p->matmul_wg,
+		  p->repack_wg, p->has_dot);
 
 	gl_release_thread(self);
 	return OK;
@@ -1718,12 +1784,12 @@ static void gl_free(backend *self) {
 
 	if (gl_ensure_context(p) != OK) {
 		WARN("gl: free could not make the GL context current; leaking GL objects");
-		free(p->all_bufs);
-		free(p->attention_src);
-		free(p->attention_batch_src);
+		xfree(p->all_bufs);
+		xfree(p->attention_src);
+		xfree(p->attention_batch_src);
 		gl_context_free(&p->ctx);
 		gl_thread_current = NULL;
-		free(p);
+		xfree(p);
 		self->priv = NULL;
 		return;
 	}
@@ -1747,11 +1813,11 @@ static void gl_free(backend *self) {
 	gl_buf_free(p, p->iq4nl_pairs);
 	gl_buf_free(p, p->iqx_grid);
 	for (int i = 0; i < GL_ROPE_CACHE_SLOTS; i++)
-		free(p->rope_cache[i].valid);
-	free(p->attention_src);
-	free(p->attention_batch_src);
-	free(p->fb_scores);
-	free(p->fb_rowbuf);
+		xfree(p->rope_cache[i].valid);
+	xfree(p->attention_src);
+	xfree(p->attention_batch_src);
+	xfree(p->fb_scores);
+	xfree(p->fb_rowbuf);
 
 	for (int i = 0; i < p->scratch_pool_count; i++)
 		gl_buf_free(p, p->scratch_pool[i]);
@@ -1759,12 +1825,12 @@ static void gl_free(backend *self) {
 
 	while (p->all_bufs_count > 0)
 		gl_buf_free(p, p->all_bufs[0]);
-	free(p->all_bufs);
+	xfree(p->all_bufs);
 
 	gl_context_free(&p->ctx);
 
 	gl_thread_current = NULL;
-	free(p);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -1772,7 +1838,8 @@ static int gl_type_is_repacked(uint32_t type) {
 	return type == GGML_TYPE_Q4_0_REPACKED || type == GGML_TYPE_Q8_0_REPACKED ||
 		   type == GGML_TYPE_IQ4_NL_REPACKED || type == GGML_TYPE_Q4_K_REPACKED ||
 		   type == GGML_TYPE_Q5_K_REPACKED || type == GGML_TYPE_Q6_K_REPACKED ||
-		   type == GGML_TYPE_IQ3_S_REPACKED;
+		   type == GGML_TYPE_Q4_1_REPACKED || type == GGML_TYPE_Q5_0_REPACKED ||
+		   type == GGML_TYPE_Q5_1_REPACKED || type == GGML_TYPE_IQ3_S_REPACKED;
 }
 
 static int gl_matmul_pipe_for_type(gl_priv *p, uint32_t w_type, gl_pipeline **out_pipe,
@@ -1808,6 +1875,23 @@ static status_code gl_buffer_alloc_weight(backend *self, const tensor_desc *desc
 	out->host_ptr = desc->host_data;
 	out->offset	  = 0;
 	out->owner	  = self;
+	out->mem	  = NULL;
+	return OK;
+}
+
+static status_code gl_buffer_view_shared(backend *self, const mem_alloc *a, size_t off, size_t size,
+										 buffer *out) {
+	gl_priv *p = self->priv;
+	GL_ENTER(p);
+	gl_buf *b = gl_buf_alloc_ex(p, size, GL_STATIC_DRAW, (const char *)a->host + off, false, NULL);
+	if (!b)
+		return ERR_OUT_OF_MEMORY;
+	out->handle	  = gl_buf_handle(b);
+	out->size	  = size;
+	out->host_ptr = NULL;
+	out->offset	  = 0;
+	out->owner	  = self;
+	out->mem	  = NULL;
 	return OK;
 }
 
@@ -2092,8 +2176,12 @@ static status_code gl_copy_buffer(backend *self, const buffer *src, buffer *dst,
 
 static size_t gl_mem_total(backend *self) {
 	gl_priv *p = self->priv;
-	if (!p->device_local_total_estimate && p->ctx.unified_memory)
-		p->device_local_total_estimate = backend_mem_total(backend_host());
+	if (!p->device_local_total_estimate && p->ctx.unified_memory) {
+		long pages	   = sysconf(_SC_PHYS_PAGES);
+		long page_size = sysconf(_SC_PAGE_SIZE);
+		if (pages > 0 && page_size > 0)
+			p->device_local_total_estimate = (size_t)pages * (size_t)page_size;
+	}
 	return p->device_local_total_estimate;
 }
 
@@ -2145,7 +2233,7 @@ static status_code gl_mem_bandwidth_probe(backend *self, double *bytes_per_sec) 
 		glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len, pattern);
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-	free(pattern);
+	xfree(pattern);
 
 	uint32_t n_vec	= (uint32_t)(bytes / 16);
 	uint32_t groups = (n_vec + 4095u) / 4096u;
@@ -2416,7 +2504,7 @@ static status_code gl_read_token_reg(backend *self, int reg, int32_t *out_token)
 static gl_buf *gl_sample_buf(gl_priv *p, size_t bytes) {
 	void   *zeros = xcalloc(1, bytes);
 	gl_buf *b	  = gl_buf_alloc_ex(p, bytes, GL_DYNAMIC_COPY, zeros, false, NULL);
-	free(zeros);
+	xfree(zeros);
 	return b;
 }
 
@@ -2688,6 +2776,8 @@ static status_code gl_buf_read_range(gl_buf *b, size_t byte_off, size_t len, voi
 	return OK;
 }
 
+static status_code gl_ensure_dummy(gl_priv *p);
+
 static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_embd_type,
 								  int token, int dim, buffer *x_out) {
 	gl_priv *p = self->priv;
@@ -2749,17 +2839,17 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 			return ERR_OUT_OF_MEMORY;
 		status_code rr = gl_buf_read_range(eb, row_off, row_stride, src);
 		if (rr != OK) {
-			free(src);
+			xfree(src);
 			return rr;
 		}
 		float	*dst  = (float *)((uint8_t *)ob->host_mirror + x_out->offset);
 		backend *host = backend_host();
 		if (!host || !host->dequant_row) {
-			free(src);
+			xfree(src);
 			return ERR_UNSUPPORTED;
 		}
 		status_code dq = host->dequant_row(host, tok_embd_type, src, dim, dst);
-		free(src);
+		xfree(src);
 		if (dq != OK)
 			return dq;
 		backend_report_host_fallback(self, "embd_lookup", HFB_WEIGHT_TYPE,
@@ -2775,19 +2865,21 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	size_t row_stride = ggml_row_size(tok_embd_type, dim);
 
 	if (pipe == &p->pipes[GL_PIPE_EMBD_LOOKUP_QUANT]) {
+		status_code ds = gl_ensure_dummy(p);
+		if (ds != OK)
+			return ds;
 		int uniforms[5]				 = {token, dim, (int)tok_embd_type, (int)row_stride, tok_slot};
 		static const char *unames[5] = {"u_token", "u_dim", "u_type", "u_row_stride", "u_tok_slot"};
 		gl_use_pipeline(p, pipe);
 		gl_bind_ssbo(0, tok_embd);
 		gl_bind_ssbo_out(1, x_out);
-		if (tok_slot >= 0)
-			gl_bind_raw(p, 5, p->tok_reg->name, 0, 0, 0);
+		gl_bind_raw(p, 5, tok_slot >= 0 ? p->tok_reg->name : p->dummy->name, 0, 0, 0);
 		if ((tok_embd_type == GGML_TYPE_IQ2_S || tok_embd_type == GGML_TYPE_IQ2_XXS ||
 			 tok_embd_type == GGML_TYPE_IQ3_XXS || tok_embd_type == GGML_TYPE_IQ4_XS) &&
 			p->iqx_grid)
 			gl_bind_raw(p, 2, p->iqx_grid->name, 0, 0, 0);
 		else
-			gl_bind_raw(p, 2, p->iq3s_grid->name, 0, 0, 0);
+			gl_bind_raw(p, 2, p->iq3s_grid ? p->iq3s_grid->name : p->dummy->name, 0, 0, 0);
 		gl_pu(pipe, unames[0], uniforms[0]);
 		gl_pu(pipe, unames[1], uniforms[1]);
 		gl_pu(pipe, unames[2], uniforms[2]);
@@ -2802,8 +2894,10 @@ static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	int				   uniforms[4] = {token, dim, (int)row_stride, tok_slot};
 	static const char *unames[4]   = {"u_token", "u_dim", "u_row_stride", "u_tok_slot"};
 	GLuint			   groups	   = (GLuint)((dim + 63) / 64);
-	if (tok_slot >= 0)
-		gl_bind_raw(p, 5, p->tok_reg->name, 0, 0, 0);
+	status_code		   ds		   = gl_ensure_dummy(p);
+	if (ds != OK)
+		return ds;
+	gl_bind_raw(p, 5, tok_slot >= 0 ? p->tok_reg->name : p->dummy->name, 0, 0, 0);
 	const buffer *bufs[2] = {tok_embd, x_out};
 	return gl_dispatch(p, pipe, bufs, 2, unames, uniforms, 4, groups, 1, 1, 1);
 }
@@ -3434,7 +3528,7 @@ static void gl_rope_cache_release(gl_priv *p, gl_rope_cache *slot) {
 		gl_buf_free(p, slot->cos_buf);
 	if (slot->sin_buf)
 		gl_buf_free(p, slot->sin_buf);
-	free(slot->valid);
+	xfree(slot->valid);
 	*slot = (gl_rope_cache){0};
 }
 
@@ -3491,14 +3585,14 @@ static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, con
 				gl_buf_free(p, cos_buf);
 			if (sin_buf)
 				gl_buf_free(p, sin_buf);
-			free(valid);
+			xfree(valid);
 			return NULL;
 		}
 		if (slot->cos_buf)
 			gl_buf_free(p, slot->cos_buf);
 		if (slot->sin_buf)
 			gl_buf_free(p, slot->sin_buf);
-		free(slot->valid);
+		xfree(slot->valid);
 		slot->cos_buf  = cos_buf;
 		slot->sin_buf  = sin_buf;
 		slot->valid	   = valid;
@@ -3522,7 +3616,7 @@ static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, con
 							  last_missing - first_missing + 1, tbl, tbl + floats);
 			gl_upload_row(slot->cos_buf, offset, tbl, floats);
 			gl_upload_row(slot->sin_buf, offset, tbl + floats, floats);
-			free(tbl);
+			xfree(tbl);
 		} else {
 			gl_upload_row(slot->cos_buf, offset, cos_base + offset, floats);
 			gl_upload_row(slot->sin_buf, offset, sin_base + offset, floats);
@@ -3685,42 +3779,17 @@ static status_code gl_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								  uint32_t *re_type_out) {
 	(void)self;
-	const uint64_t rows_group = 8;
-	uint32_t	   re_type	  = 0;
-	if (d1 % rows_group == 0) {
+	uint32_t re_type = 0;
+	if (d1 % 8 == 0) {
 		if (type == GGML_TYPE_Q4_0 && d0 % 32 == 0)
 			re_type = GGML_TYPE_Q4_0_REPACKED;
 		else if (type == GGML_TYPE_Q8_0 && d0 % 32 == 0)
 			re_type = GGML_TYPE_Q8_0_REPACKED;
-		else if (type == GGML_TYPE_IQ4_NL && d0 % 32 == 0)
-			re_type = GGML_TYPE_IQ4_NL_REPACKED;
-		else if (type == GGML_TYPE_IQ3_S && d0 % 256 == 0)
-			re_type = GGML_TYPE_IQ3_S_REPACKED;
-		else if (type == GGML_TYPE_Q4_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q4_K_REPACKED;
-		else if (type == GGML_TYPE_Q5_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q5_K_REPACKED;
-		else if (type == GGML_TYPE_Q6_K && d0 % 256 == 0)
-			re_type = GGML_TYPE_Q6_K_REPACKED;
 	}
 	if (!re_type)
 		return ERR_UNSUPPORTED;
 	*re_type_out = re_type;
 	return OK;
-}
-
-static status_code gl_repack_weight(backend *self, uint32_t type, const void *src, void *dst,
-									int n_rows, int k) {
-	uint32_t	re_type = 0;
-	status_code ps		= gl_repack_plan(self, type, (uint64_t)k, (uint64_t)n_rows, &re_type);
-	if (ps != OK)
-		return ps;
-	if (!src || !dst || n_rows <= 0 || k <= 0)
-		return ERR_INVALID_ARG;
-	backend *host = backend_host();
-	if (!host || !host->repack_weight)
-		return ERR_UNSUPPORTED;
-	return host->repack_weight(host, type, src, dst, n_rows, k);
 }
 
 static int gl_matmul_type_native(backend *self, uint32_t w_type) {
@@ -3910,7 +3979,9 @@ static gl_pipeline *gl_matmul_batch_pipe(gl_priv *p, gl_pipeline *pipe, int m) {
 	};
 	if (m < 2 || (pipe->flags & (GL_PIPE_F_TILED | GL_PIPE_F_MM)))
 		return pipe;
-	for (size_t i = 0; m >= GL_MM_MIN_M && i < ARRAY_LEN(mm_pipes); i++)
+	if (gl_is_mali(&p->ctx) && pipe->w_type == GGML_TYPE_F32)
+		return pipe;
+	for (size_t i = 0; m >= GL_MM_MIN_M && !gl_is_mali(&p->ctx) && i < ARRAY_LEN(mm_pipes); i++)
 		if (pipe == &p->pipes[mm_pipes[i][0]] && p->pipes[mm_pipes[i][1]].program)
 			return &p->pipes[mm_pipes[i][1]];
 	for (int i = 0; i < GL_PIPE_COUNT; i++) {
@@ -3948,7 +4019,9 @@ static status_code gl_matmul_launch_chunked(gl_priv *p, gl_pipeline *pipe, long 
 	if (total_wg <= 0)
 		return OK;
 	long chunk_max = gl_matmul_chunk_wg(p, pipe, k_blocks_eff);
-	long done	   = 0;
+	if (p->ctx.max_dispatch[0] > 0 && chunk_max > (long)p->ctx.max_dispatch[0])
+		chunk_max = (long)p->ctx.max_dispatch[0];
+	long done = 0;
 	while (done < total_wg) {
 		long chunk = total_wg - done;
 		if (chunk > chunk_max)
@@ -4084,7 +4157,7 @@ static status_code gl_host_weight_view(gl_priv *p, const buffer *w, size_t bytes
 		return ERR_OUT_OF_MEMORY;
 	status_code rr = gl_buf_read_range(gb, w->offset, bytes, tmp);
 	if (rr != OK) {
-		free(tmp);
+		xfree(tmp);
 		return rr;
 	}
 	view->handle   = tmp;
@@ -4130,11 +4203,11 @@ host_fallback:
 				"weight type '%s' (type=%u)", ggml_type_name(w_type), w_type);
 			backend *host = backend_host();
 			if (!host || !host->matmul) {
-				free(w_heap);
+				xfree(w_heap);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul(host, &w_view, w_type, x, y, n, k);
-			free(w_heap);
+			xfree(w_heap);
 			gl_buffer_mark_host_written(y);
 			return hs;
 		}
@@ -4168,6 +4241,28 @@ static status_code gl_matmul_batch(backend *self, const buffer *w, uint32_t w_ty
 			goto host_fallback;
 	}
 
+	if (gl_is_mali(&p->ctx)) {
+		gl_pipeline *bpipe = gl_matmul_batch_pipe(p, pipe, m);
+		int			 rows  = bpipe->rows_per_wg > 0 ? bpipe->rows_per_wg : 1;
+		int			 cols  = (bpipe->flags & GL_PIPE_F_TILED) ? GL_MATMUL_COLS
+							 : (bpipe->flags & GL_PIPE_F_MM)  ? GL_MM_TILE
+															  : 1;
+		long		 total = (long)((n + rows - 1) / rows) * (long)((m + cols - 1) / cols);
+		int			 k_eff = block_size > 0 ? k / block_size : (k + 31) / 32;
+		if (total > gl_matmul_chunk_wg(p, bpipe, k_eff)) {
+			for (int r = 0; r < m; r++) {
+				buffer		xv = buffer_slice(x, (size_t)r * (size_t)k * sizeof(float),
+											  (size_t)k * sizeof(float));
+				buffer		yv = buffer_slice(y, (size_t)r * (size_t)n * sizeof(float),
+											  (size_t)n * sizeof(float));
+				status_code rs = gl_matmul(self, w, w_type, &xv, &yv, n, k);
+				if (rs != OK)
+					return rs;
+			}
+			return OK;
+		}
+	}
+
 	{
 		status_code ds =
 			gl_matmul_dispatch(p, pipe, block_size, w, x, y, NULL, n, k, m, 0, NULL, 0);
@@ -4191,11 +4286,11 @@ host_fallback:
 				"weight type '%s' (type=%u) m=%d", ggml_type_name(w_type), w_type, m);
 			backend *host = backend_host();
 			if (!host || !host->matmul_batch) {
-				free(w_heap);
+				xfree(w_heap);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul_batch(host, &w_view, w_type, x, y, n, k, m);
-			free(w_heap);
+			xfree(w_heap);
 			gl_buffer_mark_host_written(y);
 			return hs;
 		}
@@ -4234,11 +4329,11 @@ static status_code gl_matmul_residual(backend *self, const buffer *w, uint32_t w
 								 "weight type '%s' (type=%u)", ggml_type_name(w_type), w_type);
 	backend *host = backend_host();
 	if (!host || !host->matmul_residual) {
-		free(w_heap);
+		xfree(w_heap);
 		return ERR_UNSUPPORTED;
 	}
 	status_code hs = host->matmul_residual(host, &w_view, w_type, x, residual, y, n, k);
-	free(w_heap);
+	xfree(w_heap);
 	gl_buffer_mark_host_written(y);
 	return hs;
 }
@@ -4322,7 +4417,7 @@ host_fallback:
 		for (int i = 0; i < n_matmuls; i++) {
 			if (gl_host_weight_view(p, w[i], w[i]->size, &w_view[i], &w_heap[i]) != OK) {
 				for (int j = 0; j < i; j++)
-					free(w_heap[j]);
+					xfree(w_heap[j]);
 				return ERR_UNSUPPORTED;
 			}
 			w_ptrs[i] = &w_view[i];
@@ -4334,12 +4429,12 @@ host_fallback:
 			backend *host = backend_host();
 			if (!host || !host->matmul_multi) {
 				for (int i = 0; i < n_matmuls; i++)
-					free(w_heap[i]);
+					xfree(w_heap[i]);
 				return ERR_UNSUPPORTED;
 			}
 			status_code hs = host->matmul_multi(host, w_ptrs, w_types, x, y, n_list, k, n_matmuls);
 			for (int i = 0; i < n_matmuls; i++)
-				free(w_heap[i]);
+				xfree(w_heap[i]);
 			for (int i = 0; i < n_matmuls; i++)
 				gl_buffer_mark_host_written(y[i]);
 			return hs;
@@ -4352,8 +4447,8 @@ static void gl_kv_store_free(gl_priv *p, gl_kv_store *st) {
 		return;
 	for (int i = 0; i < st->n_layers; i++)
 		gl_buf_free(p, st->layers[i]);
-	free(st->layers);
-	free((char *)st - offsetof(gl_kv_wrap, st));
+	xfree(st->layers);
+	xfree((char *)st - offsetof(gl_kv_wrap, st));
 }
 
 static gl_kv_store *gl_kv_store_new(gl_priv *p) {
@@ -4994,18 +5089,18 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 
 	int n_groups = (n_heads + n_active - 1) / n_active;
 	if (n_groups <= 0) {
-		free(k_host);
-		free(v_host);
+		xfree(k_host);
+		xfree(v_host);
 		return ERR_INVALID_ARG;
 	}
 
 	if (p->fb_scores_cap < (size_t)n_pos) {
-		free(p->fb_scores);
+		xfree(p->fb_scores);
 		p->fb_scores = xmalloc((size_t)n_pos * sizeof(float));
 		if (!p->fb_scores) {
 			p->fb_scores_cap = 0;
-			free(k_host);
-			free(v_host);
+			xfree(k_host);
+			xfree(v_host);
 			return ERR_OUT_OF_MEMORY;
 		}
 		p->fb_scores_cap = (size_t)n_pos;
@@ -5020,12 +5115,12 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 				? p->kv_row_bytes
 				: (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK * KV_Q8_0_BLOCK_BYTES);
 		if (p->fb_rowbuf_cap < (size_t)head_dim) {
-			free(p->fb_rowbuf);
+			xfree(p->fb_rowbuf);
 			p->fb_rowbuf = xmalloc((size_t)head_dim * sizeof(float));
 			if (!p->fb_rowbuf) {
 				p->fb_rowbuf_cap = 0;
-				free(k_host);
-				free(v_host);
+				xfree(k_host);
+				xfree(v_host);
 				return ERR_OUT_OF_MEMORY;
 			}
 			p->fb_rowbuf_cap = (size_t)head_dim;
@@ -5056,8 +5151,8 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 		}
 		as_glbuf(out)->host_dirty	= 1;
 		as_glbuf(out)->device_dirty = 0;
-		free(k_host);
-		free(v_host);
+		xfree(k_host);
+		xfree(v_host);
 		return OK;
 	}
 
@@ -5089,8 +5184,8 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 
 	as_glbuf(out)->host_dirty	= 1;
 	as_glbuf(out)->device_dirty = 0;
-	free(k_host);
-	free(v_host);
+	xfree(k_host);
+	xfree(v_host);
 	return OK;
 }
 
@@ -6610,12 +6705,13 @@ static status_code gl_gated_delta_net(backend *self, const gdn_desc *d) {
 
 static status_code gl_ctor(backend *out) {
 	memset(out, 0, sizeof(*out));
-	out->name	  = "opengl";
-	out->priority = 80;
-	out->caps	  = BCAP_HOST_VISIBLE_BUFFERS | BCAP_RMSNORM_ADD | BCAP_KV_QUANT_Q8_0 |
-					BCAP_MATMUL_RESIDUAL | BCAP_MULTI_MATMUL | BCAP_MATMUL_FFN_DOWN |
-					BCAP_ROPE_QK_FUSED | BCAP_QK_NORM_ROPE | BCAP_MOE_EXPERT_RESIDENT |
-					BCAP_IN_ORDER_QUEUE | BCAP_KV_SHIFT;
+	out->name	   = "opengl";
+	out->priority  = 80;
+	out->mem.stage = BACKEND_MEM_HOST_PTR;
+	out->caps	   = BCAP_HOST_VISIBLE_BUFFERS | BCAP_RMSNORM_ADD | BCAP_KV_QUANT_Q8_0 |
+					 BCAP_MATMUL_RESIDUAL | BCAP_MULTI_MATMUL | BCAP_MATMUL_FFN_DOWN |
+					 BCAP_ROPE_QK_FUSED | BCAP_QK_NORM_ROPE | BCAP_MOE_EXPERT_RESIDENT |
+					 BCAP_IN_ORDER_QUEUE | BCAP_KV_SHIFT;
 
 	out->probe							 = gl_probe;
 	out->device_count					 = gl_device_count;
@@ -6626,6 +6722,7 @@ static status_code gl_ctor(backend *out) {
 	out->buffer_alloc_weight			 = gl_buffer_alloc_weight;
 	out->buffer_alloc_scratch			 = gl_buffer_alloc_scratch;
 	out->buffer_alloc_from_host			 = gl_buffer_alloc_from_host;
+	out->buffer_view_shared				 = gl_buffer_view_shared;
 	out->buffer_free					 = gl_buffer_free;
 	out->buffer_read_f32				 = gl_buffer_read_f32;
 	out->buffer_read_f32_x2				 = gl_buffer_read_f32_x2;
@@ -6655,7 +6752,7 @@ static status_code gl_ctor(backend *out) {
 	out->matmul							 = gl_matmul;
 	out->matmul_type_native				 = gl_matmul_type_native;
 	out->repack_plan					 = gl_repack_plan;
-	out->repack_weight					 = gl_repack_weight;
+	out->repack_weight					 = repack_weight;
 	out->matmul_residual				 = gl_matmul_residual;
 	out->matmul_multi					 = gl_matmul_multi;
 	out->matmul_batch					 = gl_matmul_batch;

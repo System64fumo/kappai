@@ -1,5 +1,8 @@
 #include "rocket.h"
+#include "loader/repack.h"
 #include "numeric_neon.h"
+
+#include <sys/sysinfo.h>
 
 static int env_int(const char *name, int fallback, int lo, int hi) {
 	const char *e = getenv(name);
@@ -17,7 +20,7 @@ static const char *device_path(void) {
 int rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem) {
 	if (*cap >= need)
 		return 1;
-	void *grown = realloc(*buf, need * elem);
+	void *grown = xrealloc(*buf, need * elem);
 	if (!grown)
 		return 0;
 	*buf = grown;
@@ -196,12 +199,12 @@ static void destroy_weight(rkt_priv *p, rkt_weight *w) {
 	if (w->host_copy) {
 		backend *host = backend_host();
 		host->buffer_free(host, w->host_copy);
-		free(w->host_copy);
+		xfree(w->host_copy);
 	}
-	free(w->host_source);
+	xfree(w->host_source);
 	rkt_quant_free(p, w->quant);
 	w->magic = 0;
-	free(w);
+	xfree(w);
 }
 
 static status_code row_to_f32(backend *host, uint32_t type, const void *src, int k, float *tmp) {
@@ -241,7 +244,21 @@ static status_code row_to_f16(backend *host, uint32_t type, const void *src, int
 	return OK;
 }
 
-static int type_is_group_repacked(uint32_t type) {
+static status_code rkt_dequant_blocks(void *ctx, uint32_t type, const void *src, int n_elems,
+									  float *dst) {
+	backend *host = ctx;
+	return host->dequant_row(host, type, src, n_elems, dst);
+}
+
+status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
+							   float *dst) {
+	if (repack_supported(type))
+		return repack_row_f32(host, rkt_dequant_blocks, type, data, row, k, dst);
+	const uint8_t *src = (const uint8_t *)data + (size_t)row * ggml_row_size(type, (size_t)k);
+	return row_to_f32(host, type, src, k, dst);
+}
+
+static int type_is_repacked(uint32_t type) {
 	switch (type) {
 	case GGML_TYPE_Q8_0_REPACKED:
 	case GGML_TYPE_Q4_0_REPACKED:
@@ -250,22 +267,33 @@ static int type_is_group_repacked(uint32_t type) {
 	case GGML_TYPE_Q4_K_REPACKED:
 	case GGML_TYPE_Q5_K_REPACKED:
 	case GGML_TYPE_Q6_K_REPACKED:
+	case GGML_TYPE_Q4_1_REPACKED:
+	case GGML_TYPE_Q5_0_REPACKED:
+	case GGML_TYPE_Q5_1_REPACKED:
+	case GGML_TYPE_IQ2_XXS_REPACKED:
+	case GGML_TYPE_IQ2_S_REPACKED:
+	case GGML_TYPE_IQ3_XXS_REPACKED:
+	case GGML_TYPE_IQ4_XS_REPACKED:
 		return 1;
 	default:
 		return 0;
 	}
 }
 
+static int type_is_group_repacked(uint32_t type) {
+	return type_is_repacked(type) && !repack_supported(type);
+}
+
 static int weight_shape_supported(const rkt_priv *p, const rkt_weight *w) {
 	return w->n > 0 && w->k > 0 && p->dev.n_cores > 0 && !type_is_group_repacked(w->src_type);
 }
 
-int rkt_build_layout(rkt_priv *p, rkt_weight *w) {
+static int build_layout_impl(rkt_priv *p, rkt_weight *w, int tile_k) {
 	int start[RKT_MAX_CORES], count[RKT_MAX_CORES];
 	int used = partition_rows(w->n_pad, p->dev.n_cores, start, count);
 
 	int esz			= rkt_weight_esz(w);
-	int max_k		= w->fmt == RKT_FMT_TF32 ? RKT_MAX_K_TF32 : RKT_MAX_K;
+	int max_k		= tile_k > 0 ? tile_k : w->fmt == RKT_FMT_TF32 ? RKT_MAX_K_TF32 : RKT_MAX_K;
 	int base_chunks = (w->k_pad + max_k - 1) / max_k;
 	int lo_chunk	= w->has_lo && base_chunks == 1;
 	w->has_lo		= lo_chunk;
@@ -286,6 +314,14 @@ int rkt_build_layout(rkt_priv *p, rkt_weight *w) {
 		}
 	}
 	return 1;
+}
+
+int rkt_build_layout(rkt_priv *p, rkt_weight *w) {
+	return build_layout_impl(p, w, 0);
+}
+
+int rkt_build_layout_tiled(rkt_priv *p, rkt_weight *w, int tile_k) {
+	return build_layout_impl(p, w, tile_k);
 }
 
 const rkt_part *rkt_part_for_row(const rkt_kchunk *kc, int row) {
@@ -363,8 +399,8 @@ static status_code fill_rows(void *arg, int lo, int hi) {
 								r - pt->row_start, esz);
 		}
 	}
-	free(tmp);
-	free(row);
+	xfree(tmp);
+	xfree(row);
 	return s;
 }
 
@@ -389,6 +425,18 @@ typedef struct {
 static status_code gguf_row_source(void *ctx, int row, void *dst, float *tmp) {
 	gguf_rows	  *q   = ctx;
 	const uint8_t *src = q->data + (size_t)row * q->row_bytes;
+	if (repack_supported(q->type)) {
+		status_code s = rkt_source_row_f32(q->host, q->type, q->data, row, q->k, tmp);
+		if (s != OK)
+			return s;
+		if (q->fmt == RKT_FMT_F16)
+			rkt_convert_to_f16(dst, tmp, (size_t)q->k);
+		else if (q->fmt == RKT_FMT_BF16)
+			rkt_convert_to_bf16(dst, tmp, (size_t)q->k);
+		else
+			memcpy(dst, tmp, (size_t)q->k * sizeof(float));
+		return OK;
+	}
 	if (q->fmt == RKT_FMT_F16)
 		return row_to_f16(q->host, q->type, src, q->k, tmp, dst);
 	if (q->fmt == RKT_FMT_BF16 && q->type == GGML_TYPE_BF16) {
@@ -406,11 +454,34 @@ static status_code gguf_row_source(void *ctx, int row, void *dst, float *tmp) {
 }
 
 static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
-	const gguf_rows *q	 = ctx;
-	const float		*src = (const float *)(q->data + (size_t)row * q->row_bytes);
-	uint16_t		*hi	 = (uint16_t *)tmp;
+	const gguf_rows *q	  = ctx;
+	const uint8_t	*rowp = q->data + (size_t)row * q->row_bytes;
+	const float		*src;
+	if (repack_supported(q->type)) {
+		status_code s = rkt_source_row_f32(q->host, q->type, q->data, row, q->k, tmp);
+		if (s != OK)
+			return s;
+		uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
+		rkt_convert_to_f16(hi, tmp, (size_t)q->k);
+		rkt_convert_to_f16_residual(dst, hi, tmp, (size_t)q->k);
+		xfree(hi);
+		return OK;
+	}
+	if (q->type == GGML_TYPE_F32) {
+		src			 = (const float *)rowp;
+		uint16_t *hi = (uint16_t *)tmp;
+		rkt_convert_to_f16(hi, src, (size_t)q->k);
+		rkt_convert_to_f16_residual(dst, hi, src, (size_t)q->k);
+		return OK;
+	}
+	status_code s = row_to_f32(q->host, q->type, rowp, q->k, tmp);
+	if (s != OK)
+		return s;
+	src			 = tmp;
+	uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
 	rkt_convert_to_f16(hi, src, (size_t)q->k);
 	rkt_convert_to_f16_residual(dst, hi, src, (size_t)q->k);
+	xfree(hi);
 	return OK;
 }
 
@@ -479,8 +550,8 @@ static status_code keep_on_host(rkt_weight *w, const tensor_desc *desc) {
 	status_code s			  = host->buffer_alloc_weight(host, &owned, w->host_copy);
 	if (s == OK)
 		return OK;
-	free(w->host_copy);
-	free(w->host_source);
+	xfree(w->host_copy);
+	xfree(w->host_source);
 	w->host_copy   = NULL;
 	w->host_source = NULL;
 	return s;
@@ -494,7 +565,7 @@ void rkt_release_npu_state(rkt_priv *p, rkt_weight *w) {
 		}
 		w->kchunks[ci].fold_ready = 0;
 	}
-	free(w->kchunks);
+	xfree(w->kchunks);
 	w->kchunks	 = NULL;
 	w->n_kchunks = 0;
 }
@@ -531,7 +602,122 @@ static void zero_weight_bos(rkt_priv *p, rkt_weight *w) {
 		}
 }
 
-static rkt_weight *kv_weight_build(rkt_priv *p, int n_rows, int k, int k_pad) {
+static rkt_weight *build_f16_weight_fill_ex(rkt_priv *p, int k, int rows, uint16_t fill,
+											int has_lo) {
+	int			k_pad = rkt_align_up(k, RKT_K_ALIGN);
+	rkt_weight *w	  = xcalloc(1, sizeof(*w));
+	w->magic		  = RKT_WEIGHT_MAGIC;
+	w->n			  = rows;
+	w->n_pad		  = rows;
+	w->k			  = k;
+	w->k_pad		  = k_pad;
+	w->src_type		  = GGML_TYPE_F16;
+	w->src_row_bytes  = (size_t)k * sizeof(uint16_t);
+	w->fmt			  = RKT_FMT_F16;
+	w->has_lo		  = has_lo;
+	if (!rkt_build_layout(p, w))
+		goto fail;
+	uint16_t *row = xcalloc((size_t)k_pad, sizeof(uint16_t));
+	for (int j = 0; j < k; j++)
+		row[j] = fill;
+	for (int ci = 0; ci < w->n_kchunks; ci++) {
+		const rkt_kchunk *kc = &w->kchunks[ci];
+		for (int r = 0; r < w->n; r++) {
+			const rkt_part *pt = rkt_part_for_row(kc, r);
+			if (!pt) {
+				xfree(row);
+				goto fail;
+			}
+			tile_weight_row_esz(pt->bo.map, (const uint8_t *)row + (size_t)kc->k_off * 2, kc->k_len,
+								r - pt->row_start, 2);
+		}
+	}
+	xfree(row);
+	if (!rkt_flush_weight(p, w))
+		goto fail;
+	return w;
+fail:
+	rkt_release_npu_state(p, w);
+	xfree(w);
+	return NULL;
+}
+
+static rkt_weight *build_f16_weight_fill(rkt_priv *p, int k, int rows, uint16_t fill) {
+	return build_f16_weight_fill_ex(p, k, rows, fill, 0);
+}
+
+static rkt_weight *build_f16_weight(rkt_priv *p, int k, int rows) {
+	return build_f16_weight_fill(p, k, rows, 0x3C00u);
+}
+
+static void weight_store_row_f16_chunk(rkt_weight *w, int ci, int row, const uint16_t *src) {
+	const rkt_kchunk *kc = &w->kchunks[ci];
+	const rkt_part	 *pt = rkt_part_for_row(kc, row);
+	if (!pt)
+		return;
+	tile_weight_row_esz(pt->bo.map, (const uint8_t *)src + (size_t)kc->k_off * 2, kc->k_len,
+						row - pt->row_start, 2);
+}
+
+static void weight_store_row_f16(rkt_weight *w, int row, const uint16_t *src) {
+	for (int ci = 0; ci < w->n_kchunks; ci++)
+		weight_store_row_f16_chunk(w, ci, row, src);
+}
+
+static status_code rms_dyn_sum(rkt_priv *p, const float *hi, const float *lo, int k, int m,
+							   float *sums) {
+	int rows = rkt_align_up(2 * m, RKT_N_ALIGN);
+	if (p->rms_dyn_k != k || p->rms_dyn_rows < rows) {
+		if (p->rms_dyn)
+			destroy_weight(p, p->rms_dyn);
+		p->rms_dyn		= build_f16_weight(p, k, rows);
+		p->rms_dyn_k	= p->rms_dyn ? k : 0;
+		p->rms_dyn_rows = p->rms_dyn ? rows : 0;
+		if (!p->rms_dyn)
+			return ERR_OUT_OF_MEMORY;
+	}
+	if (!rkt_ensure_capacity((void **)&p->x16, &p->x16_cap, (size_t)k, sizeof(uint16_t)))
+		return ERR_OUT_OF_MEMORY;
+	uint16_t *row = p->x16;
+	for (int r = 0; r < m; r++) {
+		for (int j = 0; j < k; j++)
+			row[j] = f32_to_f16_bits(hi[(size_t)r * k + j]);
+		weight_store_row_f16(p->rms_dyn, r, row);
+	}
+	for (int r = 0; r < m; r++) {
+		for (int j = 0; j < k; j++)
+			row[j] = f32_to_f16_bits(lo[(size_t)r * k + j]);
+		weight_store_row_f16(p->rms_dyn, m + r, row);
+	}
+	if (!rkt_flush_weight(p, p->rms_dyn))
+		return ERR_IO;
+	p->no_split	  = 1;
+	status_code s = rkt_dense_matmul(p, p->rms_dyn, 0, 2 * m, hi, sums, m);
+	p->no_split	  = 0;
+	return s;
+}
+
+static rkt_weight *sum_weight_get(rkt_priv *p, int k) {
+	for (size_t i = 0; i < p->n_sum_weights; i++)
+		if (p->sum_ks[i] == k)
+			return p->sum_weights[i];
+	if (k > RKT_MAX_K)
+		return NULL;
+	rkt_weight *w = build_f16_weight(p, k, RKT_N_ALIGN);
+	if (!w)
+		return NULL;
+	if (p->n_sum_weights == p->cap_sum_weights) {
+		p->cap_sum_weights = p->cap_sum_weights ? p->cap_sum_weights * 2 : 4;
+		p->sum_weights	   = xrealloc(p->sum_weights, p->cap_sum_weights * sizeof(*p->sum_weights));
+		p->sum_ks		   = xrealloc(p->sum_ks, p->cap_sum_weights * sizeof(*p->sum_ks));
+	}
+	p->sum_weights[p->n_sum_weights] = w;
+	p->sum_ks[p->n_sum_weights]		 = k;
+	p->n_sum_weights++;
+	return w;
+}
+
+static rkt_weight *kv_weight_build(rkt_priv *p, int n_rows, int k, int k_pad, int tile_k) {
 	rkt_weight *w	 = xcalloc(1, sizeof(*w));
 	w->magic		 = RKT_WEIGHT_MAGIC;
 	w->n			 = n_rows;
@@ -540,9 +726,9 @@ static rkt_weight *kv_weight_build(rkt_priv *p, int n_rows, int k, int k_pad) {
 	w->k_pad		 = k_pad;
 	w->src_type		 = GGML_TYPE_F16;
 	w->src_row_bytes = (size_t)k * sizeof(uint16_t);
-	if (!rkt_build_layout(p, w)) {
+	if (!rkt_build_layout_tiled(p, w, tile_k)) {
 		rkt_release_npu_state(p, w);
-		free(w);
+		xfree(w);
 		return NULL;
 	}
 	zero_weight_bos(p, w);
@@ -556,9 +742,9 @@ static void rkt_kv_destroy(rkt_priv *p, rkt_kv *kv) {
 		if (kv->slots[i].v)
 			destroy_weight(p, kv->slots[i].v);
 	}
-	free(kv->slots);
+	xfree(kv->slots);
 	kv->magic = 0;
-	free(kv);
+	xfree(kv);
 }
 
 static status_code rkt_buffer_alloc_weight(backend *self, const tensor_desc *desc, buffer *out) {
@@ -580,6 +766,10 @@ static status_code rkt_buffer_alloc_weight(backend *self, const tensor_desc *des
 	w->fmt		  = native_fmt_for_type(p, desc->type);
 	if (w->fmt == RKT_FMT_TF32 &&
 		f32_weights_fit_f16(desc->host_data, (size_t)w->k * (size_t)w->n)) {
+		w->fmt	  = RKT_FMT_F16;
+		w->has_lo = 1;
+	}
+	if (w->k <= RKT_QUANT_HILO_MAX_K && rkt_quant_type_bits(desc->type) > 0) {
 		w->fmt	  = RKT_FMT_F16;
 		w->has_lo = 1;
 	}
@@ -614,9 +804,21 @@ static status_code rkt_buffer_alloc_weight(backend *self, const tensor_desc *des
 	return OK;
 }
 
+static status_code rkt_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
+								   uint32_t *re_type_out) {
+	uint32_t	re_type = 0;
+	status_code s		= repack_plan(self, type, d0, d1, &re_type);
+	if (s != OK || !repack_supported(re_type))
+		return ERR_UNSUPPORTED;
+	*re_type_out = re_type;
+	return OK;
+}
+
 static int rkt_matmul_type_native(backend *self, uint32_t w_type) {
 	(void)self;
-	return !type_is_group_repacked(w_type);
+	if (w_type == GGML_TYPE_F32 || w_type == GGML_TYPE_F16 || w_type == GGML_TYPE_BF16)
+		return 1;
+	return rkt_quant_type_bits(w_type) > 0;
 }
 
 static status_code rkt_buffer_alloc_scratch(backend *self, size_t size, buffer *out) {
@@ -643,7 +845,7 @@ static void rkt_buffer_free(backend *self, buffer *buf) {
 	if (is_weight)
 		destroy_weight(p, w);
 	else
-		free(buf->handle);
+		xfree(buf->handle);
 	*buf = (buffer){0};
 }
 
@@ -655,6 +857,22 @@ static void rkt_synchronize(backend *self) {
 static status_code rkt_buffer_read_f32(backend *self, const buffer *buf, float *dst, int n) {
 	(void)self;
 	memcpy(dst, rkt_ptr(buf), (size_t)n * sizeof(float));
+	return OK;
+}
+
+static status_code rkt_argmax(backend *self, const buffer *logits, int n, int32_t *out_idx) {
+	(void)self;
+	if (!logits || !out_idx || n <= 0)
+		return ERR_INVALID_ARG;
+	const float *x	   = rkt_ptr(logits);
+	int32_t		 best  = 0;
+	float		 bestv = x[0];
+	for (int i = 1; i < n; i++)
+		if (x[i] > bestv) {
+			bestv = x[i];
+			best  = i;
+		}
+	*out_idx = best;
 	return OK;
 }
 
@@ -768,6 +986,7 @@ static status_code rkt_add_scaled(backend *self, buffer *x, const buffer *y, int
 	backend *host_first = backend_host();
 	if (host_first &&
 		(out_scale == 1.0f ? host_first->add_batch != NULL : host_first->ple_combine != NULL)) {
+		ensure_sync(self);
 		if (out_scale == 1.0f)
 			return host_first->add_batch(host_first, x, y, n, m);
 		return host_first->ple_combine(host_first, x, y, n * m, out_scale);
@@ -818,6 +1037,7 @@ static status_code ffn_activate_host(backend *self, const buffer *gate, const bu
 		return ERR_UNSUPPORTED;
 	backend_report_host_fallback(self, "ffn_activate", HFB_OP_NOT_NATIVE, "shape n=%d m=%d act=%d",
 								 n, m, activation);
+	ensure_sync(self);
 	backend *host = backend_host();
 	if (!host || !host->ffn_activate_batch)
 		return ERR_UNSUPPORTED;
@@ -861,7 +1081,7 @@ static status_code rkt_ffn_activate_kind(backend *self, const buffer *gate, cons
 		WARN("rocket: npu ffn_activate failed (n=%d m=%d status=%d, errno=%d)", n, m, s, errno);
 	}
 	pthread_mutex_unlock(&p->lock);
-	free(ucopy);
+	xfree(ucopy);
 	if (s != OK)
 		return ffn_activate_host(self, gate, up, out, n, activation, m, gate_stride, up_stride,
 								 fused);
@@ -915,13 +1135,666 @@ static status_code rkt_matmul_ffn_down(backend *self, const buffer *w, uint32_t 
 	return rkt_matmul_ffn_down_batch(self, w, w_type, gate, up, y, n, k, activation, 1);
 }
 
+static status_code rope_rotation_prepare(rkt_priv *p, int head_dim, int rope_dim, int pos, int neox,
+										 float theta, const float *freq_factors,
+										 const float *cos_base, const float *sin_base,
+										 rkt_weight **out) {
+	for (int i = 0; i < RKT_ROPE_CACHE; i++) {
+		rkt_rope_cache_entry *e = &p->rope_cache[i];
+		if (e->w && e->head_dim == head_dim && e->rope_dim == rope_dim && e->pos == pos &&
+			e->neox == neox && e->theta == theta && e->cos_base == cos_base &&
+			e->sin_base == sin_base && e->freq == freq_factors) {
+			*out = e->w;
+			return OK;
+		}
+	}
+	rkt_weight *w = build_f16_weight_fill_ex(p, head_dim, head_dim, 0, 1);
+	if (!w)
+		return ERR_OUT_OF_MEMORY;
+	int half = rope_dim / 2;
+	if (!rkt_ensure_capacity((void **)&p->x16, &p->x16_cap, (size_t)w->k_pad, sizeof(uint16_t))) {
+		destroy_weight(p, w);
+		return ERR_OUT_OF_MEMORY;
+	}
+	uint16_t *row	 = p->x16;
+	uint16_t *row_lo = xcalloc((size_t)w->k_pad, sizeof(uint16_t));
+	float	  cs_stack[512];
+	float	 *cs = NULL;
+	if (freq_factors) {
+		double theta_scale = pow((double)theta, -2.0 / (double)head_dim);
+		cs				   = half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : cs_stack;
+		rope_cs_fill(cs, half, pos, theta_scale, freq_factors);
+	}
+	for (int j = 0; j < half; j++) {
+		float cc = cs ? cs[2 * j] : cos_base[(size_t)pos * half + j];
+		float ss = cs ? cs[2 * j + 1] : sin_base[(size_t)pos * half + j];
+		int	  r0, r1, c0, c1;
+		if (neox) {
+			r0 = j;
+			r1 = j + half;
+			c0 = j;
+			c1 = j + half;
+		} else {
+			r0 = 2 * j;
+			r1 = 2 * j + 1;
+			c0 = 2 * j;
+			c1 = 2 * j + 1;
+		}
+		uint16_t cc16 = f32_to_f16_bits(cc), ss16 = f32_to_f16_bits(ss);
+		uint16_t nss16 = f32_to_f16_bits(-ss);
+		memset(row, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		memset(row_lo, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		row[c0]	   = cc16;
+		row[c1]	   = nss16;
+		row_lo[c0] = f32_to_f16_bits(cc - f16_bits_to_f32(cc16));
+		row_lo[c1] = f32_to_f16_bits(-ss - f16_bits_to_f32(nss16));
+		weight_store_row_f16_chunk(w, 0, r0, row);
+		weight_store_row_f16_chunk(w, 1, r0, row_lo);
+		memset(row, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		memset(row_lo, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		row[c0]	   = ss16;
+		row[c1]	   = cc16;
+		row_lo[c0] = f32_to_f16_bits(ss - f16_bits_to_f32(ss16));
+		row_lo[c1] = f32_to_f16_bits(cc - f16_bits_to_f32(cc16));
+		weight_store_row_f16_chunk(w, 0, r1, row);
+		weight_store_row_f16_chunk(w, 1, r1, row_lo);
+	}
+	for (int r = rope_dim; r < head_dim; r++) {
+		memset(row, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		memset(row_lo, 0, (size_t)w->k_pad * sizeof(uint16_t));
+		row[r] = f32_to_f16_bits(1.0f);
+		weight_store_row_f16_chunk(w, 0, r, row);
+		weight_store_row_f16_chunk(w, 1, r, row_lo);
+	}
+	xfree(row_lo);
+	if (cs && cs != cs_stack)
+		xfree(cs);
+	if (!rkt_flush_weight(p, w)) {
+		destroy_weight(p, w);
+		return ERR_IO;
+	}
+	int idx = p->rope_cache_next++ % RKT_ROPE_CACHE;
+	if (p->rope_cache[idx].w)
+		destroy_weight(p, p->rope_cache[idx].w);
+	p->rope_cache[idx] = (rkt_rope_cache_entry){.w		  = w,
+												.head_dim = head_dim,
+												.rope_dim = rope_dim,
+												.pos	  = pos,
+												.neox	  = neox,
+												.theta	  = theta,
+												.cos_base = cos_base,
+												.sin_base = sin_base,
+												.freq	  = freq_factors};
+	*out			   = w;
+	return OK;
+}
+
+static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head_dim, int rope_dim,
+								 int pos_start, const float *cos_base, const float *sin_base,
+								 const float *freq_factors, int m, int neox, float theta) {
+	if (n_heads < 1 || head_dim < 2 || head_dim % 8 != 0)
+		return ERR_UNSUPPORTED;
+	if (m > RKT_ROPE_LUT_MIN_M && rope_dim == head_dim) {
+		int	   half	 = head_dim / 2;
+		size_t total = (size_t)m * (size_t)n_heads * (size_t)head_dim;
+		if (!rkt_ensure_capacity((void **)&p->rope_partner, &p->rope_partner_cap, total,
+								 sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rope_cos, &p->rope_cos_cap, total, sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rope_sin, &p->rope_sin_cap, total, sizeof(float)))
+			return ERR_OUT_OF_MEMORY;
+		double theta_scale = 0.0;
+		if (freq_factors)
+			theta_scale = pow((double)theta, -2.0 / (double)head_dim);
+		float cs_stack[512];
+		for (int r = 0; r < m; r++) {
+			int			 pos = pos_start + r;
+			const float *c;
+			const float *sn;
+			float		*cs = NULL;
+			if (freq_factors) {
+				cs = half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : cs_stack;
+				rope_cs_fill(cs, half, pos, theta_scale, freq_factors);
+				c  = NULL;
+				sn = NULL;
+			} else {
+				c  = cos_base + (size_t)pos * half;
+				sn = sin_base + (size_t)pos * half;
+			}
+			for (int h = 0; h < n_heads; h++) {
+				size_t		 row = ((size_t)r * n_heads + h) * (size_t)head_dim;
+				const float *src = base + row;
+				float		*prt = p->rope_partner + row;
+				float		*cv	 = p->rope_cos + row;
+				float		*sv	 = p->rope_sin + row;
+				if (neox) {
+					for (int j = 0; j < half; j++) {
+						float cc	  = cs ? cs[2 * j] : c[j];
+						float ss	  = cs ? cs[2 * j + 1] : sn[j];
+						prt[j]		  = src[j + half];
+						prt[j + half] = src[j];
+						cv[j]		  = cc;
+						cv[j + half]  = cc;
+						sv[j]		  = -ss;
+						sv[j + half]  = ss;
+					}
+				} else {
+					for (int j = 0; j < half; j++) {
+						float cc	   = cs ? cs[2 * j] : c[j];
+						float ss	   = cs ? cs[2 * j + 1] : sn[j];
+						prt[2 * j]	   = src[2 * j + 1];
+						prt[2 * j + 1] = src[2 * j];
+						cv[2 * j]	   = cc;
+						cv[2 * j + 1]  = cc;
+						sv[2 * j]	   = -ss;
+						sv[2 * j + 1]  = ss;
+					}
+				}
+			}
+			if (cs && cs != cs_stack)
+				xfree(cs);
+		}
+		size_t rows = (size_t)m * (size_t)n_heads;
+		return rkt_lut_rope_rows(p, &p->lut, base, p->rope_partner, p->rope_cos, p->rope_sin,
+								 p->rope_cos, p->rope_partner, base, head_dim, (int)rows);
+	}
+	p->no_split = 0;
+	for (int r = 0; r < m; r++) {
+		rkt_weight *w;
+		status_code s = rope_rotation_prepare(p, head_dim, rope_dim, pos_start + r, neox, theta,
+											  freq_factors, cos_base, sin_base, &w);
+		if (s != OK) {
+			rkt_queue_abort(p);
+			return s;
+		}
+		float *row = base + (size_t)r * n_heads * head_dim;
+		s		   = rkt_dense_matmul_enqueue(p, w, 0, head_dim, row, row, n_heads);
+		if (s != OK) {
+			rkt_queue_abort(p);
+			return s;
+		}
+	}
+	return rkt_queue_flush(p);
+}
+
+static status_code rkt_rope_run_dim(backend *self, buffer *vec, int n_heads, int head_dim,
+									int rope_dim, int pos_start, const float *cos_base,
+									const float *sin_base, const float *freq_factors, int m,
+									int neox) {
+	rkt_priv *p = self->priv;
+	if (p->npu_failed || n_heads < 1 || head_dim < 2 || head_dim % 8 != 0 || rope_dim < 0 ||
+		rope_dim > head_dim || rope_dim % 8 != 0 || m < 1)
+		return ERR_UNSUPPORTED;
+	pthread_mutex_lock(&p->lock);
+	status_code s = rkt_rope_rows(p, rkt_ptr(vec), n_heads, head_dim, rope_dim, pos_start, cos_base,
+								  sin_base, freq_factors, m, neox, self->rope_theta);
+	if (s != OK && s != ERR_UNSUPPORTED && !p->npu_failed) {
+		rkt_npu_record_failure(p);
+		WARN("rocket: npu rope failed (heads=%d dim=%d rope=%d m=%d status=%d, errno=%d)", n_heads,
+			 head_dim, rope_dim, m, s, errno);
+	}
+	pthread_mutex_unlock(&p->lock);
+	return s;
+}
+
+static status_code rkt_rope_run(backend *self, buffer *vec, int n_heads, int head_dim,
+								int pos_start, const float *cos_base, const float *sin_base,
+								const float *freq_factors, int m) {
+	return rkt_rope_run_dim(self, vec, n_heads, head_dim, head_dim, pos_start, cos_base, sin_base,
+							freq_factors, m, self->rope_neox);
+}
+
+static status_code rkt_rope(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
+							const float *cos_base, const float *sin_base) {
+	return rkt_rope_run(self, vec, n_heads, head_dim, pos, cos_base, sin_base, NULL, 1);
+}
+
+static status_code rkt_rope_batch(backend *self, buffer *vec, int n_heads, int head_dim,
+								  int pos_start, const float *cos_base, const float *sin_base,
+								  int m) {
+	return rkt_rope_run(self, vec, n_heads, head_dim, pos_start, cos_base, sin_base, NULL, m);
+}
+
+static status_code rkt_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
+								const float *cos_base, const float *sin_base,
+								const float *freq_factors) {
+	return rkt_rope_run(self, vec, n_heads, head_dim, pos, cos_base, sin_base, freq_factors, 1);
+}
+
+static status_code rkt_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head_dim,
+									  int pos_start, const float *cos_base, const float *sin_base,
+									  const float *freq_factors, int m) {
+	return rkt_rope_run(self, vec, n_heads, head_dim, pos_start, cos_base, sin_base, freq_factors,
+						m);
+}
+
+static status_code rkt_rope_qk_rows(backend *self, buffer *q, buffer *k, int n_heads,
+									int n_kv_heads, int head_dim, int rope_dim, int pos_start,
+									const float *cos_base, const float *sin_base, int m, int neox) {
+	if (m == 1) {
+		rkt_priv *p = self->priv;
+		if (p->npu_failed || n_heads < 1 || n_kv_heads < 1 || head_dim < 2 || head_dim % 8 != 0 ||
+			rope_dim < 0 || rope_dim > head_dim || rope_dim % 8 != 0)
+			return ERR_UNSUPPORTED;
+		int rows = n_heads + n_kv_heads;
+		if (!rkt_ensure_capacity((void **)&p->rope_qk_tmp, &p->rope_qk_tmp_cap,
+								 (size_t)rows * head_dim, sizeof(float)))
+			return ERR_OUT_OF_MEMORY;
+		float *qf = rkt_ptr(q);
+		float *kf = rkt_ptr(k);
+		memcpy(p->rope_qk_tmp, qf, (size_t)n_heads * head_dim * sizeof(float));
+		memcpy(p->rope_qk_tmp + (size_t)n_heads * head_dim, kf,
+			   (size_t)n_kv_heads * head_dim * sizeof(float));
+		pthread_mutex_lock(&p->lock);
+		rkt_weight *w;
+		status_code s = rope_rotation_prepare(p, head_dim, rope_dim, pos_start, neox,
+											  self->rope_theta, NULL, cos_base, sin_base, &w);
+		if (s == OK) {
+			p->no_split = 1;
+			s			= rkt_dense_matmul(p, w, 0, head_dim, p->rope_qk_tmp, p->rope_qk_tmp, rows);
+			p->no_split = 0;
+		}
+		if (s == OK) {
+			memcpy(qf, p->rope_qk_tmp, (size_t)n_heads * head_dim * sizeof(float));
+			memcpy(kf, p->rope_qk_tmp + (size_t)n_heads * head_dim,
+				   (size_t)n_kv_heads * head_dim * sizeof(float));
+		}
+		pthread_mutex_unlock(&p->lock);
+		return s;
+	}
+	status_code s = rkt_rope_run_dim(self, q, n_heads, head_dim, rope_dim, pos_start, cos_base,
+									 sin_base, NULL, m, neox);
+	if (s == OK)
+		s = rkt_rope_run_dim(self, k, n_kv_heads, head_dim, rope_dim, pos_start, cos_base, sin_base,
+							 NULL, m, neox);
+	return s;
+}
+
+static status_code rkt_rope_qk_batch(backend *self, buffer *q, buffer *k, int n_heads,
+									 int n_kv_heads, int head_dim, int pos_start,
+									 const float *cos_base, const float *sin_base, int m) {
+	return rkt_rope_qk_rows(self, q, k, n_heads, n_kv_heads, head_dim, head_dim, pos_start,
+							cos_base, sin_base, m, self->rope_neox);
+}
+
+static status_code rkt_rope_qk(backend *self, buffer *q, buffer *k, int n_heads, int n_kv_heads,
+							   int head_dim, int pos, const float *cos_base,
+							   const float *sin_base) {
+	return rkt_rope_qk_batch(self, q, k, n_heads, n_kv_heads, head_dim, pos, cos_base, sin_base, 1);
+}
+
+static status_code rkt_partial_rope_qk(backend *self, buffer *q, buffer *k, int n_heads,
+									   int n_kv_heads, int head_dim, int rope_dim, int pos_start,
+									   const float *cos_base, const float *sin_base, int n_rows) {
+	return rkt_rope_qk_rows(self, q, k, n_heads, n_kv_heads, head_dim, rope_dim, pos_start,
+							cos_base, sin_base, n_rows, 1);
+}
+
+static status_code rmsnorm_gamma_f32(rkt_priv *p, const buffer *w, int n, const float **out) {
+	if (w->host_ptr) {
+		*out = (const float *)w->host_ptr;
+		return OK;
+	}
+	rkt_weight *ww = w->handle;
+	if (ww && ww->magic == RKT_WEIGHT_MAGIC && ww->k >= n) {
+		if (!rkt_ensure_capacity((void **)&p->rms_weight, &p->rms_weight_cap, (size_t)n,
+								 sizeof(float)))
+			return ERR_OUT_OF_MEMORY;
+		int row0 = ww->src_row_bytes ? (int)(w->offset / ww->src_row_bytes) : 0;
+		if (rkt_weight_row_f32(ww, row0, p->rms_weight) != OK)
+			return ERR_UNSUPPORTED;
+		*out = p->rms_weight;
+		return OK;
+	}
+	if (w->offset + (size_t)n * sizeof(float) <= w->size) {
+		*out = (const float *)((const char *)w->handle + w->offset);
+		return OK;
+	}
+	return ERR_UNSUPPORTED;
+}
+
+static status_code rmsnorm_inv_locked(rkt_priv *p, const float *xf, int n, float eps, int m,
+									  rkt_weight *sum, float *inv, int need_split) {
+	size_t elems = (size_t)n * (size_t)m;
+	int	   split = need_split || m > RKT_RMS_CPU_MAX;
+	if (split) {
+		if (!rkt_ensure_capacity((void **)&p->rms_x_hi, &p->rms_x_hi_cap, elems, sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rms_x_lo, &p->rms_x_lo_cap, elems, sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rms_stage, &p->rms_stage_cap, elems * 3,
+								 sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rms_prod, &p->rms_prod_cap, elems * 3,
+								 sizeof(float)) ||
+			!rkt_ensure_capacity((void **)&p->rms_op, &p->rms_op_cap, elems * 3, sizeof(float)))
+			return ERR_OUT_OF_MEMORY;
+		for (size_t i = 0; i < elems; i++) {
+			float h		   = f16_bits_to_f32(f32_to_f16_bits(xf[i]));
+			p->rms_x_hi[i] = h;
+			p->rms_x_lo[i] = xf[i] - h;
+		}
+	}
+	if (!need_split && m <= RKT_RMS_CPU_MAX) {
+		float inv_n = 1.0f / (float)n;
+		for (int r = 0; r < m; r++) {
+			const float *x	= xf + (size_t)r * n;
+			float		 ss = 0.0f;
+			for (int j = 0; j < n; j++)
+				ss += x[j] * x[j];
+			inv[r] = 1.0f / sqrtf(ss * inv_n + eps);
+		}
+		return OK;
+	}
+	int	   use_dyn	 = m <= RKT_RMS_DYN_MAX;
+	size_t sum_elems = use_dyn ? (size_t)m * 2 * (size_t)m : (size_t)m * RKT_N_ALIGN * 2;
+	if (!rkt_ensure_capacity((void **)&p->rms_sums, &p->rms_sums_cap, sum_elems, sizeof(float)))
+		return ERR_OUT_OF_MEMORY;
+	float	   *sums1 = p->rms_sums;
+	float	   *sums2 = p->rms_sums + (size_t)m * RKT_N_ALIGN;
+	status_code s;
+	if (use_dyn) {
+		s = rms_dyn_sum(p, p->rms_x_hi, p->rms_x_lo, n, m, sums1);
+	} else {
+		for (int r = 0; r < m; r++) {
+			size_t off = (size_t)r * n;
+			memcpy(p->rms_stage + off, p->rms_x_hi + off, (size_t)n * sizeof(float));
+			memcpy(p->rms_stage + (size_t)(m + r) * n, p->rms_x_hi + off,
+				   (size_t)n * sizeof(float));
+			memcpy(p->rms_op + off, p->rms_x_hi + off, (size_t)n * sizeof(float));
+			memcpy(p->rms_op + (size_t)(m + r) * n, p->rms_x_lo + off, (size_t)n * sizeof(float));
+		}
+		s = rkt_lut_mul_rows(p, &p->lut, p->rms_stage, n, p->rms_op, n, p->rms_prod, n, 2 * m);
+		if (s == OK)
+			s = rkt_dense_matmul(p, sum, 0, RKT_N_ALIGN, p->rms_prod, p->rms_sums, 2 * m);
+	}
+	if (s != OK)
+		return s;
+	float inv_n = 1.0f / (float)n;
+	for (int r = 0; r < m; r++) {
+		float ss;
+		if (use_dyn) {
+			size_t stride = (size_t)2 * m;
+			ss = sums1[(size_t)r * stride + r] + 2.0f * sums1[(size_t)r * stride + m + r];
+		} else {
+			ss = sums1[(size_t)r * RKT_N_ALIGN] + 2.0f * sums2[(size_t)r * RKT_N_ALIGN];
+		}
+		float ms = ss * inv_n + eps;
+		inv[r]	 = ms > 0.0f ? 1.0f / sqrtf(ms) : 0.0f;
+	}
+	return OK;
+}
+
+static void rmsnorm_store_rows(float *y, const float *prod, int n, int m, const float *residual,
+							   float out_scale) {
+	for (int r = 0; r < m; r++) {
+		float		*dst = y + (size_t)r * n;
+		const float *g0	 = prod + (size_t)r * n;
+		const float *g1	 = prod + (size_t)(m + r) * n;
+		const float *g2	 = prod + (size_t)(2 * m + r) * n;
+		const float *rr	 = residual ? residual + (size_t)r * n : NULL;
+		for (int j = 0; j < n; j++) {
+			float v = g0[j] + g1[j] + g2[j];
+			if (rr)
+				v += rr[j];
+			dst[j] = v * out_scale;
+		}
+	}
+}
+
+static status_code rkt_rmsnorm_core(backend *self, const buffer *x, const buffer *w, buffer *y,
+									int n, float eps, int m, int apply_w, const buffer *residual,
+									float out_scale) {
+	rkt_priv *p = self->priv;
+	if (p->npu_failed || n < 1 || m < 1 || n % 8 != 0)
+		return ERR_UNSUPPORTED;
+	status_code s	= rkt_lut_state_init(p, &p->lut);
+	rkt_weight *sum = sum_weight_get(p, n);
+	if (s != OK)
+		return s;
+	if (!sum)
+		return ERR_OUT_OF_MEMORY;
+
+	const float *xf = rkt_ptr(x);
+	const float *wf = NULL;
+	const float *rf = residual ? rkt_ptr(residual) : NULL;
+	float		*yf = rkt_ptr(y);
+	if (apply_w) {
+		s = rmsnorm_gamma_f32(p, w, n, &wf);
+		if (s != OK)
+			return s;
+	}
+	if (!rkt_ensure_capacity((void **)&p->rms_inv, &p->rms_inv_cap, (size_t)m, sizeof(float)))
+		return ERR_OUT_OF_MEMORY;
+
+	pthread_mutex_lock(&p->lock);
+	int step = 0;
+	s		 = rmsnorm_inv_locked(p, xf, n, eps, m, sum, p->rms_inv, 1);
+	if (s == OK) {
+		step = 1;
+		for (int r = 0; r < m; r++) {
+			float  inv = p->rms_inv[r];
+			size_t off = (size_t)r * n;
+			for (int j = 0; j < n; j++) {
+				float g								   = (apply_w ? wf[j] : 1.0f) * inv;
+				float hi							   = f16_bits_to_f32(f32_to_f16_bits(g));
+				p->rms_op[off + j]					   = hi;
+				p->rms_op[(size_t)(m + r) * n + j]	   = g - hi;
+				p->rms_op[(size_t)(2 * m + r) * n + j] = hi;
+			}
+			memcpy(p->rms_stage + off, p->rms_x_hi + off, (size_t)n * sizeof(float));
+			memcpy(p->rms_stage + (size_t)(m + r) * n, p->rms_x_hi + off,
+				   (size_t)n * sizeof(float));
+			memcpy(p->rms_stage + (size_t)(2 * m + r) * n, p->rms_x_lo + off,
+				   (size_t)n * sizeof(float));
+		}
+		step = 2;
+		s	 = rkt_lut_mul_rows(p, &p->lut, p->rms_stage, n, p->rms_op, n, p->rms_prod, n, 3 * m);
+	}
+	if (s == OK) {
+		step = 3;
+		rmsnorm_store_rows(yf, p->rms_prod, n, m, rf, out_scale);
+	}
+	if (s != OK && s != ERR_UNSUPPORTED && !p->npu_failed) {
+		rkt_npu_record_failure(p);
+		WARN("rocket: npu rmsnorm failed (n=%d m=%d step=%d status=%d, errno=%d)", n, m, step, s,
+			 errno);
+	}
+	pthread_mutex_unlock(&p->lock);
+	return s;
+}
+
+static status_code rkt_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, buffer *y,
+									 int n, float eps, int m) {
+	return rkt_rmsnorm_core(self, x, w, y, n, eps, m, 1, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm(backend *self, const buffer *x, const buffer *w, buffer *y, int n,
+							   float eps) {
+	return rkt_rmsnorm_core(self, x, w, y, n, eps, 1, 1, NULL, 1.0f);
+}
+
+static int rmsnorm_matmul_quant_ok(rkt_priv *p, const buffer **w, const int *n_list, int n_matmuls,
+								   int k, int m) {
+	if (p->quant_failed || p->npu_failed || (m > 1 && p->quant_prefill_failed) || n_matmuls < 1 ||
+		n_matmuls > RKT_QUANT_MAX_CHILDREN)
+		return 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		rkt_weight *wi = w[i]->handle;
+		if (!wi || wi->magic != RKT_WEIGHT_MAGIC || !wi->quant || wi->host_copy ||
+			wi->src_type == GGML_TYPE_Q4_0 || w[i]->offset != 0 || n_list[i] != wi->n || wi->k != k)
+			return 0;
+	}
+	return 1;
+}
+
+static status_code rkt_matmul_gate_batch(backend *self, const buffer *w, uint32_t w_type,
+										 const buffer *x, const buffer *gate, buffer *y, int n,
+										 int k, int m) {
+	rkt_priv *p = self->priv;
+	if (p->npu_failed || n < 1 || k < 1 || m < 1)
+		return ERR_UNSUPPORTED;
+	if (!rkt_ensure_capacity((void **)&p->gate_tmp, &p->gate_tmp_cap, (size_t)k * (size_t)m,
+							 sizeof(float)))
+		return ERR_OUT_OF_MEMORY;
+	pthread_mutex_lock(&p->lock);
+	status_code s = rkt_lut_activate_rows(p, &p->lut, RKT_LUT_SIGMOID, rkt_ptr(gate), k, rkt_ptr(x),
+										  k, p->gate_tmp, k, m);
+	pthread_mutex_unlock(&p->lock);
+	if (s != OK)
+		return s;
+	buffer tmp = buffer_host_view(self, p->gate_tmp, (size_t)k * (size_t)m * sizeof(float));
+	return rkt_matmul_batch(self, w, w_type, &tmp, y, n, k, m);
+}
+
+static status_code rkt_split_qgate(backend *self, const buffer *mixed, buffer *q, buffer *gate,
+								   int n_heads, int head_dim, int n_rows) {
+	if (n_rows <= 0 || n_heads <= 0 || head_dim <= 0)
+		return OK;
+	const float *src = rkt_ptr(mixed);
+	float		*qd	 = rkt_ptr(q);
+	float		*gd	 = rkt_ptr(gate);
+	float		*tmp = NULL;
+	if (qd == src || gd == src) {
+		size_t n = (size_t)n_rows * (size_t)n_heads * (size_t)head_dim * 2;
+		tmp		 = xmalloc(n * sizeof(float));
+		memcpy(tmp, src, n * sizeof(float));
+		src = tmp;
+	}
+	int q_out		 = n_heads * head_dim;
+	int mixed_stride = 2 * q_out;
+	for (int row = 0; row < n_rows; row++) {
+		const float *s	  = src + (size_t)row * mixed_stride;
+		float		*qrow = qd + (size_t)row * q_out;
+		float		*grow = gd + (size_t)row * q_out;
+		for (int h = 0; h < n_heads; h++) {
+			memcpy(qrow + (size_t)h * head_dim, s + (size_t)h * 2 * head_dim,
+				   (size_t)head_dim * sizeof(float));
+			memcpy(grow + (size_t)h * head_dim, s + (size_t)h * 2 * head_dim + head_dim,
+				   (size_t)head_dim * sizeof(float));
+		}
+	}
+	xfree(tmp);
+	return OK;
+}
+
+static status_code rkt_attn_output_gate(backend *self, buffer *out, const buffer *gate, int n,
+										int n_rows) {
+	rkt_priv *p = self->priv;
+	if (p->npu_failed || n < 1 || n_rows < 1)
+		return ERR_UNSUPPORTED;
+	pthread_mutex_lock(&p->lock);
+	status_code s = rkt_lut_activate_rows(p, &p->lut, RKT_LUT_SIGMOID, rkt_ptr(gate), n,
+										  rkt_ptr(out), n, rkt_ptr(out), n, n_rows);
+	pthread_mutex_unlock(&p->lock);
+	return s;
+}
+
+static status_code rkt_rmsnorm_matmul_batch(backend *self, const buffer *x, const buffer *norm_w,
+											buffer *tmp, const buffer **w, const uint32_t *w_types,
+											buffer **y, const int *n_list, int n_matmuls, int n,
+											int k, float eps, int m) {
+	rkt_priv *p = self->priv;
+	if (n < 1 || k != n || m < 1)
+		return ERR_UNSUPPORTED;
+	if (rmsnorm_matmul_quant_ok(p, w, n_list, n_matmuls, k, m)) {
+		const float *gamma = NULL;
+		status_code	 s	   = rkt_lut_state_init(p, &p->lut);
+		rkt_weight	*sum   = sum_weight_get(p, n);
+		if (s == OK && !sum)
+			s = ERR_OUT_OF_MEMORY;
+		if (s == OK)
+			s = rmsnorm_gamma_f32(p, norm_w, n, &gamma);
+		if (s == OK &&
+			!rkt_ensure_capacity((void **)&p->rms_inv, &p->rms_inv_cap, (size_t)m, sizeof(float)))
+			s = ERR_OUT_OF_MEMORY;
+		if (s == OK) {
+			pthread_mutex_lock(&p->lock);
+			s = rmsnorm_inv_locked(p, rkt_ptr(x), n, eps, m, sum, p->rms_inv, 0);
+			pthread_mutex_unlock(&p->lock);
+		}
+		if (s == OK) {
+			rkt_weight *ws[RKT_QUANT_MAX_CHILDREN];
+			float	   *ys[RKT_QUANT_MAX_CHILDREN];
+			for (int i = 0; i < n_matmuls; i++) {
+				ws[i] = w[i]->handle;
+				ys[i] = rkt_ptr(y[i]);
+			}
+			pthread_mutex_lock(&p->lock);
+			if (m == 1) {
+				s = rkt_quant_run_many_scaled(p, ws, ys, n_matmuls, rkt_ptr(x), 1, gamma,
+											  p->rms_inv);
+			} else {
+				for (int i = 0; i < n_matmuls && s == OK; i++)
+					s = rkt_quant_run_many_scaled(p, &ws[i], &ys[i], 1, rkt_ptr(x), m, gamma,
+												  p->rms_inv);
+			}
+			pthread_mutex_unlock(&p->lock);
+		}
+		if (s == OK)
+			return OK;
+		if (!p->npu_failed && s != ERR_UNSUPPORTED) {
+			if (m == 1)
+				rkt_quant_disable(p, s);
+			else
+				rkt_quant_disable_prefill(p, s);
+		}
+	}
+	status_code s = rkt_rmsnorm_batch(self, x, norm_w, tmp, n, eps, m);
+	if (s != OK)
+		return s;
+	return rkt_matmul_multi_batch(self, w, w_types, tmp, y, n_list, k, n_matmuls, m);
+}
+
+static status_code rkt_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
+										 const buffer *residual, buffer *y, int n, float eps,
+										 float out_scale, int m) {
+	return rkt_rmsnorm_core(self, x, w, y, n, eps, m, 1, residual, out_scale);
+}
+
+static status_code rkt_rmsnorm_add(backend *self, const buffer *x, const buffer *w,
+								   const buffer *residual, buffer *y, int n, float eps,
+								   float out_scale) {
+	return rkt_rmsnorm_core(self, x, w, y, n, eps, 1, 1, residual, out_scale);
+}
+
+static status_code rkt_rmsnorm_per_head_batch(backend *self, const buffer *x, const buffer *w,
+											  buffer *y, int n_heads, int head_dim, float eps,
+											  int m) {
+	return rkt_rmsnorm_core(self, x, w, y, head_dim, eps, n_heads * m, 1, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm_per_head(backend *self, const buffer *x, const buffer *w, buffer *y,
+										int n_heads, int head_dim, float eps) {
+	return rkt_rmsnorm_core(self, x, w, y, head_dim, eps, n_heads, 1, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm_noweight_batch(backend *self, const buffer *x, buffer *y, int n,
+											  float eps, int m) {
+	return rkt_rmsnorm_core(self, x, NULL, y, n, eps, m, 0, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm_noweight(backend *self, const buffer *x, buffer *y, int n,
+										float eps) {
+	return rkt_rmsnorm_core(self, x, NULL, y, n, eps, 1, 0, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm_noweight_per_head_batch(backend *self, const buffer *x, buffer *y,
+													   int n_heads, int head_dim, float eps,
+													   int m) {
+	return rkt_rmsnorm_core(self, x, NULL, y, head_dim, eps, n_heads * m, 0, NULL, 1.0f);
+}
+
+static status_code rkt_rmsnorm_noweight_per_head(backend *self, const buffer *x, buffer *y,
+												 int n_heads, int head_dim, float eps) {
+	return rkt_rmsnorm_core(self, x, NULL, y, head_dim, eps, n_heads, 0, NULL, 1.0f);
+}
+
 static status_code rkt_scale_inplace(backend *self, buffer *x, float scale, int n) {
 	rkt_priv *p = self->priv;
 	if (n <= 0 || scale == 1.0f)
 		return OK;
 	backend *host_first = backend_host();
-	if (host_first && host_first->scale_inplace)
+	if (host_first && host_first->scale_inplace) {
+		ensure_sync(self);
 		return host_first->scale_inplace(host_first, x, scale, n);
+	}
 	status_code s = ERR_UNSUPPORTED;
 	if (!p->npu_failed) {
 		pthread_mutex_lock(&p->lock);
@@ -970,8 +1843,11 @@ static status_code rkt_kv_alloc(backend *self, const kv_desc *desc, buffer *k_ou
 		if (sl->hd_pad > RKT_MAX_K || sl->pos_pad > RKT_MAX_K)
 			s = ERR_UNSUPPORTED;
 		else {
-			sl->k = kv_weight_build(p, sl->kvh * sl->pos_pad, sl->hd, sl->hd_pad);
-			sl->v = kv_weight_build(p, sl->kvh * sl->hd_pad, sl->pos_pad, sl->pos_pad);
+			sl->k		= kv_weight_build(p, sl->kvh * sl->pos_pad, sl->hd, sl->hd_pad, 0);
+			int kv_tile = sl->pos_pad >= 4096	? RKT_ATTN_KV_TILE_MAX
+						  : sl->pos_pad >= 2048 ? 512
+												: RKT_ATTN_KV_TILE_MIN;
+			sl->v = kv_weight_build(p, sl->kvh * sl->hd_pad, sl->pos_pad, sl->pos_pad, kv_tile);
 			if (!sl->k || !sl->v)
 				s = ERR_OUT_OF_MEMORY;
 		}
@@ -983,8 +1859,8 @@ static status_code rkt_kv_alloc(backend *self, const kv_desc *desc, buffer *k_ou
 			if (kv->slots[i].v)
 				destroy_weight(p, kv->slots[i].v);
 		}
-		free(kv->slots);
-		free(kv);
+		xfree(kv->slots);
+		xfree(kv);
 		return s;
 	}
 	int max_hd = desc->head_dim;
@@ -1064,18 +1940,20 @@ static status_code rkt_kv_put_batch(backend *self, buffer *k, buffer *v, int lay
 				break;
 			}
 			rkt_tile_weight_row(pt->bo.map, row, kc->k_len, k_global - pt->row_start);
-			int				v_col = pos / RKT_TILE_COLS, v_rem = pos % RKT_TILE_COLS;
-			const rkt_part *vp = NULL;
+			const rkt_kchunk *vck	  = &sl->v->kchunks[pos / vc->k_len];
+			int				  v_local = pos % vc->k_len;
+			int				  v_col = v_local / RKT_TILE_COLS, v_rem = v_local % RKT_TILE_COLS;
+			const rkt_part	 *vp = NULL;
 			for (int d = 0; d < head_dim; d++) {
 				int v_global = h * sl->hd_pad + d;
 				if (!vp || v_global < vp->row_start || v_global >= vp->row_start + vp->row_count)
-					vp = rkt_part_for_row(vc, v_global);
+					vp = rkt_part_for_row(vck, v_global);
 				if (!vp) {
 					s = ERR_INTERNAL;
 					break;
 				}
 				int		  local = v_global - vp->row_start;
-				size_t	  tile	= ((size_t)(local / RKT_TILE_ROWS) * (vc->k_len / RKT_TILE_COLS) +
+				size_t	  tile	= ((size_t)(local / RKT_TILE_ROWS) * (vck->k_len / RKT_TILE_COLS) +
 								   (size_t)v_col) *
 								  (RKT_TILE_ROWS * RKT_TILE_COLS);
 				uint16_t *vmap	= (uint16_t *)vp->bo.map;
@@ -1088,8 +1966,10 @@ static status_code rkt_kv_put_batch(backend *self, buffer *k, buffer *v, int lay
 		for (int c = 0; c < RKT_MAX_CORES; c++) {
 			if (kc->part[c].bo.map && rkt_bo_flush(&p->dev, &kc->part[c].bo))
 				s = ERR_IO;
-			if (vc->part[c].bo.map && rkt_bo_flush(&p->dev, &vc->part[c].bo))
-				s = ERR_IO;
+			for (int ci = 0; ci < sl->v->n_kchunks; ci++)
+				if (sl->v->kchunks[ci].part[c].bo.map &&
+					rkt_bo_flush(&p->dev, &sl->v->kchunks[ci].part[c].bo))
+					s = ERR_IO;
 		}
 	}
 	pthread_mutex_unlock(&p->lock);
@@ -1144,22 +2024,24 @@ static status_code rkt_kv_range_copy(backend *self, buffer *k, buffer *v, int la
 				else
 					memcpy((uint16_t *)dst_k + host, dev, (size_t)cols * sizeof(uint16_t));
 			}
-			int				v_col = pos / RKT_TILE_COLS, v_rem = pos % RKT_TILE_COLS;
-			const rkt_part *vp = NULL;
+			const rkt_kchunk *vck	  = &sl->v->kchunks[pos / vc->k_len];
+			int				  v_local = pos % vc->k_len;
+			int				  v_col = v_local / RKT_TILE_COLS, v_rem = v_local % RKT_TILE_COLS;
+			const rkt_part	 *vp = NULL;
 			for (int d = 0; d < head_dim; d++) {
 				int v_global = h * sl->hd_pad + d;
 				if (!vp || v_global < vp->row_start || v_global >= vp->row_start + vp->row_count)
-					vp = rkt_part_for_row(vc, v_global);
+					vp = rkt_part_for_row(vck, v_global);
 				if (!vp) {
 					s = ERR_INTERNAL;
 					break;
 				}
 				int		  vlocal = v_global - vp->row_start;
-				size_t	  vtile	 = ((size_t)(vlocal / RKT_TILE_ROWS) * (vc->k_len / RKT_TILE_COLS) +
-									(size_t)v_col) *
-								   (RKT_TILE_ROWS * RKT_TILE_COLS);
-				uint16_t *cell	 = (uint16_t *)vp->bo.map + vtile +
-								   (size_t)(vlocal % RKT_TILE_ROWS) * RKT_TILE_COLS + v_rem;
+				size_t	  vtile = ((size_t)(vlocal / RKT_TILE_ROWS) * (vck->k_len / RKT_TILE_COLS) +
+								   (size_t)v_col) *
+								  (RKT_TILE_ROWS * RKT_TILE_COLS);
+				uint16_t *cell	= (uint16_t *)vp->bo.map + vtile +
+								  (size_t)(vlocal % RKT_TILE_ROWS) * RKT_TILE_COLS + v_rem;
 				if (importing)
 					*cell = ((const uint16_t *)src_v)[host_off + d];
 				else
@@ -1170,8 +2052,10 @@ static status_code rkt_kv_range_copy(backend *self, buffer *k, buffer *v, int la
 		for (int c = 0; c < RKT_MAX_CORES; c++) {
 			if (kc->part[c].bo.map && rkt_bo_flush(&p->dev, &kc->part[c].bo))
 				s = ERR_IO;
-			if (vc->part[c].bo.map && rkt_bo_flush(&p->dev, &vc->part[c].bo))
-				s = ERR_IO;
+			for (int ci = 0; ci < sl->v->n_kchunks; ci++)
+				if (sl->v->kchunks[ci].part[c].bo.map &&
+					rkt_bo_flush(&p->dev, &sl->v->kchunks[ci].part[c].bo))
+					s = ERR_IO;
 		}
 	pthread_mutex_unlock(&p->lock);
 	return s;
@@ -1303,8 +2187,18 @@ static status_code attn_enqueue_scores(const attn_job *j, float *ws, int g0, int
 	for (int i = 0; i < count; i++) {
 		int			  g = g0 + i;
 		attn_head_buf b = attn_head(j, ws, i);
-		for (int row = 0; row < j->rows; row++)
-			memset(b.probs + (size_t)row * j->sl->pos_pad, 0, (size_t)j->span * sizeof(float));
+		for (int row = 0; row < j->rows; row++) {
+			int r	 = row / j->n_groups;
+			int lim	 = j->pos_start + r + 1;
+			int t_lo = j->window > 0 ? lim - j->window : 0;
+			if (t_lo < 0)
+				t_lo = 0;
+			float *pr = b.probs + (size_t)row * j->sl->pos_pad;
+			if (t_lo > 0)
+				memset(pr, 0, (size_t)t_lo * sizeof(float));
+			if (lim < j->span)
+				memset(pr + lim, 0, (size_t)(j->span - lim) * sizeof(float));
+		}
 		for (int r = 0; r < j->m; r++)
 			for (int h = 0; h < j->n_groups; h++) {
 				float *qrow = b.q + (size_t)(r * j->n_groups + h) * j->q_dim;
@@ -1321,13 +2215,31 @@ static status_code attn_enqueue_scores(const attn_job *j, float *ws, int g0, int
 	return OK;
 }
 
-static status_code attn_enqueue_values(const attn_job *j, float *ws, int g0, int count) {
-	for (int i = 0; i < count; i++) {
-		attn_head_buf b = attn_head(j, ws, i);
+typedef struct {
+	const attn_job *j;
+	float		   *ws;
+} attn_sm_job;
+
+static void attn_softmax_rows(int lo, int hi, int tid, void *arg) {
+	(void)tid;
+	const attn_sm_job *job = arg;
+	const attn_job	  *j   = job->j;
+	for (int i = lo; i < hi; i++) {
+		attn_head_buf b = attn_head(j, job->ws, i);
 		attention_softmax(b.scores, b.probs, j->m, j->n_groups, j->span16, j->sl->pos_pad,
 						  j->pos_start, j->window, j->scale);
-		status_code s = rkt_dense_matmul_enqueue_k(j->p, j->sl->v, (g0 + i) * j->sl->hd_pad,
-												   j->head_dim, b.probs, b.out, j->rows, j->span);
+	}
+}
+
+static status_code attn_enqueue_values(const attn_job *j, float *ws, int g0, int count) {
+	attn_sm_job job = {.j = j, .ws = ws};
+	tpool_parallel_for(tpool_fetch_pool(), count,
+					   (size_t)count * j->rows * j->span >= 8192 ? 1 : count + 1, attn_softmax_rows,
+					   &job);
+	for (int i = 0; i < count; i++) {
+		attn_head_buf b = attn_head(j, ws, i);
+		status_code	  s = rkt_dense_matmul_enqueue_k(j->p, j->sl->v, (g0 + i) * j->sl->hd_pad,
+													 j->head_dim, b.probs, b.out, j->rows, j->span);
 		if (s != OK)
 			return s;
 	}
@@ -1393,6 +2305,93 @@ static status_code attn_run_pipelined(const attn_job *j, int batch) {
 		if (s == OK)
 			attn_copy_out(j, current, g0, count);
 	}
+	return s;
+}
+
+static status_code rkt_attention_batch_multi(backend *self, const buffer *q, buffer *out,
+											 const attn_batch_call *calls, int n_calls, int n_heads,
+											 int n_kv_heads, int head_dim, int flash_attn,
+											 float scale, int n_kv_heads_active, int window) {
+	(void)n_kv_heads;
+	(void)flash_attn;
+	rkt_priv *p = self->priv;
+	if (!calls || n_calls < 1 || !q || !out || head_dim < 1 || n_heads < 1)
+		return ERR_INVALID_ARG;
+	attn_job	*jobs  = xcalloc((size_t)n_calls, sizeof(*jobs));
+	size_t		*bases = xcalloc((size_t)n_calls, sizeof(*bases));
+	size_t		 total = 0;
+	const float *qf	   = rkt_ptr(q);
+	float		*of	   = rkt_ptr(out);
+	status_code	 s	   = OK;
+	for (int i = 0; i < n_calls && s == OK; i++) {
+		const attn_batch_call *c  = &calls[i];
+		const rkt_kv_slot	  *sl = kv_slot_of(c->k, c->layer);
+		if (!sl || head_dim > sl->hd || !c->v || c->v->handle != c->k->handle || c->rows < 1) {
+			s = ERR_UNSUPPORTED;
+			break;
+		}
+		int n_active = n_kv_heads_active > 0 ? n_kv_heads_active : sl->kvh;
+		if (n_active > sl->kvh || n_heads < n_active || n_heads % n_active != 0) {
+			s = ERR_UNSUPPORTED;
+			break;
+		}
+		int n_groups = n_heads / n_active;
+		int span	 = c->pos_start + c->rows;
+		if (c->pos_start < 0 || span > sl->pos_pad) {
+			s = ERR_UNSUPPORTED;
+			break;
+		}
+		int	   span16		= rkt_align_up(span, RKT_N_ALIGN);
+		int	   M			= c->rows * n_groups;
+		size_t group_floats = (size_t)M * (2 * sl->hd + span16 + sl->pos_pad);
+		jobs[i]				= (attn_job){.p			   = p,
+										 .sl		   = sl,
+										 .qf		   = qf + (size_t)c->row0 * n_heads * head_dim,
+										 .outf		   = of + (size_t)c->row0 * n_heads * head_dim,
+										 .group_floats = group_floats,
+										 .scale		   = scale,
+										 .n_active	   = n_active,
+										 .n_heads	   = n_heads,
+										 .n_groups	   = n_groups,
+										 .m			   = c->rows,
+										 .rows		   = M,
+										 .span		   = span,
+										 .span16	   = span16,
+										 .pos_start	   = c->pos_start,
+										 .window	   = window,
+										 .head_dim	   = head_dim,
+										 .q_dim		   = sl->hd};
+		bases[i]			= total;
+		total += group_floats * (size_t)n_active;
+	}
+	if (s == OK &&
+		!rkt_ensure_capacity((void **)&p->attn_ws, &p->attn_ws_cap, total, sizeof(float)))
+		s = ERR_OUT_OF_MEMORY;
+	if (s != OK)
+		goto done;
+	pthread_mutex_lock(&p->lock);
+	for (int i = 0; i < n_calls && s == OK; i++)
+		s = attn_enqueue_scores(&jobs[i], p->attn_ws + bases[i], 0, jobs[i].n_active);
+	if (s == OK)
+		s = rkt_queue_flush(p);
+	for (int i = 0; i < n_calls && s == OK; i++)
+		s = attn_enqueue_values(&jobs[i], p->attn_ws + bases[i], 0, jobs[i].n_active);
+	if (s == OK)
+		s = rkt_queue_flush(p);
+	if (s == OK)
+		for (int i = 0; i < n_calls; i++)
+			attn_copy_out(&jobs[i], p->attn_ws + bases[i], 0, jobs[i].n_active);
+	if (s != OK) {
+		rkt_queue_abort(p);
+		if (!p->npu_failed) {
+			rkt_npu_record_failure(p);
+			WARN("rocket: npu multi-attention failed (status %d, errno=%d)", s, errno);
+		}
+	}
+	pthread_mutex_unlock(&p->lock);
+done:
+	xfree(bases);
+	xfree(jobs);
 	return s;
 }
 
@@ -1525,12 +2524,40 @@ static status_code rkt_attention_batch_fn(backend *self, const buffer *q, const 
 
 static size_t rkt_mem_available(backend *self) {
 	(void)self;
-	return backend_mem_available(backend_host());
+	FILE *f = fopen("/proc/meminfo", "r");
+	if (!f) {
+		struct sysinfo si;
+		if (sysinfo(&si) == 0)
+			return (size_t)si.freeram * (size_t)si.mem_unit;
+		return 0;
+	}
+	char   line[256];
+	size_t mem_available = 0;
+	size_t mem_free		 = 0;
+	size_t mem_cached	 = 0;
+	size_t mem_buffers	 = 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (line[0] == 'M' && strncmp(line, "MemAvailable:", 13) == 0) {
+			mem_available = strtoull(line + 13, NULL, 10) * 1024;
+			break;
+		}
+		if (strncmp(line, "MemFree:", 8) == 0)
+			mem_free = strtoull(line + 8, NULL, 10) * 1024;
+		else if (strncmp(line, "Cached:", 7) == 0)
+			mem_cached = strtoull(line + 7, NULL, 10) * 1024;
+		else if (strncmp(line, "Buffers:", 8) == 0)
+			mem_buffers = strtoull(line + 8, NULL, 10) * 1024;
+	}
+	fclose(f);
+	return mem_available > 0 ? mem_available : mem_free + mem_cached + mem_buffers;
 }
 
 static size_t rkt_mem_total(backend *self) {
 	(void)self;
-	return backend_mem_total(backend_host());
+	struct sysinfo si;
+	if (sysinfo(&si) == 0)
+		return (size_t)si.totalram * (size_t)si.mem_unit;
+	return 0;
 }
 
 static status_code rkt_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
@@ -1556,8 +2583,11 @@ static void free_slots(rkt_priv *p) {
 	for (int c = 0; c < RKT_MAX_CORES; c++) {
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].in);
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].out);
+		rkt_bo_destroy(&p->dev, &p->quant_pf[c].out2);
 		rkt_bo_destroy(&p->dev, &p->quant_pf[c].reg);
-		free(p->quant_pf[c].n_ops);
+		rkt_bo_destroy(&p->dev, &p->quant_pf[c].reg2);
+		xfree(p->quant_pf[c].n_ops);
+		xfree(p->quant_pf[c].n_ops2);
 	}
 }
 
@@ -1594,8 +2624,8 @@ static void rkt_free(backend *self) {
 	if (p->combine_w)
 		destroy_weight(p, p->combine_w);
 	for (size_t i = 0; i < p->n_copies; i++)
-		free(p->copies[i]);
-	free(p->copies);
+		xfree(p->copies[i]);
+	xfree(p->copies);
 	if (p->fused_groups)
 		log_tag("RKT", "fused %d weights into %d larger job sets", p->fused_weights,
 				p->fused_groups);
@@ -1604,20 +2634,45 @@ static void rkt_free(backend *self) {
 	rkt_lut_state_reset(p, &p->lut);
 	rkt_device_close(&p->dev);
 	pthread_mutex_destroy(&p->lock);
-	free(p->weights);
+	xfree(p->weights);
 	rkt_native_free(p);
-	free(p->x16);
-	free(p->y16);
-	free(p->res16);
-	free(p->x_chunk);
-	free(p->y_tmp);
-	free(p->quant_pack[0]);
-	free(p->quant_pack[1]);
-	free(p->quant_s_act);
-	free(p->scale_tmp);
-	free(p->attn_ws);
-	free(p->ffn_act_tmp);
-	free(p);
+	xfree(p->x16);
+	xfree(p->y16);
+	xfree(p->res16);
+	xfree(p->x_chunk);
+	xfree(p->y_tmp);
+	xfree(p->quant_pack[0]);
+	xfree(p->quant_pack[1]);
+	xfree(p->quant_s_act);
+	xfree(p->quant_sum);
+	xfree(p->ref_act);
+	xfree(p->scale_tmp);
+	xfree(p->attn_ws);
+	xfree(p->ffn_act_tmp);
+	xfree(p->gate_tmp);
+	xfree(p->rope_partner);
+	xfree(p->rope_cos);
+	xfree(p->rope_sin);
+	xfree(p->rope16);
+	for (int i = 0; i < RKT_ROPE_CACHE; i++)
+		if (p->rope_cache[i].w)
+			destroy_weight(p, p->rope_cache[i].w);
+	xfree(p->rope_qk_tmp);
+	xfree(p->rms_sums);
+	xfree(p->rms_x_hi);
+	xfree(p->rms_x_lo);
+	xfree(p->rms_stage);
+	xfree(p->rms_prod);
+	xfree(p->rms_op);
+	xfree(p->rms_inv);
+	xfree(p->rms_weight);
+	for (size_t i = 0; i < p->n_sum_weights; i++)
+		destroy_weight(p, p->sum_weights[i]);
+	if (p->rms_dyn)
+		destroy_weight(p, p->rms_dyn);
+	xfree(p->sum_weights);
+	xfree(p->sum_ks);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -1637,9 +2692,6 @@ static status_code rkt_init(backend *self, int device_index) {
 		rkt_free(self);
 		return ERR_UNSUPPORTED;
 	}
-	backend *host = backend_host();
-	if (host && host != self && host->mem_bandwidth_probe)
-		self->caps |= BCAP_MEM_BANDWIDTH;
 	log_tag("RKT", "%s: %d core(s)", device_path(), p->dev.n_cores);
 	return OK;
 }
@@ -1649,48 +2701,74 @@ static status_code rkt_ctor(backend *out) {
 	out->name	  = "rocket";
 	out->desc	  = "Rockchip RK3588 NPU (rocket)";
 	out->priority = RKT_PRIORITY;
-	out->caps =
-		BCAP_HOST_VISIBLE_BUFFERS | BCAP_UNIFIED_MEMORY | BCAP_MULTI_MATMUL | BCAP_MATMUL_RESIDUAL;
-	out->probe					  = rkt_probe;
-	out->init					  = rkt_init;
-	out->free					  = rkt_free;
-	out->mem_available			  = rkt_mem_available;
-	out->mem_total				  = rkt_mem_total;
-	out->mem_bandwidth_probe	  = rkt_mem_bandwidth_probe;
-	out->matmul_type_native		  = rkt_matmul_type_native;
-	out->buffer_alloc_weight	  = rkt_buffer_alloc_weight;
-	out->buffer_alloc_scratch	  = rkt_buffer_alloc_scratch;
-	out->buffer_free			  = rkt_buffer_free;
-	out->buffer_read_f32		  = rkt_buffer_read_f32;
-	out->buffer_write_f32		  = rkt_buffer_write_f32;
-	out->synchronize			  = rkt_synchronize;
-	out->matmul					  = rkt_matmul;
-	out->matmul_batch			  = rkt_matmul_batch;
-	out->matmul_multi			  = rkt_matmul_multi;
-	out->matmul_multi_batch		  = rkt_matmul_multi_batch;
-	out->matmul_residual		  = rkt_matmul_residual;
-	out->ffn_activate			  = rkt_ffn_activate;
-	out->scale_inplace			  = rkt_scale_inplace;
-	out->add_inplace			  = rkt_add_inplace;
-	out->matmul_gate_act_batch	  = rkt_matmul_gate_act_batch;
-	out->softcap				  = rkt_softcap;
-	out->add_batch				  = rkt_add_batch;
-	out->ple_combine			  = rkt_ple_combine;
-	out->ffn_activate_ex		  = rkt_ffn_activate_ex;
-	out->ffn_activate_batch		  = rkt_ffn_activate_batch;
-	out->ffn_activate_fused_batch = rkt_ffn_activate_fused_batch;
-	out->matmul_ffn_down		  = rkt_matmul_ffn_down;
-	out->matmul_ffn_down_batch	  = rkt_matmul_ffn_down_batch;
-	out->attention				  = rkt_attention;
-	out->attention_batch		  = rkt_attention_batch_fn;
-	out->attention_swa			  = rkt_attention_swa;
-	out->attention_swa_batch	  = rkt_attention_swa_batch;
-	out->kv_alloc				  = rkt_kv_alloc;
-	out->kv_free				  = rkt_kv_free;
-	out->kv_put					  = rkt_kv_put;
-	out->kv_put_batch			  = rkt_kv_put_batch;
-	out->kv_export				  = rkt_kv_export;
-	out->kv_import				  = rkt_kv_import;
+	out->caps = BCAP_HOST_VISIBLE_BUFFERS | BCAP_UNIFIED_MEMORY | BCAP_MULTI_MATMUL |
+				BCAP_MATMUL_RESIDUAL | BCAP_RMSNORM_ADD | BCAP_RMSNORM_MATMUL | BCAP_ROPE_QK_FUSED |
+				BCAP_MATMUL_GATE | BCAP_MEM_BANDWIDTH;
+	out->probe							 = rkt_probe;
+	out->init							 = rkt_init;
+	out->free							 = rkt_free;
+	out->mem_available					 = rkt_mem_available;
+	out->mem_total						 = rkt_mem_total;
+	out->mem_bandwidth_probe			 = rkt_mem_bandwidth_probe;
+	out->matmul_type_native				 = rkt_matmul_type_native;
+	out->repack_plan					 = rkt_repack_plan;
+	out->repack_weight					 = repack_weight;
+	out->buffer_alloc_weight			 = rkt_buffer_alloc_weight;
+	out->buffer_alloc_scratch			 = rkt_buffer_alloc_scratch;
+	out->buffer_free					 = rkt_buffer_free;
+	out->buffer_read_f32				 = rkt_buffer_read_f32;
+	out->buffer_write_f32				 = rkt_buffer_write_f32;
+	out->argmax							 = rkt_argmax;
+	out->synchronize					 = rkt_synchronize;
+	out->matmul							 = rkt_matmul;
+	out->matmul_batch					 = rkt_matmul_batch;
+	out->matmul_multi					 = rkt_matmul_multi;
+	out->matmul_multi_batch				 = rkt_matmul_multi_batch;
+	out->matmul_residual				 = rkt_matmul_residual;
+	out->ffn_activate					 = rkt_ffn_activate;
+	out->scale_inplace					 = rkt_scale_inplace;
+	out->add_inplace					 = rkt_add_inplace;
+	out->matmul_gate_act_batch			 = rkt_matmul_gate_act_batch;
+	out->softcap						 = rkt_softcap;
+	out->add_batch						 = rkt_add_batch;
+	out->ple_combine					 = rkt_ple_combine;
+	out->rope							 = rkt_rope;
+	out->rope_batch						 = rkt_rope_batch;
+	out->rope_ext						 = rkt_rope_ext;
+	out->rope_ext_batch					 = rkt_rope_ext_batch;
+	out->rope_qk						 = rkt_rope_qk;
+	out->rope_qk_batch					 = rkt_rope_qk_batch;
+	out->partial_rope_qk				 = rkt_partial_rope_qk;
+	out->rmsnorm						 = rkt_rmsnorm;
+	out->rmsnorm_batch					 = rkt_rmsnorm_batch;
+	out->rmsnorm_matmul_batch			 = rkt_rmsnorm_matmul_batch;
+	out->matmul_gate_batch				 = rkt_matmul_gate_batch;
+	out->split_qgate					 = rkt_split_qgate;
+	out->attn_output_gate				 = rkt_attn_output_gate;
+	out->rmsnorm_per_head				 = rkt_rmsnorm_per_head;
+	out->rmsnorm_per_head_batch			 = rkt_rmsnorm_per_head_batch;
+	out->rmsnorm_noweight				 = rkt_rmsnorm_noweight;
+	out->rmsnorm_noweight_batch			 = rkt_rmsnorm_noweight_batch;
+	out->rmsnorm_noweight_per_head		 = rkt_rmsnorm_noweight_per_head;
+	out->rmsnorm_noweight_per_head_batch = rkt_rmsnorm_noweight_per_head_batch;
+	out->rmsnorm_add					 = rkt_rmsnorm_add;
+	out->rmsnorm_add_batch				 = rkt_rmsnorm_add_batch;
+	out->ffn_activate_ex				 = rkt_ffn_activate_ex;
+	out->ffn_activate_batch				 = rkt_ffn_activate_batch;
+	out->ffn_activate_fused_batch		 = rkt_ffn_activate_fused_batch;
+	out->matmul_ffn_down				 = rkt_matmul_ffn_down;
+	out->matmul_ffn_down_batch			 = rkt_matmul_ffn_down_batch;
+	out->attention						 = rkt_attention;
+	out->attention_batch				 = rkt_attention_batch_fn;
+	out->attention_batch_multi			 = rkt_attention_batch_multi;
+	out->attention_swa					 = rkt_attention_swa;
+	out->attention_swa_batch			 = rkt_attention_swa_batch;
+	out->kv_alloc						 = rkt_kv_alloc;
+	out->kv_free						 = rkt_kv_free;
+	out->kv_put							 = rkt_kv_put;
+	out->kv_put_batch					 = rkt_kv_put_batch;
+	out->kv_export						 = rkt_kv_export;
+	out->kv_import						 = rkt_kv_import;
 	return OK;
 }
 

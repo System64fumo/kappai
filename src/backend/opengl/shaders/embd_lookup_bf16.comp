@@ -15,7 +15,9 @@ layout(std430, binding = 5) readonly buffer TokBuf {
 };
 layout(location = 8) uniform int u_tok_slot;
 uint token_id(void) {
-	return u_tok_slot >= 0 ? tok_reg[u_tok_slot] : uint(u_token);
+	uint slot = uint(u_tok_slot) & 1u;
+	uint tok  = tok_reg[slot];
+	return u_tok_slot >= 0 ? tok : uint(u_token);
 }
 void main(void) {
 	uint d = gl_GlobalInvocationID.x;

@@ -54,6 +54,7 @@ typedef struct config {
 	bool profile_time;
 	bool reasoning;
 	bool disable_failsafes;
+	bool shared_weights;
 	bool mtp;
 } config;
 

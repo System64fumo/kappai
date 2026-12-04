@@ -35,12 +35,13 @@ typedef struct {
 	bool				  quiet_progress;
 	int					  last_prompt_tokens;
 	backend				 *backend;
+	mem_store			 *mem_store;
 	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
 	int					  n_extra_backends;
 	bool				  borrows_backend;
 	mem_topology		  topo;
 	char				  device_spec[BACKEND_DEVICE_NAME_MAX];
-	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][64];
+	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][BACKEND_DEVICE_NAME_MAX + 4];
 	struct coop			 *coop;
 	struct mtp_state	 *mtp;
 	monitor_layer_tracker layer_tracker;

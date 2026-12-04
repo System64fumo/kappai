@@ -169,6 +169,10 @@ static void lower_op(builder *b, const recipe_op *op, cg_section section, int re
 							 .stage			   = op->stage,
 							 .recipe_index	   = recipe_index,
 							 .w_idx			   = op->w_idx,
+							 .w_idx2		   = op->w_idx2,
+							 .inner_kind	   = op->inner_kind,
+							 .scratch		   = op->in[3],
+							 .norm_eps		   = op->norm_eps,
 							 .coalesce_run_len = op->coalesce_run_len,
 							 .fuse_next		   = op->fuse_next,
 							 .state_reads	   = recipe_op_state_reads(op->kind),
@@ -263,16 +267,16 @@ cg_graph *graph_build(const model_recipe *r) {
 void graph_free(cg_graph *g) {
 	if (!g)
 		return;
-	free(g->nodes);
-	free(g->values);
-	free(g->consumer_begin);
-	free(g->consumers);
-	free(g);
+	xfree(g->nodes);
+	xfree(g->values);
+	xfree(g->consumer_begin);
+	xfree(g->consumers);
+	xfree(g);
 }
 
 void graph_index_consumers(cg_graph *g) {
-	free(g->consumer_begin);
-	free(g->consumers);
+	xfree(g->consumer_begin);
+	xfree(g->consumers);
 	g->consumer_begin = xcalloc((size_t)g->n_values + 2, sizeof(int));
 	for (int i = 0; i < g->n_nodes; i++)
 		for (int j = 0; j < g->nodes[i].n_in; j++)
@@ -285,7 +289,7 @@ void graph_index_consumers(cg_graph *g) {
 	for (int i = 0; i < g->n_nodes; i++)
 		for (int j = 0; j < g->nodes[i].n_in; j++)
 			g->consumers[cursor[g->nodes[i].in[j]]++] = i;
-	free(cursor);
+	xfree(cursor);
 }
 
 int graph_consumers(const cg_graph *g, int value, const int **list) {
@@ -434,9 +438,9 @@ int graph_peak_live_buffers(const cg_graph *g) {
 			live += root[v] == v && groups[v].end >= 0 && range_overlaps(&groups[v], &at);
 		peak = MAX(peak, live);
 	}
-	free(ranges);
-	free(root);
-	free(groups);
+	xfree(ranges);
+	xfree(root);
+	xfree(groups);
 	return peak;
 }
 
@@ -649,9 +653,9 @@ static void lower_set(cg_set *s, const model_recipe *r) {
 	if (lower_outer_sections(s, r) != CG_NONE && lower_layers(s, r) != CG_NONE)
 		return;
 	ERROR("graph: lowering failed");
-	free(s->pre_ops);
-	free(s->layer_ops);
-	free(s->post_ops);
+	xfree(s->pre_ops);
+	xfree(s->layer_ops);
+	xfree(s->post_ops);
 	s->pre_ops	 = NULL;
 	s->layer_ops = NULL;
 	s->post_ops	 = NULL;
@@ -735,17 +739,17 @@ void graph_set_free(cg_set *s) {
 		return;
 	for (int g = 0; g < s->n_graphs; g++)
 		graph_free(s->graphs[g]);
-	free(s->graphs);
-	free(s->first_layer);
-	free(s->layer_graph);
-	free(s->layer_weights);
-	free(s->pre_ops);
-	free(s->layer_ops);
-	free(s->post_ops);
-	free(s->layer_backend);
-	free(s->layer_impl);
-	free(s->fallbacks);
-	free(s);
+	xfree(s->graphs);
+	xfree(s->first_layer);
+	xfree(s->layer_graph);
+	xfree(s->layer_weights);
+	xfree(s->pre_ops);
+	xfree(s->layer_ops);
+	xfree(s->post_ops);
+	xfree(s->layer_backend);
+	xfree(s->layer_impl);
+	xfree(s->fallbacks);
+	xfree(s);
 }
 
 int graph_set_validate(const cg_set *s) {
@@ -808,8 +812,8 @@ void cg_builder_free(cg_builder *g) {
 	if (!g)
 		return;
 	graph_free(g->g);
-	free(g->globals);
-	free(g);
+	xfree(g->globals);
+	xfree(g);
 }
 
 void cg_builder_section(cg_builder *g, cg_section section) {

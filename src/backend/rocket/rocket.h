@@ -5,8 +5,8 @@
 #include "common.h"
 #include "device.h"
 #include "emit.h"
-#include "gguf.h"
 #include "hw.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "threadpool.h"
 #include <arm_neon.h>
@@ -32,18 +32,18 @@
 #define RKT_FOLD_K_LEN RKT_K_ALIGN
 
 #define RKT_MAX_JOB_WEIGHT_BYTES ((size_t)12582912)
-#define RKT_LUT_CHUNK 256
-#define RKT_LUT_BLOCK_ROWS RKT_TILE_ROWS
+#define RKT_LUT_CHUNK 64
+#define RKT_LUT_BLOCK_ROWS 32
 #define RKT_LUT_BLOCKS_PER_CORE 32
 #define RKT_LUT_UPLOAD_TASKS (RKT_LUT_ENTRIES / RKT_LUT_UPLOAD_CHUNK)
-#define RKT_LUT_TASKS_PER_CORE (RKT_LUT_UPLOAD_TASKS + RKT_LUT_BLOCKS_PER_CORE)
+#define RKT_LUT_TASKS_PER_CORE (RKT_LUT_UPLOAD_TASKS + 2 * RKT_LUT_BLOCKS_PER_CORE)
 #define RKT_EW_OPERAND_BLOCK_BYTES                                                                 \
 	((size_t)RKT_LUT_BLOCK_ROWS * (RKT_LUT_CHUNK / RKT_EW_SURFACE_CHANNELS) *                      \
 	 RKT_EW_SURFACE_SLOTS * sizeof(uint16_t))
 #define RKT_LUT_IN_BLOCK_BYTES ((size_t)RKT_LUT_BLOCK_ROWS * RKT_LUT_CHUNK * sizeof(uint16_t))
 #define RKT_LUT_OUT_BLOCK_BYTES ((size_t)RKT_LUT_BLOCK_ROWS * RKT_LUT_CHUNK * sizeof(float))
 #define RKT_LUT_KINDS 4
-#define RKT_LUT_TIERS 2
+#define RKT_LUT_TIERS 4
 #define RKT_LUT_SMALL_BLOCKS_PER_CORE 2
 
 #define RKT_QUEUE_ARENA_CAP ((size_t)4 << 20)
@@ -53,10 +53,14 @@
 #define RKT_STREAM_TABLE_SIZE 4096
 #define RKT_STREAM_MAX_ENTRIES (RKT_STREAM_TABLE_SIZE * 3 / 4)
 #define RKT_ATTN_BATCH_FLOATS ((size_t)1 << 20)
+#define RKT_ATTN_KV_TILE_MIN 256
+#define RKT_ATTN_KV_TILE_MAX 1024
 #define RKT_COLLECT_PAR_MIN_BYTES ((size_t)65536)
 #define RKT_RESIDUAL_MAX 65000.0f
 #define RKT_MAX_BLOCK_ROWS 1020
 #define RKT_SPLIT_MAX_ROWS 64
+#define RKT_RMS_DYN_MAX 64
+#define RKT_RMS_CPU_MAX 8
 
 typedef struct {
 	rkt_bo bo;
@@ -124,6 +128,8 @@ struct rkt_lut_state {
 	float			out_scale;
 	const uint16_t *ew16;
 	const float	   *ew_src;
+	int				ew_stride;
+	int				ew_mul;
 	uint16_t	   *out16;
 	int				out16_stride;
 	rkt_post_cfg	post;
@@ -217,80 +223,141 @@ typedef struct rkt_lut_state rkt_lut_state;
 typedef struct {
 	rkt_bo	  in;
 	rkt_bo	  out;
+	rkt_bo	  out2;
 	rkt_bo	  reg;
+	rkt_bo	  reg2;
 	uint32_t *n_ops;
+	uint32_t *n_ops2;
 	size_t	  n_ops_cap;
+	size_t	  n_ops2_cap;
 } rkt_quant_scratch;
 
+#define RKT_ROPE_CACHE 64
+#define RKT_ROPE_LUT_MIN_M 8
+
 typedef struct {
-	rkt_device		  dev;
-	pthread_mutex_t	  lock;
-	int				  npu_failed;
-	int				  npu_consecutive_failures;
-	rkt_slot		  slots[RKT_QUEUE_BANKS][SLOT_CLASSES][RKT_MAX_CORES];
-	int				  bank;
-	rkt_pending		  pending[RKT_QUEUE_BANKS];
-	uint16_t		 *x16;
-	const uint16_t	 *x_src;
-	size_t			  x16_cap;
-	int				  epi_kind;
-	float			  epi_cap;
-	uint16_t		 *out16_dst;
-	int				  split_rows;
-	int				  force_split;
-	rkt_weight		 *combine_w;
-	float			  combine_scale;
-	int				  out16_stride;
-	uint16_t		 *nat_gate;
-	size_t			  nat_gate_cap;
-	uint16_t		 *nat_up;
-	size_t			  nat_up_cap;
-	uint16_t		 *nat_act;
-	size_t			  nat_act_cap;
-	float			 *nat_f32;
-	const uint16_t	 *quant_x16;
-	int				  nat_n;
-	int				  nat_m;
-	uint16_t		 *y16;
-	size_t			  y16_cap;
-	uint16_t		 *res16;
-	size_t			  res16_cap;
-	const uint16_t	 *ew_res16;
-	int				  ew_residual_failed;
-	uint8_t			 *quant_pack[2];
-	size_t			  quant_pack_cap[2];
-	float			 *quant_s_act;
-	float			 *scale_tmp;
-	size_t			  scale_tmp_cap;
-	size_t			  quant_s_act_cap;
-	uint16_t		 *x_chunk;
-	size_t			  x_chunk_cap;
-	rkt_weight		**weights;
-	size_t			  n_weights;
-	size_t			  cap_weights;
-	void			**copies;
-	size_t			  n_copies;
-	size_t			  cap_copies;
-	int				  fuse;
-	int				  bf16_native;
-	int				  quant_failed;
-	int				  quant_prefill_failed;
-	rkt_quant_scratch quant_pf[RKT_MAX_CORES];
-	int				  quant_logged;
-	int				  pipelines_logged;
-	int				  fused_groups;
-	int				  fused_weights;
-	float			 *y_tmp;
-	size_t			  y_tmp_cap;
-	float			 *attn_ws;
-	size_t			  attn_ws_cap;
-	rkt_lut_state	  lut;
-	float			 *ffn_act_tmp;
-	size_t			  ffn_act_tmp_cap;
-	rkt_core_queue	  queue[RKT_MAX_CORES];
-	rkt_stream_cache  streams[RKT_MAX_CORES];
-	size_t			  in_len;
-	slot_class		  queue_cls;
+	rkt_weight	*w;
+	int			 head_dim;
+	int			 rope_dim;
+	int			 pos;
+	int			 neox;
+	float		 theta;
+	const float *cos_base;
+	const float *sin_base;
+	const float *freq;
+} rkt_rope_cache_entry;
+
+typedef struct {
+	rkt_device			 dev;
+	pthread_mutex_t		 lock;
+	int					 npu_failed;
+	int					 npu_consecutive_failures;
+	rkt_slot			 slots[RKT_QUEUE_BANKS][SLOT_CLASSES][RKT_MAX_CORES];
+	int					 bank;
+	rkt_pending			 pending[RKT_QUEUE_BANKS];
+	uint16_t			*x16;
+	const uint16_t		*x_src;
+	size_t				 x16_cap;
+	int					 epi_kind;
+	float				 epi_cap;
+	uint16_t			*out16_dst;
+	int					 split_rows;
+	int					 no_split;
+	int					 force_split;
+	rkt_weight			*combine_w;
+	float				 combine_scale;
+	int					 out16_stride;
+	uint16_t			*nat_gate;
+	size_t				 nat_gate_cap;
+	uint16_t			*nat_up;
+	size_t				 nat_up_cap;
+	uint16_t			*nat_act;
+	size_t				 nat_act_cap;
+	float				*nat_f32;
+	const uint16_t		*quant_x16;
+	int					 nat_n;
+	int					 nat_m;
+	uint16_t			*y16;
+	size_t				 y16_cap;
+	uint16_t			*res16;
+	size_t				 res16_cap;
+	const uint16_t		*ew_res16;
+	int					 ew_residual_failed;
+	uint8_t				*quant_pack[2];
+	size_t				 quant_pack_cap[2];
+	float				*quant_s_act;
+	float				*quant_sum;
+	size_t				 quant_sum_cap;
+	float				*ref_act;
+	size_t				 ref_act_cap;
+	float				*scale_tmp;
+	size_t				 scale_tmp_cap;
+	size_t				 quant_s_act_cap;
+	uint16_t			*x_chunk;
+	size_t				 x_chunk_cap;
+	rkt_weight		   **weights;
+	size_t				 n_weights;
+	size_t				 cap_weights;
+	void			   **copies;
+	size_t				 n_copies;
+	size_t				 cap_copies;
+	int					 fuse;
+	int					 bf16_native;
+	int					 quant_failed;
+	int					 quant_prefill_failed;
+	rkt_quant_scratch	 quant_pf[RKT_MAX_CORES];
+	int					 quant_logged;
+	int					 pipelines_logged;
+	int					 fused_groups;
+	int					 fused_weights;
+	float				*y_tmp;
+	size_t				 y_tmp_cap;
+	float				*attn_ws;
+	size_t				 attn_ws_cap;
+	rkt_lut_state		 lut;
+	float				*ffn_act_tmp;
+	size_t				 ffn_act_tmp_cap;
+	float				*gate_tmp;
+	size_t				 gate_tmp_cap;
+	float				*rope_partner;
+	float				*rope_cos;
+	float				*rope_sin;
+	uint16_t			*rope16;
+	float				*rope_qk_tmp;
+	size_t				 rope_qk_tmp_cap;
+	rkt_rope_cache_entry rope_cache[RKT_ROPE_CACHE];
+	int					 rope_cache_next;
+	size_t				 rope_partner_cap;
+	size_t				 rope_cos_cap;
+	size_t				 rope_sin_cap;
+	size_t				 rope16_cap;
+	float				*rms_sums;
+	float				*rms_x_hi;
+	float				*rms_x_lo;
+	float				*rms_stage;
+	float				*rms_prod;
+	float				*rms_op;
+	float				*rms_inv;
+	size_t				 rms_sums_cap;
+	size_t				 rms_x_hi_cap;
+	size_t				 rms_x_lo_cap;
+	size_t				 rms_stage_cap;
+	size_t				 rms_prod_cap;
+	size_t				 rms_op_cap;
+	size_t				 rms_inv_cap;
+	float				*rms_weight;
+	size_t				 rms_weight_cap;
+	rkt_weight		   **sum_weights;
+	int					*sum_ks;
+	size_t				 n_sum_weights;
+	size_t				 cap_sum_weights;
+	rkt_weight			*rms_dyn;
+	int					 rms_dyn_k;
+	int					 rms_dyn_rows;
+	rkt_core_queue		 queue[RKT_MAX_CORES];
+	rkt_stream_cache	 streams[RKT_MAX_CORES];
+	size_t				 in_len;
+	slot_class			 queue_cls;
 } rkt_priv;
 
 static inline uint16_t f32_to_f16_bits(float v) {
@@ -342,11 +409,12 @@ static inline void *rkt_ptr(const buffer *b) {
 	return ptr;
 }
 
-#define RKT_QUANT_NTILE 4096
+#define RKT_QUANT_NTILE 2048
+#define RKT_QUANT_HILO_MAX_K 512
 #define RKT_QUANT_HEAD_ROWS 65536
 #define RKT_MAX_FUSE 8
 #define RKT_QUANT_MAX_CHILDREN RKT_MAX_FUSE
-#define RKT_QUANT_PREFILL_TOKENS 32
+#define RKT_QUANT_PREFILL_TOKENS 128
 #define RKT_QUANT_GROUP 480
 #define RKT_QUANT_REDUCE_MIN_BLOCKS 16
 #define RKT_QUANT_PACK_MIN_TOKENS 2
@@ -357,17 +425,23 @@ typedef struct {
 	int		  n_tasks;
 	rkt_bo	  in;
 	rkt_bo	  out;
+	rkt_bo	  out2;
 	rkt_bo	  wt;
 	rkt_bo	  reg;
+	rkt_bo	  reg2;
 	size_t	 *w_off;
 	size_t	 *out_off;
 	uint32_t *n_ops;
+	uint32_t *w_amounts;
+	uint8_t	 *w_comp;
 	rkt_bo	  pf_reg;
 	uint32_t *pf_n_ops;
 	size_t	  pf_cap;
 	int		  pf_tokens;
 	uint32_t  pf_in_dma;
 	uint32_t  pf_out_dma;
+	int		  kt_lo;
+	int		  kt_hi;
 } rkt_quant_core;
 
 struct rkt_quant {
@@ -377,10 +451,16 @@ struct rkt_quant {
 	int			   n64;
 	rkt_quant_core core[RKT_MAX_CORES];
 	float		  *s_w;
+	float		  *s_bias;
 	int16_t		  *corr;
+	int			   cross_split;
 };
 
 int			rkt_ensure_bo(rkt_priv *p, int core, size_t bytes, rkt_bo *bo);
+int			rkt_quant_type_bits(uint32_t type);
+status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
+							   float *dst);
+status_code rkt_weight_row_f32(const rkt_weight *w, int row, float *dst);
 int			rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem);
 status_code rkt_parallel_rows(int n, status_code (*fn)(void *ctx, int lo, int hi), void *ctx);
 status_code rkt_quant_build_best(rkt_priv *p, rkt_weight *w, const tensor_desc *desc);
@@ -389,8 +469,13 @@ void rkt_quant_disable(rkt_priv *p, status_code s);
 void rkt_quant_disable_prefill(rkt_priv *p, status_code s);
 void rkt_quant_free(rkt_priv *p, rkt_quant *q);
 status_code rkt_quant_matmul(rkt_priv *p, rkt_weight *w, const float *x, float *y, int m);
+status_code rkt_quant_matmul_residual(rkt_priv *p, rkt_weight *w, const float *x,
+									  const float *residual, float *y, int m);
 status_code rkt_quant_run_many(rkt_priv *p, rkt_weight **ws, float **ys, int count, const float *x,
 							   int tokens);
+status_code rkt_quant_run_many_scaled(rkt_priv *p, rkt_weight **ws, float **ys, int count,
+									  const float *x, int tokens, const float *gamma,
+									  const float *row_scale);
 int			rkt_quant_servable(const rkt_priv *p, const rkt_weight *w, int row0, int n, int m);
 
 void		 rkt_queue_abort(rkt_priv *p);
@@ -417,6 +502,7 @@ status_code	 rkt_matmul_multi_batch(backend *self, const buffer **w, const uint3
 status_code	 rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								 const buffer *residual, buffer *y, int n, int k);
 int			 rkt_build_layout(rkt_priv *p, rkt_weight *w);
+int			 rkt_build_layout_tiled(rkt_priv *p, rkt_weight *w, int tile_k);
 int			 rkt_flush_weight(rkt_priv *p, rkt_weight *w);
 void		 rkt_register_weight(rkt_priv *p, rkt_weight *w);
 void		 rkt_release_npu_state(rkt_priv *p, rkt_weight *w);
@@ -433,6 +519,13 @@ status_code	 rkt_lut_softcap_rows(rkt_priv *p, rkt_lut_state *a, const float *x,
 status_code	 rkt_lut_gate_act_prepare(rkt_priv *p, rkt_lut_state *a, rkt_lut_kind kind);
 status_code	 rkt_lut_add_inplace(rkt_priv *p, rkt_lut_state *a, float *x, const float *y, int n,
 								 int m, float out_scale);
+status_code	 rkt_lut_mul_rows(rkt_priv *p, rkt_lut_state *a, const float *x, int x_stride,
+							  const float *y, int y_stride, float *out, int n, int m);
+status_code	 rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, const float *partner,
+							   const float *cosv, const float *sinv, float *out_cos,
+							   float *out_partner, float *out, int n, int m);
+status_code	 rkt_lut_add_to(rkt_priv *p, rkt_lut_state *a, const float *x, const float *y,
+							float *out, int n, int m, float out_scale);
 status_code	 rkt_lut_scale_inplace(rkt_priv *p, rkt_lut_state *a, float *x, int n, float scale);
 status_code	 rkt_native_gate_act(rkt_priv *p, const rkt_weight *gw, int grow0, const rkt_weight *uw,
 								 int urow0, const float *x, float *act, int n, int m,

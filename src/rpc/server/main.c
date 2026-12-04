@@ -39,7 +39,7 @@ static void set_keepalive(int fd) {
 static void *connection_thread(void *arg) {
 	conn_args *c = arg;
 	session_run(c->fd, c->device);
-	free(c);
+	xfree(c);
 	return NULL;
 }
 
@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
 		pthread_t tid;
 		if (pthread_create(&tid, NULL, connection_thread, args) != 0) {
 			close(fd);
-			free(args);
+			xfree(args);
 			continue;
 		}
 		pthread_detach(tid);

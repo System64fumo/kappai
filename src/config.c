@@ -49,15 +49,16 @@ config config_defaults(void) {
 	config c;
 	memset(&c, 0, sizeof(c));
 
-	c.device		= "auto";
-	c.use_mmap		= true;
-	c.flash_attn	= true;
-	c.reasoning		= true;
-	c.moe_stream	= false;
-	c.moe_cache_cap = 0;
-	c.ngl			= -1;
-	c.mtp_draft		= 2;
-	c.mtp_min_prob	= 0.0f;
+	c.device		 = "auto";
+	c.use_mmap		 = true;
+	c.flash_attn	 = true;
+	c.reasoning		 = true;
+	c.moe_stream	 = false;
+	c.moe_cache_cap	 = 0;
+	c.ngl			 = -1;
+	c.shared_weights = true;
+	c.mtp_draft		 = 2;
+	c.mtp_min_prob	 = 0.0f;
 
 	return c;
 }
@@ -468,18 +469,18 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 	int c;
 	while ((c = getopt_long(argc, argv, "m:p:n:t:k:P:M:c:s:f::h", long_opts, NULL)) != -1) {
 		if (c == '?') {
-			free(long_opts);
+			xfree(long_opts);
 			return -1;
 		}
 		const cli_option_desc *o = find_cli_option(opts, n_opts, c);
 		if (!o)
 			break;
 		if (handle_cli_option(o, optarg, argc, argv, &optind, cfg, a) < 0) {
-			free(long_opts);
+			xfree(long_opts);
 			return -1;
 		}
 	}
-	free(long_opts);
+	xfree(long_opts);
 
 	if (optind < argc && !a->prompt)
 		a->prompt = argv[optind++];

@@ -39,8 +39,8 @@ uint g_mi;
 #else
 #define QB 36u
 #define QBOFF 4u
-#define REPACKED_BLOCK_BYTES 296u
-#define REPACKED_DATA_OFFSET 40u
+#define REPACKED_BLOCK_BYTES 288u
+#define REPACKED_DATA_OFFSET 32u
 #endif
 
 shared float s_acc[ROWS][WG + 1];
@@ -101,11 +101,18 @@ void row_header(uint rowg, int bi, int g, out float d, out float dm, out uint sc
 	uint mw	 = wu(gw + 4u + (rin >> 1u));
 	d		 = h2f((rin & 1u) != 0u ? dw >> 16u : dw);
 	dm		 = h2f((rin & 1u) != 0u ? mw >> 16u : mw);
-	uint sw	 = wu(gw + 8u + rin * 4u + uint(g));
-	sc0		 = sw & 0xFFu;
-	mn0		 = (sw >> 8u) & 0xFFu;
-	sc1		 = (sw >> 16u) & 0xFFu;
-	mn1		 = sw >> 24u;
+#ifdef Q5K
+	uint sw = wu(gw + 8u + rin * 4u + uint(g));
+	sc0		= sw & 0xFFu;
+	mn0		= (sw >> 8u) & 0xFFu;
+	sc1		= (sw >> 16u) & 0xFFu;
+	mn1		= sw >> 24u;
+#else
+	uint  sbase = gw + 8u + rin * 3u;
+	uvec3 sw	= uvec3(wu(sbase), wu(sbase + 1u), wu(sbase + 2u));
+	scale_min(sw, 2 * g, sc0, mn0);
+	scale_min(sw, 2 * g + 1, sc1, mn1);
+#endif
 }
 #else
 uint qs_base(uint rowg, int bi, int g) {
@@ -128,6 +135,26 @@ void row_header(uint rowg, int bi, int g, out float d, out float dm, out uint sc
 	scale_min(sw, 2 * g, sc0, mn0);
 	scale_min(sw, 2 * g + 1, sc1, mn1);
 }
+#endif
+
+#ifdef Q5K
+#define Q5K_ROW_STEP(I)                                                                            \
+	{                                                                                              \
+		uint xa0 = xv[(I) >> 1][((I) & 1) * 2];                                                    \
+		uint xa1 = xv[(I) >> 1][((I) & 1) * 2 + 1];                                                \
+		uint xb0 = xv[4 + ((I) >> 1)][((I) & 1) * 2];                                              \
+		uint xb1 = xv[4 + ((I) >> 1)][((I) & 1) * 2 + 1];                                          \
+		for (int r = 0; r < ROWS; r++) {                                                           \
+			uint qw = wq[r][(I) >> 2][(I) & 3];                                                    \
+			uint hq = wu(hbase[r] + uint(I));                                                      \
+			uint h0 = (g < 2 ? (hq << sh_lo_l) : (hq >> sh_lo_r)) & HBIT;                          \
+			uint h1 = (hq >> sh_b_lo) & HBIT;                                                      \
+			uint h2 = (g < 2 ? (hq << sh_hi_l) : (hq >> sh_hi_r)) & HBIT;                          \
+			uint h3 = (hq >> sh_b_hi) & HBIT;                                                      \
+			la[r] += ((qw & NIB) | h0) * xa0 + (((qw >> 8) & NIB) | h1) * xa1;                     \
+			ha[r] += (((qw >> 4) & NIB) | h2) * xb0 + (((qw >> 12) & NIB) | h3) * xb1;             \
+		}                                                                                          \
+	}
 #endif
 
 void main(void) {
@@ -182,33 +209,41 @@ void main(void) {
 			dot0[r]	 = 0;
 			dot1[r]	 = 0;
 		}
-		for (int half_i = 0; half_i < 4; half_i++) {
-			uint la[ROWS];
-			uint ha[ROWS];
-			for (int r = 0; r < ROWS; r++) {
-				la[r] = 0u;
-				ha[r] = 0u;
-			}
-			for (int i = half_i * 2; i < half_i * 2 + 2; i++) {
-				uint xa0 = xv[i >> 1][(i & 1) * 2];
-				uint xa1 = xv[i >> 1][(i & 1) * 2 + 1];
-				uint xb0 = xv[4 + (i >> 1)][(i & 1) * 2];
-				uint xb1 = xv[4 + (i >> 1)][(i & 1) * 2 + 1];
-				for (int r = 0; r < ROWS; r++) {
-					uint qw = wq[r][i >> 2][i & 3];
-					uint hq = wu(hbase[r] + uint(i));
-					uint h0 = (g < 2 ? (hq << sh_lo_l) : (hq >> sh_lo_r)) & HBIT;
-					uint h1 = (hq >> (sh_b_lo)) & HBIT;
-					uint h2 = (g < 2 ? (hq << sh_hi_l) : (hq >> sh_hi_r)) & HBIT;
-					uint h3 = (hq >> (sh_b_hi)) & HBIT;
-					la[r] += ((qw & NIB) | h0) * xa0 + (((qw >> 8u) & NIB) | h1) * xa1;
-					ha[r] += (((qw >> 4u) & NIB) | h2) * xb0 + (((qw >> 12u) & NIB) | h3) * xb1;
-				}
-			}
-			for (int r = 0; r < ROWS; r++) {
-				dot0[r] += pair_field_sum(la[r]);
-				dot1[r] += pair_field_sum(ha[r]);
-			}
+		uint la[ROWS];
+		uint ha[ROWS];
+		for (int r = 0; r < ROWS; r++) {
+			la[r] = 0u;
+			ha[r] = 0u;
+		}
+		Q5K_ROW_STEP(0)
+		Q5K_ROW_STEP(1)
+		for (int r = 0; r < ROWS; r++) {
+			dot0[r] += pair_field_sum(la[r]);
+			dot1[r] += pair_field_sum(ha[r]);
+			la[r] = 0u;
+			ha[r] = 0u;
+		}
+		Q5K_ROW_STEP(2)
+		Q5K_ROW_STEP(3)
+		for (int r = 0; r < ROWS; r++) {
+			dot0[r] += pair_field_sum(la[r]);
+			dot1[r] += pair_field_sum(ha[r]);
+			la[r] = 0u;
+			ha[r] = 0u;
+		}
+		Q5K_ROW_STEP(4)
+		Q5K_ROW_STEP(5)
+		for (int r = 0; r < ROWS; r++) {
+			dot0[r] += pair_field_sum(la[r]);
+			dot1[r] += pair_field_sum(ha[r]);
+			la[r] = 0u;
+			ha[r] = 0u;
+		}
+		Q5K_ROW_STEP(6)
+		Q5K_ROW_STEP(7)
+		for (int r = 0; r < ROWS; r++) {
+			dot0[r] += pair_field_sum(la[r]);
+			dot1[r] += pair_field_sum(ha[r]);
 		}
 #else
 		uint  qbase[ROWS];

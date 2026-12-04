@@ -33,7 +33,7 @@ static int render_ok(const char *tmpl, jinja_value *globals, char *out, size_t o
 		return 0;
 	}
 	snprintf(out, out_cap, "%s", rendered);
-	free(rendered);
+	xfree(rendered);
 	return 1;
 }
 
@@ -113,7 +113,7 @@ static void test_depth_cap(void) {
 	char errbuf[512];
 	errbuf[0]			= '\0';
 	jinja_program *prog = jinja_compile(tmpl, errbuf, sizeof(errbuf));
-	free(tmpl);
+	xfree(tmpl);
 	int failed_cleanly = prog == NULL && errbuf[0] != '\0';
 	if (prog)
 		jinja_program_free(prog);
@@ -142,7 +142,7 @@ static void test_range_cap(void) {
 	jinja_program_free(prog);
 	jinja_value_free(g);
 	int capped = rc != OK && rendered == NULL && errbuf[0] != '\0';
-	free(rendered);
+	xfree(rendered);
 	record_jinja("jinja.range_cap_error", capped, capped ? errbuf : "huge range rendered");
 
 	char out[256];

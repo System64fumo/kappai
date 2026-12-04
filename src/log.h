@@ -71,6 +71,7 @@ void log_tag_c(const char *color, const char *tag, const char *fmt, ...)
 bool log_color_enabled(void);
 
 void progress_start(progress *p, const char *label, uint64_t total);
+void progress_set_label(progress *p, const char *label);
 void progress_update(progress *p, uint64_t current);
 void progress_finish(progress *p);
 

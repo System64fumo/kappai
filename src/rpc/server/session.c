@@ -1,6 +1,6 @@
 #include "rpc/server/session.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "log.h"
 
 #include <pthread.h>
@@ -68,7 +68,7 @@ static void buf_release(srv_session *s, uint32_t id) {
 		return;
 	srv_buf *r = &s->bufs[id - 1];
 	s->be->buffer_free(s->be, &r->buf);
-	free(r->owned);
+	xfree(r->owned);
 	memset(r, 0, sizeof(*r));
 }
 
@@ -97,7 +97,7 @@ static status_code table_store(srv_session *s, rpc_rd *rd) {
 
 static status_code upload_begin(srv_session *s, rpc_rd *rd) {
 	uint64_t total = rpc_rd_u64(rd);
-	free(s->upload);
+	xfree(s->upload);
 	s->upload		= NULL;
 	s->upload_len	= 0;
 	s->upload_total = 0;
@@ -117,7 +117,7 @@ static status_code upload_data(srv_session *s, const uint8_t *p, size_t len) {
 }
 
 static void upload_drop(srv_session *s) {
-	free(s->upload);
+	xfree(s->upload);
 	s->upload		= NULL;
 	s->upload_len	= 0;
 	s->upload_total = 0;
@@ -129,7 +129,7 @@ static bool upload_ready(const srv_session *s, size_t expected) {
 
 static status_code reply_alloc(srv_session *s, rpc_wr *out, buffer *b, void *owned, bool keep) {
 	if (!keep)
-		free(owned);
+		xfree(owned);
 	uint32_t id = buf_register(s, b, keep ? owned : NULL);
 	rpc_wr_u32(out, id);
 	rpc_wr_u64(out, b->size);
@@ -152,7 +152,7 @@ static status_code repack_upload(srv_session *s, tensor_desc *d, void **packed) 
 	status_code st =
 		be->repack_weight(be, d->type, s->upload, dst, (int)d->dims[1], (int)d->dims[0]);
 	if (st != OK) {
-		free(dst);
+		xfree(dst);
 		return st;
 	}
 	d->type		 = re;
@@ -188,7 +188,7 @@ static status_code op_alloc_weight(srv_session *s, rpc_rd *rd, rpc_wr *out) {
 	else
 		s->upload = NULL;
 	if (st != OK) {
-		free(keep);
+		xfree(keep);
 		return st;
 	}
 	b.size = MAX(b.size, stored);
@@ -228,7 +228,7 @@ static status_code op_alloc_from_host(srv_session *s, rpc_rd *rd, rpc_wr *out) {
 	s->upload = NULL;
 	upload_drop(s);
 	if (st != OK) {
-		free(up);
+		xfree(up);
 		return st;
 	}
 	return reply_alloc(s, out, &b, up, retained(&b, up));
@@ -282,9 +282,9 @@ static status_code op_kv_alloc(srv_session *s, rpc_rd *rd, rpc_wr *out) {
 	d.layer_pos_cap	   = read_int_array(rd, d.n_layers, &cap);
 	buffer		k = {0}, v = {0};
 	status_code st = rd->bad ? ERR_FORMAT : s->be->kv_alloc(s->be, &d, &k, &v);
-	free(hd);
-	free(kvh);
-	free(cap);
+	xfree(hd);
+	xfree(kvh);
+	xfree(cap);
 	if (st != OK)
 		return st;
 	reply_alloc(s, out, &k, NULL, false);
@@ -327,7 +327,7 @@ static status_code op_read_f32(srv_session *s, rpc_msg *msg, rpc_wr *out) {
 		status_code st	= s->be->buffer_read_f32(s->be, b, tmp, n);
 		if (st == OK)
 			rpc_wr_bytes(out, tmp, (size_t)n * sizeof(float));
-		free(tmp);
+		xfree(tmp);
 		if (st != OK)
 			return st;
 	}
@@ -344,7 +344,7 @@ static status_code op_write_f32(srv_session *s, rpc_msg *msg) {
 	if (n > 0)
 		memcpy(tmp, src, (size_t)n * sizeof(float));
 	status_code st = s->be->buffer_write_f32(s->be, b, tmp, n);
-	free(tmp);
+	xfree(tmp);
 	return st;
 }
 
@@ -410,7 +410,7 @@ static status_code op_history(srv_session *s, rpc_rd *rd) {
 	if (n > 0)
 		memcpy(tmp, src, (size_t)n * sizeof(int32_t));
 	status_code st = s->be->sample_history_set(s->be, slot, tmp, n);
-	free(tmp);
+	xfree(tmp);
 	return st;
 }
 
@@ -532,11 +532,11 @@ static status_code op_experts_batch(srv_session *s, rpc_msg *msg) {
 										 experts, counts, rows, w)
 				 : resident_experts_batch(s, xb, out, n_rows, dim, inter, use_gelu, n_experts,
 										  experts, counts, rows, w);
-		free(rows);
-		free(w);
+		xfree(rows);
+		xfree(w);
 	}
-	free(experts);
-	free(counts);
+	xfree(experts);
+	xfree(counts);
 	return st;
 }
 
@@ -831,14 +831,14 @@ static void session_close(srv_session *s) {
 		buf_release(s, i + 1);
 	release_backend(s);
 	for (size_t i = 0; i < ARRAY_LEN(s->tables); i++)
-		free(s->tables[i].data);
-	free(s->bufs);
-	free(s->upload);
-	free(s->ws.p);
-	free(s->moe_scratch.p);
-	free(s->msg);
+		xfree(s->tables[i].data);
+	xfree(s->bufs);
+	xfree(s->upload);
+	xfree(s->ws.p);
+	xfree(s->moe_scratch.p);
+	xfree(s->msg);
 	close(s->fd);
-	free(s);
+	xfree(s);
 }
 
 void session_run(int fd, const char *device) {
@@ -855,7 +855,7 @@ void session_run(int fd, const char *device) {
 		rpc_wr out;
 		rpc_wr_init(&out);
 		status_code st = exec_frame(s, op, payload, len, &out);
-		free(payload);
+		xfree(payload);
 		if (op_is_sync(op)) {
 			int32_t status = st != OK ? st : s->sticky;
 			if (op != RPC_OP_synchronize)

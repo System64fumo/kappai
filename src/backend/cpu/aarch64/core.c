@@ -1,12 +1,27 @@
+#define _GNU_SOURCE
 #include "backend/backend.h"
 #include "backend/cpu/common.h"
 #include "backend/cpu/quants.h"
 #include "common.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
 
 #define GQA_GROUP_SIZE 8
 
@@ -50,8 +65,6 @@ typedef struct {
 	int			 n_pos, kv_lora, v_head, scratch_stride;
 	float		 scale;
 } mla_attn_job_neon;
-
-static const float KDA_L2_EPS = 1e-6f;
 
 static inline void neon_zero_f32(float *dst, int n) {
 	float32x4_t zero = vdupq_n_f32(0.0f);
@@ -407,7 +420,7 @@ static void cpu_rope_ext_batch_chunk_neon(int begin, int end, int tid, void *ctx
 		for (int h = 0; h < j->n_heads; h++)
 			cpu_rope_cs_one_neon(v + ((size_t)h * j->head_dim), half, cs, j->neox);
 		if (cs != cs_stack)
-			free(cs);
+			xfree(cs);
 	}
 }
 
@@ -1132,6 +1145,38 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 	}
 }
 
+static void accum_v_q8_0_x4_group(float (*restrict vkq)[HEAD_DIM_MAX], const float (*w)[4], int ng,
+								  const uint8_t *const *rows, int head_dim) {
+	const int n_blocks = head_dim / KV_Q8_0_BLOCK;
+	for (int b = 0; b < n_blocks; b++) {
+		const q8_0_block *blk[4];
+		float			  d[4] __attribute__((aligned(16)));
+		for (int r = 0; r < 4; r++) {
+			blk[r] = (const q8_0_block *)(rows[r] + ((size_t)b * KV_Q8_0_BLOCK_BYTES));
+			d[r]   = f16_to_f32_fast(blk[r]->d);
+		}
+		float32x4_t dv[GQA_GROUP_SIZE];
+		for (int g = 0; g < ng; g++)
+			dv[g] = vmulq_f32(vld1q_f32(d), vld1q_f32(w[g]));
+		for (int j = 0; j < KV_Q8_0_BLOCK; j += 16) {
+			float32x4_t q[4][4];
+			for (int r = 0; r < 4; r++)
+				vld1q_s8_to_f32x4(blk[r]->qs + j, &q[r][0], &q[r][1], &q[r][2], &q[r][3]);
+			for (int g = 0; g < ng; g++) {
+				float *o = vkq[g] + ((size_t)b * KV_Q8_0_BLOCK) + j;
+				for (int v = 0; v < 4; v++) {
+					float32x4_t acc = vld1q_f32(o + (4 * v));
+					acc				= vfmaq_laneq_f32(acc, q[0][v], dv[g], 0);
+					acc				= vfmaq_laneq_f32(acc, q[1][v], dv[g], 1);
+					acc				= vfmaq_laneq_f32(acc, q[2][v], dv[g], 2);
+					acc				= vfmaq_laneq_f32(acc, q[3][v], dv[g], 3);
+					vst1q_f32(o + (4 * v), acc);
+				}
+			}
+		}
+	}
+}
+
 static void cpu_attn_gqa_flash_q8_0(const uint8_t *k_slice, const uint8_t *v_slice, int kv_stride,
 									const float *qh_base, int n_group, int head_dim, int n_pos,
 									float scale, float *out_base) {
@@ -1151,6 +1196,7 @@ static void cpu_attn_gqa_flash_q8_0(const uint8_t *k_slice, const uint8_t *v_sli
 		const uint8_t *v1 = v0 + kv_stride;
 		const uint8_t *v2 = v1 + kv_stride;
 		const uint8_t *v3 = v2 + kv_stride;
+		float		   wt[GQA_GROUP_SIZE][4] __attribute__((aligned(16)));
 		for (int g = 0; g < n_group; g++) {
 			float sb[4] __attribute__((aligned(16)));
 			sb[0] = dot8_q8_0(&qpq[g], kb, head_dim) * scale;
@@ -1171,12 +1217,20 @@ static void cpu_attn_gqa_flash_q8_0(const uint8_t *k_slice, const uint8_t *v_sli
 			float32x4_t w = vexpq_f32(vld1q_f32(ds));
 			if (alpha != 1.0f)
 				scale_f32_vec(VKQ[g], head_dim, alpha);
-			accum_v_q8_0(VKQ[g], v0, vgetq_lane_f32(w, 0), head_dim);
-			accum_v_q8_0(VKQ[g], v1, vgetq_lane_f32(w, 1), head_dim);
-			accum_v_q8_0(VKQ[g], v2, vgetq_lane_f32(w, 2), head_dim);
-			accum_v_q8_0(VKQ[g], v3, vgetq_lane_f32(w, 3), head_dim);
+			vst1q_f32(wt[g], w);
 			S[g] = S[g] * alpha + vaddvq_f32(w);
 			M[g] = M_new;
+		}
+		if (head_dim % KV_Q8_0_BLOCK == 0) {
+			const uint8_t *rows[4] = {v0, v1, v2, v3};
+			accum_v_q8_0_x4_group(VKQ, (const float (*)[4])wt, n_group, rows, head_dim);
+			continue;
+		}
+		for (int g = 0; g < n_group; g++) {
+			accum_v_q8_0(VKQ[g], v0, wt[g][0], head_dim);
+			accum_v_q8_0(VKQ[g], v1, wt[g][1], head_dim);
+			accum_v_q8_0(VKQ[g], v2, wt[g][2], head_dim);
+			accum_v_q8_0(VKQ[g], v3, wt[g][3], head_dim);
 		}
 	}
 	for (; t < n_pos; t++) {
@@ -1194,9 +1248,40 @@ static void cpu_attn_gqa_flash_q8_0(const uint8_t *k_slice, const uint8_t *v_sli
 	}
 }
 
+static void cpu_attention_decode_f16_gqa(const uint16_t *k_slice, const uint16_t *v_slice,
+										 int kv_stride, const float *qh, float *out_h, int head_dim,
+										 int n_pos, int n_heads, int ng, float scale);
+
 static void cpu_attn_head_chunk_neon(int begin, int end, int tid, void *ctx) {
-	cpu_attn_job *j		 = ctx;
-	float		 *scores = j->flash_attn ? NULL : cpu_grow_scores(j->p, tid, j->n_pos);
+	cpu_attn_job *j = ctx;
+	if (j->group_kv) {
+		for (int u = begin; u < end; u++) {
+			int h0 = u * j->n_groups;
+			int ng = j->n_heads - h0 < j->n_groups ? j->n_heads - h0 : j->n_groups;
+			if (ng <= 0)
+				continue;
+			const float *qh_base  = j->qf + ((size_t)h0 * j->head_dim);
+			float		*out_base = j->outf + ((size_t)h0 * j->head_dim);
+			if (j->kv_quant == KV_QUANT_Q8_0) {
+				const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)u * j->kvh_stride);
+				const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)u * j->kvh_stride);
+				for (int g0 = 0; g0 < ng; g0 += GQA_GROUP_SIZE) {
+					int n_group = ng - g0 < GQA_GROUP_SIZE ? ng - g0 : GQA_GROUP_SIZE;
+					cpu_attn_gqa_flash_q8_0(k_slice, v_slice, j->hd_stride,
+											qh_base + ((size_t)g0 * j->head_dim), n_group,
+											j->head_dim, j->n_pos, j->scale,
+											out_base + ((size_t)g0 * j->head_dim));
+				}
+				continue;
+			}
+			const uint16_t *k_slice = j->kl_base + ((size_t)u * j->kvh_stride);
+			const uint16_t *v_slice = j->vl_base + ((size_t)u * j->kvh_stride);
+			cpu_attention_decode_f16_gqa(k_slice, v_slice, j->hd_stride, qh_base, out_base,
+										 j->head_dim, j->n_pos, j->n_heads, ng, j->scale);
+		}
+		return;
+	}
+	float *scores = j->flash_attn ? NULL : cpu_grow_scores(j->p, tid, j->n_pos);
 	for (int h = begin; h < end; h++) {
 		int kvh = h / j->n_groups;
 		if (j->kv_quant == KV_QUANT_Q8_0) {
@@ -1283,8 +1368,11 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 								.scale		= scale,
 								.kvh_stride = kvh_stride,
 								.p			= p,
+								.group_kv	= flash_attn && n_groups > 1 &&
+											  n_active >= tpool_n_threads(p->pool),
 								.kv_quant	= KV_QUANT_Q8_0};
-			tpool_parallel_for(p->pool, n_heads, 1, cpu_attn_head_chunk_neon, &job);
+			tpool_parallel_for(p->pool, job.group_kv ? n_active : n_heads, 1,
+							   cpu_attn_head_chunk_neon, &job);
 			return OK;
 		}
 
@@ -1327,11 +1415,14 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 							.flash_attn	  = flash_attn,
 							.n_heads	  = n_heads,
 							.decode_order = 1,
+							.group_kv	  = head_dim % 8 == 0 && n_groups > 1 &&
+											n_active >= tpool_n_threads(p->pool),
 							.scale		  = scale,
 							.kvh_stride	  = kvh_stride,
 							.p			  = p,
 							.kv_quant	  = KV_QUANT_F16};
-		tpool_parallel_for(p->pool, n_heads, 1, cpu_attn_head_chunk_neon, &job);
+		tpool_parallel_for(p->pool, job.group_kv ? n_active : n_heads, 1, cpu_attn_head_chunk_neon,
+						   &job);
 		return OK;
 	}
 
@@ -2283,27 +2374,134 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	return matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }
 
+static cpu_features	  g_features;
+static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
+
+static void detect_features_once(void) {
+#if defined(__linux__)
+	unsigned long hwcap	 = getauxval(AT_HWCAP);
+	unsigned long hwcap2 = getauxval(AT_HWCAP2);
+	g_features.neon		 = (hwcap & HWCAP_ASIMD) != 0;
+	g_features.fma		 = (hwcap & HWCAP_ASIMD) != 0;
+	g_features.fp16		 = (hwcap & HWCAP_ASIMDHP) != 0;
+	g_features.dotprod	 = (hwcap & HWCAP_ASIMDDP) != 0;
+	g_features.sve		 = (hwcap & HWCAP_SVE) != 0;
+	g_features.i8mm		 = (hwcap2 & HWCAP2_I8MM) != 0;
+#elif defined(__APPLE__)
+	int	   value = 0;
+	size_t len	 = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &len, NULL, 0) == 0)
+		g_features.dotprod = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &value, &len, NULL, 0) == 0)
+		g_features.i8mm = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_SVE", &value, &len, NULL, 0) == 0)
+		g_features.sve = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_FP16", &value, &len, NULL, 0) == 0)
+		g_features.fp16 = value != 0;
+	g_features.neon = true;
+	g_features.fma	= true;
+#else
+	g_features.neon = true;
+	g_features.fma	= true;
+#endif
+}
+
+const cpu_features *cpu_features_get(void) {
+	pthread_once(&g_features_once, detect_features_once);
+	return &g_features;
+}
+
+const char *cpu_arch_name(void) {
+	return "aarch64";
+}
+
+enum {
+	CPU_FEATURE_NEON	= 1u << 0,
+	CPU_FEATURE_FMA		= 1u << 1,
+	CPU_FEATURE_FP16	= 1u << 2,
+	CPU_FEATURE_DOTPROD = 1u << 3,
+	CPU_FEATURE_SVE		= 1u << 4,
+	CPU_FEATURE_I8MM	= 1u << 5,
+};
+
+typedef struct {
+	const char *name;
+	unsigned	need;
+	cpu_variant variant;
+} cpu_feature_desc;
+
+static const cpu_feature_desc k_aarch64_features[] = {
+	{"i8mm", CPU_FEATURE_I8MM | CPU_FEATURE_DOTPROD, CPU_VARIANT_I8MM},
+	{"sve", CPU_FEATURE_SVE, CPU_VARIANT_SVE},
+	{"dotprod", CPU_FEATURE_DOTPROD, CPU_VARIANT_DOTPROD},
+	{"neon", CPU_FEATURE_NEON, CPU_VARIANT_BASE},
+	{"fp16", CPU_FEATURE_FP16, CPU_VARIANT_COUNT},
+	{"fma", CPU_FEATURE_FMA, CPU_VARIANT_COUNT},
+};
+
+static unsigned cpu_feature_mask(const cpu_features *f) {
+	unsigned mask = 0;
+	if (f->neon)
+		mask |= CPU_FEATURE_NEON;
+	if (f->fma)
+		mask |= CPU_FEATURE_FMA;
+	if (f->fp16)
+		mask |= CPU_FEATURE_FP16;
+	if (f->dotprod)
+		mask |= CPU_FEATURE_DOTPROD;
+	if (f->sve)
+		mask |= CPU_FEATURE_SVE;
+	if (f->i8mm)
+		mask |= CPU_FEATURE_I8MM;
+	return mask;
+}
+
+const char *cpu_variant_name(cpu_variant variant) {
+	switch (variant) {
+	case CPU_VARIANT_DOTPROD:
+		return "dotprod";
+	case CPU_VARIANT_SVE:
+		return "sve";
+	case CPU_VARIANT_I8MM:
+		return "i8mm";
+	default:
+		return "base";
+	}
+}
+
+bool cpu_variant_available(cpu_variant variant) {
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		if (k_aarch64_features[i].variant == variant)
+			return (mask & k_aarch64_features[i].need) == k_aarch64_features[i].need;
+	}
+	return variant == CPU_VARIANT_BASE;
+}
+
+cpu_variant cpu_variant_select(void) {
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		const cpu_feature_desc *d = &k_aarch64_features[i];
+		if (d->variant < CPU_VARIANT_COUNT && (mask & d->need) == d->need)
+			return d->variant;
+	}
+	return CPU_VARIANT_BASE;
+}
+
 void detect_features(char *buf, size_t cap) {
-	buf[0] = '\0';
-	feat_add(buf, cap, "aarch64");
-#if defined(__ARM_FEATURE_FMA)
-	feat_add(buf, cap, "fma");
-#endif
-#if defined(__ARM_NEON)
-	feat_add(buf, cap, "neon");
-#endif
-#if defined(__ARM_FEATURE_DOTPROD)
-	feat_add(buf, cap, "dotprod");
-#endif
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-	feat_add(buf, cap, "fp16");
-#endif
-#if defined(__ARM_FEATURE_SVE)
-	feat_add(buf, cap, "sve");
-#endif
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-	feat_add(buf, cap, "i8mm");
-#endif
+	buf[0]		  = '\0';
+	unsigned mask = cpu_feature_mask(cpu_features_get());
+	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
+		const cpu_feature_desc *d = &k_aarch64_features[i];
+		if ((mask & d->need) == d->need)
+			feat_add(buf, cap, d->name);
+	}
 }
 static void shortconv_centered_neon(int begin, int end, int tid, void *ctx) {
 	(void)tid;
@@ -2348,9 +2546,7 @@ static status_code cpu_arch_init(backend *self, int device_index) {
 		return st;
 	cpu_priv *p					= self->priv;
 	p->shortconv_centered_chunk = shortconv_centered_neon;
-#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
-	p->matmul_packing = &cpu_q8_x4_packing;
-#endif
+	p->matmul_packing			= cpu_q8_x4_packing_get();
 	return OK;
 }
 
@@ -2401,6 +2597,62 @@ static inline float attn_dec_score_neon(const float *restrict qh, const uint16_t
 	return vaddvq_f32(lo) + vaddvq_f32(hi);
 }
 
+#define ATTN_DEC_GROUP_MAX MAX(2 * ATTN_DEC_WG, HEAD_DIM_MAX)
+#define ATTN_DEC_SPLIT_ROWS (256 + GQA_GROUP_SIZE)
+
+typedef struct {
+	float o_s[ATTN_DEC_SPLIT_ROWS * HEAD_DIM_MAX];
+	float o_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX];
+	float l_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX / 2];
+	float l_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float m_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float scor[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float etl[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float red[ATTN_DEC_WG];
+} attn_dec_scratch;
+
+static _Thread_local attn_dec_scratch attn_dec_ws;
+
+static void attn_dec_merge(const float *o_s, const float *l_s, const float *m_s, int n_splits,
+						   int pairs, float *out_h, float *red) {
+	if (n_splits == 1) {
+		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
+		for (int p = 0; p < pairs; p++) {
+			out_h[2 * p]	 = o_s[p * 2] * inv;
+			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
+		}
+	} else {
+		for (int i = 0; i < ATTN_DEC_WG; i++)
+			red[i] = i < n_splits ? m_s[i] : -INFINITY;
+		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
+			for (int i = 0; i < r; i++)
+				red[i] = fmaxf(red[i], red[i + r]);
+		float m_max = red[0];
+		float w[64];
+		for (int i = 0; i < ATTN_DEC_WG; i++)
+			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
+					   ? num_expf(m_s[i] - m_max)
+					   : 0.0f;
+		for (int i = 0; i < ATTN_DEC_WG; i++)
+			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
+		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
+			for (int i = 0; i < r; i++)
+				red[i] += red[i + r];
+		float l		= red[0];
+		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+		for (int p = 0; p < pairs; p++) {
+			float o0 = 0.0f;
+			float o1 = 0.0f;
+			for (int s = 0; s < n_splits; s++) {
+				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
+				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
+			}
+			out_h[2 * p]	 = o0 * inv_l;
+			out_h[2 * p + 1] = o1 * inv_l;
+		}
+	}
+}
+
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
 							  float scale) {
@@ -2416,14 +2668,15 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 		n_splits = 1;
 	int chunk_r = (n_pos + n_splits - 1) / n_splits;
 
-	float *o_s	= xmalloc((size_t)n_splits * (size_t)pairs * 2 * sizeof(float));
-	float *l_s	= xmalloc((size_t)n_splits * sizeof(float));
-	float *m_s	= xmalloc((size_t)n_splits * sizeof(float));
-	float *o_g	= xmalloc((size_t)split_groups * (size_t)pairs * 2 * sizeof(float));
-	float *l_g	= xmalloc((size_t)split_groups * (size_t)pairs * sizeof(float));
-	float *scor = xmalloc((size_t)ATTN_DEC_WG * sizeof(float));
-	float *etl	= xmalloc((size_t)ATTN_DEC_WG * sizeof(float));
-	float *red	= xmalloc((size_t)ATTN_DEC_WG * sizeof(float));
+	attn_dec_scratch *ws   = &attn_dec_ws;
+	float			 *o_s  = ws->o_s;
+	float			 *l_s  = ws->l_s[0];
+	float			 *m_s  = ws->m_s[0];
+	float			 *o_g  = ws->o_g[0];
+	float			 *l_g  = ws->l_g[0];
+	float			 *scor = ws->scor[0];
+	float			 *etl  = ws->etl[0];
+	float			 *red  = ws->red;
 
 	for (int split = 0; split < n_splits; split++) {
 		int t_begin = split * chunk_r;
@@ -2520,11 +2773,9 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 		for (int p = 0; p < pairs; p++) {
 			float o0 = o_g[p * 2];
 			float o1 = o_g[p * 2 + 1];
-			float l	 = l_g[p];
 			for (int g = 1; g < split_groups; g++) {
 				o0 += o_g[((size_t)g * pairs + p) * 2];
 				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-				l += l_g[(size_t)g * pairs + p];
 			}
 			o_s[((size_t)split * pairs + p) * 2]	 = o0;
 			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
@@ -2536,48 +2787,181 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 		l_s[split] = lsplit;
 	}
 
-	if (n_splits == 1) {
-		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			out_h[2 * p]	 = o_s[p * 2] * inv;
-			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
-		}
-	} else {
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? m_s[i] : -INFINITY;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] = fmaxf(red[i], red[i + r]);
-		float m_max = red[0];
-		float w[64];
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
-					   ? num_expf(m_s[i] - m_max)
-					   : 0.0f;
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] += red[i + r];
-		float l		= red[0];
-		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			float o0 = 0.0f;
-			float o1 = 0.0f;
-			for (int s = 0; s < n_splits; s++) {
-				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
-				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
-			}
-			out_h[2 * p]	 = o0 * inv_l;
-			out_h[2 * p + 1] = o1 * inv_l;
+	attn_dec_merge(o_s, l_s, m_s, n_splits, pairs, out_h, red);
+}
+
+#define ATTN_DEC_PASS_HEADS 4
+
+static inline __attribute__((always_inline)) void
+attn_dec_scores_row(const float *restrict qh, int head_dim, const uint16_t *restrict kt,
+					float scale, float *restrict dst, const int ng) {
+	float32x4_t lo[ATTN_DEC_PASS_HEADS];
+	float32x4_t hi[ATTN_DEC_PASS_HEADS];
+	for (int gi = 0; gi < ng; gi++) {
+		lo[gi] = vdupq_n_f32(0.0f);
+		hi[gi] = vdupq_n_f32(0.0f);
+	}
+	for (int i = 0; i < head_dim; i += 8) {
+		const float16x8_t kh   = vld1q_f16((const float16_t *)(kt + i));
+		const float32x4_t k_lo = vcvt_f32_f16(vget_low_f16(kh));
+		const float32x4_t k_hi = vcvt_f32_f16(vget_high_f16(kh));
+		for (int gi = 0; gi < ng; gi++) {
+			const float *q = qh + ((size_t)gi * head_dim) + i;
+			lo[gi]		   = vfmaq_f32(lo[gi], vld1q_f32(q), k_lo);
+			hi[gi]		   = vfmaq_f32(hi[gi], vld1q_f32(q + 4), k_hi);
 		}
 	}
-	free(o_s);
-	free(l_s);
-	free(m_s);
-	free(o_g);
-	free(l_g);
-	free(scor);
-	free(etl);
-	free(red);
+	for (int gi = 0; gi < ng; gi++)
+		dst[(size_t)gi * ATTN_DEC_WG] = (vaddvq_f32(lo[gi]) + vaddvq_f32(hi[gi])) * scale;
+}
+
+static inline __attribute__((always_inline)) void
+attn_dec_group_core(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
+					const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
+					float scale, const int ng) {
+	int pairs		 = head_dim / 2;
+	int split_groups = pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
+	int chunk		 = (256 + n_heads - 1) / n_heads;
+	if (chunk > 64)
+		chunk = 64;
+	int n_splits = (n_pos + 16 - 1) / 16;
+	if (n_splits > chunk)
+		n_splits = chunk;
+	if (n_splits < 1)
+		n_splits = 1;
+	int chunk_r = (n_pos + n_splits - 1) / n_splits;
+
+	attn_dec_scratch *ws		= &attn_dec_ws;
+	const size_t	  head_rows = (size_t)n_splits * pairs * 2;
+
+	for (int split = 0; split < n_splits; split++) {
+		int t_begin = split * chunk_r;
+		int t_end	= t_begin + chunk_r;
+		if (t_end > n_pos)
+			t_end = n_pos;
+		float m_run[ATTN_DEC_PASS_HEADS];
+		for (int gi = 0; gi < ng; gi++) {
+			m_run[gi] = -INFINITY;
+			memset(ws->o_g[gi], 0, (size_t)split_groups * (size_t)pairs * 2 * sizeof(float));
+			memset(ws->l_g[gi], 0, (size_t)split_groups * (size_t)pairs * sizeof(float));
+		}
+
+		for (int t0 = t_begin; t0 < t_end; t0 += ATTN_DEC_WG) {
+			int len = t_end - t0;
+			if (len > ATTN_DEC_WG)
+				len = ATTN_DEC_WG;
+			for (int gi = 0; gi < ng; gi++)
+				for (int t = 0; t < ATTN_DEC_WG; t++)
+					ws->scor[gi][t] = -INFINITY;
+			for (int t = 0; t < len; t++)
+				attn_dec_scores_row(qh, head_dim, k_slice + ((size_t)(t0 + t) * kv_stride), scale,
+									&ws->scor[0][t], ng);
+
+			float alpha[ATTN_DEC_PASS_HEADS];
+			for (int gi = 0; gi < ng; gi++) {
+				const float *scor = ws->scor[gi];
+				float		*etl  = ws->etl[gi];
+				float		 mp[ATTN_DEC_WG / 4];
+				for (int b = 0; b < ATTN_DEC_WG / 4; b++) {
+					float x0 = scor[b * 4 + 0];
+					float x1 = scor[b * 4 + 1];
+					float x2 = scor[b * 4 + 2];
+					float x3 = scor[b * 4 + 3];
+					mp[b]	 = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+				}
+				float m_tile = mp[0];
+				for (int b = 1; b < ATTN_DEC_WG / 4; b++)
+					m_tile = fmaxf(m_tile, mp[b]);
+				float m_new = fmaxf(m_run[gi], m_tile);
+				for (int t = 0; t < ATTN_DEC_WG; t++)
+					etl[t] = t < len ? num_expf(scor[t] - m_new) : 0.0f;
+				alpha[gi] = (m_new == m_run[gi]) ? 1.0f : num_expf(m_run[gi] - m_new);
+				m_run[gi] = m_new;
+			}
+
+			for (int g = 0; g < split_groups; g++) {
+				for (int p = 0; p < pairs; p += 4) {
+					float32x4_t a0[ATTN_DEC_PASS_HEADS];
+					float32x4_t a1[ATTN_DEC_PASS_HEADS];
+					float		lv[ATTN_DEC_PASS_HEADS];
+					for (int gi = 0; gi < ng; gi++) {
+						const float32x4_t alpha_v = vdupq_n_f32(alpha[gi]);
+						const float		 *o		  = ws->o_g[gi] + (((size_t)g * pairs + p) * 2);
+						lv[gi]					  = alpha[gi] * ws->l_g[gi][(size_t)g * pairs + p];
+						a0[gi]					  = vmulq_f32(vld1q_f32(o), alpha_v);
+						a1[gi]					  = vmulq_f32(vld1q_f32(o + 4), alpha_v);
+					}
+					for (int t = g; t < len; t += split_groups) {
+						const uint16_t	 *vt   = v_slice + ((size_t)(t0 + t) * kv_stride);
+						const float16x8_t vh   = vld1q_f16((const float16_t *)(vt + (2 * p)));
+						const float32x4_t v_lo = vcvt_f32_f16(vget_low_f16(vh));
+						const float32x4_t v_hi = vcvt_f32_f16(vget_high_f16(vh));
+						for (int gi = 0; gi < ng; gi++) {
+							const float		  e	 = ws->etl[gi][t];
+							const float32x4_t ev = vdupq_n_f32(e);
+							a0[gi]				 = vfmaq_f32(a0[gi], ev, v_lo);
+							a1[gi]				 = vfmaq_f32(a1[gi], ev, v_hi);
+							lv[gi] += e;
+						}
+					}
+					for (int gi = 0; gi < ng; gi++) {
+						float *o = ws->o_g[gi] + (((size_t)g * pairs + p) * 2);
+						vst1q_f32(o, a0[gi]);
+						vst1q_f32(o + 4, a1[gi]);
+						float *l = ws->l_g[gi] + ((size_t)g * pairs + p);
+						l[0]	 = lv[gi];
+						l[1]	 = lv[gi];
+						l[2]	 = lv[gi];
+						l[3]	 = lv[gi];
+					}
+				}
+			}
+		}
+
+		for (int gi = 0; gi < ng; gi++) {
+			float *o_s = ws->o_s + (gi * head_rows);
+			for (int p = 0; p < pairs; p++) {
+				float o0 = ws->o_g[gi][p * 2];
+				float o1 = ws->o_g[gi][p * 2 + 1];
+				for (int g = 1; g < split_groups; g++) {
+					o0 += ws->o_g[gi][((size_t)g * pairs + p) * 2];
+					o1 += ws->o_g[gi][((size_t)g * pairs + p) * 2 + 1];
+				}
+				o_s[((size_t)split * pairs + p) * 2]	 = o0;
+				o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
+			}
+			ws->m_s[gi][split] = m_run[gi];
+			float lsplit	   = ws->l_g[gi][0];
+			for (int g = 1; g < split_groups; g++)
+				lsplit += ws->l_g[gi][(size_t)g * pairs];
+			ws->l_s[gi][split] = lsplit;
+		}
+	}
+
+	for (int gi = 0; gi < ng; gi++)
+		attn_dec_merge(ws->o_s + (gi * head_rows), ws->l_s[gi], ws->m_s[gi], n_splits, pairs,
+					   out_h + ((size_t)gi * head_dim), ws->red);
+}
+
+static void cpu_attention_decode_f16_gqa(const uint16_t *k_slice, const uint16_t *v_slice,
+										 int kv_stride, const float *qh, float *out_h, int head_dim,
+										 int n_pos, int n_heads, int ng, float scale) {
+	for (int g0 = 0; g0 < ng;) {
+		const int	 left = ng - g0;
+		const float *q	  = qh + ((size_t)g0 * head_dim);
+		float		*o	  = out_h + ((size_t)g0 * head_dim);
+		if (left >= 4) {
+			attn_dec_group_core(k_slice, v_slice, kv_stride, q, o, head_dim, n_pos, n_heads, scale,
+								4);
+			g0 += 4;
+		} else if (left >= 2) {
+			attn_dec_group_core(k_slice, v_slice, kv_stride, q, o, head_dim, n_pos, n_heads, scale,
+								2);
+			g0 += 2;
+		} else {
+			attn_dec_group_core(k_slice, v_slice, kv_stride, q, o, head_dim, n_pos, n_heads, scale,
+								1);
+			g0 += 1;
+		}
+	}
 }

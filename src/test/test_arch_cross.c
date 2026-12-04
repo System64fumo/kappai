@@ -1,7 +1,8 @@
+#include "loader/loader.h"
 #include "test_core.h"
 #include "test_synth_gguf.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "recipe/internal.h"
 
 #define CROSS_DEFAULT_PREFILL 24
@@ -136,13 +137,13 @@ static status_code capture_after(void *ud, int layer) {
 	size_t n	 = (size_t)c->chunk_tokens * dim;
 	float *chunk = xmalloc(n * sizeof(float));
 	if (be->buffer_read_f32(be, &c->s->bs->pair[RECIPE_SLOT_X].b, chunk, (int)n) != OK) {
-		free(chunk);
+		xfree(chunk);
 		return OK;
 	}
 	if (!c->hid[layer])
 		c->hid[layer] = xcalloc((size_t)c->total_tokens * dim, sizeof(float));
 	memcpy(c->hid[layer] + ((size_t)c->chunk_offset * dim), chunk, n * sizeof(float));
-	free(chunk);
+	xfree(chunk);
 	return OK;
 }
 
@@ -159,8 +160,8 @@ typedef struct {
 static void cross_side_free(cross_side *c) {
 	if (c->hid) {
 		for (int i = 0; i < c->n_layers; i++)
-			free(c->hid[i]);
-		free(c->hid);
+			xfree(c->hid[i]);
+		xfree(c->hid);
 	}
 	if (c->loaded) {
 		compute_scratch_free(&c->s);
@@ -303,7 +304,7 @@ static void cross_quant_summary(const char *path, char *out, size_t sz) {
 	gguf_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	snprintf(out, sz, "unknown");
-	if (gguf_load_metadata(&ctx, path) != OK)
+	if (loader_load_metadata(&ctx, path) != OK)
 		return;
 	size_t weights	 = 0;
 	size_t quantized = 0;
@@ -430,9 +431,9 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	}
 
 done:
-	free(prompt);
-	free(lr);
-	free(lt);
+	xfree(prompt);
+	xfree(lr);
+	xfree(lt);
 	cross_side_free(&r);
 	cross_side_free(&t);
 }

@@ -44,6 +44,8 @@ typedef struct {
 	size_t		*stop_lens;
 	size_t		 stop_max;
 
+	int enable_thinking;
+
 	chat_message *messages;
 	size_t		  n_messages;
 
@@ -93,9 +95,14 @@ typedef struct {
 
 	toolcall_scanner *tsc;
 
-	int	 generated;
-	int	 prompt_tokens;
-	char id[64];
+	int			  generated;
+	int			  prompt_tokens;
+	unsigned char u8_pend[2][4];
+	int			  u8_len[2];
+	uint64_t	  t_gen_start_us;
+	uint64_t	  t_first_us;
+	uint64_t	  t_end_us;
+	char		  id[64];
 } oa_gen;
 
 typedef struct req_ctx req_ctx;
@@ -170,6 +177,8 @@ struct openai_state {
 
 	char *model_id;
 	char *api_key;
+
+	bool default_thinking;
 
 	long		  created_at;
 	atomic_ullong req_counter;
@@ -335,10 +344,33 @@ static const char *parse_stop(json_object *root, oa_req_params *p) {
 	return "'stop' must be a string or an array of strings";
 }
 
+static int parse_enable_thinking(json_object *root) {
+	json_object *kw = json_get_obj(root, "chat_template_kwargs");
+	if (kw) {
+		int v = json_get_bool(kw, "enable_thinking", -1);
+		if (v >= 0)
+			return v;
+	}
+	int v = json_get_bool(root, "enable_thinking", -1);
+	if (v >= 0)
+		return v;
+	const char *effort = json_get_str(root, "reasoning_effort", NULL);
+	if (effort)
+		return strcmp(effort, "none") != 0 && strcmp(effort, "off") != 0;
+	json_object *thinking = json_get_obj(root, "thinking");
+	if (thinking) {
+		const char *type = json_get_str(thinking, "type", NULL);
+		if (type)
+			return strcmp(type, "disabled") != 0;
+	}
+	return -1;
+}
+
 static void parse_sampling_params(json_object *root, oa_req_params *p) {
-	p->stream		 = json_get_bool(root, "stream", false);
-	p->include_usage = false;
-	json_object *so	 = json_get_obj(root, "stream_options");
+	p->enable_thinking = parse_enable_thinking(root);
+	p->stream		   = json_get_bool(root, "stream", false);
+	p->include_usage   = false;
+	json_object *so	   = json_get_obj(root, "stream_options");
 	if (so)
 		p->include_usage = json_get_bool(so, "include_usage", false);
 
@@ -428,7 +460,7 @@ static const char *parse_tool_choice(json_object *root, oa_req_params *p) {
 		const char *s = json_object_get_string(tc);
 		if (strcmp(s, "none") && strcmp(s, "auto") && strcmp(s, "required"))
 			return "'tool_choice' must be 'none', 'auto', 'required', or an object";
-		free(p->tool_choice);
+		xfree(p->tool_choice);
 		p->tool_choice = xstrdup(s);
 		return NULL;
 	}
@@ -439,7 +471,7 @@ static const char *parse_tool_choice(json_object *root, oa_req_params *p) {
 		const char	*n2 = f2 ? json_get_str(f2, "name", NULL) : NULL;
 		if (strcmp(t2, "function") || !f2 || !n2)
 			return "'tool_choice' object must be {type:'function', function:{name:...}}";
-		free(p->tool_choice);
+		xfree(p->tool_choice);
 		p->tool_choice	   = xstrdup("required");
 		p->forced_function = xstrdup(n2);
 		return NULL;
@@ -526,18 +558,18 @@ static const char *parse_completion_request(json_object *root, oa_req_params *p)
 
 static void free_req_params(oa_req_params *p) {
 	for (size_t i = 0; i < p->n_messages; i++) {
-		free(p->messages[i].role);
-		free(p->messages[i].content);
-		free(p->messages[i].reasoning_content);
-		free(p->messages[i].tool_call_id);
-		free(p->messages[i].name);
+		xfree(p->messages[i].role);
+		xfree(p->messages[i].content);
+		xfree(p->messages[i].reasoning_content);
+		xfree(p->messages[i].tool_call_id);
+		xfree(p->messages[i].name);
 	}
-	free(p->messages);
-	free(p->prompt);
-	free(p->tool_choice);
-	free(p->forced_function);
-	free(p->stop_needles);
-	free(p->stop_lens);
+	xfree(p->messages);
+	xfree(p->prompt);
+	xfree(p->tool_choice);
+	xfree(p->forced_function);
+	xfree(p->stop_needles);
+	xfree(p->stop_lens);
 	memset(p, 0, sizeof(*p));
 }
 
@@ -551,18 +583,18 @@ static void rc_unref(req_ctx *rc) {
 	sb_free(&rc->body);
 	json_object_put(rc->body_json);
 	for (size_t i = 0; i < rc->gen.q_len; i++)
-		free(rc->gen.queue[i].data);
-	free(rc->gen.queue);
-	free(rc->gen.content.p);
-	free(rc->gen.reasoning.p);
-	free(rc->gen.stop_window);
+		xfree(rc->gen.queue[i].data);
+	xfree(rc->gen.queue);
+	xfree(rc->gen.content.p);
+	xfree(rc->gen.reasoning.p);
+	xfree(rc->gen.stop_window);
 	toolcall_scanner_free(rc->gen.tsc);
 	pthread_mutex_destroy(&rc->gen.q_mtx);
 	pthread_cond_destroy(&rc->gen.q_cv);
 	free_req_params(&rc->params);
 	decision_request_free(&rc->decision);
 	json_object_put(rc->answers);
-	free(rc);
+	xfree(rc);
 }
 
 static req_ctx *rc_new(openai_state *st) {
@@ -635,6 +667,26 @@ static json_object *chunk_head(oa_gen *g, const char *object) {
 	return chunk;
 }
 
+static void append_timings(json_object *root, const oa_gen *g) {
+	if (!g->t_first_us || g->t_end_us < g->t_first_us)
+		return;
+	double		 prompt_ms	  = (double)(g->t_first_us - g->t_gen_start_us) / 1e3;
+	double		 predicted_ms = (double)(g->t_end_us - g->t_first_us) / 1e3;
+	json_object *t			  = json_object_new_object();
+	json_object_object_add(t, "prompt_n", json_object_new_int(g->prompt_tokens));
+	json_object_object_add(t, "prompt_ms", json_object_new_double(prompt_ms));
+	json_object_object_add(
+		t, "prompt_per_second",
+		json_object_new_double(prompt_ms > 0 ? g->prompt_tokens * 1e3 / prompt_ms : 0));
+	json_object_object_add(t, "predicted_n", json_object_new_int(g->generated));
+	json_object_object_add(t, "predicted_ms", json_object_new_double(predicted_ms));
+	json_object_object_add(t, "predicted_per_second",
+						   json_object_new_double(g->generated > 1 && predicted_ms > 0
+													  ? (g->generated - 1) * 1e3 / predicted_ms
+													  : 0));
+	json_object_object_add(root, "timings", t);
+}
+
 static void append_usage(json_object *root, int prompt_tokens, int completion_tokens) {
 	json_object *usage = json_object_new_object();
 	json_set_int(usage, "prompt_tokens", prompt_tokens);
@@ -693,6 +745,7 @@ static json_object *build_completion_body(req_ctx *rc, bool chat_api) {
 	json_object_array_add(choices, choice);
 	json_object_object_add(root, "choices", choices);
 	append_usage(root, g->prompt_tokens, g->generated);
+	append_timings(root, g);
 	return root;
 }
 
@@ -780,7 +833,47 @@ static void sse_ensure_preamble(oa_gen *g) {
 		sse_text_delta(g, "", 0, NULL);
 }
 
+static size_t utf8_safe_len(const unsigned char *s, size_t n) {
+	size_t k = 0;
+	while (k < n && k < 3 && (s[n - 1 - k] & 0xC0) == 0x80)
+		k++;
+	if (k == n)
+		return n;
+	unsigned char lead = s[n - 1 - k];
+	size_t		  need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+	return need > k + 1 ? n - 1 - k : n;
+}
+
+static void sse_emit_delta(oa_gen *g, bool reasoning, const char *piece, size_t n);
+
 static void sse_send_delta(oa_gen *g, bool reasoning, const char *piece, size_t n) {
+	int			   slot	 = reasoning ? 1 : 0;
+	int			   plen	 = g->u8_len[slot];
+	size_t		   total = (size_t)plen + n;
+	unsigned char *buf	 = malloc(total ? total : 1);
+	if (!buf)
+		return;
+	memcpy(buf, g->u8_pend[slot], (size_t)plen);
+	memcpy(buf + plen, piece, n);
+	size_t safe		= utf8_safe_len(buf, total);
+	g->u8_len[slot] = (int)(total - safe);
+	memcpy(g->u8_pend[slot], buf + safe, total - safe);
+	if (safe)
+		sse_emit_delta(g, reasoning, (const char *)buf, safe);
+	xfree(buf);
+}
+
+static void sse_flush_utf8(oa_gen *g) {
+	for (int slot = 0; slot < 2; slot++) {
+		int plen = g->u8_len[slot];
+		if (plen <= 0)
+			continue;
+		g->u8_len[slot] = 0;
+		sse_emit_delta(g, slot == 1, (const char *)g->u8_pend[slot], (size_t)plen);
+	}
+}
+
+static void sse_emit_delta(oa_gen *g, bool reasoning, const char *piece, size_t n) {
 	sse_ensure_preamble(g);
 	if (gen_dead(g))
 		return;
@@ -888,6 +981,9 @@ static void gen_on_token(int32_t id, const char *piece, int n, void *ud) {
 		return;
 	}
 
+	if (!g->t_first_us)
+		g->t_first_us = time_us();
+
 	if (!g->chat_api) {
 		sb_putb(&g->content, piece, (size_t)n);
 		check_stop_sequences(g);
@@ -944,6 +1040,9 @@ static void gen_on_token(int32_t id, const char *piece, int n, void *ud) {
 static void sse_finish_stream(oa_gen *g) {
 	const char *finish = compute_finish_reason(g);
 
+	if (!gen_dead(g))
+		sse_flush_utf8(g);
+
 	if (!gen_dead(g)) {
 		if (g->chat_api) {
 			sse_ensure_preamble(g);
@@ -958,6 +1057,7 @@ static void sse_finish_stream(oa_gen *g) {
 				chunk_head(g, g->chat_api ? "chat.completion.chunk" : "text_completion");
 			json_object_object_add(chunk, "choices", json_object_new_array());
 			append_usage(chunk, g->prompt_tokens, g->generated);
+			append_timings(chunk, g);
 			sse_push_chunk(g, chunk);
 		}
 
@@ -994,6 +1094,11 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 	g->generation_done	 = false;
 	g->prompt_tokens	 = 0;
 	g->generated		 = 0;
+	g->u8_len[0]		 = 0;
+	g->u8_len[1]		 = 0;
+	g->t_gen_start_us	 = time_us();
+	g->t_first_us		 = 0;
+	g->t_end_us			 = 0;
 	sb_reset(&g->content);
 	sb_reset(&g->reasoning);
 
@@ -1019,6 +1124,9 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 		}
 
 		if (chat_api) {
+			c->chat.enable_thinking = rc->params.enable_thinking >= 0
+										  ? rc->params.enable_thinking != 0
+										  : rc->st->default_thinking;
 			chat_template_set_tools(&c->chat, rc->params.tools, rc->params.tool_choice);
 			if (rc->params.forced_function)
 				INFO("tool_choice: function '%s' requested; running in best-effort "
@@ -1053,6 +1161,7 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 											  gen_on_token, g);
 		}
 		c->interrupt	 = 0;
+		g->t_end_us		 = time_us();
 		g->prompt_tokens = c->last_prompt_tokens;
 		pthread_mutex_lock(&g->q_mtx);
 		g->generation_done = true;
@@ -1104,7 +1213,7 @@ static ssize_t sse_read_cb(void *cls, uint64_t pos, char *buf, size_t max) {
 		memcpy(buf, f + g->q_off, n);
 		g->q_off += n;
 		if (g->q_off == g->queue[0].len) {
-			free(f);
+			xfree(f);
 			memmove(g->queue, g->queue + 1, (g->q_len - 1) * sizeof(*g->queue));
 			g->q_len--;
 			g->q_off = 0;
@@ -1252,9 +1361,9 @@ static void job_free(openai_state *st, oa_job *j) {
 		return;
 	INFO("job_free j=%p chain=%p", (void *)j, (void *)j->chain);
 	if (j->chain)
-		free(j->chain);
+		xfree(j->chain);
 	rc_unref(j->rc);
-	free(j);
+	xfree(j);
 }
 
 static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
@@ -1263,7 +1372,7 @@ static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
 	for (size_t i = 0; i < cts->n_messages; i++)
 		h = oa_message_hash(h, &cts->messages[i]);
 	s->full_hash = h;
-	free(j->chain);
+	xfree(j->chain);
 	j->chain  = NULL;
 	s->n_msgs = cts->n_messages;
 }
@@ -1296,7 +1405,7 @@ static oa_slot *job_pick_slot(openai_state *st, oa_job *j, bool *matched) {
 	if (r > 0)
 		n += r;
 	oa_slot *slot = slot_pick_text(st, ids, n, matched);
-	free(ids);
+	xfree(ids);
 	return slot;
 }
 
@@ -1362,8 +1471,7 @@ static bool decode_batch_on_device(openai_state *st, const oa_decode_batch *b) {
 		return false;
 	for (int i = 0; i < b->n; i++) {
 		oa_task *t = b->tasks[i];
-		if (t->decode_logits || !t->slot->sess.backend->sample ||
-			!context_can_sample_on_device(&t->slot->sess))
+		if (t->decode_logits || !context_can_sample_on_device(&t->slot->sess))
 			return false;
 	}
 	return true;
@@ -1482,7 +1590,7 @@ static bool task_start(openai_state *st, oa_job *j) {
 	int rc	   = server_task_create(&t->runner, TASK_STACK_BYTES, task_main, t);
 	if (rc != 0) {
 		ERROR("server: failed to start generation task: %s", strerror(rc));
-		free(t);
+		xfree(t);
 		fail_job(st, j);
 		return true;
 	}
@@ -1504,7 +1612,7 @@ static void task_finish(openai_state *st, int idx) {
 	t->slot->sess.yield_ud		 = NULL;
 	t->slot->sess.decode_step	 = NULL;
 	t->slot->sess.decode_step_ud = NULL;
-	free(t);
+	xfree(t);
 	st->tasks[idx] = st->tasks[--st->n_tasks];
 }
 
@@ -1835,7 +1943,24 @@ static enum MHD_Result route_models(openai_state *st, struct MHD_Connection *con
 	return respond_json(conn, MHD_HTTP_OK, models_body(st));
 }
 
+static enum MHD_Result route_props(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
+								   const char *url, const char *method) {
+	(void)rc;
+	(void)url;
+	(void)method;
+	if (!check_auth(st, conn))
+		return respond_auth_failure(st, conn);
+	json_object *root = json_object_new_object();
+	json_object *dgs  = json_object_new_object();
+	json_set_int(dgs, "n_ctx", st->ctx->n_ctx);
+	json_object_object_add(root, "default_generation_settings", dgs);
+	json_set_str(root, "model_alias", st->model_id);
+	json_set_str(root, "build_info", "kappai");
+	return respond_json(conn, MHD_HTTP_OK, root);
+}
+
 static const route routes[] = {
+	{"GET", "/props", route_props},
 	{"GET", "/health", route_health},
 	{"GET", "/", route_root},
 	{"POST", "/v1/chat/completions", route_chat_completions},
@@ -1902,13 +2027,14 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 		st->decision = decision_open(&ctx->m.gctx, err, sizeof(err));
 		if (!st->decision) {
 			ERROR("openai: %s", err);
-			free(st);
+			xfree(st);
 			return NULL;
 		}
 	}
-	st->model_id   = derive_model_id(config_get()->model ? config_get()->model : "unknown");
-	st->api_key	   = args->server_api_key ? xstrdup(args->server_api_key) : NULL;
-	st->created_at = (long)time(NULL);
+	st->model_id		 = derive_model_id(config_get()->model ? config_get()->model : "unknown");
+	st->api_key			 = args->server_api_key ? xstrdup(args->server_api_key) : NULL;
+	st->default_thinking = ctx->chat.enable_thinking;
+	st->created_at		 = (long)time(NULL);
 	atomic_store_explicit(&st->req_counter, 0, memory_order_relaxed);
 	atomic_store_explicit(&st->shutting_down, false, memory_order_relaxed);
 	pthread_mutex_init(&st->sch_mtx, NULL);
@@ -1921,14 +2047,14 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	if (context_slot_init(&st->slots[0].sess, st->ctx) != OK) {
 		ERROR("openai: failed to allocate base session slot");
 		context_slot_free(&st->slots[0].sess);
-		free(st->slots);
-		free(st->tasks);
-		free(st->model_id);
-		free(st->api_key);
+		xfree(st->slots);
+		xfree(st->tasks);
+		xfree(st->model_id);
+		xfree(st->api_key);
 		decision_close(st->decision);
 		pthread_mutex_destroy(&st->sch_mtx);
 		pthread_cond_destroy(&st->sch_cv);
-		free(st);
+		xfree(st);
 		return NULL;
 	}
 	st->slots[0].used	 = true;
@@ -1946,14 +2072,14 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 		ERROR("openai: failed to start scheduler worker");
 		context_slot_free(&st->slots[0].sess);
 		context_release_thread(st->ctx);
-		free(st->slots);
-		free(st->tasks);
-		free(st->model_id);
-		free(st->api_key);
+		xfree(st->slots);
+		xfree(st->tasks);
+		xfree(st->model_id);
+		xfree(st->api_key);
 		decision_close(st->decision);
 		pthread_mutex_destroy(&st->sch_mtx);
 		pthread_cond_destroy(&st->sch_cv);
-		free(st);
+		xfree(st);
 		return NULL;
 	}
 	INFO("openai: model=%s api-key=%s slots=%d tasks=%s", st->model_id,
@@ -2035,19 +2161,19 @@ void openai_free(openai_state *st) {
 	for (int i = 0; i < st->n_slots; i++)
 		if (st->slots[i].owns)
 			context_slot_free(&st->slots[i].sess);
-	free(st->slots);
-	free(st->tasks);
-	free(st->decode.tasks);
-	free(st->decode.tokens);
-	free(st->decode.positions);
-	free(st->decode.caches);
-	free(st->decode.logits);
+	xfree(st->slots);
+	xfree(st->tasks);
+	xfree(st->decode.tasks);
+	xfree(st->decode.tokens);
+	xfree(st->decode.positions);
+	xfree(st->decode.caches);
+	xfree(st->decode.logits);
 	jobs_cancel(st);
-	free(st->bind_addr);
-	free(st->model_id);
-	free(st->api_key);
+	xfree(st->bind_addr);
+	xfree(st->model_id);
+	xfree(st->api_key);
 	decision_close(st->decision);
 	pthread_mutex_destroy(&st->sch_mtx);
 	pthread_cond_destroy(&st->sch_cv);
-	free(st);
+	xfree(st);
 }

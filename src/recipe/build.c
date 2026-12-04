@@ -233,16 +233,16 @@ model_recipe *recipe_build(const struct model *m) {
 void recipe_free(model_recipe *r) {
 	if (!r)
 		return;
-	free(r->pre_ops);
-	free(r->layer.ops);
-	free(r->post_ops);
-	free(r->per_layer_ops);
+	xfree(r->pre_ops);
+	xfree(r->layer.ops);
+	xfree(r->post_ops);
+	xfree(r->per_layer_ops);
 	exec_plan_free(r->exec);
 	graph_set_free(r->graphs);
 	mem_plan_free(r->mem);
 	part_plan_free(r->part);
 	memset(r, 0, sizeof(*r));
-	free(r);
+	xfree(r);
 }
 
 const weight_ref WEIGHT_REF_NONE = {0};

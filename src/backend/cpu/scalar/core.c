@@ -57,8 +57,18 @@ typedef struct {
 	float		 scale;
 } mla_job;
 
+static const cpu_features g_features;
+
+const cpu_features *cpu_features_get(void) {
+	return &g_features;
+}
+
+const char *cpu_arch_name(void) {
+	return "generic";
+}
+
 void detect_features(char *buf, size_t cap) {
-	snprintf(buf, cap, "generic");
+	snprintf(buf, cap, "scalar");
 }
 
 static void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos,
@@ -224,7 +234,7 @@ static void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 			}
 		}
 		if (csp != cs)
-			free(csp);
+			xfree(csp);
 	}
 }
 
@@ -1441,11 +1451,9 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 		for (int p = 0; p < pairs; p++) {
 			float o0 = o_g[p * 2];
 			float o1 = o_g[p * 2 + 1];
-			float l	 = l_g[p];
 			for (int g = 1; g < split_groups; g++) {
 				o0 += o_g[((size_t)g * pairs + p) * 2];
 				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-				l += l_g[(size_t)g * pairs + p];
 			}
 			o_s[((size_t)split * pairs + p) * 2]	 = o0;
 			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
@@ -1493,12 +1501,12 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			out_h[2 * p + 1] = o1 * inv_l;
 		}
 	}
-	free(o_s);
-	free(l_s);
-	free(m_s);
-	free(o_g);
-	free(l_g);
-	free(scor);
-	free(etl);
-	free(red);
+	xfree(o_s);
+	xfree(l_s);
+	xfree(m_s);
+	xfree(o_g);
+	xfree(l_g);
+	xfree(scor);
+	xfree(etl);
+	xfree(red);
 }

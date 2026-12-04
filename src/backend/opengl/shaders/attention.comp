@@ -111,12 +111,16 @@ void main(void) {
 	int	 tok_in_pass  = int(tid) / LANES;
 
 	vec2 o_acc[MAX_PAIR_SLOTS];
-	for (int j = 0; j < MAX_PAIR_SLOTS; j++)
-		o_acc[j] = vec2(0.0);
+	vec2 o_acc2[MAX_PAIR_SLOTS];
+	for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
+		o_acc[j]  = vec2(0.0);
+		o_acc2[j] = vec2(0.0);
+	}
 
 	float neg_inf = uintBitsToFloat(0xFF800000u);
 	float m_run	  = neg_inf;
 	float l_part  = 0.0;
+	float l_part2 = 0.0;
 
 	for (int t0 = t_begin; t0 < t_end; t0 += ATTN_WG) {
 		int len = min(ATTN_WG, t_end - t0);
@@ -155,10 +159,29 @@ void main(void) {
 		barrier();
 
 		l_part *= alpha;
+		l_part2 *= alpha;
 		if (v_active) {
-			for (int j = 0; j < MAX_PAIR_SLOTS; j++)
+			for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
 				o_acc[j] *= alpha;
-			for (int t = slot_group; t < len; t += split_groups) {
+				o_acc2[j] *= alpha;
+			}
+			int t = slot_group;
+			for (; t + split_groups < len; t += split_groups * 2) {
+				float e0 = e_tile[t];
+				float e1 = e_tile[t + split_groups];
+				uint  r0 = kv_base + uint(t0 + t) * row_stride;
+				uint  r1 = kv_base + uint(t0 + t + split_groups) * row_stride;
+				for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
+					int p = slot_pair + j * ATTN_WG;
+					if (p >= pairs)
+						break;
+					o_acc[j] += e0 * v_pair(r0, p);
+					o_acc2[j] += e1 * v_pair(r1, p);
+				}
+				l_part += e0;
+				l_part2 += e1;
+			}
+			if (t < len) {
 				float e	  = e_tile[t];
 				uint  row = kv_base + uint(t0 + t) * row_stride;
 				for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
@@ -172,6 +195,10 @@ void main(void) {
 		}
 		barrier();
 	}
+
+	for (int j = 0; j < MAX_PAIR_SLOTS; j++)
+		o_acc[j] += o_acc2[j];
+	l_part += l_part2;
 
 	uint pbase	   = (h * uint(u_n_splits) + uint(split)) * uint(head_dim + 2);
 	bool final_out = u_n_splits == 1;

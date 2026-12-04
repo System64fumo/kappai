@@ -121,6 +121,13 @@ static const op_requirement OP_REQUIREMENTS[OP_KIND_COUNT] =
 				.reads	 = {OP_TOUCH_IN0, OP_TOUCH_IN1},
 				.writes	 = {OP_TOUCH_OUT},
 			},
+		[OP_RMSNORM_MATMUL] =
+			{
+				.name		= "rmsnorm_matmul",
+				.layer_geom = 1,
+				.reads		= {OP_TOUCH_IN0},
+				.writes		= {OP_TOUCH_OUT, OP_TOUCH_OUT1, OP_TOUCH_OUT2, OP_TOUCH_IN3},
+			},
 		[OP_MATMUL] =
 			{
 				.name	 = "matmul",
@@ -128,6 +135,15 @@ static const op_requirement OP_REQUIREMENTS[OP_KIND_COUNT] =
 				.slot0	 = OP_FN_SLOT(matmul),
 				.slot1	 = OP_NO_SLOT,
 				.reads	 = {OP_TOUCH_IN0},
+				.writes	 = {OP_TOUCH_OUT},
+			},
+		[OP_MATMUL_GATE] =
+			{
+				.name	 = "matmul_gate",
+				.fn_name = "matmul",
+				.slot0	 = OP_FN_SLOT(matmul),
+				.slot1	 = OP_NO_SLOT,
+				.reads	 = {OP_TOUCH_IN0, OP_TOUCH_IN1},
 				.writes	 = {OP_TOUCH_OUT},
 			},
 		[OP_MATMUL_MULTI] =
@@ -566,8 +582,8 @@ int recipe_op_touch(const recipe_op *op, uint8_t *reads, int *n_reads, uint8_t *
 }
 
 static int matmul_op_uses_substage(op_kind k) {
-	return k == OP_MATMUL || k == OP_MATMUL_MULTI || k == OP_MATMUL_RESIDUAL ||
-		   k == OP_MATMUL_FFN_DOWN;
+	return k == OP_MATMUL || k == OP_MATMUL_GATE || k == OP_MATMUL_MULTI ||
+		   k == OP_MATMUL_RESIDUAL || k == OP_MATMUL_FFN_DOWN || k == OP_RMSNORM_MATMUL;
 }
 
 void recipe_refine_matmul_stages(recipe_op *ops, int n_ops) {

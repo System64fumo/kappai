@@ -1,6 +1,6 @@
 #include "hf_meta.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 
 #include <stdbool.h>
 #include <stdint.h>

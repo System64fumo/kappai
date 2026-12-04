@@ -101,15 +101,27 @@ static _Thread_local int tpool_cur_cpu	  = -1;
 static pthread_once_t	 tlocal_once	  = PTHREAD_ONCE_INIT;
 static pthread_key_t	 tlocal_key;
 
+#if defined(__linux__)
+static cpu_set_t			   tpool_base_affinity;
+static bool					   tpool_base_affinity_valid;
+static _Thread_local cpu_set_t tpool_saved_affinity;
+static _Thread_local bool	   tpool_saved_affinity_valid;
+
+__attribute__((constructor)) static void tpool_capture_base_affinity(void) {
+	tpool_base_affinity_valid =
+		sched_getaffinity(0, sizeof(tpool_base_affinity), &tpool_base_affinity) == 0;
+}
+#endif
+
 static void tlocal_cleanup(void *v) {
 	tlocal_slot *s = v;
 	while (s) {
 		if (s->ptr && *s->ptr) {
-			free(*s->ptr);
+			xfree(*s->ptr);
 			*s->ptr = NULL;
 		}
 		tlocal_slot *n = s->next;
-		free(s);
+		xfree(s);
 		s = n;
 	}
 }
@@ -137,6 +149,11 @@ void tlocal_free_all(void) {
 
 static bool tpool_pin_current(int cpu) {
 #if defined(__linux__)
+	if (!tpool_saved_affinity_valid) {
+		if (sched_getaffinity(0, sizeof(tpool_saved_affinity), &tpool_saved_affinity) != 0)
+			return false;
+		tpool_saved_affinity_valid = true;
+	}
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(cpu, &set);
@@ -144,6 +161,23 @@ static bool tpool_pin_current(int cpu) {
 #else
 	(void)cpu;
 	return false;
+#endif
+}
+
+void tpool_restore_current_affinity(void) {
+#if defined(__linux__)
+	if (!tpool_saved_affinity_valid)
+		return;
+	sched_setaffinity(0, sizeof(tpool_saved_affinity), &tpool_saved_affinity);
+	tpool_saved_affinity_valid = false;
+	tpool_cur_cpu			   = -1;
+#endif
+}
+
+static void tpool_worker_affinity(void) {
+#if defined(__linux__)
+	if (tpool_base_affinity_valid)
+		sched_setaffinity(0, sizeof(tpool_base_affinity), &tpool_base_affinity);
 #endif
 }
 
@@ -340,7 +374,9 @@ static void *tpool_worker_main(void *arg) {
 	tpool_thread_arg *a	   = (tpool_thread_arg *)arg;
 	tpool			 *pool = a->pool;
 	int				  tid  = (int)a->tid;
-	free(a);
+	xfree(a);
+
+	tpool_worker_affinity();
 
 	int last_seen = 0;
 	for (;;) {
@@ -433,7 +469,7 @@ tpool *tpool_create(const tpool_member *members, int n_threads) {
 		arg->tid			  = i;
 		int rc				  = pthread_create(&pool->threads[i], NULL, tpool_worker_main, arg);
 		if (rc != 0) {
-			free(arg);
+			xfree(arg);
 			atomic_store_explicit(&pool->sync.shutdown, 1, memory_order_release);
 			pthread_mutex_lock(&pool->wake_mtx);
 			pthread_cond_broadcast(&pool->wake_cv);
@@ -505,8 +541,8 @@ void tpool_destroy(tpool *pool) {
 	pthread_mutex_destroy(&pool->done_mtx);
 	pthread_cond_destroy(&pool->wake_cv);
 	pthread_cond_destroy(&pool->done_cv);
-	free(pool->slot);
-	free(pool);
+	xfree(pool->slot);
+	xfree(pool);
 }
 
 int tpool_n_threads(const tpool *pool) {

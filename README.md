@@ -21,7 +21,7 @@ See [benchmarks](docs/benchmarks.md) for some examples.
 - CPU inference tuned for `aarch64` and `x86_64`
 - Vulkan and OpenGL backends
 - Experimental rk3588 NPU backend
-- A smart highly tunable scheduler (Beta)
+- A smart highly tunable scheduler
 - Cooperative prefill (Experimental)
 - Networked clustering
 - MoE expert streaming

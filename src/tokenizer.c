@@ -1387,21 +1387,21 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 }
 
 void tokenizer_free(tokenizer *t) {
-	free(t->tokens);
-	free(t->token_id_to_byte);
-	free(t->token_decoded_len);
-	free(t->decoded_off);
-	free(t->decoded_pool);
-	free((void *)t->hash);
-	free((void *)t->merge_hash);
-	free(t->merge_token_ids);
+	xfree(t->tokens);
+	xfree(t->token_id_to_byte);
+	xfree(t->token_decoded_len);
+	xfree(t->decoded_off);
+	xfree(t->decoded_pool);
+	xfree((void *)t->hash);
+	xfree((void *)t->merge_hash);
+	xfree(t->merge_token_ids);
 	str_arena_free(&t->chunk_cache_pool);
-	free(t->chunk_cache);
-	free(t->special_ids);
-	free(t->special_by_first_byte);
-	free(t->bpe_pcs_cache);
-	free(t->bpe_work);
-	free(t->bpe_arena);
+	xfree(t->chunk_cache);
+	xfree(t->special_ids);
+	xfree(t->special_by_first_byte);
+	xfree(t->bpe_pcs_cache);
+	xfree(t->bpe_work);
+	xfree(t->bpe_arena);
 	sb_free(&t->bpe_sp);
 	sb_free(&t->gpt2_scratch);
 	memset(t, 0, sizeof(*t));

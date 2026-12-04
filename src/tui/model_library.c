@@ -120,7 +120,7 @@ void model_lib_load(model_lib *lib) {
 }
 
 void model_lib_free(model_lib *lib) {
-	free(lib->items);
+	xfree(lib->items);
 	lib->items = NULL;
 	lib->count = 0;
 }

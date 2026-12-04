@@ -2,7 +2,7 @@
 #define RECIPE_CONV_H
 
 #include "backend/backend.h"
-#include "weights.h"
+#include "loader/weights.h"
 
 typedef struct {
 	weight w;

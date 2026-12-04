@@ -402,6 +402,21 @@ static status_code matmul_softcap_apply(exec_ctx *ctx, backend *a, float cap, in
 	return t->softcap(t, exec_slot(ctx, ctx->op->out), cap, n * ctx->rows.n_rows);
 }
 
+status_code op_matmul_gate(exec_ctx *ctx) {
+	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
+	backend		 *a	 = exec_layer_backend(ctx);
+	weight_ref	 *wr = exec_weight_ref(ctx, ctx->op->w_idx);
+	int			  n	 = ctx->op->u.matmul.n;
+	int			  k	 = ctx->op->u.matmul.k;
+	status_code	  st = ERR_UNSUPPORTED;
+	if (a->matmul_gate_batch)
+		st = a->matmul_gate_batch(a, &wr->buf, wr->type, exec_slot(ctx, ctx->op->in[0]),
+								  exec_slot(ctx, ctx->op->in[1]), exec_slot(ctx, ctx->op->out), n,
+								  k, ctx->rows.n_rows);
+	profile_end(&ctx->s->prof, &ps);
+	return st;
+}
+
 status_code op_matmul_plain(exec_ctx *ctx) {
 	const recipe_op *op	  = ctx->op;
 	weight_ref		*wref = exec_weight_ref(ctx, op->w_idx);
@@ -593,6 +608,45 @@ status_code op_kv_put(exec_ctx *ctx) {
 	return st;
 }
 
+static status_code attention_multi_run(exec_ctx *ctx, backend *a, buffer *q_all, buffer *o_all,
+									   const exec_segments *seg, int use_swa) {
+	int	  n_heads			= ctx->op->u.attention.n_heads;
+	int	  n_kv_heads		= ctx->op->u.attention.n_kv_heads;
+	int	  head_dim			= ctx->op->u.attention.head_dim;
+	float scale				= ctx->op->u.attention.scale;
+	int	  sliding_window	= ctx->op->u.attention.sliding_window;
+	int	  n_kv_heads_active = ctx->op->u.attention.n_kv_heads_active;
+	int	  kv_layer =
+		ctx->m->arch_info->has_variable_layer_dims ? ctx->op->u.attention.kv_layer : ctx->li;
+	attn_batch_call *calls = xmalloc((size_t)seg->n_calls * sizeof(*calls));
+	status_code		 st	   = OK;
+	for (int c = 0; c < seg->n_calls && st == OK; c++) {
+		kvcache *cache = exec_segment_cache(ctx, c);
+		buffer	*kb;
+		buffer	*vb;
+		int		 kv_slot;
+		kvcache_attn_view(cache, ctx->m, ctx->li, kv_layer, &kb, &vb, &kv_slot);
+		backend *kv_owner = kb->owner ? kb->owner : cache->backend;
+		if (a != kv_owner && !backend_has_cap(kv_owner, BCAP_IS_HOST) &&
+			!backend_has_cap(kv_owner, BCAP_HOST_VISIBLE_BUFFERS)) {
+			st = ERR_UNSUPPORTED;
+			break;
+		}
+		calls[c] = (attn_batch_call){.k			= kb,
+									 .v			= vb,
+									 .layer		= kv_slot,
+									 .pos_start = exec_segment_pos(ctx, c),
+									 .row0		= exec_seg_row0(seg, c),
+									 .rows		= exec_seg_rows(seg, c)};
+	}
+	if (st == OK)
+		st = a->attention_batch_multi(a, q_all, o_all, calls, seg->n_calls, n_heads, n_kv_heads,
+									  head_dim, ctx->flash_attn, scale, n_kv_heads_active,
+									  use_swa ? sliding_window : 0);
+	xfree(calls);
+	return st;
+}
+
 static status_code attention_run(exec_ctx *ctx, backend *a, int use_swa) {
 	int	  n_heads			= ctx->op->u.attention.n_heads;
 	int	  n_kv_heads		= ctx->op->u.attention.n_kv_heads;
@@ -607,6 +661,12 @@ static status_code attention_run(exec_ctx *ctx, backend *a, int use_swa) {
 	buffer		 *q_all = batch_slot(ctx->bs, ctx->op->in[0]);
 	buffer		 *o_all = batch_slot(ctx->bs, ctx->op->out);
 	status_code	  st	= OK;
+	if (seg.n_calls > 1 && !ctx->rows.seg_rows && a->attention_batch_multi) {
+		st = attention_multi_run(ctx, a, q_all, o_all, &seg, use_swa);
+		if (st != ERR_UNSUPPORTED)
+			return st;
+		st = OK;
+	}
 	for (int c = 0; c < seg.n_calls && st == OK; c++) {
 		buffer	 q_view = batch_row_view(q_all, exec_seg_row0(&seg, c), n_heads * head_dim);
 		buffer	 o_view = batch_row_view(o_all, exec_seg_row0(&seg, c), n_heads * head_dim);
@@ -795,8 +855,19 @@ status_code op_softcap(exec_ctx *ctx) {
 status_code op_logits_readback(exec_ctx *ctx) {
 	if (!ctx->logits_out)
 		return OK;
-	ensure_sync(ctx->m->backend);
 	buffer *logits = exec_slot(ctx, ctx->op->in[0]);
+	if (ctx->m->final_logit_softcap > 0.0f) {
+		backend *owner = logits->owner ? logits->owner : ctx->m->backend;
+		backend *t	   = owner->softcap ? owner : backend_host();
+		if (!t || !t->softcap)
+			return ERR_UNSUPPORTED;
+		ensure_sync(owner);
+		status_code st = t->softcap(t, logits, ctx->m->final_logit_softcap,
+									ctx->rows.n_rows * model_output_size(ctx->m));
+		if (st != OK)
+			return st;
+	}
+	ensure_sync(ctx->m->backend);
 	return logits->owner->buffer_read_f32(logits->owner, logits, ctx->logits_out,
 										  ctx->rows.n_rows * model_output_size(ctx->m));
 }
@@ -1215,4 +1286,97 @@ static status_code batch_copy_k_to_v(model *m, batch_scratch *bs, int n_tokens, 
 	buffer	*vb = &bs->pair[v_slot].b;
 
 	return copy_k_to_v_buffers(a, kb, vb, kv_row_stride, kv_row_stride, n_tokens, &bs->copy_tmp);
+}
+
+status_code op_rmsnorm_matmul(exec_ctx *ctx) {
+	profile_scope	 ps	   = profile_begin(&ctx->s->prof, ctx->op->stage);
+	backend			*a	   = exec_layer_backend(ctx);
+	const recipe_op *op	   = ctx->op;
+	const buffer	*x	   = exec_slot(ctx, op->in[0]);
+	const buffer	*gamma = exec_weight(ctx, op->w_idx2);
+	buffer			*tmp   = batch_slot(ctx->bs, op->in[3]);
+	const buffer	*ws[3];
+	uint32_t		 wts[3];
+	buffer			*ys[3];
+	int				 ns[3];
+	int				 n_mats = 1;
+	int				 k		= 0;
+	int				 n		= ctx->m->dim;
+	int				 rows	= ctx->rows.n_rows;
+
+	if (op->inner_kind == OP_MATMUL) {
+		weight_ref *wr = exec_weight_ref(ctx, op->w_idx);
+		ws[0]		   = &wr->buf;
+		wts[0]		   = wr->type;
+		ys[0]		   = batch_slot(ctx->bs, op->out);
+		ns[0]		   = op->u.matmul.n;
+		k			   = op->u.matmul.k;
+	} else if (op->inner_kind == OP_MATMUL_MULTI) {
+		const layer_weights *lw = &ctx->m->layers[ctx->li];
+		const int			*no = op->u.matmul_multi.n_out;
+		if (op->w_idx == WIDX_WQ) {
+			ws[0]  = &lw->wq.buf;
+			ws[1]  = &lw->wk.buf;
+			ws[2]  = &lw->wv.buf;
+			wts[0] = lw->wq.type;
+			wts[1] = lw->wk.type;
+			wts[2] = lw->wv.type;
+			ys[0]  = batch_slot(ctx->bs, op->out);
+			ys[1]  = batch_slot(ctx->bs, op->out1);
+			ys[2]  = batch_slot(ctx->bs, op->out2);
+			n_mats = op->u.matmul_multi.v_from_k ? 2 : 3;
+			k	   = op->u.matmul_multi.k;
+		} else if (op->w_idx == WIDX_GATE) {
+			ws[0]  = &lw->gate_w.buf;
+			ws[1]  = &lw->up_w.buf;
+			wts[0] = lw->gate_w.type;
+			wts[1] = lw->up_w.type;
+			ys[0]  = batch_slot(ctx->bs, op->out);
+			ys[1]  = batch_slot(ctx->bs, op->out1);
+			n_mats = 2;
+			k	   = op->u.matmul_multi.k;
+		} else {
+			profile_end(&ctx->s->prof, &ps);
+			return ERR_INVALID_ARG;
+		}
+		for (int i = 0; i < n_mats; i++)
+			ns[i] = no[i];
+	} else {
+		profile_end(&ctx->s->prof, &ps);
+		return ERR_INVALID_ARG;
+	}
+
+	status_code st = ERR_UNSUPPORTED;
+	if (a->rmsnorm_matmul_batch)
+		st = a->rmsnorm_matmul_batch(a, x, gamma, tmp, ws, wts, ys, ns, n_mats, n, k, op->norm_eps,
+									 rows);
+	if (st == ERR_UNSUPPORTED) {
+		backend *nb = a->rmsnorm_batch ? a : backend_host();
+		if (!nb || !nb->rmsnorm_batch) {
+			profile_end(&ctx->s->prof, &ps);
+			return ERR_UNSUPPORTED;
+		}
+		if (nb != a)
+			ensure_sync(a);
+		st = nb->rmsnorm_batch(nb, x, gamma, tmp, n, op->norm_eps, rows);
+		if (st == OK) {
+			recipe_op inner = *op;
+			inner.kind		= op->inner_kind;
+			inner.in[0]		= op->in[3];
+			exec_ctx ictx	= *ctx;
+			ictx.op			= &inner;
+			st = inner.kind == OP_MATMUL ? op_matmul_plain(&ictx) : matmul_multi_batch_body(&ictx);
+		}
+		profile_end(&ctx->s->prof, &ps);
+		return st;
+	}
+	if (st == OK && op->inner_kind == OP_MATMUL_MULTI) {
+		if (op->u.matmul_multi.v_from_k)
+			st = batch_copy_k_to_v(ctx->m, ctx->bs, rows, op->out1, op->out2,
+								   op->geom.kv_row_stride);
+		if (st == OK && op->u.matmul_multi.act_fuse)
+			st = matmul_multi_activate(ctx, a, ns[0], op->u.matmul_multi.act_fuse - 1);
+	}
+	profile_end(&ctx->s->prof, &ps);
+	return st;
 }

@@ -5,6 +5,8 @@
 #include "backend/backend.h"
 #include "cpu_topology.h"
 #include "hcs.h"
+#include "loader/repack.h"
+#include "memory.h"
 #include "model.h"
 #include "moe/moe_stream.h"
 #include "threadpool.h"
@@ -196,14 +198,6 @@ typedef struct {
 	int			 n_active;
 	int			 is_q80;
 } cpu_kv_put_batch_job;
-
-typedef struct {
-	const void *src;
-	void	   *dst;
-	int			k;
-	int			rows_per_group;
-	void (*repack_fn)(const void *, void *, int, int, int);
-} cpu_repack_job;
 
 typedef struct {
 	const float *x, *w;
@@ -441,118 +435,6 @@ void dequant_q6_k_row(const void *blocks, size_t n_blocks, float *dst) {
 
 MATMUL_Q8_F32(iq3_s_q8_k, q8_k_block, 256, quantize_q8_k, matmul_iq3_s_q8_k_qonly_f32)
 
-static inline uint8_t iq3s_encode_val(uint8_t magnitude, int sign) {
-
-	uint8_t idx = (magnitude - 1) / 2;
-	if (sign)
-		idx |= 8;
-	return idx;
-}
-
-static uint16_t iq3s_enc4[512][16];
-
-static void __attribute__((constructor)) iq3s_enc4_init(void) {
-	for (int g = 0; g < 512; g++) {
-		const uint8_t *mag = (const uint8_t *)&ggml_iq3s_grid[g];
-		for (int sig = 0; sig < 16; sig++) {
-			uint16_t v = 0;
-			for (int j = 0; j < 4; j++) {
-				uint8_t c = iq3s_encode_val(mag[j], (sig >> j) & 1);
-				v |= (uint16_t)c << (4 * j);
-			}
-			iq3s_enc4[g][sig] = v;
-		}
-	}
-}
-
-static inline void iq3s_encode_half(const uint8_t *qs, uint8_t qh, const uint8_t *signs,
-									uint8_t *idx_out) {
-	const uint16_t *restrict e = &iq3s_enc4[0][0];
-
-	const uint16_t g1c0 = e[(qs[0] | (((qh >> 0) & 1) << 8)) * 16 + (signs[0] & 0xF)];
-	const uint16_t g2c0 = e[(qs[1] | (((qh >> 1) & 1) << 8)) * 16 + (signs[0] >> 4)];
-	const uint16_t g1c1 = e[(qs[2] | (((qh >> 2) & 1) << 8)) * 16 + (signs[1] & 0xF)];
-	const uint16_t g2c1 = e[(qs[3] | (((qh >> 3) & 1) << 8)) * 16 + (signs[1] >> 4)];
-	const uint16_t g1c2 = e[(qs[4] | (((qh >> 4) & 1) << 8)) * 16 + (signs[2] & 0xF)];
-	const uint16_t g2c2 = e[(qs[5] | (((qh >> 5) & 1) << 8)) * 16 + (signs[2] >> 4)];
-	const uint16_t g1c3 = e[(qs[6] | (((qh >> 6) & 1) << 8)) * 16 + (signs[3] & 0xF)];
-	const uint16_t g2c3 = e[(qs[7] | (((qh >> 7) & 1) << 8)) * 16 + (signs[3] >> 4)];
-
-	idx_out[0]	= (g1c0 & 0xF) | ((g1c2 & 0xF) << 4);
-	idx_out[1]	= ((g1c0 >> 4) & 0xF) | (((g1c2 >> 4) & 0xF) << 4);
-	idx_out[2]	= ((g1c0 >> 8) & 0xF) | (((g1c2 >> 8) & 0xF) << 4);
-	idx_out[3]	= ((g1c0 >> 12) & 0xF) | (((g1c2 >> 12) & 0xF) << 4);
-	idx_out[4]	= (g2c0 & 0xF) | ((g2c2 & 0xF) << 4);
-	idx_out[5]	= ((g2c0 >> 4) & 0xF) | (((g2c2 >> 4) & 0xF) << 4);
-	idx_out[6]	= ((g2c0 >> 8) & 0xF) | (((g2c2 >> 8) & 0xF) << 4);
-	idx_out[7]	= ((g2c0 >> 12) & 0xF) | (((g2c2 >> 12) & 0xF) << 4);
-	idx_out[8]	= (g1c1 & 0xF) | ((g1c3 & 0xF) << 4);
-	idx_out[9]	= ((g1c1 >> 4) & 0xF) | (((g1c3 >> 4) & 0xF) << 4);
-	idx_out[10] = ((g1c1 >> 8) & 0xF) | (((g1c3 >> 8) & 0xF) << 4);
-	idx_out[11] = ((g1c1 >> 12) & 0xF) | (((g1c3 >> 12) & 0xF) << 4);
-	idx_out[12] = (g2c1 & 0xF) | ((g2c3 & 0xF) << 4);
-	idx_out[13] = ((g2c1 >> 4) & 0xF) | (((g2c3 >> 4) & 0xF) << 4);
-	idx_out[14] = ((g2c1 >> 8) & 0xF) | (((g2c3 >> 8) & 0xF) << 4);
-	idx_out[15] = ((g2c1 >> 12) & 0xF) | (((g2c3 >> 12) & 0xF) << 4);
-}
-
-static inline void iq3s_encode_block(const iq3_s_block *b, uint16_t *d_out, uint8_t *scales_out,
-									 uint8_t *idx_out) {
-	*d_out = b->d;
-	memcpy(scales_out, b->scales, 4);
-
-	uint8_t		  *idx_ptr = idx_out;
-	const uint8_t *qs	   = b->qs;
-	const uint8_t *qh	   = b->qh;
-	const uint8_t *signs   = b->signs;
-
-	for (int ib32 = 0; ib32 < 8; ib32 += 2) {
-		iq3s_encode_half(qs, qh[0], signs, idx_ptr);
-		idx_ptr += 16;
-		iq3s_encode_half(qs + 8, qh[1], signs + 4, idx_ptr);
-		idx_ptr += 16;
-
-		qh += 2;
-		qs += 16;
-		signs += 8;
-	}
-}
-
-void repack_iq3_s_to_iq3_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-										 int k) {
-	const int	 blocks_per_row = k / 256;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(iq3_s_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % IQ3_S_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ3_S_REPACKED_ROWS) {
-		const iq3_s_block *srow[IQ3_S_REPACKED_ROWS];
-		for (int r = 0; r < IQ3_S_REPACKED_ROWS; r++)
-			srow[r] = (const iq3_s_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * IQ3_S_REPACKED_BLOCK_BYTES;
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * IQ3_S_REPACKED_GROUP_BYTES;
-
-			uint16_t *dst_d		 = (uint16_t *)dblk;
-			uint8_t	 *dst_scales = dblk + IQ3_S_REPACKED_ROWS * sizeof(uint16_t);
-			uint8_t	 *dst_idx	 = dst_scales + IQ3_S_REPACKED_ROWS * 4;
-
-			iq3s_encode_block(&srow[0][bi], dst_d + 0, dst_scales + 0, dst_idx + 0);
-			iq3s_encode_block(&srow[1][bi], dst_d + 1, dst_scales + 4, dst_idx + 128);
-			iq3s_encode_block(&srow[2][bi], dst_d + 2, dst_scales + 8, dst_idx + 256);
-			iq3s_encode_block(&srow[3][bi], dst_d + 3, dst_scales + 12, dst_idx + 384);
-			iq3s_encode_block(&srow[4][bi], dst_d + 4, dst_scales + 16, dst_idx + 512);
-			iq3s_encode_block(&srow[5][bi], dst_d + 5, dst_scales + 20, dst_idx + 640);
-			iq3s_encode_block(&srow[6][bi], dst_d + 6, dst_scales + 24, dst_idx + 768);
-			iq3s_encode_block(&srow[7][bi], dst_d + 7, dst_scales + 28, dst_idx + 896);
-		}
-	}
-}
-
 void matmul_iq3_s_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_block *restrict xq,
 													 float *restrict y, int row_begin, int row_end,
 													 int k) {
@@ -623,36 +505,6 @@ void dequant_q8_0_repacked_row(const void *repacked_buf, size_t n_blocks, float 
 	}
 }
 
-void repack_iq4_nl_to_iq4_nl_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-										   int k) {
-	const int	 blocks_per_row = k / 32;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(iq4_nl_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % IQ4_NL_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ4_NL_REPACKED_ROWS) {
-		const iq4_nl_block *srow[IQ4_NL_REPACKED_ROWS];
-		for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++)
-			srow[r] = (const iq4_nl_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * sizeof(iq4_nl_block);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * IQ4_NL_REPACKED_ROWS * sizeof(iq4_nl_block);
-
-			uint16_t *dst_d = (uint16_t *)dblk;
-			for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++)
-				dst_d[r] = srow[r][bi].d;
-
-			uint8_t *dst_qs = dblk + IQ4_NL_REPACKED_ROWS * sizeof(uint16_t);
-			for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++)
-				memcpy(dst_qs + (size_t)r * 16, srow[r][bi].qs, 16);
-		}
-	}
-}
-
 void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 													float *restrict y, int row_begin, int row_end,
 													int k) {
@@ -693,36 +545,6 @@ void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_bl
 MATMUL_Q8_F32(iq4_nl_repacked_q8, q8_0_block, 32, quantize_q8_0,
 			  matmul_iq4_nl_repacked_q8_qonly_f32)
 
-void repack_q8_0_to_q8_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	const int	 blocks_per_row = k / 32;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(q8_0_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % Q8_0_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += Q8_0_REPACKED_ROWS) {
-		const q8_0_block *srow[Q8_0_REPACKED_ROWS];
-		for (int r = 0; r < Q8_0_REPACKED_ROWS; r++)
-			srow[r] = (const q8_0_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * sizeof(q8_0_block);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * Q8_0_REPACKED_ROWS * sizeof(q8_0_block);
-
-			uint16_t *dst_d = (uint16_t *)dblk;
-			for (int r = 0; r < Q8_0_REPACKED_ROWS; r++)
-				dst_d[r] = srow[r][bi].d;
-
-			int8_t *dst_qs = (int8_t *)(dblk + Q8_0_REPACKED_ROWS * sizeof(uint16_t));
-			for (int r = 0; r < Q8_0_REPACKED_ROWS; r++)
-				memcpy(dst_qs + (size_t)r * 32, srow[r][bi].qs, 32);
-		}
-	}
-}
-
 void matmul_q8_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
@@ -759,146 +581,6 @@ void matmul_q8_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_bloc
 }
 
 MATMUL_Q8_F32(q8_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q8_0_repacked_q8_qonly_f32)
-
-void repack_q4_0_to_q4_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	const int	 blocks_per_row = k / 32;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(q4_0_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % Q4_0_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += Q4_0_REPACKED_ROWS) {
-		const q4_0_block *srow[Q4_0_REPACKED_ROWS];
-		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++)
-			srow[r] = (const q4_0_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * sizeof(q4_0_block);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
-
-			uint16_t *dst_d = (uint16_t *)dblk;
-			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++)
-				dst_d[r] = srow[r][bi].d;
-
-			uint8_t *dst_qs = dblk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
-			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++)
-				memcpy(dst_qs + (size_t)r * 16, srow[r][bi].qs, 16);
-		}
-	}
-}
-
-static void q4_k_expand_scales(const uint8_t *restrict sc, uint8_t *restrict se) {
-	for (int is = 0; is < 8; is++) {
-		uint8_t s, m;
-		get_scale_min_k4(is, sc, &s, &m);
-		se[is * 2 + 0] = s;
-		se[is * 2 + 1] = m;
-	}
-}
-
-void repack_q4_k_to_q4_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	const int	 blocks_per_row = k / 256;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(q4_k_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % Q4_K_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += Q4_K_REPACKED_ROWS) {
-		const q4_k_block *srow[Q4_K_REPACKED_ROWS];
-		for (int r = 0; r < Q4_K_REPACKED_ROWS; r++)
-			srow[r] = (const q4_k_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * Q4_K_REPACKED_ROW_BYTES;
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * Q4_K_REPACKED_GROUP_BYTES;
-
-			uint16_t *dst_d	 = (uint16_t *)(dblk + Q4_K_REPACKED_OFF_D);
-			uint16_t *dst_m	 = (uint16_t *)(dblk + Q4_K_REPACKED_OFF_DMIN);
-			uint8_t	 *dst_se = dblk + Q4_K_REPACKED_OFF_SE;
-			uint8_t	 *dst_q	 = dblk + Q4_K_REPACKED_OFF_QS;
-			for (int r = 0; r < Q4_K_REPACKED_ROWS; r++) {
-				dst_d[r] = srow[r][bi].d;
-				dst_m[r] = srow[r][bi].dmin;
-				memcpy(dst_se + (size_t)r * 12, srow[r][bi].scales, 12);
-				memcpy(dst_q + (size_t)r * 128, srow[r][bi].qs, 128);
-			}
-		}
-	}
-}
-
-void repack_q5_k_to_q5_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	const int	 blocks_per_row = k / 256;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(q5_k_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % Q5_K_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += Q5_K_REPACKED_ROWS) {
-		const q5_k_block *srow[Q5_K_REPACKED_ROWS];
-		for (int r = 0; r < Q5_K_REPACKED_ROWS; r++)
-			srow[r] = (const q5_k_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * Q5_K_REPACKED_ROW_BYTES;
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * Q5_K_REPACKED_GROUP_BYTES;
-
-			uint16_t *dst_d	 = (uint16_t *)(dblk + Q5_K_REPACKED_OFF_D);
-			uint16_t *dst_m	 = (uint16_t *)(dblk + Q5_K_REPACKED_OFF_DMIN);
-			uint8_t	 *dst_se = dblk + Q5_K_REPACKED_OFF_SE;
-			uint8_t	 *dst_qh = dblk + Q5_K_REPACKED_OFF_QH;
-			uint8_t	 *dst_qs = dblk + Q5_K_REPACKED_OFF_QS;
-			for (int r = 0; r < Q5_K_REPACKED_ROWS; r++) {
-				dst_d[r] = srow[r][bi].d;
-				dst_m[r] = srow[r][bi].dmin;
-				q4_k_expand_scales(srow[r][bi].scales, dst_se + (size_t)r * 16);
-				memcpy(dst_qh + (size_t)r * 32, srow[r][bi].qh, 32);
-				memcpy(dst_qs + (size_t)r * 128, srow[r][bi].qs, 128);
-			}
-		}
-	}
-}
-
-void repack_q6_k_to_q6_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	const int	 blocks_per_row = k / 256;
-	const size_t src_stride		= (size_t)blocks_per_row * sizeof(q6_k_block);
-
-	const uint8_t *sp = src;
-	uint8_t		  *dp = dst;
-
-	int group_begin = row_begin - (row_begin % Q6_K_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += Q6_K_REPACKED_ROWS) {
-		const q6_k_block *srow[Q6_K_REPACKED_ROWS];
-		for (int r = 0; r < Q6_K_REPACKED_ROWS; r++)
-			srow[r] = (const q6_k_block *)(sp + (size_t)(g + r) * src_stride);
-
-		uint8_t *dgroup = dp + (size_t)g * blocks_per_row * sizeof(q6_k_block);
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			uint8_t *dblk = dgroup + (size_t)bi * Q6_K_REPACKED_GROUP_BYTES;
-
-			uint8_t	 *dst_ql = dblk + Q6_K_REPACKED_OFF_QL;
-			uint8_t	 *dst_qh = dblk + Q6_K_REPACKED_OFF_QH;
-			int8_t	 *dst_sc = (int8_t *)(dblk + Q6_K_REPACKED_OFF_SCALES);
-			uint16_t *dst_d	 = (uint16_t *)(dblk + Q6_K_REPACKED_OFF_D);
-			for (int r = 0; r < Q6_K_REPACKED_ROWS; r++) {
-				memcpy(dst_ql + (size_t)r * 128, srow[r][bi].ql, 128);
-				memcpy(dst_qh + (size_t)r * 64, srow[r][bi].qh, 64);
-				memcpy(dst_sc + (size_t)r * 16, srow[r][bi].scales, 16);
-				dst_d[r] = srow[r][bi].d;
-			}
-		}
-	}
-}
 
 void matmul_q4_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_block *restrict xq,
 													float *restrict y, int row_begin, int row_end,
@@ -1229,9 +911,16 @@ void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *ds
 	fn(src, (size_t)(n_elems / divisor), dst);
 }
 
+static status_code dequant_dispatch_blocks(void *ctx, uint32_t type, const void *src, int n_elems,
+										   float *dst) {
+	(void)ctx;
+	dequant_row_dispatch(type, src, n_elems, dst);
+	return OK;
+}
+
 void quant_scratch_ensure(quant_scratch *qs, size_t need) {
 	if (qs->q8_buf_elems < need) {
-		free(qs->q8_buf);
+		xfree(qs->q8_buf);
 		qs->q8_buf		 = xmalloc_aligned(need, 64);
 		qs->q8_buf_elems = need;
 	}
@@ -1362,7 +1051,6 @@ static void cpu_format_clusters(const cpu_topology *topo, const unsigned *tasks,
 }
 
 status_code cpu_init(backend *self, int device_index) {
-	(void)device_index;
 	cpu_priv *p = xcalloc(1, sizeof(cpu_priv));
 	self->priv	= p;
 
@@ -1370,6 +1058,12 @@ status_code cpu_init(backend *self, int device_index) {
 	unsigned			tasks[CONFIG_MAX_CPU_CLUSTERS];
 	tpool_member		members[TPOOL_MAX_THREADS];
 	cpu_resolve_cluster_tasks(topo, tasks);
+	bool explicit_tasks = false;
+	for (int c = 0; c < CONFIG_MAX_CPU_CLUSTERS; c++)
+		explicit_tasks |= config_get()->cpu_cluster_tasks[c] != 0;
+	if (!explicit_tasks && device_index >= 0 && device_index < topo->n_clusters)
+		for (int c = 0; c < topo->n_clusters; c++)
+			tasks[c] = c == device_index ? HCS_TASKS_ALL : 0;
 	int n_threads = cpu_pool_members(topo, tasks, members);
 	if (n_threads > 1) {
 		p->pool		 = tpool_create(members, n_threads);
@@ -1381,12 +1075,13 @@ status_code cpu_init(backend *self, int device_index) {
 
 	char cpu_desc[128] = "";
 	detect_features(cpu_desc, sizeof(cpu_desc));
+	if (!cpu_desc[0])
+		snprintf(cpu_desc, sizeof(cpu_desc), "scalar");
 	char layout[96];
 	cpu_format_clusters(topo, tasks, layout, sizeof(layout));
-	if (topo->n_clusters > 1)
-		log_tag("CPU", "%s, %s", layout, cpu_desc);
-	else
-		log_tag("CPU", "%d threads, %s", p->n_threads > 0 ? p->n_threads : 1, cpu_desc);
+	if (!layout[0])
+		snprintf(layout, sizeof(layout), "%dx cores", p->n_threads > 0 ? p->n_threads : 1);
+	log_tag("CPU", "%s: %s | %s", cpu_arch_name(), layout, cpu_desc);
 
 	host_kernels_register(self->priority, matmul_generic_f32);
 
@@ -1401,6 +1096,11 @@ static void cpu_bind_phase(backend *self, unsigned phase) {
 	cpu_priv *p = self->priv;
 	if (p)
 		tpool_bind_phase(p->pool, phase);
+}
+
+static void cpu_release_thread(backend *self) {
+	(void)self;
+	tpool_restore_current_affinity();
 }
 
 void feat_add(char *buf, size_t cap, const char *name) {
@@ -1419,28 +1119,28 @@ void cpu_free(backend *self) {
 	tlocal_free_all();
 	if (p->thread_scratch) {
 		for (int i = 0; i < p->n_threads; i++) {
-			free(p->thread_scratch[i].qscratch.q8_buf);
-			free(p->thread_scratch[i].scores);
+			xfree(p->thread_scratch[i].qscratch.q8_buf);
+			xfree(p->thread_scratch[i].scores);
 		}
-		free(p->thread_scratch);
+		xfree(p->thread_scratch);
 	}
-	free(p->qscratch.q8_buf);
-	free(p->matmul_packed);
-	free(p->xq8_buf);
-	free(p->scores);
+	xfree(p->qscratch.q8_buf);
+	xfree(p->matmul_packed);
+	xfree(p->xq8_buf);
+	xfree(p->scores);
 
 	for (int i = 0; i < 4; i++)
-		free(p->matmul_multi_scratch[i].q8_buf);
+		xfree(p->matmul_multi_scratch[i].q8_buf);
 
-	free(p->full_attn_kv.p);
-	free(p->mla_krot.buf);
-	free(p->residual_tmp);
-	free(p->bitrev_perm_cache);
-	free(p->rope_cs.cs);
-	free(p->kv_layer_off);
-	free(p->kv_pos_cap);
-	free(p->kv_base_pos);
-	free(p);
+	xfree(p->full_attn_kv.p);
+	xfree(p->mla_krot.buf);
+	xfree(p->residual_tmp);
+	xfree(p->bitrev_perm_cache);
+	xfree(p->rope_cs.cs);
+	xfree(p->kv_layer_off);
+	xfree(p->kv_pos_cap);
+	xfree(p->kv_base_pos);
+	xfree(p);
 	self->priv = NULL;
 }
 
@@ -1453,8 +1153,26 @@ status_code cpu_buffer_alloc_weight(backend *self, const tensor_desc *desc, buff
 	return OK;
 }
 
+static status_code cpu_buffer_alloc_shared(backend *self, size_t size, buffer *out, void **host) {
+	void *ptr = xmalloc_huge(size);
+	*out	  = (buffer){.handle = ptr, .size = size, .offset = 0, .owner = self};
+	*host	  = ptr;
+	return OK;
+}
+
+static status_code cpu_buffer_view_shared(backend *self, const mem_alloc *a, size_t off,
+										  size_t size, buffer *out) {
+	*out = (buffer){.handle	  = a->host,
+					.size	  = size,
+					.host_ptr = (const char *)a->host + off,
+					.offset	  = off,
+					.owner	  = self,
+					.mem	  = (struct mem_alloc *)a};
+	return OK;
+}
+
 status_code cpu_buffer_alloc_scratch(backend *self, size_t size, buffer *out) {
-	out->handle	  = xmalloc(size);
+	out->handle	  = xmalloc_huge(size);
 	out->size	  = size;
 	out->offset	  = 0;
 	out->host_ptr = NULL;
@@ -1469,7 +1187,7 @@ void cpu_buffer_free(backend *self, buffer *buf) {
 		return;
 	if (buf->host_ptr)
 		return;
-	free(buf->handle);
+	xfree(buf->handle);
 	buf->handle = NULL;
 	buf->size	= 0;
 	buf->offset = 0;
@@ -1499,18 +1217,18 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	p->kv_quant = desc->kv_quant;
 
 	if (k_out->handle) {
-		free(k_out->handle);
+		xfree(k_out->handle);
 		k_out->handle = NULL;
 	}
 	if (v_out->handle) {
-		free(v_out->handle);
+		xfree(v_out->handle);
 		v_out->handle = NULL;
 	}
-	free(p->kv_layer_off);
+	xfree(p->kv_layer_off);
 	p->kv_layer_off = NULL;
-	free(p->kv_pos_cap);
+	xfree(p->kv_pos_cap);
 	p->kv_pos_cap = NULL;
-	free(p->kv_base_pos);
+	xfree(p->kv_base_pos);
 	p->kv_base_pos	   = NULL;
 	int has_layer_dims = desc->layer_head_dim && desc->layer_n_kv_heads && desc->n_kv_layers > 0;
 	if (has_layer_dims) {
@@ -1519,8 +1237,8 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	}
 	{
 		int n = desc->n_kv_layers > 0 ? desc->n_kv_layers : 1;
-		free(p->kv_pos_cap);
-		free(p->kv_base_pos);
+		xfree(p->kv_pos_cap);
+		xfree(p->kv_base_pos);
 		p->kv_pos_cap  = xcalloc((size_t)n, sizeof(size_t));
 		p->kv_base_pos = xcalloc((size_t)n, sizeof(size_t));
 		for (int i = 0; i < n; i++)
@@ -1778,6 +1496,9 @@ status_code cpu_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_
 	size_t		   row_stride = ggml_row_size(tok_embd_type, dim);
 	const uint8_t *embd		  = (const uint8_t *)cpu_ptr(tok_embd) + ((size_t)token * row_stride);
 	float		  *dst		  = (float *)cpu_ptr(x_out);
+	if (repack_supported(tok_embd_type))
+		return repack_row_f32(NULL, dequant_dispatch_blocks, tok_embd_type, cpu_ptr(tok_embd),
+							  token, dim, dst);
 	dequant_row_dispatch(tok_embd_type, embd, dim, dst);
 	return OK;
 }
@@ -1875,8 +1596,8 @@ status_code cpu_kv_shift(backend *self, buffer *k, buffer *v, int layer,
 							  n_ctx, n_kv_heads_active);
 		}
 	}
-	free(kt);
-	free(vt);
+	xfree(kt);
+	xfree(vt);
 	return st;
 }
 
@@ -1930,16 +1651,9 @@ void cpu_kv_free(backend *self, buffer *k, buffer *v) {
 	cpu_buffer_free(self, v);
 }
 
-static void cpu_repack_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
-	cpu_repack_job *job		  = ctx;
-	int				row_begin = begin * job->rows_per_group;
-	int				row_end	  = end * job->rows_per_group;
-	job->repack_fn(job->src, job->dst, row_begin, row_end, job->k);
-}
-
 #define REPACK_IDENTITY_ROWS(name, type)                                                           \
-	static void name(const void *src, void *dst, int row_begin, int row_end, int k) {              \
+	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
+											 int row_end, int k) {                                 \
 		size_t row = ggml_row_size(type, (size_t)k);                                               \
 		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
 			   (size_t)(row_end - row_begin) * row);                                               \
@@ -1950,344 +1664,9 @@ REPACK_IDENTITY_ROWS(repack_iq2_s_identity, GGML_TYPE_IQ2_S)
 REPACK_IDENTITY_ROWS(repack_iq3_xxs_identity, GGML_TYPE_IQ3_XXS)
 REPACK_IDENTITY_ROWS(repack_iq4_xs_identity, GGML_TYPE_IQ4_XS)
 
-void repack_q4_1_to_q4_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	int			   bpr	   = k / 32;
-	size_t		   src_row = (size_t)bpr * sizeof(q4_1_block);
-	size_t		   group   = Q4_1_REPACKED_GROUP_BYTES;
-	const uint8_t *s	   = src;
-	uint8_t		  *d	   = dst;
-	int			   g0	   = row_begin - (row_begin % Q4_1_REPACKED_ROWS);
-	for (int g = g0; g < row_end; g += Q4_1_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / Q4_1_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *dblk = dgroup + (size_t)bi * group;
-			uint16_t *dd   = (uint16_t *)(dblk + Q4_1_REPACKED_OFF_D);
-			uint16_t *dm   = (uint16_t *)(dblk + Q4_1_REPACKED_OFF_M);
-			uint8_t	 *dq   = dblk + Q4_1_REPACKED_OFF_QS;
-			for (int r = 0; r < Q4_1_REPACKED_ROWS; r++) {
-				const q4_1_block *b = (const q4_1_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				= b->d;
-				dm[r]				= b->m;
-				memcpy(dq + (size_t)r * 16, b->qs, 16);
-			}
-		}
-	}
-}
-
-void repack_q5_0_to_q5_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	int			   bpr	   = k / 32;
-	size_t		   src_row = (size_t)bpr * sizeof(q5_0_block);
-	size_t		   group   = Q5_0_REPACKED_GROUP_BYTES;
-	const uint8_t *s	   = src;
-	uint8_t		  *d	   = dst;
-	int			   g0	   = row_begin - (row_begin % Q5_0_REPACKED_ROWS);
-	for (int g = g0; g < row_end; g += Q5_0_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / Q5_0_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *dblk = dgroup + (size_t)bi * group;
-			uint16_t *dd   = (uint16_t *)(dblk + Q5_0_REPACKED_OFF_D);
-			uint8_t	 *dqh  = dblk + Q5_0_REPACKED_OFF_QH;
-			uint8_t	 *dq   = dblk + Q5_0_REPACKED_OFF_QS;
-			for (int r = 0; r < Q5_0_REPACKED_ROWS; r++) {
-				const q5_0_block *b = (const q5_0_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				= b->d;
-				memcpy(dqh + (size_t)r * 4, b->qh, 4);
-				memcpy(dq + (size_t)r * 16, b->qs, 16);
-			}
-		}
-	}
-}
-
-void repack_q5_1_to_q5_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-									   int k) {
-	int			   bpr	   = k / 32;
-	size_t		   src_row = (size_t)bpr * sizeof(q5_1_block);
-	size_t		   group   = Q5_1_REPACKED_GROUP_BYTES;
-	const uint8_t *s	   = src;
-	uint8_t		  *d	   = dst;
-	int			   g0	   = row_begin - (row_begin % Q5_1_REPACKED_ROWS);
-	for (int g = g0; g < row_end; g += Q5_1_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / Q5_1_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *dblk = dgroup + (size_t)bi * group;
-			uint16_t *dd   = (uint16_t *)(dblk + Q5_1_REPACKED_OFF_D);
-			uint16_t *dm   = (uint16_t *)(dblk + Q5_1_REPACKED_OFF_M);
-			uint8_t	 *dqh  = dblk + Q5_1_REPACKED_OFF_QH;
-			uint8_t	 *dq   = dblk + Q5_1_REPACKED_OFF_QS;
-			for (int r = 0; r < Q5_1_REPACKED_ROWS; r++) {
-				const q5_1_block *b = (const q5_1_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				= b->d;
-				dm[r]				= b->m;
-				memcpy(dqh + (size_t)r * 4, b->qh, 4);
-				memcpy(dq + (size_t)r * 16, b->qs, 16);
-			}
-		}
-	}
-}
-
 REPACK_IDENTITY_ROWS(repack_q4_1_identity, GGML_TYPE_Q4_1)
 REPACK_IDENTITY_ROWS(repack_q5_0_identity, GGML_TYPE_Q5_0)
 REPACK_IDENTITY_ROWS(repack_q5_1_identity, GGML_TYPE_Q5_1)
-
-void repack_iq2_s_to_iq2_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-										 int k) {
-	const int	   bpr		   = k / 256;
-	const size_t   src_row	   = (size_t)bpr * sizeof(iq2_s_block);
-	const size_t   group	   = IQ2_S_REPACKED_GROUP_BYTES;
-	const uint8_t *s		   = src;
-	uint8_t		  *d		   = dst;
-	const int	   group_begin = row_begin - (row_begin % IQ2_S_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ2_S_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / IQ2_S_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *blk	  = dgroup + (size_t)bi * group;
-			uint16_t *dd	  = (uint16_t *)(blk + IQ2_S_REPACKED_OFF_D);
-			int8_t	 *dscales = (int8_t *)(blk + IQ2_S_REPACKED_OFF_SCALES);
-			uint8_t	 *dqs	  = blk + IQ2_S_REPACKED_OFF_QS;
-			for (int r = 0; r < IQ2_S_REPACKED_ROWS; r++) {
-				const iq2_s_block *b = (const iq2_s_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				 = b->d;
-				const uint8_t *qs	 = b->qs;
-				const uint8_t *signs = b->qs + 32;
-				for (int ib = 0; ib < 8; ib++) {
-					uint8_t sc					 = b->scales[ib];
-					dscales[r * 16 + 2 * ib + 0] = (int8_t)(1 + 2 * (sc & 0xF));
-					dscales[r * 16 + 2 * ib + 1] = (int8_t)(1 + 2 * (sc >> 4));
-					uint8_t codes[32];
-					for (int l = 0; l < 4; l++) {
-						int index			= qs[4 * ib + l] | ((b->qh[ib] << (8 - 2 * l)) & 0x300);
-						const uint8_t *grid = (const uint8_t *)&ggml_iq2s_grid[index];
-						uint8_t		   sb	= signs[4 * ib + l];
-						for (int j = 0; j < 8; j++) {
-							int v			 = (sb & kmask_iq2xs[j]) ? -(int)grid[j] : (int)grid[j];
-							codes[l * 8 + j] = (uint8_t)(v & 0xF);
-						}
-					}
-					for (int j = 0; j < 16; j++)
-						dqs[r * 128 + ib * 16 + j] = (uint8_t)(codes[j] | (codes[j + 16] << 4));
-				}
-			}
-		}
-	}
-}
-
-void repack_iq2_xxs_to_iq2_xxs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-											 int k) {
-	const int	   bpr		   = k / 256;
-	const size_t   src_row	   = (size_t)bpr * sizeof(iq2_xxs_block);
-	const size_t   group	   = IQ2_XXS_REPACKED_GROUP_BYTES;
-	const uint8_t *s		   = src;
-	uint8_t		  *d		   = dst;
-	const int	   group_begin = row_begin - (row_begin % IQ2_XXS_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ2_XXS_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / IQ2_XXS_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *blk	  = dgroup + (size_t)bi * group;
-			uint16_t *dd	  = (uint16_t *)(blk + IQ2_XXS_REPACKED_OFF_D);
-			int8_t	 *dscales = (int8_t *)(blk + IQ2_XXS_REPACKED_OFF_SCALES);
-			uint8_t	 *dqs	  = blk + IQ2_XXS_REPACKED_OFF_QS;
-			for (int r = 0; r < IQ2_XXS_REPACKED_ROWS; r++) {
-				const iq2_xxs_block *b =
-					(const iq2_xxs_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				= b->d;
-				const uint8_t *auxb = (const uint8_t *)b->qs;
-				for (int ib = 0; ib < 8; ib++) {
-					uint32_t aux[2];
-					memcpy(aux, auxb + (size_t)ib * 8, 8);
-					int scale			= (int)(aux[1] >> 28);
-					dscales[r * 8 + ib] = (int8_t)(1 + 2 * scale);
-					uint8_t codes[32];
-					for (int l = 0; l < 4; l++) {
-						uint8_t		   signs = ggml_ksigns_iq2xs[(aux[1] >> (7 * l)) & 127];
-						const uint8_t *grid =
-							(const uint8_t *)&ggml_iq2xxs_grid[((const uint8_t *)aux)[l]];
-						for (int j = 0; j < 8; j++) {
-							int v = (signs & kmask_iq2xs[j]) ? -(int)grid[j] : (int)grid[j];
-							codes[l * 8 + j] = (uint8_t)(v & 0xF);
-						}
-					}
-					for (int j = 0; j < 16; j++)
-						dqs[r * 128 + ib * 16 + j] = (uint8_t)(codes[j] | (codes[j + 16] << 4));
-				}
-			}
-		}
-	}
-}
-
-void repack_iq3_xxs_to_iq3_xxs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-											 int k) {
-	const int	   bpr		   = k / 256;
-	const size_t   src_row	   = (size_t)bpr * sizeof(iq3_xxs_block);
-	const size_t   group	   = IQ3_XXS_REPACKED_GROUP_BYTES;
-	const uint8_t *s		   = src;
-	uint8_t		  *d		   = dst;
-	const int	   group_begin = row_begin - (row_begin % IQ3_XXS_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ3_XXS_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / IQ3_XXS_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *blk	  = dgroup + (size_t)bi * group;
-			uint16_t *dd	  = (uint16_t *)(blk + IQ3_XXS_REPACKED_OFF_D);
-			int8_t	 *dscales = (int8_t *)(blk + IQ3_XXS_REPACKED_OFF_SCALES);
-			uint8_t	 *dqs	  = blk + IQ3_XXS_REPACKED_OFF_QS;
-			for (int r = 0; r < IQ3_XXS_REPACKED_ROWS; r++) {
-				const iq3_xxs_block *b =
-					(const iq3_xxs_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]			  = b->d;
-				const uint8_t *qs = b->qs;
-				const uint8_t *ss = b->qs + 64;
-				for (int ib = 0; ib < 8; ib++) {
-					uint32_t aux;
-					memcpy(&aux, ss + 4 * ib, 4);
-					int scale			= (int)(aux >> 28);
-					dscales[r * 8 + ib] = (int8_t)(1 + 2 * scale);
-					uint8_t codes[32];
-					for (int l = 0; l < 4; l++) {
-						uint8_t		   signs = ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127];
-						const uint8_t *g1	 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l]];
-						const uint8_t *g2	 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 1]];
-						for (int j = 0; j < 4; j++) {
-							int v1 = (signs & kmask_iq2xs[j]) ? -(int)g1[j] : (int)g1[j];
-							int v2 = (signs & kmask_iq2xs[j + 4]) ? -(int)g2[j] : (int)g2[j];
-							codes[l * 8 + j]	 = (uint8_t)(v1 & 0xF);
-							codes[l * 8 + 4 + j] = (uint8_t)(v2 & 0xF);
-						}
-					}
-					for (int j = 0; j < 16; j++)
-						dqs[r * 128 + ib * 16 + j] = (uint8_t)(codes[j] | (codes[j + 16] << 4));
-				}
-			}
-		}
-	}
-}
-
-void repack_iq4_xs_to_iq4_xs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
-										   int k) {
-	const int	   bpr		   = k / 256;
-	const size_t   src_row	   = (size_t)bpr * sizeof(iq4_xs_block);
-	const size_t   group	   = IQ4_XS_REPACKED_GROUP_BYTES;
-	const uint8_t *s		   = src;
-	uint8_t		  *d		   = dst;
-	const int	   group_begin = row_begin - (row_begin % IQ4_XS_REPACKED_ROWS);
-	for (int g = group_begin; g < row_end; g += IQ4_XS_REPACKED_ROWS) {
-		uint8_t *dgroup = d + (size_t)(g / IQ4_XS_REPACKED_ROWS) * bpr * group;
-		for (int bi = 0; bi < bpr; bi++) {
-			uint8_t	 *blk	  = dgroup + (size_t)bi * group;
-			uint16_t *dd	  = (uint16_t *)(blk + IQ4_XS_REPACKED_OFF_D);
-			int8_t	 *dscales = (int8_t *)(blk + IQ4_XS_REPACKED_OFF_SCALES);
-			uint8_t	 *dqs	  = blk + IQ4_XS_REPACKED_OFF_QS;
-			for (int r = 0; r < IQ4_XS_REPACKED_ROWS; r++) {
-				const iq4_xs_block *b = (const iq4_xs_block *)(s + (size_t)(g + r) * src_row) + bi;
-				dd[r]				  = b->d;
-				for (int ib = 0; ib < 8; ib++) {
-					int sl				= (b->scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF;
-					int sh				= (b->scales_h >> (2 * ib)) & 3;
-					dscales[r * 8 + ib] = (int8_t)((sl | (sh << 4)) - 32);
-				}
-				memcpy(dqs + (size_t)r * 128, b->qs, 128);
-			}
-		}
-	}
-}
-
-status_code cpu_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
-							uint32_t *re_type_out) {
-	(void)self;
-	uint32_t re_type = 0;
-	if (type == GGML_TYPE_IQ3_S && (d0 % 256) == 0 && (d1 % IQ3_S_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_IQ3_S_REPACKED;
-	} else if (type == GGML_TYPE_IQ4_NL && (d0 % 32) == 0 && (d1 % IQ4_NL_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_IQ4_NL_REPACKED;
-	} else if (type == GGML_TYPE_Q8_0 && (d0 % 32) == 0 && (d1 % Q8_0_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_Q8_0_REPACKED;
-	} else if (type == GGML_TYPE_Q4_0 && (d0 % 32) == 0 && (d1 % Q4_0_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_Q4_0_REPACKED;
-	} else if (type == GGML_TYPE_Q4_K && (d0 % 256) == 0 && (d1 % Q4_K_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_Q4_K_REPACKED;
-	} else if (type == GGML_TYPE_Q5_K && (d0 % 256) == 0 && (d1 % Q5_K_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_Q5_K_REPACKED;
-	} else if (type == GGML_TYPE_Q6_K && (d0 % 256) == 0 && (d1 % Q6_K_REPACKED_ROWS) == 0) {
-		re_type = GGML_TYPE_Q6_K_REPACKED;
-#if !defined(__x86_64__)
-	} else if (type == GGML_TYPE_Q4_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_Q4_1_REPACKED;
-	} else if (type == GGML_TYPE_Q5_0 && (d0 % 32) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_Q5_0_REPACKED;
-	} else if (type == GGML_TYPE_Q5_1 && (d0 % 32) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_Q5_1_REPACKED;
-	} else if (type == GGML_TYPE_IQ2_XXS && (d0 % 256) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_IQ2_XXS_REPACKED;
-	} else if (type == GGML_TYPE_IQ2_S && (d0 % 256) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_IQ2_S_REPACKED;
-	} else if (type == GGML_TYPE_IQ3_XXS && (d0 % 256) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_IQ3_XXS_REPACKED;
-	} else if (type == GGML_TYPE_IQ4_XS && (d0 % 256) == 0 && (d1 % 8) == 0) {
-		re_type = GGML_TYPE_IQ4_XS_REPACKED;
-#endif
-	}
-	if (!re_type)
-		return ERR_UNSUPPORTED;
-	*re_type_out = re_type;
-	return OK;
-}
-
-status_code cpu_repack_weight(backend *self, uint32_t type, const void *src, void *dst, int n_rows,
-							  int k) {
-	cpu_repack_job job = {.src = src, .dst = dst, .k = k};
-	if (type == GGML_TYPE_Q8_0) {
-		job.rows_per_group = Q8_0_REPACKED_ROWS;
-		job.repack_fn	   = repack_q8_0_to_q8_0_repacked_rows;
-	} else if (type == GGML_TYPE_Q4_0) {
-		job.rows_per_group = Q4_0_REPACKED_ROWS;
-		job.repack_fn	   = repack_q4_0_to_q4_0_repacked_rows;
-	} else if (type == GGML_TYPE_IQ3_S) {
-		job.rows_per_group = IQ3_S_REPACKED_ROWS;
-		job.repack_fn	   = repack_iq3_s_to_iq3_s_repacked_rows;
-	} else if (type == GGML_TYPE_IQ4_NL) {
-		job.rows_per_group = IQ4_NL_REPACKED_ROWS;
-		job.repack_fn	   = repack_iq4_nl_to_iq4_nl_repacked_rows;
-	} else if (type == GGML_TYPE_Q4_K) {
-		job.rows_per_group = Q4_K_REPACKED_ROWS;
-		job.repack_fn	   = repack_q4_k_to_q4_k_repacked_rows;
-	} else if (type == GGML_TYPE_Q5_K) {
-		job.rows_per_group = Q5_K_REPACKED_ROWS;
-		job.repack_fn	   = repack_q5_k_to_q5_k_repacked_rows;
-	} else if (type == GGML_TYPE_Q6_K) {
-		job.rows_per_group = Q6_K_REPACKED_ROWS;
-		job.repack_fn	   = repack_q6_k_to_q6_k_repacked_rows;
-#if !defined(__x86_64__)
-	} else if (type == GGML_TYPE_Q4_1) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_q4_1_to_q4_1_repacked_rows;
-	} else if (type == GGML_TYPE_Q5_0) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_q5_0_to_q5_0_repacked_rows;
-	} else if (type == GGML_TYPE_Q5_1) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_q5_1_to_q5_1_repacked_rows;
-	} else if (type == GGML_TYPE_IQ2_XXS) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_iq2_xxs_to_iq2_xxs_repacked_rows;
-	} else if (type == GGML_TYPE_IQ2_S) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_iq2_s_to_iq2_s_repacked_rows;
-	} else if (type == GGML_TYPE_IQ3_XXS) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_iq3_xxs_to_iq3_xxs_repacked_rows;
-	} else if (type == GGML_TYPE_IQ4_XS) {
-		job.rows_per_group = 8;
-		job.repack_fn	   = repack_iq4_xs_to_iq4_xs_repacked_rows;
-#endif
-	} else {
-		job.rows_per_group = 1;
-		job.repack_fn	   = repack_iq4_nl_to_q8_0_rows;
-	}
-	tpool *pool		= (self && self->get_pool) ? self->get_pool(self) : NULL;
-	int	   n_groups = n_rows / job.rows_per_group;
-	tpool_parallel_for(pool, n_groups, 1, cpu_repack_chunk, &job);
-	return OK;
-}
 
 status_code cpu_dequant_row(backend *self, uint32_t type, const void *src, int n_elems,
 							float *dst) {
@@ -2332,7 +1711,7 @@ static status_code cpu_hc_pre_buf(backend *self, const hc_pre_desc *d) {
 						   .ws			   = ws};
 	status_code		 st = cpu_hc_pre(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2344,7 +1723,7 @@ static status_code cpu_hc_post_buf(backend *self, const hc_post_desc *d) {
 	status_code		  st   = cpu_hc_post(self, &h);
 	if (st == OK)
 		memcpy(cur, next, n * sizeof(float));
-	free(next);
+	xfree(next);
 	return st;
 }
 
@@ -2385,7 +1764,7 @@ static status_code cpu_kda_buf(backend *self, const kda_desc *d) {
 						.ws				  = ws};
 	status_code	  st = cpu_kda(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2414,7 +1793,7 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 								 .ws		   = ws};
 	status_code			   st = cpu_mla_absorbed(self, &h);
 	if (!d->ws)
-		free(ws);
+		xfree(ws);
 	return st;
 }
 
@@ -2492,7 +1871,7 @@ status_code cpu_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
 			if (bw > best)
 				best = bw;
 		}
-	free(buf);
+	xfree(buf);
 	if (best <= 0.0)
 		return ERR_UNSUPPORTED;
 	*bytes_per_sec = best;
@@ -2500,11 +1879,16 @@ status_code cpu_mem_bandwidth_probe(backend *self, double *bytes_per_sec) {
 }
 
 status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) {
+	out->mem.access						 = BACKEND_MEM_HOST_PTR;
+	out->mem.alloc						 = BACKEND_MEM_HOST_PTR | BACKEND_MEM_NATIVE;
+	out->mem.host_map					 = 1;
 	out->probe							 = cpu_probe;
 	out->init							 = init;
 	out->free							 = cpu_free;
 	out->buffer_alloc_weight			 = cpu_buffer_alloc_weight;
 	out->buffer_alloc_scratch			 = cpu_buffer_alloc_scratch;
+	out->buffer_alloc_shared			 = cpu_buffer_alloc_shared;
+	out->buffer_view_shared				 = cpu_buffer_view_shared;
 	out->buffer_free					 = cpu_buffer_free;
 	out->copy_buffer					 = cpu_copy_buffer;
 	out->buffer_read_f32				 = cpu_buffer_read_f32;
@@ -2542,8 +1926,8 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->argmax							 = cpu_argmax;
 	out->gated_delta_net				 = cpu_gated_delta_net;
 	out->shortconv						 = cpu_shortconv;
-	out->repack_plan					 = cpu_repack_plan;
-	out->repack_weight					 = cpu_repack_weight;
+	out->repack_plan					 = repack_plan;
+	out->repack_weight					 = repack_weight;
 	out->dequant_row					 = cpu_dequant_row;
 	out->mem_bandwidth_probe			 = cpu_mem_bandwidth_probe;
 	out->moe_activate					 = cpu_moe_activate;
@@ -2553,6 +1937,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->kv_put_mla						 = cpu_kv_put_mla;
 	out->get_pool						 = cpu_get_pool;
 	out->bind_phase						 = cpu_bind_phase;
+	out->release_thread					 = cpu_release_thread;
 	out->device_count					 = cpu_device_count;
 	out->matmul_thread_local			 = cpu_matmul_thread_local;
 	out->mem_available					 = cpu_mem_available;
@@ -3168,7 +2553,7 @@ status_code cpu_gated_delta_net(backend *self, const gdn_desc *d) {
 		tpool_parallel_for(pool, d->n_value_heads, 1, gdn_chunk, &job);
 	else
 		gdn_heads(0, d->n_value_heads, &job, scratch);
-	free(own_ws);
+	xfree(own_ws);
 	return OK;
 }
 
@@ -3393,10 +2778,9 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 									 float *restrict y_sub, int n_sub) {
 	static _Thread_local float *row_buf;
 	static _Thread_local size_t row_buf_cap;
-	if (row_buf_cap < (size_t)j->k) {
+	if (!row_buf || row_buf_cap < (size_t)j->k) {
 		row_buf = xrealloc(row_buf, (size_t)j->k * sizeof(float));
-		if (!row_buf_cap)
-			tlocal_register((void **)&row_buf);
+		tlocal_register((void **)&row_buf);
 		row_buf_cap = (size_t)j->k;
 	}
 	dequant_blocks_fn dequant_fn;

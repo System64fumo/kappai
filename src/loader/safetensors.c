@@ -1,4 +1,4 @@
-#include "gguf.h"
+#include "loader/safetensors.h"
 #include "json_helpers.h"
 #include "log.h"
 

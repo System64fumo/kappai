@@ -1,6 +1,6 @@
 #include "test_synth_gguf.h"
 
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "numeric.h"
 
 #include <math.h>
@@ -275,9 +275,9 @@ static float *tsg_add3(tsg_writer *w, const char *name, uint64_t d0, uint64_t d1
 }
 static void tsg_tensor_free_all(tsg_writer *w) {
 	for (int i = 0; i < w->n_tensors; i++)
-		free(w->tensors[i].data);
+		xfree(w->tensors[i].data);
 	w->n_tensors = 0;
-	free(w->body.buf);
+	xfree(w->body.buf);
 	w->body.buf = NULL;
 	w->body.len = w->body.cap = 0;
 }
@@ -448,7 +448,7 @@ void tsg_build_chat_llama(const char *path, const tsg_llama_spec *s) {
 		if (!discard)
 			abort();
 		tsg_fill_rand_f32(discard, (size_t)s->dim * (size_t)V, 0.10f);
-		free(discard);
+		xfree(discard);
 	}
 	int q_out  = s->n_heads * s->head_dim;
 	int kv_out = s->n_kv_heads * s->head_dim;
@@ -498,7 +498,7 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 			ffn[i] =
 				i >= s->n_layers - s->n_decision_layers ? 2 * s->intermediate : s->intermediate;
 		tsg_kv_arr_i32(&w, "lfm2.feed_forward_length", ffn, (size_t)s->n_layers);
-		free(ffn);
+		xfree(ffn);
 		tsg_kv_str(&w, "lfm2.decision.type", "lfm2-d1-omni");
 		tsg_kv_i32(&w, "lfm2.decision.block_count", s->n_decision_layers);
 		tsg_kv_bool(&w, "lfm2.attention.causal", 0);
@@ -511,7 +511,7 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 	tsg_kv_i32(&w, "lfm2.attention.key_length", s->head_dim);
 	tsg_kv_f32(&w, "lfm2.attention.layer_norm_rms_epsilon", 1e-5f);
 	tsg_kv_i32(&w, "lfm2.shortconv.l_cache", s->conv_kernel);
-	free(kv_arr);
+	xfree(kv_arr);
 
 	int	 V		  = s->vocab;
 	int	 conv_dim = 3 * s->dim;
@@ -829,7 +829,7 @@ void tsg_build_lfm3(const char *path, const tsg_arch_spec *s) {
 		tsg_blk1(&w, i, "post_ffw_norm.weight", (uint64_t)s->dim, -1.0f);
 		tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
 	}
-	free(kv_arr);
+	xfree(kv_arr);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -912,7 +912,7 @@ static void tsg_build_gemma4_impl(const char *path, const tsg_arch_spec *s, int 
 		tsg_blk2(&w, i, "proj.weight", PLE_DIM, (uint64_t)s->dim, 0.08f);
 		tsg_blk1(&w, i, "layer_output_scale.weight", 1, 0.05f)[0] = 0.9f;
 	}
-	free(sliding);
+	xfree(sliding);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -1075,7 +1075,7 @@ void tsg_build_glm5_next(const char *path, const tsg_arch_spec *s) {
 		tsg_blk3(&w, i, "ffn_up_exps.weight", (uint64_t)s->dim, MOE_INTER, N_EXPERTS, 0.06f);
 		tsg_blk3(&w, i, "ffn_down_exps.weight", MOE_INTER, (uint64_t)s->dim, N_EXPERTS, 0.06f);
 	}
-	free(kv_arr);
+	xfree(kv_arr);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);

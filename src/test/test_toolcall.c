@@ -73,7 +73,7 @@ static void test_parse_auto_object_args(void) {
 	int			 city_ok = args_ok && json_object_object_get_ex(args, "city", NULL);
 	record_tc("parse.auto_object_args", name_ok && args_ok && city_ok, "name='%s' args=%s",
 			  name ? name : "(null)", as);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -96,7 +96,7 @@ static void test_parse_auto_string_args(void) {
 	int			 city_ok = args_ok && json_object_object_get_ex(args, "city", NULL);
 	record_tc("parse.auto_string_args", name_ok && args_ok && city_ok,
 			  "name='%s' args_ok=%d city_ok=%d", name ? name : "(null)", args_ok, city_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -118,7 +118,7 @@ static void test_parse_auto_parameters(void) {
 	int			 q_ok	 = ok && args && json_object_object_get_ex(args, "q", NULL);
 	record_tc("parse.auto_parameters_spelling", name_ok && q_ok, "name='%s' q_ok=%d",
 			  name ? name : "(null)", q_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -141,7 +141,7 @@ static void test_parse_auto_name_then_obj(void) {
 	int			 lim_ok	 = ok && args && json_object_object_get_ex(args, "limit", NULL);
 	record_tc("parse.auto_name_then_obj", name_ok && q_ok && lim_ok, "name='%s'",
 			  name ? name : "(null)");
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -164,7 +164,7 @@ static void test_parse_funcargs_whitespace_name(void) {
 	int			 count_ok = ok && args && json_object_object_get_ex(args, "count", NULL);
 	record_tc("parse.funcargs_whitespace_name", name_ok && key_ok && count_ok,
 			  "name='%s' key_ok=%d count_ok=%d", name ? name : "(null)", key_ok, count_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -187,7 +187,7 @@ static void test_parse_funcargs_basic(void) {
 	int			 b_ok	 = ok && args && json_object_object_get_ex(args, "b", NULL);
 	record_tc("parse.funcargs_basic", name_ok && a_ok && b_ok, "name='%s' a_ok=%d b_ok=%d",
 			  name ? name : "(null)", a_ok, b_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -211,7 +211,7 @@ static void test_parse_xmlfunc(void) {
 	int			 unit_ok = ok && args && json_object_object_get_ex(args, "unit", NULL);
 	record_tc("parse.xmlfunc_basic", name_ok && city_ok && unit_ok,
 			  "name='%s' city_ok=%d unit_ok=%d", name ? name : "(null)", city_ok, unit_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -235,7 +235,7 @@ static void test_parse_callcolon(void) {
 	int			 unit_ok = ok && args && json_object_object_get_ex(args, "unit", NULL);
 	record_tc("parse.callcolon_basic", name_ok && city_ok && unit_ok,
 			  "name='%s' city_ok=%d unit_ok=%d", name ? name : "(null)", city_ok, unit_ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -256,7 +256,7 @@ static void test_parse_malformed_returns_error(void) {
 	int			 fail_ok = !ok && name == NULL && args == NULL;
 	record_tc("parse.malformed_returns_error", fail_ok, "ok=%d name=%p args=%p", ok, (void *)name,
 			  (void *)args);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -276,7 +276,7 @@ static void test_parse_auto_no_name_field(void) {
 	int			 ok		 = parse_str(&fmt, text, &name, &args);
 	int			 fail_ok = !ok;
 	record_tc("parse.auto_no_name_rejected", fail_ok, "ok=%d (expected 0)", ok);
-	free(name);
+	xfree(name);
 	if (args)
 		json_object_put(args);
 }
@@ -320,7 +320,7 @@ static void test_scanner_single_call(void) {
 			  "n_calls=%zu suppressed=%d name_ok=%d", n_calls, suppressed, name_ok);
 
 	toolcall_scanner_free(sc);
-	free(content.p);
+	xfree(content.p);
 }
 
 static void test_scanner_multiple_calls(void) {
@@ -369,7 +369,7 @@ static void test_scanner_multiple_calls(void) {
 	record_tc("scanner.multiple_calls", n_ok && names_ok, "n_calls=%zu (want 2)", n_calls);
 
 	toolcall_scanner_free(sc);
-	free(content.p);
+	xfree(content.p);
 }
 
 static void test_scanner_truncated_salvage(void) {
@@ -409,7 +409,7 @@ static void test_scanner_truncated_salvage(void) {
 			  name_ok);
 
 	toolcall_scanner_free(sc);
-	free(content.p);
+	xfree(content.p);
 }
 
 static void test_scanner_suppressed_by_stop(void) {
@@ -438,7 +438,7 @@ static void test_scanner_suppressed_by_stop(void) {
 			  strlen(text));
 
 	toolcall_scanner_free(sc);
-	free(content.p);
+	xfree(content.p);
 }
 
 struct content_capture {
@@ -483,7 +483,7 @@ static void test_scanner_content_callback(void) {
 	record_tc("scanner.content_callback", content_ok, "content='%s' (want 'BEFOREAFTER')", cap.buf);
 
 	toolcall_scanner_free(sc);
-	free(content.p);
+	xfree(content.p);
 }
 
 static void test_scanner_id_uniqueness(void) {
@@ -532,8 +532,8 @@ static void test_scanner_id_uniqueness(void) {
 
 	toolcall_scanner_free(sc1);
 	toolcall_scanner_free(sc2);
-	free(c1.p);
-	free(c2.p);
+	xfree(c1.p);
+	xfree(c2.p);
 }
 
 static void test_scanner_streamed_capture(void) {
@@ -582,8 +582,8 @@ static void test_scanner_streamed_capture(void) {
 
 	toolcall_scanner_free(sc_oneshot);
 	toolcall_scanner_free(sc_streamed);
-	free(content_oneshot.p);
-	free(content_streamed.p);
+	xfree(content_oneshot.p);
+	xfree(content_streamed.p);
 }
 
 void run_toolcall_tests(void) {

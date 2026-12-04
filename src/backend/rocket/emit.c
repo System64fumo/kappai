@@ -1,4 +1,5 @@
 #include "emit.h"
+#include "dcomp.h"
 #include "hw.h"
 
 #include <string.h>
@@ -364,6 +365,15 @@ int rkt_emit_matmul_f16_ewadd(uint64_t *ops, int m, int k, int n, uint32_t in_dm
 	return n_ops;
 }
 
+int rkt_emit_matmul_f16_ewmul(uint64_t *ops, int m, int k, int n, uint32_t in_dma, uint32_t w_dma,
+							  uint32_t out_dma, uint32_t operand_dma) {
+	int n_ops = add_ew_operand(ops, rkt_emit_matmul_f16(ops, m, k, n, in_dma, w_dma, out_dma), m, n,
+							   operand_dma);
+	if (n_ops)
+		set_op(ops, n_ops, OP_REG_DPU, DPU_EW_CFG, DPU_EW_CFG_MUL_F16);
+	return n_ops;
+}
+
 int rkt_emit_matmul_f16_ewmul_out16(uint64_t *ops, int m, int k, int n, uint32_t in_dma,
 									uint32_t w_dma, uint32_t out_dma, uint32_t operand_dma,
 									float mulc, int surface_groups) {
@@ -416,20 +426,22 @@ int rkt_emit_lut_upload(uint64_t *ops, int table, int start, const uint16_t *wor
 }
 
 int rkt_emit_quant(uint64_t *ops, int bits, int m, int k, int n, uint32_t in_dma, uint32_t w_dma,
-				   uint32_t out_dma) {
+				   uint32_t out_dma, const uint32_t *dcomp_amounts) {
 	regcmd	 c	= {.ops = ops};
 	uint32_t um = (uint32_t)m, uk = (uint32_t)k, un = (uint32_t)n;
-	uint32_t kbytes	   = uk * (uint32_t)bits / 8;
-	uint32_t precision = bits == 4 ? RKT_PRECISION_INT4 : RKT_PRECISION_INT8;
-	uint32_t conv_con1 = (precision << 4) | (precision << 7);
-	int		 banks	   = (int)((um * kbytes + 32767) / 32768);
+	uint32_t kbytes		  = uk * (uint32_t)bits / 8;
+	uint32_t precision	  = bits == 4 ? RKT_PRECISION_INT4 : RKT_PRECISION_INT8;
+	uint32_t conv_con1	  = (precision << 4) | (precision << 7);
+	uint32_t dcomp_ctrl	  = dcomp_amounts ? 1u : 0u;
+	uint32_t dcomp_regnum = dcomp_amounts ? RKT_DCOMP_NORMAL_REGNUM : 0u;
+	int		 banks		  = (int)((um * kbytes + 32767) / 32768);
 	if (banks < 1)
 		banks = 1;
 	uint32_t cbuf = (uint32_t)(((12 - banks) << 4) | banks);
 
 	put(&c, OP_REG_CNA, 0x1040, cbuf);
-	put(&c, OP_REG_CNA, 0x1104, 0);
-	put(&c, OP_REG_CNA, 0x1100, 0);
+	put(&c, OP_REG_CNA, 0x1104, dcomp_regnum);
+	put(&c, OP_REG_CNA, 0x1100, dcomp_ctrl);
 	put(&c, OP_REG_CNA, 0x100c, conv_con1);
 	put(&c, OP_REG_DPU, 0x4004, 0xE);
 	put(&c, OP_REG_CNA, 0x100c, conv_con1);
@@ -457,10 +469,13 @@ int rkt_emit_quant(uint64_t *ops, int bits, int m, int k, int n, uint32_t in_dma
 	put(&c, OP_REG_CNA, 0x1080, (uint32_t)(-3 * m) & 0xFFFFFFFu);
 	put(&c, OP_REG_CNA, 0x1084, (um << 16) | 1u);
 	put(&c, OP_REG_CNA, 0x1088, uk);
-	put(&c, OP_REG_CNA, 0x1100, 0);
-	put(&c, OP_REG_CNA, 0x1104, 0);
+	put(&c, OP_REG_CNA, 0x1100, dcomp_ctrl);
+	put(&c, OP_REG_CNA, 0x1104, dcomp_regnum);
 	put(&c, OP_REG_CNA, 0x1110, w_dma);
-	put_zeros(&c, OP_REG_CNA, 0x1140, 18);
+	for (int lane = 0; lane < RKT_DCOMP_LANES; lane++)
+		put(&c, OP_REG_CNA, 0x1140 + (uint32_t)lane * 4, dcomp_amounts ? dcomp_amounts[lane] : 0);
+	put(&c, OP_REG_CNA, 0x1180, 0);
+	put(&c, OP_REG_CNA, 0x1184, 0);
 	put(&c, OP_REG_CORE, 0x3010, (precision << 8) | 1u);
 	put(&c, OP_REG_CORE, 0x3014, um - 1);
 	put(&c, OP_REG_CORE, 0x3018, un - 1);

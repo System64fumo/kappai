@@ -61,9 +61,9 @@ void rkt_native_free(rkt_priv *p) {
 		rkt_native_release(p);
 		native_owner = NULL;
 	}
-	free(p->nat_gate);
-	free(p->nat_up);
-	free(p->nat_act);
+	xfree(p->nat_gate);
+	xfree(p->nat_up);
+	xfree(p->nat_act);
 }
 
 static int native_staging_ready(rkt_priv *p, size_t staged, size_t act_elems) {

@@ -199,7 +199,7 @@ void compute_debug(const float *y_ref, const float *y_got, int n) {
 	float p90  = n_valid_diff > 0 ? diffs[(n_valid_diff * 90) / 100] : 0;
 	float p99  = n_valid_diff > 0 ? diffs[(n_valid_diff * 99) / 100] : 0;
 	float pmax = n_valid_diff > 0 ? diffs[n_valid_diff - 1] : 0;
-	free(diffs);
+	xfree(diffs);
 
 	const int dbg_cap = (int)sizeof(g_debug_buf);
 
@@ -545,15 +545,6 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 	return V_FAIL;
 }
 
-static status_code time_op(status_code (*call)(void), backend *sync_b, uint64_t *out_us) {
-	uint64_t	t0 = time_us();
-	status_code s  = call();
-	if (sync_b && sync_b->synchronize)
-		sync_b->synchronize(sync_b);
-	*out_us = time_us() - t0;
-	return s;
-}
-
 static uint64_t g_seed;
 uint32_t		next_u32(void) {
 	g_seed ^= g_seed << 13;
@@ -774,13 +765,13 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 		size_t bytes = (size_t)n_pad * ggml_row_size(qt->type, (size_t)k);
 		void  *buf	 = xmalloc(bytes);
 		if (test_repack(b, base_type, base, buf, n_pad, k) != OK) {
-			free(base);
-			free(buf);
+			xfree(base);
+			xfree(buf);
 			if (out_bytes)
 				*out_bytes = 0;
 			return NULL;
 		}
-		free(base);
+		xfree(base);
 		if (out_bytes)
 			*out_bytes = bytes;
 		return buf;
@@ -972,7 +963,7 @@ int test_enum_devices(test_device *out, int max) {
 		test_device *d = &out[kept];
 		if (backend_parse_device(specs[i], d->backend, sizeof(d->backend), &d->index) != 0)
 			continue;
-		snprintf(d->spec, sizeof(d->spec), "%s", specs[i]);
+		snprintf(d->spec, sizeof(d->spec), "%.*s", (int)sizeof(d->spec) - 1, specs[i]);
 		kept++;
 	}
 	return kept;

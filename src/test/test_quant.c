@@ -48,9 +48,9 @@ void test_quant_determinism(backend *ref, const qtype_info *qt) {
 		record_result(OPFAM_QUANT, label, V_FAIL, detail);
 	}
 
-	free(blocks);
-	free(dst1);
-	free(dst2);
+	xfree(blocks);
+	xfree(dst1);
+	xfree(dst2);
 }
 
 void test_quant_finiteness(backend *ref, const qtype_info *qt) {
@@ -81,13 +81,13 @@ void test_quant_finiteness(backend *ref, const qtype_info *qt) {
 	} else {
 		float *zeros = xcalloc((size_t)n, sizeof(float));
 		compute_debug(zeros, dst, n);
-		free(zeros);
+		xfree(zeros);
 		snprintf(detail, sizeof(detail), "%d/%d non-finite values", nf, n);
 		record_result(OPFAM_QUANT, label, V_FAIL, detail);
 	}
 
-	free(blocks);
-	free(dst);
+	xfree(blocks);
+	xfree(dst);
 }
 
 static void test_quantize_q8_0(const float *x, void *dst, int n) {
@@ -155,9 +155,9 @@ void test_quant_q8_0_roundtrip(backend *ref) {
 		record_result(OPFAM_QUANT, label, V_FAIL, detail);
 	}
 
-	free(src);
-	free(qblocks);
-	free(dst);
+	xfree(src);
+	xfree(qblocks);
+	xfree(dst);
 }
 
 typedef struct {
@@ -203,8 +203,8 @@ static void test_repack_backend_matmul_parity(backend *ref, const repack_spec *s
 	if (test_repack(ref, s->src_type, src, dst, n, k) != OK) {
 		snprintf(label, sizeof(label), "%s backend matmul N=%d K=%d", s->tag, n, k);
 		record_result(OPFAM_REPACK_PARITY, label, V_SKIP, "backend has no repack_weight");
-		free(src);
-		free(dst);
+		xfree(src);
+		xfree(dst);
 		return;
 	}
 
@@ -235,12 +235,12 @@ static void test_repack_backend_matmul_parity(backend *ref, const repack_spec *s
 	snprintf(label, sizeof(label), "%s backend matmul parity N=%d K=%d", s->tag, n, k);
 	test_parity_compare(OPFAM_REPACK_PARITY, label, y_ref, y_got, n, "loose");
 
-	free(src);
-	free(dst);
-	free(x);
-	free(y_ref);
-	free(y_got);
-	free(poison);
+	xfree(src);
+	xfree(dst);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(poison);
 	ref->buffer_free(ref, &xb);
 	ref->buffer_free(ref, &yb);
 }
@@ -266,8 +266,8 @@ static void test_repack_backend_multi_parity(backend *ref, const repack_spec *s,
 	if (test_repack(ref, s->src_type, src, dst, total, k) != OK) {
 		snprintf(label, sizeof(label), "%s backend multi N=%d+%d K=%d", s->tag, n1, n2, k);
 		record_result(OPFAM_REPACK_PARITY, label, V_SKIP, "backend has no repack_weight");
-		free(src);
-		free(dst);
+		xfree(src);
+		xfree(dst);
 		return;
 	}
 
@@ -319,12 +319,12 @@ static void test_repack_backend_multi_parity(backend *ref, const repack_spec *s,
 	snprintf(label, sizeof(label), "%s backend multi parity N=%d+%d K=%d", s->tag, n1, n2, k);
 	test_parity_compare(OPFAM_REPACK_PARITY, label, y_ref, y_got, total, "loose");
 
-	free(src);
-	free(dst);
-	free(x);
-	free(y_ref);
-	free(y_got);
-	free(poison);
+	xfree(src);
+	xfree(dst);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(poison);
 	ref->buffer_free(ref, &xb);
 	ref->buffer_free(ref, &y0);
 	ref->buffer_free(ref, &y1);
@@ -344,8 +344,8 @@ static void test_repack_backend_batch_parity(backend *ref, const repack_spec *s,
 	if (test_repack(ref, s->src_type, src, dst, n, k) != OK) {
 		snprintf(label, sizeof(label), "%s backend batch N=%d K=%d M=%d", s->tag, n, k, m);
 		record_result(OPFAM_REPACK_PARITY, label, V_SKIP, "backend has no repack_weight");
-		free(src);
-		free(dst);
+		xfree(src);
+		xfree(dst);
 		return;
 	}
 
@@ -377,12 +377,12 @@ static void test_repack_backend_batch_parity(backend *ref, const repack_spec *s,
 	snprintf(label, sizeof(label), "%s backend batch parity N=%d K=%d M=%d", s->tag, n, k, m);
 	test_parity_compare(OPFAM_REPACK_PARITY, label, y_ref, y_got, n * m, "loose");
 
-	free(src);
-	free(dst);
-	free(x);
-	free(y_ref);
-	free(y_got);
-	free(poison);
+	xfree(src);
+	xfree(dst);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(poison);
 	ref->buffer_free(ref, &xb);
 	ref->buffer_free(ref, &yb);
 }
@@ -454,7 +454,7 @@ static void test_matmul_multi3_parity(backend *ref, backend *tgt, int n0, int n1
 		}
 
 		for (int i = 0; i < 3; i++) {
-			free(wraw[i]);
+			xfree(wraw[i]);
 			b->buffer_free(b, &w[i]);
 			b->buffer_free(b, &y[i]);
 		}
@@ -463,10 +463,10 @@ static void test_matmul_multi3_parity(backend *ref, backend *tgt, int n0, int n1
 
 	test_parity_compare(OPFAM_REPACK_PARITY, label, y_ref, y_got, total, "loose");
 
-	free(x);
-	free(y_ref);
-	free(y_got);
-	free(poison);
+	xfree(x);
+	xfree(y_ref);
+	xfree(y_got);
+	xfree(poison);
 }
 
 void run_repack_parity_tests(backend *ref, backend *tgt) {
@@ -615,9 +615,9 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 		else
 			snprintf(detail, sizeof(detail), "embd_lookup status=%d", s_tgt);
 		record_result(OPFAM_DEQUANT_PARITY, label, v, detail);
-		free(blocks);
-		free(ref_all);
-		free(tgt_all);
+		xfree(blocks);
+		xfree(ref_all);
+		xfree(tgt_all);
 		tgt->buffer_free(tgt, &w_tgt);
 		tgt->buffer_free(tgt, &out_tgt);
 		return;
@@ -639,9 +639,9 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 
 	record_result(OPFAM_DEQUANT_PARITY, label, v, detail);
 
-	free(ref_all);
-	free(tgt_all);
-	free(blocks);
+	xfree(ref_all);
+	xfree(tgt_all);
+	xfree(blocks);
 	tgt->buffer_free(tgt, &w_tgt);
 	tgt->buffer_free(tgt, &out_tgt);
 }
@@ -684,8 +684,8 @@ void test_dequant_weight_parity(backend *ref, backend *tgt, const qtype_info *qt
 		verdict v = (s == ERR_UNSUPPORTED) ? V_SKIP : V_FAIL;
 		snprintf(detail, sizeof(detail), "dequant_weight status=%d", s);
 		record_result(OPFAM_DEQUANT_WEIGHT, label, v, detail);
-		free(ref_all);
-		free(blocks);
+		xfree(ref_all);
+		xfree(blocks);
 		tgt->buffer_free(tgt, &out);
 		return;
 	}
@@ -710,8 +710,8 @@ void test_dequant_weight_parity(backend *ref, backend *tgt, const qtype_info *qt
 		compute_debug(ref_all + (size_t)worst_row * k, tgt_all + (size_t)worst_row * k, k);
 	record_result(OPFAM_DEQUANT_WEIGHT, label, v, detail);
 
-	free(tgt_all);
-	free(ref_all);
-	free(blocks);
+	xfree(tgt_all);
+	xfree(ref_all);
+	xfree(blocks);
 	tgt->buffer_free(tgt, &out);
 }

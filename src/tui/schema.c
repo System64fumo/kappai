@@ -22,7 +22,8 @@ typedef struct {
 } ini_cursor;
 
 static const char *const repack_choices[] = {
-	"iq3_s", "q8_0", "iq4_nl", "q4_0", "q4_k", "q5_k", "q6_k", NULL,
+	"q4_0", "q4_1",	  "q5_0",	 "q5_1",  "q8_0",	 "iq4_nl", "q4_k", "q5_k",
+	"q6_k", "iq4_xs", "iq2_xxs", "iq2_s", "iq3_xxs", "iq3_s",  NULL,
 };
 
 #define S_STR(k, l, h, f, cap)                                                                     \
@@ -502,7 +503,7 @@ static char *read_file(const char *path, size_t *out_len, char *err, size_t errl
 	char *data = xmalloc((size_t)sz + 1);
 	if (fread(data, 1, (size_t)sz, fp) != (size_t)sz) {
 		snprintf(err, errlen, "cannot read '%s': %s", path, strerror(errno));
-		free(data);
+		xfree(data);
 		fclose(fp);
 		return NULL;
 	}
@@ -567,6 +568,8 @@ static const field_desc *find_field(const schema_tab *tab, const char *key, size
 #define HCS_SECTION_NONE (-2)
 #define HCS_SECTION_ROOT (-1)
 #define HCS_SECTION_MTP (-3)
+#define HCS_SECTION_VAE (-4)
+#define HCS_SECTION_TEXT_ENCODER (-5)
 
 static bool section_is_hcs(str_span sec, str_span *device) {
 	if (sec.len == 3 && strncasecmp(sec.p, "hcs", 3) == 0) {
@@ -680,6 +683,16 @@ static int ini_section_line(ini_parser *p, const char *s, size_t len, int line_n
 		p->skipping	   = false;
 		return 0;
 	}
+	if (sec.len == 7 && strncasecmp(sec.p, "hcs:vae", 7) == 0) {
+		p->hcs_section = HCS_SECTION_VAE;
+		p->skipping	   = false;
+		return 0;
+	}
+	if (sec.len == 16 && strncasecmp(sec.p, "hcs:text_encoder", 16) == 0) {
+		p->hcs_section = HCS_SECTION_TEXT_ENCODER;
+		p->skipping	   = false;
+		return 0;
+	}
 	str_span device = {0};
 	if (section_is_hcs(sec, &device)) {
 		p->hcs_used	   = true;
@@ -743,6 +756,26 @@ static int ini_key_line(ini_parser *p, saved_config *sc, const char *s, size_t l
 			return -1;
 		}
 		snprintf(sc->mtp_device, sizeof(sc->mtp_device), "%s", valbuf);
+		return 0;
+	}
+	if (!p->tab && p->hcs_section == HCS_SECTION_VAE) {
+		if (strcasecmp(keybuf, "device") != 0 ||
+			strlen(valbuf) >= sizeof(sc->diffusion_vae_device)) {
+			snprintf(err, errlen, "line %d: invalid key '%s' in section [hcs:vae]", line_no,
+					 keybuf);
+			return -1;
+		}
+		snprintf(sc->diffusion_vae_device, sizeof(sc->diffusion_vae_device), "%s", valbuf);
+		return 0;
+	}
+	if (!p->tab && p->hcs_section == HCS_SECTION_TEXT_ENCODER) {
+		if (strcasecmp(keybuf, "device") != 0 ||
+			strlen(valbuf) >= sizeof(sc->diffusion_llm_device)) {
+			snprintf(err, errlen, "line %d: invalid key '%s' in section [hcs:text_encoder]",
+					 line_no, keybuf);
+			return -1;
+		}
+		snprintf(sc->diffusion_llm_device, sizeof(sc->diffusion_llm_device), "%s", valbuf);
 		return 0;
 	}
 	if (!p->tab) {
@@ -837,7 +870,7 @@ static int sc_load_impl(const char *path, saved_config *sc, bool lenient, ini_wa
 		memcpy(sc->name, base, bl);
 		sc->name[bl] = '\0';
 	}
-	free(data);
+	xfree(data);
 	return rc;
 }
 
@@ -941,6 +974,10 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 	write_hcs(fp, &sc->hcs);
 	if (sc->mtp_device[0])
 		fprintf(fp, "[hcs:mtp]\ndevice = %s\n\n", sc->mtp_device);
+	if (sc->diffusion_vae_device[0])
+		fprintf(fp, "[hcs:vae]\ndevice = %s\n\n", sc->diffusion_vae_device);
+	if (sc->diffusion_llm_device[0])
+		fprintf(fp, "[hcs:text_encoder]\ndevice = %s\n\n", sc->diffusion_llm_device);
 
 	if (fclose(fp) != 0) {
 		snprintf(err, errlen, "cannot write '%s': %s", tmp, strerror(errno));
@@ -1002,11 +1039,18 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 
 void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, diffusion_params *p,
 							  diffusion_output *out) {
+	const char *dit = sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
+	const char *vae =
+		sc->hcs.enabled && sc->diffusion_vae_device[0] ? sc->diffusion_vae_device : dit;
+	const char *llm =
+		sc->hcs.enabled && sc->diffusion_llm_device[0] ? sc->diffusion_llm_device : dit;
 	*files = (diffusion_files){
 		.diffusion_model = sc->model,
-		.device			 = sc->hcs.devices[0].name,
+		.device			 = dit,
 		.vae			 = sc->vae,
+		.vae_device		 = vae,
 		.llm			 = sc->llm,
+		.llm_device		 = llm,
 	};
 	*p = (diffusion_params){
 		.negative_prompt  = sc->negative_prompt,

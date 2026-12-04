@@ -111,9 +111,9 @@ static void rope_table_release(float **cos_table, float **sin_table) {
 			continue;
 		if (--e->refs == 0) {
 			*link = e->next;
-			free(e->cos_table);
-			free(e->sin_table);
-			free(e);
+			xfree(e->cos_table);
+			xfree(e->sin_table);
+			xfree(e);
 		}
 		break;
 	}
@@ -135,40 +135,40 @@ static void scratch_free_device_buffers(compute_scratch *s) {
 		scratch_mirror *mir = &s->mirror[d];
 		if (mir->bs) {
 			batch_scratch_free(mir->bs);
-			free(mir->bs);
+			xfree(mir->bs);
 			mir->bs = NULL;
 		}
 		mir->be = NULL;
 	}
 	s->n_mirrors	   = 0;
 	s->mirrors_alloced = 0;
-	free(s->run.transfer_buf);
+	xfree(s->run.transfer_buf);
 	s->run.transfer_buf		= NULL;
 	s->run.transfer_buf_cap = 0;
-	free(s->logits_host);
+	xfree(s->logits_host);
 	s->logits_host = NULL;
 }
 
 static void scratch_free_host_buffers(compute_scratch *s) {
 	rope_table_release(&s->model.rope_cos, &s->model.rope_sin);
 	rope_table_release(&s->model.rope_cos_swa, &s->model.rope_sin_swa);
-	free(s->ple.proj_host.p);
-	free(s->ple.inpL_host.p);
+	xfree(s->ple.proj_host.p);
+	xfree(s->ple.inpL_host.p);
 	s->ple.proj_host.p	 = NULL;
 	s->ple.proj_host.cap = 0;
 	s->ple.inpL_host.p	 = NULL;
 	s->ple.inpL_host.cap = 0;
-	free(s->moe.all_scratch.p);
-	free(s->moe.all_outs.p);
-	free(s->moe.scratch.p);
-	free(s->moe.xb_f.p);
+	xfree(s->moe.all_scratch.p);
+	xfree(s->moe.all_outs.p);
+	xfree(s->moe.scratch.p);
+	xfree(s->moe.xb_f.p);
 	s->moe.all_scratch.p = NULL;
 	s->moe.all_outs.p	 = NULL;
 	s->moe.scratch.p	 = NULL;
 	s->moe.xb_f.p		 = NULL;
-	free(s->moe.slot_buf);
+	xfree(s->moe.slot_buf);
 	s->moe.slot_buf = NULL;
-	free(s->moe.slot_dev);
+	xfree(s->moe.slot_dev);
 	s->moe.slot_dev = NULL;
 	expert_dev_scratch_release(&s->moe.expert_dev);
 
@@ -179,13 +179,13 @@ static void scratch_free_host_buffers(compute_scratch *s) {
 		&s->hybrid.gdn_w[1],  &s->hybrid.gdn_w[2], &s->hybrid.gdn_w[3],
 	};
 	for (size_t i = 0; i < ARRAY_LEN(buffers); i++) {
-		free(buffers[i]->p);
+		xfree(buffers[i]->p);
 		*buffers[i] = (float_buf){0};
 	}
 
 	if (s->bs) {
 		batch_scratch_free(s->bs);
-		free(s->bs);
+		xfree(s->bs);
 		s->bs = NULL;
 	}
 }
@@ -199,8 +199,8 @@ static void expert_dev_entry_release(expert_dev_entry *e) {
 void expert_dev_scratch_release(expert_dev_scratch *ds) {
 	for (int i = 0; i < EXPERT_DEV_MAX; i++)
 		expert_dev_entry_release(&ds->entries[i]);
-	free(ds->acc.p);
-	free(ds->tmp.p);
+	xfree(ds->acc.p);
+	xfree(ds->tmp.p);
 	memset(ds, 0, sizeof(*ds));
 }
 

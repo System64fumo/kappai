@@ -76,7 +76,7 @@ PKG_LIBS   := $(call pkg_libs,$(PKG_ALL))
 DETECTED_ARCH_FLAGS = $(shell $(CC) -### -E - -march=native 2>&1 | sed -rn '/cc1/!d;s/(\")|(^.* - )//g;s/ -dumpbase -//g;p')
 
 ifeq ($(origin ARCH_FLAGS),undefined)
-  ARCH_FLAGS := $(or $(call cc_option,$(MACHINE_ARCH_FLAGS)),$(DETECTED_ARCH_FLAGS))
+  ARCH_FLAGS :=
 endif
 
 BASE_FLAGS := -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
@@ -119,7 +119,8 @@ TASK_CFLAGS := $(if $(HAVE_UCONTEXT),-DKAPPAI_TASK_UCONTEXT=1)
 objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
-                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c) $(SRC_DIR)/backend/backend.c
+                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
+                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))
@@ -140,6 +141,11 @@ BACKEND_LDFLAGS := $(SHLIB_LDFLAGS) -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_OR
 
 backend_objs = $(addprefix $(BACKEND_OBJ_DIR)/backend/,$(1))
 cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(1)/core.o cpu/$(1)/quants.o)
+
+A64_QUANT_VARIANTS := base dotprod i8mm sve
+A64_QUANT_OBJS     := $(foreach v,$(A64_QUANT_VARIANTS),$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(v).o)
+a64_cpu_objs       = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/aarch64/core.o \
+                                            cpu/aarch64/quants_dispatch.o) $(A64_QUANT_OBJS)
 
 BACKEND_LIBS :=
 BACKEND_OBJS :=
@@ -167,7 +173,13 @@ $(eval $(call use_backend,rpc))
 ifeq ($(ARCH_OPT),)
   $(eval $(call use_backend,cpu_scalar))
 else
-  $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call cpu_objs,$(CPU_ARCH)),))
+  ifeq ($(CPU_ARCH),aarch64)
+    $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call a64_cpu_objs),))
+  else
+    X86_CPU_OBJS := $(call cpu_objs,$(CPU_ARCH))
+    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(DETECTED_ARCH_FLAGS)
+    $(eval $(call add_backend,cpu_$(CPU_ARCH),$(X86_CPU_OBJS),))
+  endif
   $(eval $(call use_backend,cpu_$(CPU_ARCH)))
   $(OUT_DIR)/kappai-test: $(SCALAR_LIB)
 endif
@@ -189,7 +201,7 @@ ifneq ($(HAS_OPENGL),)
 endif
 
 ifneq ($(HAS_ROCKET),)
-  RKT_OBJS := $(call backend_objs,rocket/rocket.o rocket/lut.o rocket/native.o rocket/matmul.o rocket/device.o rocket/emit.o)
+  RKT_OBJS := $(call backend_objs,rocket/rocket.o rocket/lut.o rocket/native.o rocket/matmul.o rocket/device.o rocket/emit.o rocket/dcomp.o)
   $(eval $(call add_backend,rocket,$(RKT_OBJS),))
   $(eval $(call use_backend,rocket))
 endif
@@ -230,10 +242,26 @@ VK_TYPES := $(VK_QCORE) $(VK_KQ) $(VK_DENSE)
 VK_DEFS  := $(join $(addsuffix :,$(VK_TYPES)),$(shell echo $(VK_TYPES) | tr a-z A-Z))
 def       = -D$(patsubst $(1):%,%,$(filter $(1):%,$(VK_DEFS)))
 VK_IQ    := iq2_xxs iq2_s iq3_xxs iq3_s
+VK_RP    := q4_0 q8_0 iq4_nl q4_1 q5_0 q5_1 q4_k q6_k
+VK_RP_QC := q4_0 q8_0 iq4_nl q4_1 q5_0 q5_1
 upper_def = -D$(shell echo $(1) | tr a-z A-Z)
 
 $(foreach s,$(VK_PLAIN),$(call vk,$(s),$(s),))
 $(foreach s,$(VK_MATMUL),$(call vk,$(s)_batch,matmul_legacy,$(call upper_def,$(patsubst matmul_%,%,$(s))) -DBATCHED))
+$(foreach t,$(VK_RP),$(call vk,matmul_$(t)_repacked_batch,matmul_tiled,$(call def,$(t)) -DREPACKED))
+$(call vk,matmul_q5_k_repacked_iq,matmul_repacked_iq,-DQ5_K -DREPACKED_GROUP_BYTES=1440u -DREPACKED_QS_OFFSET=0u -DREPACKED_BLOCK_BYTES=180u)
+$(call vk,matmul_iq4_xs_repacked_iq,matmul_repacked_iq,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DREPACKED_BLOCK_BYTES=136u)
+$(call vk,matmul_iq2_xxs_repacked_iq,matmul_repacked_iq,-DIQ2_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DREPACKED_BLOCK_BYTES=136u)
+$(call vk,matmul_iq2_s_repacked_iq,matmul_repacked_iq,-DIQ2_S -DREPACKED_GROUP_BYTES=1168u -DREPACKED_QS_OFFSET=144u -DREPACKED_BLOCK_BYTES=146u)
+$(call vk,matmul_iq3_xxs_repacked_iq,matmul_repacked_iq,-DIQ3_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DREPACKED_BLOCK_BYTES=136u)
+$(call vk,matmul_iq3_s_repacked_iq,matmul_repacked_iq,-DIQ3_S -DREPACKED_GROUP_BYTES=1072u -DREPACKED_QS_OFFSET=48u -DREPACKED_BLOCK_BYTES=134u)
+$(call vk,matmul_q5_k_repacked_iq_tile,matmul_repacked_iq_tile,-DQ5_K -DREPACKED_GROUP_BYTES=1440u -DREPACKED_QS_OFFSET=0u)
+$(call vk,matmul_iq4_xs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
+$(call vk,matmul_iq2_xxs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ2_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
+$(call vk,matmul_iq2_s_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ2_S -DREPACKED_GROUP_BYTES=1168u -DREPACKED_QS_OFFSET=144u)
+$(call vk,matmul_iq3_xxs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ3_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
+$(call vk,matmul_iq3_s_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ3_S -DREPACKED_GROUP_BYTES=1072u -DREPACKED_QS_OFFSET=48u)
+$(call vk,matvec_iq4_xs_repacked_iq,matvec_repacked_iq,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
 $(call vk,matmul_f32_batch,matmul_dense,-DBATCHED -DW_F32)
 $(call vk,matmul_f16_batch,matmul_dense,-DBATCHED -DW_F16)
 $(call vk,matmul_bf16_batch,matmul_dense,-DBATCHED -DW_BF16)
@@ -245,6 +273,9 @@ $(call vk,matmul_iq4_nl_batch,matmul_legacy,-DIQ4_NL -DBATCHED)
 $(foreach t,$(VK_QCORE),$(call vk,q_matvec_$(t),matvec,-DMV_QCORE $(call def,$(t))))
 $(foreach t,$(VK_QCORE),$(call vk,q_matvec_wg16_$(t),matvec,-DMV_QCORE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
 $(foreach t,$(VK_QCORE),$(call vk,q_matmul_$(t),q_matmul,$(call def,$(t))))
+$(foreach t,$(VK_RP_QC),$(call vk,q_matvec_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DREPACKED))
+$(foreach t,$(VK_RP_QC),$(call vk,q_matvec_wg16_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE -DREPACKED))
+$(foreach t,$(VK_RP_QC),$(call vk,q_matmul_$(t)_repacked,q_matmul,$(call def,$(t)) -DREPACKED))
 $(call vk,q_matmul_m16_iq4_nl,q_matmul,$(call def,iq4_nl) -DM_TILE=16)
 $(foreach t,q4_0 q8_0 iq4_nl q4_k bf16 f16 f32 q6_k,$(call vk,mmf_$(t),matmul_tiled,$(call def,$(t))))
 $(foreach t,$(VK_IQ),$(call vk,mmf_$(t),matmul_tiled,$(call upper_def,$(t))))
@@ -253,6 +284,14 @@ $(foreach t,q4_k bf16 f16 f32 q6_k,$(call vk,mvk_$(t),matvec,-DMV_MVK $(call def
 $(foreach t,$(VK_IQ),$(call vk,mvk_$(t),matvec,-DMV_MVK $(call upper_def,$(t))))
 $(foreach t,$(VK_KQ),$(call vk,kq_matvec_$(t),matvec,-DMV_KQ $(call def,$(t))))
 $(foreach t,$(VK_KQ),$(call vk,kq_matvec_wg16_$(t),matvec,-DMV_KQ $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
+$(call vk,kq_matvec_q4_k_repacked,matvec,-DMV_KQ $(call def,q4_k) -DREPACKED)
+$(call vk,kq_matvec_wg16_q4_k_repacked,matvec,-DMV_KQ $(call def,q4_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
+$(call vk,kq_matvec_q4_k_repacked_nocache,matvec,-DMV_KQ $(call def,q4_k) -DREPACKED -DQ4K_NO_CACHE)
+$(call vk,kq_matvec_wg16_q4_k_repacked_nocache,matvec,-DMV_KQ $(call def,q4_k) -DWG=16 -DSHARED_REDUCE -DREPACKED -DQ4K_NO_CACHE)
+$(call vk,kq_matvec_q6_k_repacked,matvec,-DMV_KQ $(call def,q6_k) -DREPACKED)
+$(call vk,kq_matvec_wg16_q6_k_repacked,matvec,-DMV_KQ $(call def,q6_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
+$(call vk,kq_matvec_q5_k_repacked,matvec,-DMV_KQ $(call def,q5_k) -DREPACKED)
+$(call vk,kq_matvec_wg16_q5_k_repacked,matvec,-DMV_KQ $(call def,q5_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
 $(foreach t,$(VK_DENSE),$(call vk,dense_matvec_$(t),matvec,-DMV_DENSE $(call def,$(t))))
 $(foreach t,$(VK_DENSE),$(call vk,dense_matvec_wg16_$(t),matvec,-DMV_DENSE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
 $(call vk,q8k_quant,q8_quant,-DQ8K)
@@ -361,12 +400,30 @@ $(BACKEND_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(CONFIG_FILE)
 	@echo "  CC(b)   $<"
 	@$(CC) $(BACKEND_CFLAGS) $(LTO_FLAGS) -fPIC -I$(SRC_DIR) -c $< -o $@
 
+A64_QUANT_FLAGS_base    := -march=armv8-a
+A64_QUANT_FLAGS_dotprod := -march=armv8.2-a+dotprod
+A64_QUANT_FLAGS_i8mm    := -march=armv8.2-a+dotprod+i8mm
+A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve
+
+define a64_quant_rule
+$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \
+		$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h $(CONFIG_FILE)
+	@mkdir -p $$(@D)
+	@echo "  CC(b)   $$< ($(1))"
+	@$$(CC) $$(BACKEND_CFLAGS) $$(A64_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
+		-include $$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h \
+		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
+
+endef
+
+$(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
+
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
                 $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
 
 config:
 	@mkdir -p $(OUT_DIR)
-	@printf 'BUILD = %s\nBACKENDS = %s\nCPU_ARCH_OPT = %s\nTSAN = %s\nTASK_BACKEND = %s\nMACHINE_ARCH_FLAGS = %s\n' \
+	@printf 'BUILD = %s\nBACKENDS = %s\nCPU_ARCH_OPT = %s\nTSAN = %s\nTASK_BACKEND = %s\nARCH_FLAGS = %s\n' \
 		'$(BUILD)' '$(BACKEND_LIST)' '$(CPU_ARCH_OPT)' '$(TSAN)' '$(TASK_BACKEND)' '$(ARCH_FLAGS)' > $(CONFIG_FILE).new
 	@if cmp -s $(CONFIG_FILE).new $(CONFIG_FILE) 2>/dev/null; then rm $(CONFIG_FILE).new; \
 		else mv $(CONFIG_FILE).new $(CONFIG_FILE); fi

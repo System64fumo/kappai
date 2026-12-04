@@ -2,7 +2,7 @@
 #define QUANTS_H
 
 #include "../../common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "numeric.h"
 #include <math.h>
 
@@ -281,8 +281,6 @@ void matmul_q4_0_repacked_q8_f32(const void *w, const float *restrict x, float *
 void matmul_iq3_s_repacked_q8_k_f32(const void *w, const float *restrict x, float *restrict y,
 									int n, int k, quant_scratch *qs);
 
-void repack_iq4_nl_to_q8_0_rows(const void *src, void *dst, int row_begin, int row_end, int k);
-
 void repack_iq4_nl_to_iq4_nl_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 										   int k);
 void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
@@ -298,6 +296,12 @@ void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 									   int y_row_stride, int n, int k, int m);
 
 void repack_q4_0_to_q4_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void repack_q4_1_to_q4_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void repack_q5_0_to_q5_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void repack_q5_1_to_q5_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k);
 void matmul_q4_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 									   size_t	   xq_row_stride_blocks, float *restrict y,
@@ -570,8 +574,21 @@ static const int8_t kvalues_iq4nl[16] = {
 };
 
 static const int8_t iq3_xxs_repacked_decode[16] = {
-	0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1,
+	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
 };
+
+static inline uint8_t iq3_xxs_repacked_code(int v) {
+	return (uint8_t)(((((v < 0) ? -v : v) - 4) >> 3) | ((v < 0) ? 8 : 0));
+}
+
+static const int8_t iq2_repacked_decode[16] = {
+	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+static inline uint8_t iq2_repacked_code(int v) {
+	const int a = (v < 0) ? -v : v;
+	return (uint8_t)(((a == 8) ? 0 : (a == 25) ? 1 : 2) | ((v < 0) ? 4 : 0));
+}
 
 typedef iq3_s_block iq3s_block;
 

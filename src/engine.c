@@ -1,9 +1,10 @@
 #include "engine.h"
 #include "decision.h"
+#include "loader/loader.h"
 
 #include "backend/backend.h"
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "log.h"
 #include "moe/moe_stream.h"
 
@@ -111,7 +112,7 @@ status_code engine_prepare_system(context *c, const char *system, bool warmup) {
 	status_code rc =
 		chat_template_add_turn(&c->chat, "system", sys, 0, &render, errbuf, sizeof(errbuf));
 	if (rc != OK) {
-		free(prev_render);
+		xfree(prev_render);
 		return OK;
 	}
 
@@ -139,13 +140,13 @@ status_code engine_prepare_system(context *c, const char *system, bool warmup) {
 	goto out;
 
 restore:
-	free(c->chat.last_render);
+	xfree(c->chat.last_render);
 	c->chat.last_render = prev_render;
 	prev_render			= NULL;
 
 out:
-	free(render);
-	free(prev_render);
+	xfree(render);
+	xfree(prev_render);
 	return ret;
 }
 
@@ -282,7 +283,7 @@ static int list_devices(void) {
 
 static int dump_metadata(const char *model_path) {
 	gguf_ctx	gctx;
-	status_code s = gguf_load_metadata(&gctx, model_path);
+	status_code s = loader_load_metadata(&gctx, model_path);
 	if (s != OK) {
 		ERROR("failed to parse GGUF metadata: %s", model_path);
 		return 1;
@@ -294,7 +295,7 @@ static int dump_metadata(const char *model_path) {
 
 static int grep_vocab(const char *model_path, const char *substr) {
 	gguf_ctx	gctx;
-	status_code s = gguf_load_metadata(&gctx, model_path);
+	status_code s = loader_load_metadata(&gctx, model_path);
 	if (s != OK) {
 		ERROR("failed to parse GGUF metadata: %s", model_path);
 		return 1;
@@ -334,7 +335,7 @@ static void engine_init_logging(void) {
 
 static bool model_is_decision(const char *model_path) {
 	gguf_ctx g;
-	if (gguf_load_metadata(&g, model_path) != OK)
+	if (loader_load_metadata(&g, model_path) != OK)
 		return false;
 	bool is_decision = decision_type_of(&g) != NULL;
 	gguf_free(&g);
@@ -345,7 +346,7 @@ static int engine_load(context *ctx, cli_args *a) {
 	const config *ec = config_get();
 
 	gguf_ctx preparsed;
-	bool	 has_preparsed = !ec->use_mmap && gguf_load_metadata(&preparsed, ec->model) == OK;
+	bool	 has_preparsed = !ec->use_mmap && loader_load_metadata(&preparsed, ec->model) == OK;
 	bool	 is_decision   = !a->is_server && (has_preparsed ? decision_type_of(&preparsed) != NULL
 															 : model_is_decision(ec->model));
 	if (is_decision) {
@@ -402,7 +403,7 @@ static int engine_load(context *ctx, cli_args *a) {
 	malloc_trim(0);
 #endif
 
-	backend_release_thread(ctx->backend);
+	context_release_thread(ctx);
 
 	return OK;
 }

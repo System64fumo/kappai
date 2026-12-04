@@ -68,6 +68,120 @@ pc;
 #define NRAW 4
 #endif
 
+uint word_at(uint bo);
+
+#ifdef REPACKED
+#if defined(Q8_0)
+#define RP_BLOCK_BYTES 34u
+#define RP_BLOCK_ELEMS 32u
+#define RP_GROUP_BYTES 272u
+#elif defined(Q4_0) || defined(IQ4_NL)
+#define RP_BLOCK_BYTES 18u
+#define RP_BLOCK_ELEMS 32u
+#define RP_GROUP_BYTES 144u
+#elif defined(Q4_1)
+#define RP_BLOCK_BYTES 20u
+#define RP_BLOCK_ELEMS 32u
+#define RP_GROUP_BYTES 160u
+#elif defined(Q5_0)
+#define RP_BLOCK_BYTES 22u
+#define RP_BLOCK_ELEMS 32u
+#define RP_GROUP_BYTES 176u
+#elif defined(Q5_1)
+#define RP_BLOCK_BYTES 24u
+#define RP_BLOCK_ELEMS 32u
+#define RP_GROUP_BYTES 192u
+#elif defined(Q4_K)
+#define RP_BLOCK_BYTES 144u
+#define RP_BLOCK_ELEMS 256u
+#define RP_GROUP_BYTES 1152u
+#elif defined(Q6_K)
+#define RP_BLOCK_BYTES 210u
+#define RP_BLOCK_ELEMS 256u
+#define RP_GROUP_BYTES 1680u
+#else
+#error "REPACKED matmul shader has no layout for this type"
+#endif
+
+uint rp_byte(uint bo) {
+	uint k			= uint(pc.kb) * 32u;
+	uint bpr		= k / RP_BLOCK_ELEMS;
+	uint row_stride = bpr * RP_BLOCK_BYTES;
+	uint row		= bo / row_stride;
+	uint rem		= bo - row * row_stride;
+	uint bi			= rem / RP_BLOCK_BYTES;
+	uint f			= rem - bi * RP_BLOCK_BYTES;
+	uint r			= row & 7u;
+	uint g			= (row >> 3u) * bpr * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
+	uint off;
+#if defined(Q8_0)
+	off = f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
+#elif defined(Q4_0) || defined(IQ4_NL)
+	off = f < 2u ? r * 2u + f : 16u + r * 16u + f - 2u;
+#elif defined(Q4_1)
+	if (f < 2u)
+		off = r * 2u + f;
+	else if (f < 4u)
+		off = 16u + r * 2u + f - 2u;
+	else
+		off = 32u + r * 16u + f - 4u;
+#elif defined(Q5_0)
+	if (f < 2u)
+		off = r * 2u + f;
+	else if (f < 6u)
+		off = 16u + r * 4u + f - 2u;
+	else
+		off = 48u + r * 16u + f - 6u;
+#elif defined(Q5_1)
+	if (f < 2u)
+		off = r * 2u + f;
+	else if (f < 4u)
+		off = 16u + r * 2u + f - 2u;
+	else if (f < 8u)
+		off = 32u + r * 4u + f - 4u;
+	else
+		off = 64u + r * 16u + f - 8u;
+#elif defined(Q4_K)
+	if (f < 2u)
+		off = r * 2u + f;
+	else if (f < 4u)
+		off = 16u + r * 2u + f - 2u;
+	else if (f < 16u)
+		off = 32u + r * 12u + f - 4u;
+	else
+		off = 128u + r * 128u + f - 16u;
+#elif defined(Q6_K)
+	if (f < 128u)
+		off = r * 128u + f;
+	else if (f < 192u)
+		off = 1024u + r * 64u + f - 128u;
+	else if (f < 208u)
+		off = 1536u + r * 16u + f - 192u;
+	else
+		off = 1664u + r * 2u + f - 208u;
+#endif
+	uint a = g + off;
+	return (w[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu;
+}
+
+uint rp_u16(uint bo) {
+	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u);
+}
+
+uint rp_u32(uint bo) {
+	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u) | (rp_byte(bo + 2u) << 16u) |
+		   (rp_byte(bo + 3u) << 24u);
+}
+#else
+uint rp_u16(uint bo) {
+	return word_at(bo);
+}
+
+uint rp_u32(uint bo) {
+	return word_at(bo);
+}
+#endif
+
 #if defined(IQ2_XXS) || defined(IQ2_S) || defined(IQ3_XXS)
 #define IQX_GRID_BINDING 4
 #include "iqx_grids.glsl"
@@ -89,6 +203,11 @@ uint elem_base(uint qd) {
 #endif
 }
 
+#ifdef REPACKED
+uint word_at(uint bo) {
+	return rp_u32(bo);
+}
+#else
 #if defined(Q8_0) || defined(Q4_0) || defined(IQ4_NL) || defined(Q4_1) || defined(Q5_0) ||         \
 	defined(Q5_1) || defined(BLOCK256)
 uint word_at(uint bo) {
@@ -98,10 +217,15 @@ uint word_at(uint bo) {
 	return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
 }
 #endif
+#endif
 
 #ifdef BLOCK256
 uint byte_at(uint addr) {
+#ifdef REPACKED
+	return rp_byte(addr);
+#else
 	return (word_at(addr & ~1u) >> ((addr & 1u) * 8u)) & 0xFFu;
+#endif
 }
 #endif
 
@@ -117,10 +241,17 @@ void fetch_raw(uint rbase, uint sb, uint qd, out uint raw[NRAW]) {
 #if defined(Q4_K)
 	uint wi = (rbase + (sb >> 3u) * 144u) >> 2u;
 	uint qo = wi + 4u + ((sb & 6u) << 2u) + qd * 2u;
+#ifdef REPACKED
+	for (uint i = 0u; i < 4u; i++)
+		raw[i] = rp_u32((wi + i) * 4u);
+	raw[4] = rp_u32(qo * 4u);
+	raw[5] = rp_u32((qo + 1u) * 4u);
+#else
 	for (uint i = 0u; i < 4u; i++)
 		raw[i] = w[wi + i];
 	raw[4] = w[qo];
 	raw[5] = w[qo + 1u];
+#endif
 #elif defined(Q6_K)
 	uint bo	 = rbase + (sb >> 3u) * BLOCK256;
 	uint sub = sb & 7u;

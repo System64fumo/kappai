@@ -2,7 +2,7 @@
 #define DIFFUSION_H
 
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 
 #include <signal.h>
 
@@ -17,7 +17,9 @@ typedef struct {
 	const char *diffusion_model;
 	const char *device;
 	const char *vae;
+	const char *vae_device;
 	const char *llm;
+	const char *llm_device;
 } diffusion_files;
 
 typedef struct {

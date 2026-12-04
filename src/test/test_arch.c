@@ -1079,92 +1079,91 @@ static void synth_free_layer(layer_weights *L, int li) {
 		}
 	}
 
-	free((void *)L->attn_norm_w.host_ptr);
-	free((void *)L->wq.host_ptr);
-	free((void *)L->wk.host_ptr);
-	free((void *)L->wv.host_ptr);
-	free((void *)L->wo.host_ptr);
-	free((void *)L->ffn_norm_w.host_ptr);
-	free((void *)L->gate_w.host_ptr);
-	free((void *)L->up_w.host_ptr);
-	free((void *)L->down_w.host_ptr);
-	free((void *)L->attn_q_norm_w.host_ptr);
-	free((void *)L->attn_k_norm_w.host_ptr);
-	free((void *)L->post_attn_norm_w.host_ptr);
-	free((void *)L->post_ffn_norm_w.host_ptr);
-	free((void *)L->router_w.host_ptr);
-	free((void *)L->router_scale_w.host_ptr);
-	free((void *)L->ffn_pre_norm_2_w.host_ptr);
-	free((void *)L->ffn_post_norm_1_w.host_ptr);
-	free((void *)L->ffn_post_norm_2_w.host_ptr);
-	free((void *)L->shexp_gate_w.host_ptr);
-	free((void *)L->shexp_up_w.host_ptr);
-	free((void *)L->shexp_down_w.host_ptr);
+	xfree((void *)L->attn_norm_w.host_ptr);
+	xfree((void *)L->wq.host_ptr);
+	xfree((void *)L->wk.host_ptr);
+	xfree((void *)L->wv.host_ptr);
+	xfree((void *)L->wo.host_ptr);
+	xfree((void *)L->ffn_norm_w.host_ptr);
+	xfree((void *)L->gate_w.host_ptr);
+	xfree((void *)L->up_w.host_ptr);
+	xfree((void *)L->down_w.host_ptr);
+	xfree((void *)L->attn_q_norm_w.host_ptr);
+	xfree((void *)L->attn_k_norm_w.host_ptr);
+	xfree((void *)L->post_attn_norm_w.host_ptr);
+	xfree((void *)L->post_ffn_norm_w.host_ptr);
+	xfree((void *)L->router_w.host_ptr);
+	xfree((void *)L->router_scale_w.host_ptr);
+	xfree((void *)L->ffn_pre_norm_2_w.host_ptr);
+	xfree((void *)L->ffn_post_norm_1_w.host_ptr);
+	xfree((void *)L->ffn_post_norm_2_w.host_ptr);
+	xfree((void *)L->shexp_gate_w.host_ptr);
+	xfree((void *)L->shexp_up_w.host_ptr);
+	xfree((void *)L->shexp_down_w.host_ptr);
 
 	if (L->experts) {
-		free((void *)L->experts[0].gate_w);
-		free((void *)L->experts[0].up_w);
-		free((void *)L->experts[0].down_w);
-		free(L->experts);
+		xfree((void *)L->experts[0].gate_w);
+		xfree((void *)L->experts[0].up_w);
+		xfree((void *)L->experts[0].down_w);
+		xfree(L->experts);
 	}
 
 	if (L->q_a_w.host_ptr) {
-		free((void *)L->q_a_w.host_ptr);
-		free((void *)L->kv_a_w.host_ptr);
-		free((void *)L->q_a_norm_w.host_ptr);
-		free((void *)L->q_b_w.host_ptr);
-		free((void *)L->kv_a_norm_w.host_ptr);
-		free((void *)L->k_b_w.host_ptr);
-		free((void *)L->v_b_w.host_ptr);
+		xfree((void *)L->q_a_w.host_ptr);
+		xfree((void *)L->kv_a_w.host_ptr);
+		xfree((void *)L->q_a_norm_w.host_ptr);
+		xfree((void *)L->q_b_w.host_ptr);
+		xfree((void *)L->kv_a_norm_w.host_ptr);
+		xfree((void *)L->k_b_w.host_ptr);
+		xfree((void *)L->v_b_w.host_ptr);
 	}
 
 	if (L->hc_attn_fn_w.host_ptr) {
-		free((void *)L->hc_attn_fn_w.host_ptr);
-		free((void *)L->hc_ffn_fn_w.host_ptr);
-		free((void *)L->hc_attn_base_w.host_ptr);
-		free((void *)L->hc_ffn_base_w.host_ptr);
-		free((void *)L->hc_attn_scale_w.host_ptr);
-		free((void *)L->hc_ffn_scale_w.host_ptr);
-		free((void *)L->kda_f_a_w.host_ptr);
-		free((void *)L->kda_f_b_w.host_ptr);
-		free((void *)L->kda_g_a_w.host_ptr);
-		free((void *)L->kda_g_b_w.host_ptr);
-		free((void *)L->ssm_beta_w.host_ptr);
-		free((void *)L->ssm_a.host_ptr);
-		free((void *)L->ssm_dt_b.host_ptr);
-		free((void *)L->ssm_norm_w.host_ptr);
-		free((void *)L->kda_conv_q_w.host_ptr);
-		free((void *)L->kda_conv_k_w.host_ptr);
-		free((void *)L->kda_conv_v_w.host_ptr);
+		xfree((void *)L->hc_attn_fn_w.host_ptr);
+		xfree((void *)L->hc_ffn_fn_w.host_ptr);
+		xfree((void *)L->hc_attn_base_w.host_ptr);
+		xfree((void *)L->hc_ffn_base_w.host_ptr);
+		xfree((void *)L->hc_attn_scale_w.host_ptr);
+		xfree((void *)L->hc_ffn_scale_w.host_ptr);
+		xfree((void *)L->kda_f_a_w.host_ptr);
+		xfree((void *)L->kda_f_b_w.host_ptr);
+		xfree((void *)L->kda_g_a_w.host_ptr);
+		xfree((void *)L->kda_g_b_w.host_ptr);
+		xfree((void *)L->ssm_beta_w.host_ptr);
+		xfree((void *)L->ssm_a.host_ptr);
+		xfree((void *)L->ssm_dt_b.host_ptr);
+		xfree((void *)L->ssm_norm_w.host_ptr);
+		xfree((void *)L->kda_conv_q_w.host_ptr);
+		xfree((void *)L->kda_conv_k_w.host_ptr);
+		xfree((void *)L->kda_conv_v_w.host_ptr);
 	}
 }
 
 static void synth_model_free(synth_model *sm) {
 	if (!sm)
 		return;
-	backend *a = sm->m.backend;
 	weight_free(&sm->m.tok_embd.buf);
 	weight_free(&sm->m.output_norm_w.buf);
 	weight_free(&sm->m.output_w.buf);
 	for (int li = 0; li < sm->n_layers; li++)
 		synth_free_layer(&sm->m.layers[li], li);
-	free(sm->tok_embd_raw);
-	free(sm->output_norm_raw);
-	free(sm->output_w_raw);
-	free(sm->m.layers);
-	free(sm->m.layer_backends);
+	xfree(sm->tok_embd_raw);
+	xfree(sm->output_norm_raw);
+	xfree(sm->output_w_raw);
+	xfree(sm->m.layers);
+	xfree(sm->m.layer_backends);
 	sm->m.layer_backends = NULL;
-	free(sm->m.wrefs_by_layer);
+	xfree(sm->m.wrefs_by_layer);
 	sm->m.wrefs_by_layer = NULL;
-	free(sm->m.layer_dims.is_global_layer);
-	free(sm->m.layer_dims.ffn_lengths);
-	free(sm->m.layer_dims.n_kv_heads_per_layer);
-	free(sm->m.hybrid.recurrent_layers);
+	xfree(sm->m.layer_dims.is_global_layer);
+	xfree(sm->m.layer_dims.ffn_lengths);
+	xfree(sm->m.layer_dims.n_kv_heads_per_layer);
+	xfree(sm->m.hybrid.recurrent_layers);
 	if (sm->m.recipe)
 		recipe_free(sm->m.recipe);
 	if (sm->m.moe_cache)
 		moe_stream_cache_free(sm->m.moe_cache);
-	free(sm);
+	xfree(sm);
 }
 
 static void test_arch_pipeline(backend *ref, backend *tgt, const synth_cfg *cfg, int n_prefill,
@@ -1231,9 +1230,9 @@ static void test_arch_pipeline(backend *ref, backend *tgt, const synth_cfg *cfg,
 		compute_debug(logits_ref, logits_tgt, cfg->vocab);
 	record_result(OPFAM_ARCH_PIPELINE, label, v, detail);
 
-	free(logits_ref);
-	free(logits_tgt);
-	free(prompt);
+	xfree(logits_ref);
+	xfree(logits_tgt);
+	xfree(prompt);
 	synth_model_free(sm_ref);
 	synth_model_free(sm_tgt);
 }
@@ -1285,8 +1284,8 @@ static void test_arch_single_layer(backend *ref, backend *tgt, const synth_cfg *
 		compute_debug(logits_ref, logits_tgt, one.vocab);
 	record_result(OPFAM_ARCH_LAYER, label, v, detail);
 
-	free(logits_ref);
-	free(logits_tgt);
+	xfree(logits_ref);
+	xfree(logits_tgt);
 	synth_model_free(sm_ref);
 	synth_model_free(sm_tgt);
 }
@@ -1370,9 +1369,9 @@ static void test_arch_decode_chain(backend *ref, backend *tgt, const synth_cfg *
 	compute_scratch_free(&s_tgt);
 	kvcache_free(&kv_ref);
 	kvcache_free(&kv_tgt);
-	free(logits_ref);
-	free(logits_tgt);
-	free(prompt);
+	xfree(logits_ref);
+	xfree(logits_tgt);
+	xfree(prompt);
 	synth_model_free(sm_ref);
 	synth_model_free(sm_tgt);
 }
@@ -1455,9 +1454,9 @@ static void test_arch_batch_vs_single(backend *ref, model_arch arch, const synth
 	compute_scratch_free(&s_single);
 	kvcache_free(&kv_batch);
 	kvcache_free(&kv_single);
-	free(logits_batch);
-	free(logits_single);
-	free(prompt);
+	xfree(logits_batch);
+	xfree(logits_single);
+	xfree(prompt);
 	synth_model_free(sm_batch);
 	synth_model_free(sm_single);
 }
@@ -1515,9 +1514,9 @@ static void test_arch_chunked_prefill(backend *ref, model_arch arch, const synth
 		record_result(OPFAM_ARCH_GENERATE, label, max_diff > 0.1f ? V_FAIL : V_PASS, detail);
 	}
 
-	free(logits_whole);
-	free(logits_chunked);
-	free(prompt);
+	xfree(logits_whole);
+	xfree(logits_chunked);
+	xfree(prompt);
 	synth_model_free(sm_whole);
 	synth_model_free(sm_chunked);
 }
@@ -1639,13 +1638,13 @@ static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, cons
 	}
 	compute_scratch_free(&s_batch);
 	compute_scratch_free(&s_single);
-	free(kv_batch);
-	free(kv_single);
-	free(kv_ptrs);
-	free(tokens);
-	free(positions);
-	free(logits_batch);
-	free(logits_single);
+	xfree(kv_batch);
+	xfree(kv_single);
+	xfree(kv_ptrs);
+	xfree(tokens);
+	xfree(positions);
+	xfree(logits_batch);
+	xfree(logits_single);
 	synth_model_free(sm_batch);
 	synth_model_free(sm_single);
 }
@@ -1715,12 +1714,12 @@ static void test_arch_decode_needs_logits(backend *ref, model_arch arch, const s
 	for (int i = 0; i < n_seqs; i++)
 		kvcache_free(&kv[i]);
 	compute_scratch_free(&s);
-	free(kv);
-	free(kv_ptrs);
-	free(tokens);
-	free(pos);
-	free(full);
-	free(subset);
+	xfree(kv);
+	xfree(kv_ptrs);
+	xfree(tokens);
+	xfree(pos);
+	xfree(full);
+	xfree(subset);
 	synth_model_free(sm);
 }
 
@@ -1811,9 +1810,9 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
-	free(logits_ref);
-	free(logits_mix);
-	free(tokens);
+	xfree(logits_ref);
+	xfree(logits_mix);
+	xfree(tokens);
 	synth_model_free(sm);
 }
 
@@ -1880,9 +1879,9 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
-	free(logits_ref);
-	free(logits_mix);
-	free(tokens);
+	xfree(logits_ref);
+	xfree(logits_mix);
+	xfree(tokens);
 	synth_model_free(sm);
 	backend_destroy(extra_a);
 	backend_destroy(extra_b);
@@ -1973,9 +1972,9 @@ static void test_arch_error_compounding(backend *ref, backend *tgt, const synth_
 			compute_debug(logits_ref, logits_tgt, cfg.vocab);
 		record_result(OPFAM_ARCH_COMPOUND, label, v, detail);
 
-		free(logits_ref);
-		free(logits_tgt);
-		free(prompt);
+		xfree(logits_ref);
+		xfree(logits_tgt);
+		xfree(prompt);
 		synth_model_free(sm_ref);
 		synth_model_free(sm_tgt);
 	}
@@ -2074,9 +2073,9 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 				 n_prefill);
 		snprintf(detail, sizeof(detail), "kvcache_init failed: status=%d", kv_ref_status);
 		record_result(OPFAM_ARCH_GENERATE, label, V_SKIP, detail);
-		free(logits_ref);
-		free(logits_tgt);
-		free(prompt);
+		xfree(logits_ref);
+		xfree(logits_tgt);
+		xfree(prompt);
 		compute_scratch_free(&s_ref);
 		if (sm_tgt) {
 			compute_scratch_free(&s_tgt);
@@ -2192,9 +2191,9 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			   n_decode, n_agree, n_steps);
 	}
 
-	free(logits_ref);
-	free(logits_tgt);
-	free(prompt);
+	xfree(logits_ref);
+	xfree(logits_tgt);
+	xfree(prompt);
 	compute_scratch_free(&s_ref);
 	kvcache_free(&kv_ref);
 	if (sm_tgt) {

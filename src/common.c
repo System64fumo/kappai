@@ -15,10 +15,14 @@
 #include <execinfo.h>
 #endif
 #include <math.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if HAVE_MALLOC
+#include <malloc.h>
+#endif
 
 int mkdir_p(const char *path, char *err, size_t errlen) {
 	char tmp[PATH_MAX];
@@ -84,12 +88,182 @@ void oom_abort(size_t bytes) {
 	abort();
 }
 
+typedef struct {
+	void   *ptr;
+	size_t	size;
+	uint8_t cls;
+	uint8_t state;
+	bool	mapped;
+} mem_entry;
+
+enum {
+	MEM_ENTRY_EMPTY = 0,
+	MEM_ENTRY_USED,
+	MEM_ENTRY_TOMB,
+};
+
+static mem_entry	  *g_mem_entries;
+static size_t		   g_mem_cap;
+static size_t		   g_mem_used;
+static size_t		   g_mem_tombs;
+static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t  g_mem_class_bytes[3];
+static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
+
+static size_t mem_alloc_size(void *p, size_t requested) {
+#if HAVE_MALLOC
+	size_t size = malloc_usable_size(p);
+	if (size > 0)
+		return size;
+#endif
+	return requested;
+}
+
+static size_t mem_hash(void *p, size_t cap) {
+	uint64_t x = (uint64_t)(uintptr_t)p;
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return (size_t)x & (cap - 1);
+}
+
+static mem_entry *mem_lookup_locked(void *p) {
+	if (!g_mem_cap)
+		return NULL;
+	size_t idx = mem_hash(p, g_mem_cap);
+	for (size_t n = 0; n < g_mem_cap; n++) {
+		mem_entry *e = &g_mem_entries[idx];
+		if (e->state == MEM_ENTRY_EMPTY)
+			return NULL;
+		if (e->state == MEM_ENTRY_USED && e->ptr == p)
+			return e;
+		idx = (idx + 1) & (g_mem_cap - 1);
+	}
+	return NULL;
+}
+
+static void mem_rehash_insert(mem_entry *entries, size_t cap, const mem_entry *src) {
+	size_t idx = mem_hash(src->ptr, cap);
+	while (entries[idx].state == MEM_ENTRY_USED)
+		idx = (idx + 1) & (cap - 1);
+	entries[idx] = *src;
+}
+
+static void mem_reserve_locked(void) {
+	if (g_mem_cap && (g_mem_used + g_mem_tombs + 1) * 10 <= g_mem_cap * 7)
+		return;
+	size_t	   cap	= g_mem_cap ? g_mem_cap * 2 : 4096;
+	mem_entry *next = calloc(cap, sizeof(*next));
+	if (!next)
+		oom_abort(cap * sizeof(*next));
+	for (size_t i = 0; i < g_mem_cap; i++)
+		if (g_mem_entries[i].state == MEM_ENTRY_USED)
+			mem_rehash_insert(next, cap, &g_mem_entries[i]);
+	free(g_mem_entries);
+	g_mem_entries = next;
+	g_mem_cap	  = cap;
+	g_mem_tombs	  = 0;
+}
+
+static void mem_insert_locked(void *p, size_t size, uint8_t cls, bool mapped) {
+	mem_reserve_locked();
+	size_t idx	= mem_hash(p, g_mem_cap);
+	size_t tomb = SIZE_MAX;
+	for (;;) {
+		mem_entry *e = &g_mem_entries[idx];
+		if (e->state == MEM_ENTRY_EMPTY) {
+			if (tomb != SIZE_MAX) {
+				e = &g_mem_entries[tomb];
+				g_mem_tombs--;
+			}
+			e->ptr	  = p;
+			e->size	  = size;
+			e->cls	  = cls;
+			e->mapped = mapped;
+			e->state  = MEM_ENTRY_USED;
+			g_mem_used++;
+			return;
+		}
+		if (e->state == MEM_ENTRY_TOMB) {
+			if (tomb == SIZE_MAX)
+				tomb = idx;
+		} else if (e->ptr == p) {
+			atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls], e->size, memory_order_relaxed);
+			e->size	  = size;
+			e->cls	  = cls;
+			e->mapped = mapped;
+			atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+			return;
+		}
+		idx = (idx + 1) & (g_mem_cap - 1);
+	}
+}
+
+static void mem_track_alloc_class(void *p, size_t requested, int cls) {
+	if (!p)
+		return;
+	size_t size = mem_alloc_size(p, requested);
+	pthread_mutex_lock(&g_mem_mtx);
+	mem_insert_locked(p, size, (uint8_t)cls, false);
+	pthread_mutex_unlock(&g_mem_mtx);
+	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+}
+
+static void mem_track_mmap(void *p, size_t size, int cls) {
+	pthread_mutex_lock(&g_mem_mtx);
+	mem_insert_locked(p, size, (uint8_t)cls, true);
+	pthread_mutex_unlock(&g_mem_mtx);
+	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+}
+
+static void mem_track_alloc(void *p, size_t requested) {
+	int cls = atomic_load_explicit(&g_mem_class, memory_order_relaxed);
+	mem_track_alloc_class(p, requested, cls);
+}
+
+static bool mem_track_remove(void *p, uint8_t *cls, size_t *size, bool *mapped) {
+	if (!p)
+		return false;
+	bool found = false;
+	pthread_mutex_lock(&g_mem_mtx);
+	mem_entry *e = mem_lookup_locked(p);
+	if (e) {
+		*cls	 = e->cls;
+		*size	 = e->size;
+		*mapped	 = e->mapped;
+		e->state = MEM_ENTRY_TOMB;
+		g_mem_used--;
+		g_mem_tombs++;
+		atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls], e->size, memory_order_relaxed);
+		if (g_mem_used == 0) {
+			free(g_mem_entries);
+			g_mem_entries = NULL;
+			g_mem_cap	  = 0;
+			g_mem_tombs	  = 0;
+		}
+		found = true;
+	}
+	pthread_mutex_unlock(&g_mem_mtx);
+	return found;
+}
+
+mem_alloc_class mem_account_set_class(mem_alloc_class cls) {
+	return (mem_alloc_class)atomic_exchange_explicit(&g_mem_class, (int)cls, memory_order_relaxed);
+}
+
+size_t mem_account_bytes(mem_alloc_class cls) {
+	if (cls < MEM_ALLOC_OTHER || cls > MEM_ALLOC_KV)
+		return 0;
+	return atomic_load_explicit(&g_mem_class_bytes[cls], memory_order_relaxed);
+}
+
 void *xmalloc(size_t n) {
 	if (n == 0)
 		n = 1;
 	void *p = malloc(n);
 	if (!p)
 		oom_abort(n);
+	mem_track_alloc(p, n);
 	return p;
 }
 
@@ -99,6 +273,7 @@ void *xmalloc_aligned(size_t n, size_t align) {
 	void *p = NULL;
 	if (posix_memalign(&p, align, n) != 0)
 		oom_abort(n);
+	mem_track_alloc(p, n);
 	return p;
 }
 
@@ -119,8 +294,16 @@ void madvise_hugepage(void *ptr, size_t bytes) {
 void *xmalloc_huge(size_t n) {
 	if (n < HUGE_PAGE_BYTES)
 		return xmalloc_aligned(n, 64);
-	void *p = xmalloc_aligned(n, HUGE_PAGE_BYTES);
-	madvise_hugepage(p, n);
+	size_t len = ALIGN_UP(n, (size_t)page_size_cached());
+	void  *p   = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED) {
+		p = xmalloc_aligned(n, 64);
+		madvise_hugepage(p, n);
+		return p;
+	}
+	madvise_hugepage(p, len);
+	int cls = atomic_load_explicit(&g_mem_class, memory_order_relaxed);
+	mem_track_mmap(p, len, cls);
 	return p;
 }
 
@@ -132,18 +315,46 @@ void *xcalloc(size_t n, size_t sz) {
 	void *p = calloc(n, sz);
 	if (!p)
 		oom_abort(n * sz);
+	mem_track_alloc(p, n * sz);
 	return p;
 }
 
 void *xrealloc(void *p, size_t n) {
 	if (n == 0) {
-		free(p);
+		xfree(p);
 		return NULL;
+	}
+	uint8_t cls	   = (uint8_t)atomic_load_explicit(&g_mem_class, memory_order_relaxed);
+	size_t	old	   = 0;
+	bool	mapped = false;
+	if (p)
+		mem_track_remove(p, &cls, &old, &mapped);
+	if (mapped) {
+		mem_alloc_class prev = mem_account_set_class((mem_alloc_class)cls);
+		void		   *q	 = xmalloc_huge(n);
+		mem_account_set_class(prev);
+		memcpy(q, p, MIN(old, n));
+		munmap(p, old);
+		return q;
 	}
 	void *q = realloc(p, n);
 	if (!q)
 		oom_abort(n);
+	mem_track_alloc_class(q, n, cls);
 	return q;
+}
+
+void xfree(void *p) {
+	if (!p)
+		return;
+	uint8_t cls	   = MEM_ALLOC_OTHER;
+	size_t	size   = 0;
+	bool	mapped = false;
+	if (mem_track_remove(p, &cls, &size, &mapped) && mapped) {
+		munmap(p, size);
+		return;
+	}
+	free(p);
 }
 
 char *xstrdup(const char *s) {
@@ -271,7 +482,7 @@ float *float_buf_ensure(float_buf *b, size_t need) {
 			madvise_hugepage(np, bytes);
 		if (b->p && b->cap > 0)
 			memcpy(np, b->p, b->cap * sizeof(float));
-		free(b->p);
+		xfree(b->p);
 		b->p   = np;
 		b->cap = need;
 	}
@@ -283,7 +494,7 @@ float *float_buf_ensure_nocopy(float_buf *b, size_t need, size_t align) {
 		size_t bytes = need * sizeof(float);
 		if (bytes >= (2u << 20))
 			align = align < 4096 ? 4096 : align;
-		free(b->p);
+		xfree(b->p);
 		b->p = xmalloc_aligned(bytes, align);
 		if (bytes >= (2u << 20))
 			madvise_hugepage(b->p, bytes);
@@ -348,7 +559,7 @@ char *sb_finish(str_builder *b) {
 }
 
 void sb_free(str_builder *b) {
-	free(b->p);
+	xfree(b->p);
 	memset(b, 0, sizeof(*b));
 }
 
@@ -412,8 +623,8 @@ char *str_arena_dup(str_arena *a, const char *s, size_t len) {
 
 void str_arena_free(str_arena *a) {
 	for (size_t i = 0; i < a->n_chunks; i++)
-		free(a->chunks[i]);
-	free(a->chunks);
+		xfree(a->chunks[i]);
+	xfree(a->chunks);
 	memset(a, 0, sizeof(*a));
 }
 

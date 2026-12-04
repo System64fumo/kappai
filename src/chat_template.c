@@ -22,7 +22,7 @@ static char *patch_template_source(const char *src) {
 		memcpy(new_str, patched, before);
 		memcpy(new_str + before, replacement, repl_len);
 		memcpy(new_str + before + repl_len, pos + marker_len, strlen(pos + marker_len) + 1);
-		free(patched);
+		xfree(patched);
 		patched = new_str;
 		DEBUG("chat_template: patched last_query_index to stable value 0");
 	}
@@ -42,7 +42,7 @@ static char *patch_template_source(const char *src) {
 		char  *new_str	  = xmalloc(before_len + after_len + 1);
 		memcpy(new_str, patched, before_len);
 		memcpy(new_str + before_len, line_end, after_len + 1);
-		free(patched);
+		xfree(patched);
 		patched = new_str;
 		DEBUG("chat_template: removed last_query_index update from scan loop");
 	}
@@ -139,7 +139,7 @@ status_code chat_template_init(chat_template_state *cts, const gguf_ctx *g, cons
 
 	char errbuf[512];
 	cts->prog = jinja_compile(tmpl_src_patched, errbuf, sizeof(errbuf));
-	free(tmpl_src_patched);
+	xfree(tmpl_src_patched);
 	cts->owns_prog = cts->prog != NULL;
 	if (!cts->prog) {
 		ERROR("failed to compile tokenizer.chat_template: %s", errbuf);
@@ -188,19 +188,19 @@ static void notify_render_replaced(chat_template_state *cts) {
 
 void chat_template_clear_messages(chat_template_state *cts) {
 	for (size_t i = 0; i < cts->n_messages; i++) {
-		free(cts->messages[i].role);
-		free(cts->messages[i].content);
-		free(cts->messages[i].reasoning_content);
-		free(cts->messages[i].tool_call_id);
-		free(cts->messages[i].name);
+		xfree(cts->messages[i].role);
+		xfree(cts->messages[i].content);
+		xfree(cts->messages[i].reasoning_content);
+		xfree(cts->messages[i].tool_call_id);
+		xfree(cts->messages[i].name);
 		if (cts->messages[i].tool_calls)
 			json_object_put(cts->messages[i].tool_calls);
 	}
-	free(cts->messages);
+	xfree(cts->messages);
 	cts->messages	  = NULL;
 	cts->n_messages	  = 0;
 	cts->cap_messages = 0;
-	free(cts->last_render);
+	xfree(cts->last_render);
 	cts->last_render = xstrdup("");
 	notify_render_replaced(cts);
 }
@@ -211,9 +211,9 @@ void chat_template_set_tools(chat_template_state *cts, json_object *tools,
 		json_object_put(cts->tools);
 		cts->tools = NULL;
 	}
-	free(cts->tool_choice);
+	xfree(cts->tool_choice);
 	cts->tool_choice = NULL;
-	free(cts->static_prefix_system);
+	xfree(cts->static_prefix_system);
 	cts->static_prefix_system = NULL;
 	if (tools && (!tool_choice || strcmp(tool_choice, "none") != 0)) {
 		cts->tools		 = json_object_get(tools);
@@ -253,10 +253,10 @@ void chat_template_free(chat_template_state *cts) {
 		return;
 	chat_template_clear_messages(cts);
 	chat_template_set_tools(cts, NULL, NULL);
-	free(cts->last_render);
-	free(cts->static_prefix_system);
-	free(cts->bos_token);
-	free(cts->eos_token);
+	xfree(cts->last_render);
+	xfree(cts->static_prefix_system);
+	xfree(cts->bos_token);
+	xfree(cts->eos_token);
 	if (cts->owns_prog)
 		jinja_program_free(cts->prog);
 	memset(cts, 0, sizeof(*cts));
@@ -322,7 +322,7 @@ void chat_template_split_thinking(const chat_template_state *cts, const char *ra
 	if (rstart > e)
 		rstart = e;
 
-	free(*out_content);
+	xfree(*out_content);
 	*out_content   = xstrdup(skip_newlines(e + strlen(cts->think_end_text)));
 	*out_reasoning = xstrndup(rstart, (size_t)(e - rstart));
 }
@@ -459,15 +459,15 @@ size_t chat_template_detect_static_prefix(chat_template_state *cts, const char *
 
 	prefix_len = str_lcp_len(r1, r2);
 	DEBUG("static prefix: %zu bytes", prefix_len);
-	free(cts->static_prefix_system);
+	xfree(cts->static_prefix_system);
 	cts->static_prefix_system	= xstrdup(sys);
 	cts->static_prefix_bytes	= prefix_len;
 	cts->static_prefix_thinking = cts->enable_thinking;
 
 out:
 	jinja_set_time_shift(0);
-	free(r1);
-	free(r2);
+	xfree(r1);
+	xfree(r2);
 	return prefix_len;
 }
 
@@ -521,7 +521,7 @@ status_code chat_template_add_turn_ex_steal(chat_template_state *cts, const chat
 	if (prev_out) {
 		*prev_out = cts->last_render;
 	} else {
-		free(cts->last_render);
+		xfree(cts->last_render);
 	}
 	cts->last_render = rendered;
 	return OK;
@@ -535,9 +535,9 @@ void chat_template_rewrite_last_assistant(chat_template_state *cts, const char *
 	if (!last->role || strcmp(last->role, "assistant") != 0)
 		return;
 
-	free(last->content);
+	xfree(last->content);
 	last->content = xstrdup(content ? content : "");
-	free(last->reasoning_content);
+	xfree(last->reasoning_content);
 	last->reasoning_content = reasoning && reasoning[0] ? xstrdup(reasoning) : NULL;
 	if (last->tool_calls) {
 		json_object_put(last->tool_calls);
@@ -548,7 +548,7 @@ void chat_template_rewrite_last_assistant(chat_template_state *cts, const char *
 
 	char *rendered = NULL;
 	if (chat_template_render(cts, 0, &rendered, NULL, 0) == OK && rendered) {
-		free(cts->last_render);
+		xfree(cts->last_render);
 		cts->last_render = rendered;
 	}
 	cts->think_open = false;

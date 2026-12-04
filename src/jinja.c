@@ -218,8 +218,8 @@ static void strlist_free(strlist *sl) {
 	if (!sl)
 		return;
 	for (size_t i = 0; i < sl->n; i++)
-		free(sl->msgs[i]);
-	free(sl->msgs);
+		xfree(sl->msgs[i]);
+	xfree(sl->msgs);
 	sl->msgs = NULL;
 	sl->n = sl->cap = 0;
 }
@@ -244,25 +244,25 @@ void jinja_set_time_shift(time_t seconds) {
 static void arena_free_shallow(jinja_value *v) {
 	switch (v->type) {
 	case JV_STRING:
-		free(v->as.s);
+		xfree(v->as.s);
 		break;
 	case JV_DICT: {
 		jinja_dict_entry *e = v->as.dict;
 		while (e) {
 			jinja_dict_entry *next = e->next;
-			free(e->key);
-			free(e);
+			xfree(e->key);
+			xfree(e);
 			e = next;
 		}
 		break;
 	}
 	case JV_LIST:
-		free(v->as.list.items);
+		xfree(v->as.list.items);
 		break;
 	default:
 		break;
 	}
-	free(v);
+	xfree(v);
 }
 
 static void arena_free_all(jinja_arena *a) {
@@ -270,7 +270,7 @@ static void arena_free_all(jinja_arena *a) {
 		return;
 	for (size_t i = 0; i < a->n; i++)
 		arena_free_shallow(a->vals[i]);
-	free(a->vals);
+	xfree(a->vals);
 }
 
 static void arena_track(jinja_value *v) {
@@ -414,15 +414,15 @@ void jinja_value_free(jinja_value *v) {
 		return;
 	switch (v->type) {
 	case JV_STRING:
-		free(v->as.s);
+		xfree(v->as.s);
 		break;
 	case JV_DICT: {
 		jinja_dict_entry *e = v->as.dict;
 		while (e) {
 			jinja_dict_entry *next = e->next;
-			free(e->key);
+			xfree(e->key);
 			jinja_value_free(e->val);
-			free(e);
+			xfree(e);
 			e = next;
 		}
 		break;
@@ -430,12 +430,12 @@ void jinja_value_free(jinja_value *v) {
 	case JV_LIST:
 		for (size_t i = 0; i < v->as.list.n; i++)
 			jinja_value_free(v->as.list.items[i]);
-		free(v->as.list.items);
+		xfree(v->as.list.items);
 		break;
 	default:
 		break;
 	}
-	free(v);
+	xfree(v);
 }
 
 static jinja_value *dict_get(const jinja_value *d, const char *key) {
@@ -845,7 +845,7 @@ static expr_arg *parse_call_args(parser *p) {
 				arg->name = nm;
 				arg->val  = parse_expr(p);
 			} else {
-				free(nm);
+				xfree(nm);
 				p->pos	 = save;
 				arg->val = parse_expr(p);
 			}
@@ -948,7 +948,7 @@ static expr_node *parse_primary(parser *p) {
 		}
 	} else if (ptok_is(p, TOK_LPAREN)) {
 		padvance(p);
-		free(n);
+		xfree(n);
 		n = parse_expr(p);
 		if (ptok_is(p, TOK_COMMA)) {
 			expr_node *tuple = xmalloc(sizeof(*tuple));
@@ -1023,7 +1023,7 @@ static expr_node *parse_primary(parser *p) {
 				} else {
 					attr->kind = EX_INDEX;
 					attr->str  = start->str;
-					free(start);
+					xfree(start);
 				}
 			} else {
 				expr_node *start = parse_expr(p);
@@ -1638,7 +1638,7 @@ jinja_program *jinja_compile(const char *template_src, char *errbuf, size_t errb
 	strlist lx_diag = {0};
 	if (jinja_lex(template_src, &lx, errbuf, errbuf_len) != OK) {
 		strlist_free(&lx_diag);
-		free(lx.toks);
+		xfree(lx.toks);
 		return NULL;
 	}
 
@@ -1670,45 +1670,45 @@ jinja_program *jinja_compile(const char *template_src, char *errbuf, size_t errb
 		strlist_free(&combined);
 		strlist_free(&p.diagnostics);
 		strlist_free(&p.features);
-		free(lx.toks);
+		xfree(lx.toks);
 		jinja_program_free(prog);
 		return NULL;
 	}
 
 	strlist_free(&p.diagnostics);
 	strlist_free(&p.features);
-	free(lx.toks);
+	xfree(lx.toks);
 	return prog;
 }
 
 static void expr_free(expr_node *e) {
 	if (!e)
 		return;
-	free(e->str);
-	free(e->op);
+	xfree(e->str);
+	xfree(e->op);
 	expr_free(e->a);
 	expr_free(e->b);
 	expr_free(e->c);
 	expr_free(e->step);
 	for (expr_arg *arg = e->args; arg;) {
 		expr_arg *next = arg->next;
-		free(arg->name);
+		xfree(arg->name);
 		expr_free(arg->val);
-		free(arg);
+		xfree(arg);
 		arg = next;
 	}
 	for (size_t i = 0; i < e->n_items; i++)
 		expr_free(e->items[i]);
-	free(e->items);
-	free(e);
+	xfree(e->items);
+	xfree(e);
 }
 
 static void macro_params_free(macro_param *mp) {
 	while (mp) {
 		macro_param *next = mp->next;
-		free(mp->name);
+		xfree(mp->name);
 		expr_free(mp->default_val);
-		free(mp);
+		xfree(mp);
 		mp = next;
 	}
 }
@@ -1716,25 +1716,25 @@ static void macro_params_free(macro_param *mp) {
 static void stmt_free(stmt_node *s) {
 	while (s) {
 		stmt_node *next = s->next;
-		free(s->text);
+		xfree(s->text);
 		expr_free(s->expr);
 		expr_free(s->cond);
 		stmt_free(s->then_body);
 		stmt_free(s->else_body);
-		free(s->loop_var);
-		free(s->loop_var2);
+		xfree(s->loop_var);
+		xfree(s->loop_var2);
 		expr_free(s->iterable);
 		stmt_free(s->body);
 		for (size_t i = 0; i < s->n_items; i++)
 			stmt_free(s->items[i]);
-		free(s->items);
-		free(s->set_name);
-		free(s->set_attr);
+		xfree(s->items);
+		xfree(s->set_name);
+		xfree(s->set_attr);
 		expr_free(s->set_val);
-		free(s->macro_name);
+		xfree(s->macro_name);
 		macro_params_free(s->macro_params);
 		stmt_free(s->macro_body);
-		free(s);
+		xfree(s);
 		s = next;
 	}
 }
@@ -1771,8 +1771,8 @@ static void scope_free_entries(scope *sc) {
 	scope_entry *e = sc->entries;
 	while (e) {
 		scope_entry *next = e->next;
-		free(e->name);
-		free(e);
+		xfree(e->name);
+		xfree(e);
 		e = next;
 	}
 }
@@ -1864,7 +1864,7 @@ static jinja_value *dictsort_value(const jinja_value *base) {
 		jinja_list_append(pair, arr[i]->val);
 		jinja_list_append(out, pair);
 	}
-	free(arr);
+	xfree(arr);
 	return out;
 }
 
@@ -2517,7 +2517,7 @@ static jinja_value *eval_expr(eval_ctx *ctx, expr_node *e) {
 		if (base->type == JV_STRING) {
 			sbuf[slen]		 = '\0';
 			jinja_value *res = jinja_string_n(sbuf, slen);
-			free(sbuf);
+			xfree(sbuf);
 			return res;
 		}
 		return out;

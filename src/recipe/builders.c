@@ -39,6 +39,13 @@ recipe_op mk_matmul(uint8_t in, uint8_t out, uint8_t widx, int n, int k, stage s
 	return op;
 }
 
+recipe_op mk_matmul_gate(uint8_t in, uint8_t gate, uint8_t out, uint8_t widx, int n, int k) {
+	recipe_op op  = mk_op_base(OP_MATMUL_GATE, in, gate, RECIPE_SLOT_NONE, out, widx, STAGE_MATMUL);
+	op.u.matmul.n = n;
+	op.u.matmul.k = k;
+	return op;
+}
+
 recipe_op mk_copy_k_to_v(uint8_t k_slot, uint8_t v_slot) {
 	return mk_op_base(OP_COPY_K_TO_V, k_slot, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, v_slot,
 					  RECIPE_NO_WEIGHT, STAGE_MATMUL);
@@ -457,10 +464,6 @@ void recipe_build_post_ops(model_recipe *r, const model *m) {
 	ops[i++] = mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_OUTPUT_NORM, eps, STAGE_LOGITS_NORM);
 	ops[i++] = mk_matmul(RECIPE_SLOT_XB, RECIPE_SLOT_LOGITS, WIDX_OUTPUT_W, m->vocab_size, dim,
 						 STAGE_LOGITS_MATMUL);
-
-	if (m->final_logit_softcap > 0.0f)
-		ops[i - 1].u.matmul.softcap = m->final_logit_softcap;
-
 	ops[i++] = mk_logits_readback();
 
 	r->post_ops	  = ops;

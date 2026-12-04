@@ -2,6 +2,7 @@
 #include "model.h"
 #include "config.h"
 #include "decision.h"
+#include "loader/loader.h"
 #include "log.h"
 #include "memory.h"
 #include "moe/moe_stream.h"
@@ -13,6 +14,7 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -644,8 +646,10 @@ static int weight_retains_host_copy(const model *m, const gguf_tensor *t) {
 	if (!m->has_per_layer_embeddings)
 		return 0;
 	int is_ple_host = t->data == m->layer_dims.per_layer_tok_embd.host_ptr ||
-					  t->data == m->layer_dims.per_layer_model_proj.host_ptr;
-	return is_ple_host && !ple_device_path_possible(m);
+					  t->data == m->layer_dims.per_layer_model_proj.host_ptr ||
+					  t->data == m->layer_dims.per_layer_proj_norm_w.host_ptr;
+	int host_needed = !ple_device_path_possible(m) || !m->backend || !m->backend->embd_lookup;
+	return is_ple_host && host_needed;
 }
 
 static status_code ensure_tensor_loaded(model *m, const void *host_ptr) {
@@ -659,6 +663,24 @@ static status_code ensure_tensor_loaded(model *m, const void *host_ptr) {
 }
 
 static void release_original_weight_data(model *m, const void *host_ptr, size_t bytes);
+
+static status_code upload_shared_desc(model *m, const tensor_desc *desc, size_t bytes,
+									  backend *target, buffer *out) {
+	mem_alloc  *a	 = NULL;
+	void	   *host = NULL;
+	status_code s	 = mem_store_alloc(m->mem_store, bytes, &a, &host);
+	if (s != OK)
+		return s;
+	s = tensor_desc_read(desc, 0, host, bytes);
+	if (s != OK) {
+		mem_store_release_alloc(m->mem_store, a);
+		return s;
+	}
+	s = mem_store_view(m->mem_store, a, 0, bytes, target, out);
+	if (s != OK)
+		mem_store_release_alloc(m->mem_store, a);
+	return s;
+}
 
 static status_code upload_tensor_to(model *m, const void *host_ptr, uint32_t type, int n_dims,
 									uint64_t d0, uint64_t d1, weight_class wc,
@@ -684,12 +706,21 @@ static status_code upload_tensor_to(model *m, const void *host_ptr, uint32_t typ
 			return ls;
 	}
 	desc.release_host_source = !home_host && host_ptr_in_map(m, host_ptr);
-	status_code s			 = home->buffer_alloc_weight(home, &desc, out);
+	size_t bytes			 = ggml_row_size(type, (size_t)d0) * (n_dims == 1 ? 1u : (size_t)d1);
+	if (m->mem_store) {
+		status_code ss =
+			upload_shared_desc(m, &desc, bytes, target_backend ? target_backend : m->backend, out);
+		if (ss == OK) {
+			release_original_weight_data(m, host_ptr, bytes);
+			return OK;
+		}
+	}
+
+	status_code s = home->buffer_alloc_weight(home, &desc, out);
 	if (s != OK)
 		return s;
 
 	if (!backend_has_cap(home, BCAP_IS_HOST)) {
-		size_t bytes = (n_dims == 1) ? ggml_row_size(type, d0) : ggml_row_size(type, d0) * d1;
 		release_original_weight_data(m, host_ptr, bytes);
 		out->host_ptr = NULL;
 	}
@@ -710,7 +741,7 @@ static void release_original_weight_data(model *m, const void *host_ptr, size_t 
 	gguf_tensor *t = owned_tensor_for_ptr(m, host_ptr);
 	if (!t || weight_retains_host_copy(m, t))
 		return;
-	free(t->data_alloc);
+	xfree(t->data_alloc);
 	t->data_alloc = NULL;
 	t->data		  = NULL;
 	t->loaded	  = 0;
@@ -813,9 +844,10 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 
 	int home_is_cpu = backend_has_cap(home, BCAP_IS_HOST);
 
-	int remote	  = backend_has_cap(home, BCAP_REMOTE);
-	int do_repack = (home_is_cpu || remote) && n_dims == 2 && wc == WCLASS_MATMUL && d0 > 0 &&
-					d1 > 0 && model_should_repack_cached(m, type);
+	int remote	   = backend_has_cap(home, BCAP_REMOTE);
+	int can_repack = home_is_cpu || remote || (home && home->repack_plan && home->repack_weight);
+	int do_repack  = can_repack && n_dims == 2 && wc == WCLASS_MATMUL && d0 > 0 && d1 > 0 &&
+					 model_should_repack_cached(m, type);
 
 	uint32_t re_type = 0;
 	if (do_repack && home->repack_plan)
@@ -841,12 +873,39 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 		size_t src_row_bytes = ggml_row_size(type, (size_t)k);
 		size_t src_total	 = src_row_bytes * (size_t)n_rows;
 		size_t dst_row_bytes = ggml_row_size(re_type, (size_t)k);
-		size_t dst_total	 = dst_row_bytes * (size_t)n_rows;
+		size_t dst_rows		 = ((size_t)n_rows + 7u) & ~(size_t)7u;
+		size_t dst_total	 = dst_row_bytes * dst_rows;
+		size_t logical_total = dst_row_bytes * (size_t)n_rows;
 
-		void	   *repacked = xmalloc_aligned(dst_total, 64);
+		if (m->mem_store) {
+			mem_alloc  *a	 = NULL;
+			void	   *host = NULL;
+			status_code s	 = mem_store_alloc(m->mem_store, dst_total, &a, &host);
+			if (s != OK) {
+				mem_store_release_alloc(m->mem_store, a);
+				return s;
+			}
+			s = repack_weight(home, host_ptr, host, type, n_rows, k);
+			if (s == OK && dst_rows > (size_t)n_rows)
+				memset((uint8_t *)host + dst_row_bytes * (size_t)n_rows, 0,
+					   dst_row_bytes * (dst_rows - (size_t)n_rows));
+			if (s == OK)
+				s = mem_store_view(m->mem_store, a, 0, dst_total,
+								   target_backend ? target_backend : m->backend, out);
+			if (s != OK) {
+				mem_store_release_alloc(m->mem_store, a);
+				return s;
+			}
+			release_original_weight_data(m, host_ptr, src_total);
+			if (type_io)
+				*type_io = re_type;
+			return OK;
+		}
+
+		void	   *repacked = xmalloc_huge(logical_total);
 		status_code prs		 = repack_weight(home, host_ptr, repacked, type, n_rows, k);
 		if (prs != OK) {
-			free(repacked);
+			xfree(repacked);
 			return prs;
 		}
 
@@ -858,14 +917,14 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 		};
 		status_code s = home->buffer_alloc_weight(home, &desc, out);
 		if (s != OK) {
-			free(repacked);
+			xfree(repacked);
 			return s;
 		}
 
 		if (out->handle != repacked)
-			free(repacked);
+			xfree(repacked);
 		out->host_ptr = NULL;
-		out->size	  = dst_total;
+		out->size	  = logical_total;
 
 		release_original_weight_data(m, host_ptr, src_total);
 
@@ -1013,16 +1072,16 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	size_t half_src		 = src_row_bytes * (size_t)intermediate;
 	size_t half_dst		 = dst_row_bytes * (size_t)intermediate;
 
-	void	   *repacked = xmalloc_aligned(half_dst * 2, 64);
+	void	   *repacked = xmalloc_huge(half_dst * 2);
 	status_code prs		 = repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
 	if (prs != OK) {
-		free(repacked);
+		xfree(repacked);
 		return prs;
 	}
 	prs = repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
 						(int)dim);
 	if (prs != OK) {
-		free(repacked);
+		xfree(repacked);
 		return prs;
 	}
 
@@ -1039,12 +1098,12 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	};
 	status_code s = home->buffer_alloc_weight(home, &desc, out);
 	if (s != OK) {
-		free(repacked);
+		xfree(repacked);
 		return s;
 	}
 
 	if (out->handle != repacked)
-		free(repacked);
+		xfree(repacked);
 	out->host_ptr = NULL;
 	out->size	  = half_dst * 2;
 	*type_out	  = re_type;
@@ -1087,24 +1146,24 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 	size_t kv_src		 = src_row_bytes * (size_t)kv_rows;
 	size_t total_dst	 = dst_row_bytes * (size_t)total_rows;
 
-	void	   *repacked = xmalloc_aligned(total_dst, 64);
+	void	   *repacked = xmalloc_huge(total_dst);
 	uint8_t	   *dst		 = repacked;
 	status_code prs		 = repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
 	if (prs != OK) {
-		free(repacked);
+		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)q_rows * dst_row_bytes;
 	prs = repack_weight(home, L->wk.host_ptr, dst, type, (int)kv_rows, (int)dim);
 	if (prs != OK) {
-		free(repacked);
+		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)kv_rows * dst_row_bytes;
 	if (has_own_v) {
 		prs = repack_weight(home, L->wv.host_ptr, dst, type, (int)kv_rows, (int)dim);
 		if (prs != OK) {
-			free(repacked);
+			xfree(repacked);
 			return prs;
 		}
 	}
@@ -1124,12 +1183,12 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 	};
 	status_code s = home->buffer_alloc_weight(home, &desc, out);
 	if (s != OK) {
-		free(repacked);
+		xfree(repacked);
 		return s;
 	}
 
 	if (out->handle != repacked)
-		free(repacked);
+		xfree(repacked);
 	out->host_ptr	= NULL;
 	out->size		= total_dst;
 	*type_out		= re_type;
@@ -1192,11 +1251,7 @@ static status_code upload_bound_tensors(model *m, int li) {
 }
 
 static int tied_output_shares_buffer(const model *m) {
-	if (!m->tie_embeddings || !m->tok_embd.buf.owner)
-		return 0;
-	backend *home = backend_weight_home(m->backend, WCLASS_EMBEDDING);
-	return !backend_has_cap(home, BCAP_IS_HOST) &&
-		   home == backend_weight_home(m->backend, WCLASS_MATMUL);
+	return m->tie_embeddings && m->tok_embd.buf.owner != NULL;
 }
 
 static uint64_t embedding_upload_steps(const model *m) {
@@ -1277,6 +1332,11 @@ static status_code upload_embeddings(model *m, progress *prog) {
 			ERROR("model_upload: rope_freqs upload failed (%d)", s);
 			return s;
 		}
+		const buffer *rb = &m->rope_freqs_w.buf;
+		m->rope_freqs =
+			rb->host_ptr
+				? rb->host_ptr
+				: (rb->mem ? (const float *)((const char *)rb->mem->host + rb->offset) : NULL);
 		progress_step(prog);
 	}
 	return OK;
@@ -1417,8 +1477,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 		memset(&L->wk.buf, 0, sizeof(L->wk.buf));
 		memset(&L->wv.buf, 0, sizeof(L->wv.buf));
 	} else {
-		int fuse_qkv	 = m->fuse_config && strstr(m->fuse_config, "qkv") != NULL &&
-						   !m->arch_info->has_variable_layer_dims;
+		int fuse_qkv = !m->mem_store && m->fuse_config && strstr(m->fuse_config, "qkv") != NULL &&
+					   !m->arch_info->has_variable_layer_dims;
 		int did_qkv_fuse = 0;
 		if (fuse_qkv && L->wq.host_ptr && L->wq.type == L->wk.type &&
 			(!L->has_own_v || L->wq.type == L->wv.type)) {
@@ -1436,13 +1496,13 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 					s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim, fused_rows,
 												WCLASS_MATMUL, layer_be, &L->qkv_w.buf);
 					if (s != OK) {
-						free(fused);
+						xfree(fused);
 						return s;
 					}
 					if (L->qkv_w.buf.host_ptr == fused) {
 						L->qkv_fused_host = fused;
 					} else {
-						free(fused);
+						xfree(fused);
 						L->qkv_fused_host = NULL;
 					}
 				}
@@ -1532,7 +1592,7 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 		}
 		if (m->moe.n_shared_experts > 0) {
 			int sh_inter = m->moe.moe_intermediate * m->moe.n_shared_experts;
-			if (L->shexp_gate_w.type == L->shexp_up_w.type) {
+			if (!m->mem_store && L->shexp_gate_w.type == L->shexp_up_w.type) {
 				uint32_t fused_type = L->shexp_gate_w.type;
 				s = upload_fused_gate_up_repack(m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr,
 												L->shexp_gate_w.type, (uint64_t)m->dim,
@@ -1551,11 +1611,11 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 												(uint64_t)2 * sh_inter, WCLASS_MATMUL, layer_be,
 												&L->shexp_gate_w.buf);
 					if (s != OK) {
-						free(fused);
+						xfree(fused);
 						return s;
 					}
 					if (L->shexp_gate_w.buf.host_ptr != fused) {
-						free(fused);
+						xfree(fused);
 						L->shexp_fused_host = NULL;
 					} else {
 						L->shexp_fused_host = fused;
@@ -1594,7 +1654,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 			UPLOAD_REP(&L->down_w, 2, intermediate, m->dim, WCLASS_MATMUL);
 		}
 	} else {
-		if (L->gate_w.type == L->up_w.type && !m->arch_info->has_variable_layer_dims) {
+		if (!m->mem_store && L->gate_w.type == L->up_w.type &&
+			!m->arch_info->has_variable_layer_dims) {
 			uint32_t	fused_type = L->gate_w.type;
 			status_code fs		   = upload_fused_gate_up_repack(
 				m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type, (uint64_t)m->dim,
@@ -1608,13 +1669,13 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 											(uint64_t)2 * intermediate, WCLASS_MATMUL, layer_be,
 											&L->gate_up_w.buf);
 				if (s != OK) {
-					free(fused);
+					xfree(fused);
 					return s;
 				}
 				if (L->gate_up_w.buf.host_ptr == fused) {
 					L->gate_up_fused_host = fused;
 				} else {
-					free(fused);
+					xfree(fused);
 					L->gate_up_fused_host = NULL;
 				}
 			} else if (fs != OK) {
@@ -1666,21 +1727,81 @@ static void prefetch_layer_pages(const model *m, int layer) {
 	}
 }
 
+typedef struct {
+	gguf_ctx   *ctx;
+	int			layer;
+	status_code status;
+	bool		active;
+	pthread_t	thread;
+} layer_reader;
+
+static void *layer_reader_main(void *ud) {
+	layer_reader *r = ud;
+	r->status		= gguf_sparse_read_tensors(r->ctx, r->layer);
+	return NULL;
+}
+
+static void layer_reader_start(layer_reader *r, gguf_ctx *ctx, int layer) {
+	r->ctx	  = ctx;
+	r->layer  = layer;
+	r->status = OK;
+	r->active = pthread_create(&r->thread, NULL, layer_reader_main, r) == 0;
+	if (!r->active)
+		r->status = gguf_sparse_read_tensors(ctx, layer);
+}
+
+static status_code layer_reader_wait(layer_reader *r) {
+	if (!r->active)
+		return r->status;
+	pthread_join(r->thread, NULL);
+	r->active = false;
+	return r->status;
+}
+
+static void layer_reader_stop(layer_reader *r) {
+	if (r->active) {
+		pthread_join(r->thread, NULL);
+		r->active = false;
+	}
+}
+
+static bool global_tensor_loadable(const gguf_tensor *t) {
+	return t->data && !t->loaded && !gguf_tensor_name_is_expert(t->name) &&
+		   gguf_tensor_layer_index(t->name) < 0;
+}
+
+static size_t global_tensor_count(const gguf_ctx *g) {
+	size_t total = 0;
+	for (size_t i = 0; i < g->n_tensors; i++)
+		total += global_tensor_loadable(&g->tensors[i]);
+	return total;
+}
+
 static status_code upload_all_weights(model *m) {
 	status_code s;
 
-	bool bulk_read = !m->use_mmap && backend_has_cap(m->backend, BCAP_IS_HOST);
+	bool		 bulk_read = !m->use_mmap && backend_has_cap(m->backend, BCAP_IS_HOST);
+	layer_reader reader	   = {0};
+
+	if (bulk_read) {
+		progress read_prog;
+		progress_start(&read_prog, "Loading model tensors", global_tensor_count(&m->gctx));
+		for (size_t i = 0; i < m->gctx.n_tensors; i++) {
+			gguf_tensor *t = &m->gctx.tensors[i];
+			if (!global_tensor_loadable(t))
+				continue;
+			s = gguf_sparse_read_tensor(&m->gctx, t);
+			if (s != OK) {
+				progress_finish(&read_prog);
+				return s;
+			}
+			progress_step(&read_prog);
+		}
+		progress_finish(&read_prog);
+	}
 
 	progress prog;
 	progress_start(&prog, "Preparing weights", (uint64_t)m->n_layers + embedding_upload_steps(m));
-
-	if (bulk_read) {
-		s = gguf_sparse_read_tensors(&m->gctx, GGUF_LAYER_GLOBAL);
-		if (s != OK) {
-			progress_finish(&prog);
-			return s;
-		}
-	}
 
 	uint64_t ra_t0 = (g_monitor && g_monitor->fd >= 0) ? time_us() : 0;
 	if (backend_has_cap(m->backend, BCAP_IS_HOST))
@@ -1690,14 +1811,20 @@ static status_code upload_all_weights(model *m) {
 	if (g_monitor && g_monitor->fd >= 0)
 		monitor_emit_load_readahead_done(g_monitor, (time_us() - ra_t0) / 1000);
 
+	if (bulk_read)
+		layer_reader_start(&reader, &m->gctx, 0);
+
+	progress_set_label(&prog, "Preparing embeddings");
 	s = upload_bound_tensors(m, -1);
 	if (s == OK)
 		s = upload_embeddings(m, &prog);
 	if (s != OK) {
+		layer_reader_stop(&reader);
 		progress_finish(&prog);
 		return s;
 	}
 
+	char stage[64];
 	for (int i = 0; i < m->n_layers; i++) {
 		if (g_monitor && g_monitor->fd >= 0) {
 			monitor_emit_load_weights_progress(g_monitor, i, m->n_layers,
@@ -1708,12 +1835,17 @@ static status_code upload_all_weights(model *m) {
 			prefetch_layer_pages(m, i + MODEL_READAHEAD_LAYERS);
 
 		if (bulk_read) {
-			s = gguf_sparse_read_tensors(&m->gctx, i);
+			s = layer_reader_wait(&reader);
+			if (s == OK && i + 1 < m->n_layers)
+				layer_reader_start(&reader, &m->gctx, i + 1);
 			if (s != OK) {
 				progress_finish(&prog);
 				return s;
 			}
 		}
+
+		snprintf(stage, sizeof(stage), "Preparing layer %d/%d", i + 1, m->n_layers);
+		progress_set_label(&prog, stage);
 
 		if (layer_has_bindings(m, i)) {
 			s = upload_bound_tensors(m, i);
@@ -1721,6 +1853,7 @@ static status_code upload_all_weights(model *m) {
 		} else
 			s = upload_layer_weights(m, i, &prog);
 		if (s != OK) {
+			layer_reader_stop(&reader);
 			progress_finish(&prog);
 			return s;
 		}
@@ -2261,18 +2394,20 @@ static status_code model_load_open(model *m, const char *path, int use_mmap,
 	model_repack_table_build(m);
 	status_code s = OK;
 	if (use_mmap)
-		s = gguf_load(&m->gctx, path);
+		s = loader_load(&m->gctx, path);
 	else if (preparsed && preparsed->valid)
 		gguf_move(&m->gctx, preparsed);
 	else
-		s = gguf_load_metadata(&m->gctx, path);
+		s = loader_load_metadata(&m->gctx, path);
+	mem_alloc_class prev = mem_account_set_class(MEM_ALLOC_WEIGHTS);
 	if (s == OK && !use_mmap)
 		s = gguf_sparse_alloc_tensors(&m->gctx, path);
 	if (s == OK && !use_mmap)
 		s = gguf_sparse_read_tensors(&m->gctx, GGUF_LAYER_EAGER);
+	mem_account_set_class(prev);
 	if (s != OK) {
-		free(m->model_path);
-		free((char *)m->repack_config);
+		xfree(m->model_path);
+		xfree((char *)m->repack_config);
 		m->model_path	 = NULL;
 		m->repack_config = NULL;
 		return s;
@@ -2301,7 +2436,7 @@ static status_code metadata_layer_counts(const gguf_ctx *g, const char *prefix, 
 
 status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers) {
 	gguf_ctx	g;
-	status_code s = gguf_load_metadata(&g, path);
+	status_code s = loader_load_metadata(&g, path);
 	if (s != OK)
 		return s;
 
@@ -2401,9 +2536,9 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 			if (kv_arr[i] > m->n_kv_heads)
 				m->n_kv_heads = kv_arr[i];
 		}
-		free(m->hybrid.recurrent_layers);
+		xfree(m->hybrid.recurrent_layers);
 		m->hybrid.recurrent_layers = xmalloc((size_t)m->n_layers);
-		free(m->layer_dims.n_kv_heads_per_layer);
+		xfree(m->layer_dims.n_kv_heads_per_layer);
 		m->layer_dims.n_kv_heads_per_layer = xcalloc((size_t)m->n_layers, sizeof(int32_t));
 		int n_recurrent					   = 0;
 		for (int i = 0; i < m->n_layers; i++) {
@@ -3381,13 +3516,22 @@ status_code model_upload_weights(model *m) {
 	}
 	uint64_t up_t0 = time_us();
 
-	status_code up_s = upload_all_weights(m);
+	mem_alloc_class prev = mem_account_set_class(MEM_ALLOC_WEIGHTS);
+	status_code		up_s = upload_all_weights(m);
+	mem_account_set_class(prev);
 	if (up_s != OK) {
 		ERROR("model_upload: weight upload failed (%d)", up_s);
 		return up_s;
 	}
+	if (m->mem_store) {
+		status_code fs = mem_store_flush(m->mem_store);
+		if (fs != OK)
+			return fs;
+		m->mem_non_expert_bytes = mem_store_bytes(m->mem_store);
+		m->mem_estimates_valid	= true;
+	}
 
-	INFO("weights uploaded in %llu ms", (unsigned long long)((time_us() - up_t0) / 1000));
+	DEBUG("weights uploaded in %llu ms", (unsigned long long)((time_us() - up_t0) / 1000));
 #ifdef __GLIBC__
 	malloc_trim(0);
 #endif
@@ -3431,6 +3575,87 @@ status_code model_load_backend_ex_repack(model *m, const char *path, backend *bk
 	return OK;
 }
 
+status_code model_attach_weights(model *dst, const model *src, mem_role role) {
+	if (role != MEM_ROLE_SHARED && role != MEM_ROLE_STAGED)
+		return ERR_INVALID_ARG;
+	if (!dst || !src || !src->mem_store || !src->layers || !dst->layers || !dst->wrefs_by_layer)
+		return ERR_INVALID_ARG;
+	if (dst->n_layers != src->n_layers || dst->dim != src->dim || dst->n_heads != src->n_heads)
+		return ERR_INVALID_ARG;
+	for (int li = 0; li < dst->n_layers; li++) {
+		weight_ref **row = &dst->wrefs_by_layer[(size_t)li * WIDX_COUNT];
+		for (int wi = 0; wi < WIDX_COUNT; wi++) {
+			weight_ref *r = row[wi];
+			if (r && r->buf.handle && (!r->buf.mem || !r->buf.mem->store))
+				return ERR_UNSUPPORTED;
+		}
+	}
+
+	dst->shares_weights = role == MEM_ROLE_SHARED;
+
+	dst->tok_embd						  = src->tok_embd;
+	dst->output_norm_w					  = src->output_norm_w;
+	dst->output_w						  = src->output_w;
+	dst->rope_freqs_w					  = src->rope_freqs_w;
+	dst->rope_freqs						  = src->rope_freqs;
+	dst->layer_dims.per_layer_tok_embd	  = src->layer_dims.per_layer_tok_embd;
+	dst->layer_dims.per_layer_model_proj  = src->layer_dims.per_layer_model_proj;
+	dst->layer_dims.per_layer_proj_norm_w = src->layer_dims.per_layer_proj_norm_w;
+	memcpy(dst->layers, src->layers, (size_t)dst->n_layers * sizeof(*dst->layers));
+	dst->qkv_fused_layers = src->qkv_fused_layers;
+
+	struct model_tensor_binding *db = dst->bindings;
+	struct model_tensor_binding *sb = src->bindings;
+	while (db && sb) {
+		if (db->tensor != sb->tensor &&
+			(!db->tensor || !sb->tensor || strcmp(db->tensor->name, sb->tensor->name) != 0))
+			return ERR_INVALID_ARG;
+		db->ref = sb->ref;
+		db		= db->next;
+		sb		= sb->next;
+	}
+	if (db || sb)
+		return ERR_INVALID_ARG;
+
+	for (int li = 0; li < dst->n_layers; li++) {
+		weight_ref **row = &dst->wrefs_by_layer[(size_t)li * WIDX_COUNT];
+		for (int wi = 0; wi < WIDX_COUNT; wi++) {
+			weight_ref *r = row[wi];
+			if (!r || !r->buf.handle)
+				continue;
+			if (r->buf.owner == dst->backend)
+				continue;
+			if (!r->buf.mem || !r->buf.mem->store)
+				return ERR_UNSUPPORTED;
+			buffer		view;
+			status_code s = mem_store_view(src->mem_store, r->buf.mem, r->buf.offset, r->buf.size,
+										   dst->backend, &view);
+			if (s != OK)
+				return s;
+			r->buf		= view;
+			r->host_ptr = view.host_ptr;
+		}
+	}
+
+	if (role == MEM_ROLE_STAGED) {
+		for (int li = 0; li < dst->n_layers; li++) {
+			layer_weights *L	  = &dst->layers[li];
+			L->qkv_fused_host	  = NULL;
+			L->shexp_fused_host	  = NULL;
+			L->gate_up_fused_host = NULL;
+			L->experts			  = NULL;
+			if (L->mla_kb_f32)
+				L->k_b_w.host_ptr = NULL;
+			if (L->mla_vb_f32)
+				L->v_b_w.host_ptr = NULL;
+			if (L->mla_kvn_host)
+				L->kv_a_norm_w.host_ptr = NULL;
+		}
+	}
+
+	return OK;
+}
+
 static void free_weight_buf(buffer *buf) {
 	buffer_release(buf);
 }
@@ -3459,11 +3684,13 @@ void model_free(model *m) {
 		m->moe_cache = NULL;
 	}
 
-	for (struct model_tensor_binding *b = m->bindings; b; b = b->next) {
-		free_weight_buf(&b->ref.buf);
-		memset(&b->ref.buf, 0, sizeof(b->ref.buf));
+	if (!m->shares_weights) {
+		for (struct model_tensor_binding *b = m->bindings; b; b = b->next) {
+			free_weight_buf(&b->ref.buf);
+			memset(&b->ref.buf, 0, sizeof(b->ref.buf));
+		}
 	}
-	if (m->backend && m->layers) {
+	if (m->backend && m->layers && !m->shares_weights) {
 		for (int i = 0; i < m->n_layers; i++) {
 			layer_weights *L = &m->layers[i];
 			if (L->qkv_fused) {
@@ -3483,25 +3710,25 @@ void model_free(model *m) {
 				}
 			}
 			free_weight_buf(&L->qkv_w.buf);
-			free(L->qkv_fused_host);
+			xfree(L->qkv_fused_host);
 			L->qkv_fused_host = NULL;
 			if (L->mla_kb_f32) {
-				free((void *)L->k_b_w.host_ptr);
+				xfree((void *)L->k_b_w.host_ptr);
 				L->k_b_w.host_ptr = NULL;
 			}
 			if (L->mla_vb_f32) {
-				free((void *)L->v_b_w.host_ptr);
+				xfree((void *)L->v_b_w.host_ptr);
 				L->v_b_w.host_ptr = NULL;
 			}
 			if (L->mla_kvn_host) {
-				free((void *)L->kv_a_norm_w.host_ptr);
+				xfree((void *)L->kv_a_norm_w.host_ptr);
 				L->kv_a_norm_w.host_ptr = NULL;
 			}
-			free(L->shexp_fused_host);
+			xfree(L->shexp_fused_host);
 			L->shexp_fused_host = NULL;
-			free(L->experts);
+			xfree(L->experts);
 			L->experts = NULL;
-			free(L->gate_up_fused_host);
+			xfree(L->gate_up_fused_host);
 			L->gate_up_fused_host = NULL;
 		}
 		bool output_shares_embd = m->output_w.buf.handle == m->tok_embd.buf.handle;
@@ -3517,29 +3744,29 @@ void model_free(model *m) {
 
 	while (m->bindings) {
 		struct model_tensor_binding *next = m->bindings->next;
-		free(m->bindings);
+		xfree(m->bindings);
 		m->bindings = next;
 	}
-	free(m->variant_data);
-	free(m->layers);
-	free(m->layer_dims.is_global_layer);
-	free(m->layer_dims.ffn_lengths);
-	free(m->layer_dims.n_kv_heads_per_layer);
-	free(m->hybrid.recurrent_layers);
+	xfree(m->variant_data);
+	xfree(m->layers);
+	xfree(m->layer_dims.is_global_layer);
+	xfree(m->layer_dims.ffn_lengths);
+	xfree(m->layer_dims.n_kv_heads_per_layer);
+	xfree(m->hybrid.recurrent_layers);
 	m->hybrid.recurrent_layers = NULL;
 	gguf_free(&m->gctx);
-	free(m->model_path);
+	xfree(m->model_path);
 	m->model_path = NULL;
-	free((char *)m->repack_config);
+	xfree((char *)m->repack_config);
 	m->repack_config = NULL;
 
 	if (m->recipe) {
 		recipe_free(m->recipe);
 		m->recipe = NULL;
 	}
-	free(m->wrefs_by_layer);
+	xfree(m->wrefs_by_layer);
 	m->wrefs_by_layer = NULL;
-	free(m->tensor_data_order);
+	xfree(m->tensor_data_order);
 	m->tensor_data_order   = NULL;
 	m->tensor_data_order_n = 0;
 
@@ -3552,13 +3779,13 @@ void model_free(model *m) {
 				}
 			}
 		}
-		free(m->layer_backends);
+		xfree(m->layer_backends);
 		m->layer_backends	= NULL;
 		m->n_layer_backends = 0;
 	}
 
-	free(m->kda.swiglu_clamp_exp);
-	free(m->kda.swiglu_clamp_shexp);
+	xfree(m->kda.swiglu_clamp_exp);
+	xfree(m->kda.swiglu_clamp_shexp);
 
 	if (m->owns_backend)
 		backend_destroy(m->backend);

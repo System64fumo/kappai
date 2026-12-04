@@ -173,7 +173,9 @@ status_code op_qk_norm_rope(exec_ctx *ctx);
 status_code scale_inplace_fallback(struct compute_scratch *s, backend *sync_be, buffer *xb, int n,
 								   float scale);
 status_code op_rmsnorm(exec_ctx *ctx);
+status_code op_rmsnorm_matmul(exec_ctx *ctx);
 status_code op_matmul_plain(exec_ctx *ctx);
+status_code op_matmul_gate(exec_ctx *ctx);
 status_code op_copy_k_to_v(exec_ctx *ctx);
 status_code op_matmul_residual(exec_ctx *ctx);
 status_code op_matmul_ffn_down(exec_ctx *ctx);

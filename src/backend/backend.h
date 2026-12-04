@@ -2,7 +2,7 @@
 #define BACKEND_H
 
 #include "common.h"
-#include "gguf.h"
+#include "loader/gguf.h"
 #include "threadpool.h"
 
 #define BACKEND_MAX 8
@@ -11,6 +11,19 @@
 
 typedef struct backend		  backend;
 typedef struct cpu_cache_info cpu_cache_info;
+struct mem_alloc;
+
+#define BACKEND_MEM_HOST_PTR (1u << 0)
+#define BACKEND_MEM_DMA_BUF (1u << 1)
+#define BACKEND_MEM_OPAQUE (1u << 2)
+#define BACKEND_MEM_NATIVE (1u << 3)
+
+typedef struct {
+	uint32_t access;
+	uint32_t alloc;
+	uint32_t stage;
+	int		 host_map;
+} backend_mem_caps;
 
 typedef status_code (*backend_ctor_fn)(backend *out);
 
@@ -33,6 +46,8 @@ typedef enum {
 	BCAP_QK_NORM_ROPE		  = 1 << 14,
 	BCAP_REMOTE				  = 1 << 15,
 	BCAP_MEM_BANDWIDTH		  = 1 << 16,
+	BCAP_RMSNORM_MATMUL		  = 1 << 17,
+	BCAP_MATMUL_GATE		  = 1 << 18,
 } backend_cap;
 
 #define BACKEND_TOKEN_REGS 2
@@ -77,11 +92,12 @@ static inline int device_sample_plan(int top_k, float top_p, float min_p, int vo
 #define TOKEN_REG_INDEX(token) (-1 - (token))
 
 typedef struct {
-	void	   *handle;
-	size_t		size;
-	const void *host_ptr;
-	size_t		offset;
-	backend	   *owner;
+	void			 *handle;
+	size_t			  size;
+	const void		 *host_ptr;
+	size_t			  offset;
+	backend			 *owner;
+	struct mem_alloc *mem;
 } buffer;
 
 typedef struct {
@@ -156,6 +172,15 @@ typedef struct {
 	const int	 *layer_n_kv_heads;
 	const int	 *layer_pos_cap;
 } kv_desc;
+
+typedef struct {
+	const buffer *k;
+	const buffer *v;
+	int			  layer;
+	int			  pos_start;
+	int			  row0;
+	int			  rows;
+} attn_batch_call;
 
 typedef struct {
 	int src_pos;
@@ -300,10 +325,11 @@ static inline size_t mla_absorbed_ws_floats(const mla_absorbed_desc *d) {
 }
 
 struct backend {
-	const char *name;
-	int			priority;
-	int			device_index;
-	uint64_t	caps;
+	const char		*name;
+	int				 priority;
+	int				 device_index;
+	uint64_t		 caps;
+	backend_mem_caps mem;
 	status_code (*probe)(void);
 	int (*device_count)(void);
 	status_code (*device_identity)(int device_index, char *out, size_t cap);
@@ -445,6 +471,13 @@ struct backend {
 								 float eps, int m);
 	status_code (*matmul_batch)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								buffer *y, int n, int k, int m);
+	status_code (*rmsnorm_matmul_batch)(backend *self, const buffer *x, const buffer *norm_w,
+										buffer *tmp, const buffer **w, const uint32_t *w_types,
+										buffer **y, const int *n_list, int n_matmuls, int n, int k,
+										float eps, int m);
+	status_code (*matmul_gate_batch)(backend *self, const buffer *w, uint32_t w_type,
+									 const buffer *x, const buffer *gate, buffer *y, int n, int k,
+									 int m);
 	status_code (*add_batch)(backend *self, buffer *x, const buffer *y, int n, int m);
 	status_code (*ffn_activate_batch)(backend *self, const buffer *gate, const buffer *up,
 									  buffer *out, int n, int activation, int m);
@@ -466,6 +499,10 @@ struct backend {
 								   const buffer *v_cache, buffer *out, int layer, int pos_start,
 								   int n_heads, int n_kv_heads, int head_dim, int n_ctx,
 								   int flash_attn, float scale, int n_kv_heads_active, int m);
+	status_code (*attention_batch_multi)(backend *self, const buffer *q, buffer *out,
+										 const attn_batch_call *calls, int n_calls, int n_heads,
+										 int n_kv_heads, int head_dim, int flash_attn, float scale,
+										 int n_kv_heads_active, int window);
 	status_code (*attention_swa_batch)(backend *self, const buffer *q, const buffer *k_cache,
 									   const buffer *v_cache, buffer *out, int layer, int pos_start,
 									   int n_heads, int n_kv_heads, int head_dim, int n_ctx,
@@ -508,6 +545,10 @@ struct backend {
 									   const float *x, float *y, int n, int k, int tid);
 	status_code (*buffer_alloc_from_host)(backend *self, const void *host_data, size_t size,
 										  buffer *out);
+	status_code (*buffer_alloc_shared)(backend *self, size_t size, buffer *out, void **host);
+	status_code (*buffer_view_shared)(backend *self, const struct mem_alloc *alloc, size_t off,
+									  size_t size, buffer *out);
+	status_code (*buffer_flush_shared)(backend *self, const buffer *buf);
 	status_code (*moe_expert_ffn)(backend *self, const buffer *x, buffer *out,
 								  const moe_resident_expert *e, int dim, int inter);
 	status_code (*moe_experts_batch)(backend *self, const buffer *xb, buffer *out, int n_rows,
@@ -559,6 +600,8 @@ static inline void backend_release_thread(backend *b) {
 	if (b && b->release_thread)
 		b->release_thread(b);
 }
+
+void backend_host_release_thread(void);
 
 static inline tpool *backend_get_pool(backend *b) {
 	if (b && b->get_pool)
