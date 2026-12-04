@@ -402,7 +402,7 @@ static int engine_load(context *ctx, cli_args *a) {
 	malloc_trim(0);
 #endif
 
-	backend_release_thread(ctx->backend);
+	context_release_thread(ctx);
 
 	return OK;
 }

@@ -670,6 +670,10 @@ void backend_host_use(backend *b) {
 	atomic_store(&g_host_override, b);
 }
 
+void backend_host_release_thread(void) {
+	backend_release_thread(atomic_load(&g_host_override));
+}
+
 void backend_bind_phase(unsigned phase) {
 	backend *host = atomic_load(&g_host_override);
 	if (host && host->bind_phase)

@@ -601,6 +601,8 @@ static inline void backend_release_thread(backend *b) {
 		b->release_thread(b);
 }
 
+void backend_host_release_thread(void);
+
 static inline tpool *backend_get_pool(backend *b) {
 	if (b && b->get_pool)
 		return b->get_pool(b);

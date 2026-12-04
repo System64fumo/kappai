@@ -348,6 +348,7 @@ void context_release_thread(context *c) {
 	backend_release_thread(c->backend);
 	for (int i = 0; i < c->n_extra_backends; i++)
 		backend_release_thread(c->extra_backends[i]);
+	backend_host_release_thread();
 }
 
 static int g_next_hist_slot;
@@ -660,6 +661,7 @@ void context_free(context *c) {
 	if (!c)
 		return;
 	context_idle_prefill_wait(c);
+	context_release_thread(c);
 	monitor_free(&c->monitor);
 	atomic_store(&g_monitor, NULL);
 	sampler_free(&c->samp);
@@ -766,6 +768,7 @@ void context_slot_free(context *s) {
 	if (!s)
 		return;
 	context_idle_prefill_wait(s);
+	context_release_thread(s);
 	kvcache_free(&s->kv);
 	sampler_free(&s->samp);
 	chat_template_free(&s->chat);

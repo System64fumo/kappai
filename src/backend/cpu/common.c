@@ -1413,6 +1413,11 @@ static void cpu_bind_phase(backend *self, unsigned phase) {
 		tpool_bind_phase(p->pool, phase);
 }
 
+static void cpu_release_thread(backend *self) {
+	(void)self;
+	tpool_restore_current_affinity();
+}
+
 void feat_add(char *buf, size_t cap, const char *name) {
 	size_t used = strlen(buf);
 	int	   n	= snprintf(buf + used, cap - used, used ? ", %s" : "%s", name);
@@ -2587,6 +2592,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->kv_put_mla						 = cpu_kv_put_mla;
 	out->get_pool						 = cpu_get_pool;
 	out->bind_phase						 = cpu_bind_phase;
+	out->release_thread					 = cpu_release_thread;
 	out->device_count					 = cpu_device_count;
 	out->matmul_thread_local			 = cpu_matmul_thread_local;
 	out->mem_available					 = cpu_mem_available;

@@ -28,6 +28,7 @@ bool   tpool_phase_is_prefill(void);
 int	   tpool_default_n_threads(void);
 tpool *tpool_fetch_pool(void);
 void   tpool_bind_phase(tpool *pool, unsigned phase);
+void   tpool_restore_current_affinity(void);
 
 void tpool_parallel_for(tpool *pool, int n_items, int min_items_per_thread, tpool_chunk_fn fn,
 						void *ctx);

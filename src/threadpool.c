@@ -101,6 +101,18 @@ static _Thread_local int tpool_cur_cpu	  = -1;
 static pthread_once_t	 tlocal_once	  = PTHREAD_ONCE_INIT;
 static pthread_key_t	 tlocal_key;
 
+#if defined(__linux__)
+static cpu_set_t			   tpool_base_affinity;
+static bool					   tpool_base_affinity_valid;
+static _Thread_local cpu_set_t tpool_saved_affinity;
+static _Thread_local bool	   tpool_saved_affinity_valid;
+
+__attribute__((constructor)) static void tpool_capture_base_affinity(void) {
+	tpool_base_affinity_valid =
+		sched_getaffinity(0, sizeof(tpool_base_affinity), &tpool_base_affinity) == 0;
+}
+#endif
+
 static void tlocal_cleanup(void *v) {
 	tlocal_slot *s = v;
 	while (s) {
@@ -137,6 +149,11 @@ void tlocal_free_all(void) {
 
 static bool tpool_pin_current(int cpu) {
 #if defined(__linux__)
+	if (!tpool_saved_affinity_valid) {
+		if (sched_getaffinity(0, sizeof(tpool_saved_affinity), &tpool_saved_affinity) != 0)
+			return false;
+		tpool_saved_affinity_valid = true;
+	}
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	CPU_SET(cpu, &set);
@@ -144,6 +161,23 @@ static bool tpool_pin_current(int cpu) {
 #else
 	(void)cpu;
 	return false;
+#endif
+}
+
+void tpool_restore_current_affinity(void) {
+#if defined(__linux__)
+	if (!tpool_saved_affinity_valid)
+		return;
+	sched_setaffinity(0, sizeof(tpool_saved_affinity), &tpool_saved_affinity);
+	tpool_saved_affinity_valid = false;
+	tpool_cur_cpu			   = -1;
+#endif
+}
+
+static void tpool_worker_affinity(void) {
+#if defined(__linux__)
+	if (tpool_base_affinity_valid)
+		sched_setaffinity(0, sizeof(tpool_base_affinity), &tpool_base_affinity);
 #endif
 }
 
@@ -341,6 +375,8 @@ static void *tpool_worker_main(void *arg) {
 	tpool			 *pool = a->pool;
 	int				  tid  = (int)a->tid;
 	free(a);
+
+	tpool_worker_affinity();
 
 	int last_seen = 0;
 	for (;;) {
