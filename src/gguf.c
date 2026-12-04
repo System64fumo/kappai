@@ -1083,6 +1083,7 @@ status_code gguf_load(gguf_ctx *ctx, const char *path) {
 #ifdef MADV_DONTDUMP
 	madvise(map, fsize, MADV_DONTDUMP);
 #endif
+	madvise_hugepage(map, fsize);
 
 	return gguf_parse_common(ctx, map, fsize, fd, map, 0);
 }
@@ -1353,7 +1354,11 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 		if (align > 0)
 			pad = align_up_bytes(gguf_tensor_slop(ctx, t, align) + tbytes, align) - tbytes;
 		void *buf = NULL;
-		if (posix_memalign(&buf, align > 0 ? align : sizeof(void *), tbytes + pad) != 0) {
+		if (tbytes + pad >= HUGE_PAGE_BYTES && align <= HUGE_PAGE_BYTES)
+			buf = xmalloc_huge(tbytes + pad);
+		else if (posix_memalign(&buf, align > 0 ? align : sizeof(void *), tbytes + pad) != 0)
+			buf = NULL;
+		if (!buf) {
 			ERROR("gguf_load_sparse: OOM allocating %zu bytes for tensor '%s'", tbytes, t->name);
 			ret = ERR_OUT_OF_MEMORY;
 			break;

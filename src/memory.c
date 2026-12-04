@@ -499,10 +499,11 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 
 	non_expert_breakdown bd			= calc_non_expert_breakdown(m);
 	size_t				 per_expert = model_cached_per_expert_size(m);
-	size_t expert_total = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layer_count(m);
-	size_t lane_weights = usage ? usage->lane_weights : 0;
-	size_t weights_total =
-		usage ? usage->store.bytes + lane_weights : bd.total + expert_total + lane_weights;
+	size_t expert_total	 = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layer_count(m);
+	size_t lane_weights	 = usage ? usage->lane_weights : 0;
+	size_t weights_total = bd.total + expert_total + lane_weights;
+	if (usage && usage->store.bytes + lane_weights > weights_total)
+		weights_total = usage->store.bytes + lane_weights;
 	size_t kv_cache		   = usage && usage->kv_cache
 								 ? usage->kv_cache
 								 : model_kv_cache_bytes_quant(

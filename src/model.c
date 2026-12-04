@@ -899,7 +899,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 			return OK;
 		}
 
-		void	   *repacked = xmalloc_aligned(logical_total, 64);
+		void	   *repacked = xmalloc_huge(logical_total);
 		status_code prs		 = repack_weight(home, host_ptr, repacked, type, n_rows, k);
 		if (prs != OK) {
 			free(repacked);
@@ -1069,7 +1069,7 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	size_t half_src		 = src_row_bytes * (size_t)intermediate;
 	size_t half_dst		 = dst_row_bytes * (size_t)intermediate;
 
-	void	   *repacked = xmalloc_aligned(half_dst * 2, 64);
+	void	   *repacked = xmalloc_huge(half_dst * 2);
 	status_code prs		 = repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
 	if (prs != OK) {
 		free(repacked);
@@ -1143,7 +1143,7 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 	size_t kv_src		 = src_row_bytes * (size_t)kv_rows;
 	size_t total_dst	 = dst_row_bytes * (size_t)total_rows;
 
-	void	   *repacked = xmalloc_aligned(total_dst, 64);
+	void	   *repacked = xmalloc_huge(total_dst);
 	uint8_t	   *dst		 = repacked;
 	status_code prs		 = repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
 	if (prs != OK) {

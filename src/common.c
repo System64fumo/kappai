@@ -119,8 +119,9 @@ void madvise_hugepage(void *ptr, size_t bytes) {
 void *xmalloc_huge(size_t n) {
 	if (n < HUGE_PAGE_BYTES)
 		return xmalloc_aligned(n, 64);
-	void *p = xmalloc_aligned(n, HUGE_PAGE_BYTES);
+	void *p = xmalloc_aligned(n, (size_t)page_size_cached());
 	madvise_hugepage(p, n);
+	prefault(p, n);
 	return p;
 }
 

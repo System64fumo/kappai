@@ -30,7 +30,7 @@ status_code weight_upload(backend *be, uint32_t type, size_t k, size_t rows, con
 
 	void *host = NULL;
 	if (re_type) {
-		host		  = xmalloc_aligned(ggml_row_size(re_type, k) * rows, WEIGHT_ALIGN);
+		host		  = xmalloc_huge(ggml_row_size(re_type, k) * rows);
 		status_code s = be->repack_weight(be, type, data, host, (int)rows, (int)k);
 		if (s != OK) {
 			free(host);
@@ -39,7 +39,7 @@ status_code weight_upload(backend *be, uint32_t type, size_t k, size_t rows, con
 		type = re_type;
 	} else if ((uintptr_t)data % WEIGHT_ALIGN) {
 		size_t bytes = ggml_row_size(type, k) * rows;
-		host		 = xmalloc_aligned(bytes, WEIGHT_ALIGN);
+		host		 = xmalloc_huge(bytes);
 		memcpy(host, data, bytes);
 	}
 

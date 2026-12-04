@@ -1469,7 +1469,7 @@ status_code cpu_buffer_alloc_weight(backend *self, const tensor_desc *desc, buff
 }
 
 static status_code cpu_buffer_alloc_shared(backend *self, size_t size, buffer *out, void **host) {
-	void *ptr = xmalloc_aligned(size, 64);
+	void *ptr = xmalloc_huge(size);
 	*out	  = (buffer){.handle = ptr, .size = size, .offset = 0, .owner = self};
 	*host	  = ptr;
 	return OK;
@@ -1487,7 +1487,7 @@ static status_code cpu_buffer_view_shared(backend *self, const mem_alloc *a, siz
 }
 
 status_code cpu_buffer_alloc_scratch(backend *self, size_t size, buffer *out) {
-	out->handle	  = xmalloc(size);
+	out->handle	  = xmalloc_huge(size);
 	out->size	  = size;
 	out->offset	  = 0;
 	out->host_ptr = NULL;
