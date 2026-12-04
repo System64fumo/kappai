@@ -1051,7 +1051,6 @@ static void cpu_format_clusters(const cpu_topology *topo, const unsigned *tasks,
 }
 
 status_code cpu_init(backend *self, int device_index) {
-	(void)device_index;
 	cpu_priv *p = xcalloc(1, sizeof(cpu_priv));
 	self->priv	= p;
 
@@ -1059,6 +1058,12 @@ status_code cpu_init(backend *self, int device_index) {
 	unsigned			tasks[CONFIG_MAX_CPU_CLUSTERS];
 	tpool_member		members[TPOOL_MAX_THREADS];
 	cpu_resolve_cluster_tasks(topo, tasks);
+	bool explicit_tasks = false;
+	for (int c = 0; c < CONFIG_MAX_CPU_CLUSTERS; c++)
+		explicit_tasks |= config_get()->cpu_cluster_tasks[c] != 0;
+	if (!explicit_tasks && device_index >= 0 && device_index < topo->n_clusters)
+		for (int c = 0; c < topo->n_clusters; c++)
+			tasks[c] = c == device_index ? HCS_TASKS_ALL : 0;
 	int n_threads = cpu_pool_members(topo, tasks, members);
 	if (n_threads > 1) {
 		p->pool		 = tpool_create(members, n_threads);

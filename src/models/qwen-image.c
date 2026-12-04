@@ -135,9 +135,12 @@ enum { LP_Q, LP_K, LP_V, LP_O, LP_GATE, LP_UP, LP_DOWN, LP_NORM_Q, LP_NORM_K, LP
 typedef struct {
 	diffusion_model base;
 	backend		   *be;
+	backend		   *vae_be;
 	gguf_ctx		dit;
 	text_encoder   *encoder;
 	char		   *device;
+	char		   *vae_device;
+	char		   *llm_device;
 	diffusion_vae  *vae;
 	int				hidden, heads, head_dim, inter, n_layers, in_channels, out_channels;
 	int				rope_axes[ROPE_AXES];
@@ -329,9 +332,13 @@ static void qwen_image_close(diffusion_model *dm) {
 	}
 	xfree(m->layers);
 	diffusion_vae_close(m->vae);
+	if (m->vae_be && m->vae_be != m->be)
+		backend_destroy(m->vae_be);
 	gguf_free(&m->dit);
 	text_encoder_close(m->encoder);
 	xfree(m->device);
+	xfree(m->vae_device);
+	xfree(m->llm_device);
 	if (m->be)
 		backend_destroy(m->be);
 	xfree(m);
@@ -547,6 +554,7 @@ static status_code qwen_image_encode(diffusion_model *dm, const char *const *tex
 	qwen_image	 *m			   = (qwen_image *)dm;
 	text_encoding encodings[2] = {0};
 	status_code	  s			   = text_encoder_run(m->encoder, texts, n, encodings);
+	backend_host_use(m->be);
 	for (int i = 0; i < n; i++) {
 		if (s == OK)
 			s = build_prefix(m, encodings[i].hidden, encodings[i].rows, &out[i]);
@@ -562,6 +570,7 @@ static latent_shape qwen_image_shape(int width, int height) {
 static status_code qwen_image_predict(diffusion_model *dm, const float *latent, latent_shape shape,
 									  float sigma, const diffusion_cond *cond, float *velocity) {
 	qwen_image *m = (qwen_image *)dm;
+	backend_host_use(m->be);
 	cg_plan	   *plan;
 	status_code s = step_plan(m, shape.lw * shape.lh, cond->n_tokens, &plan);
 	if (s != OK)
@@ -610,6 +619,10 @@ static diffusion_model *qwen_image_open(const diffusion_files *files, gguf_ctx *
 	m->base.ops	  = &qwen_image_ops;
 	m->dit		  = *dit;
 	m->device	  = xstrdup(files->device);
+	m->vae_device =
+		xstrdup(files->vae_device && files->vae_device[0] ? files->vae_device : files->device);
+	m->llm_device =
+		xstrdup(files->llm_device && files->llm_device[0] ? files->llm_device : files->device);
 	if (cg_backend_open(m->device, &m->be) != OK) {
 		qwen_image_close(&m->base);
 		return NULL;
@@ -619,18 +632,27 @@ static diffusion_model *qwen_image_open(const diffusion_files *files, gguf_ctx *
 		return NULL;
 	}
 	INFO("qwen-image: %d layers, hidden %d, %d heads", m->n_layers, m->hidden, m->heads);
+	INFO("qwen-image: DiT %s, VAE %s, text encoder %s", m->device, m->vae_device, m->llm_device);
 	if (load_dit(m) != OK) {
 		qwen_image_close(&m->base);
 		return NULL;
 	}
-	m->vae = diffusion_vae_open(m->be, files->vae, &qwen_image_vae_stats);
+	backend *vae_be = m->be;
+	if (strcmp(m->vae_device, m->device) != 0) {
+		if (cg_backend_open(m->vae_device, &m->vae_be) != OK) {
+			qwen_image_close(&m->base);
+			return NULL;
+		}
+		vae_be = m->vae_be;
+	}
+	m->vae = diffusion_vae_open(vae_be, files->vae, &qwen_image_vae_stats);
 	if (!m->vae) {
 		qwen_image_close(&m->base);
 		return NULL;
 	}
 	text_encoder_spec spec = {.llm_path	   = files->llm,
-							  .device	   = m->device,
-							  .backend	   = m->be,
+							  .device	   = m->llm_device,
+							  .backend	   = strcmp(m->llm_device, m->device) == 0 ? m->be : NULL,
 							  .system	   = TEXT_SYSTEM,
 							  .user_prefix = TEXT_USER_PREFIX,
 							  .user_suffix = TEXT_USER_SUFFIX,

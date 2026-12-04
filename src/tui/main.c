@@ -115,6 +115,7 @@ static void tui_run_config(const sc_entry *entry, bool server_mode) {
 
 	def_prog_mode();
 	endwin();
+	ui_restore_stderr();
 
 	int rc = run_saved_config(&sc, server_mode);
 	if (rc != 0)
@@ -128,6 +129,7 @@ static void tui_run_config(const sc_entry *entry, bool server_mode) {
 	reset_prog_mode();
 	pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
 	ui_after_resume();
+	ui_suppress_stderr();
 }
 
 static int launch_config(const char *name, const char *mode) {
@@ -177,6 +179,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "failed to initialize the terminal\n");
 		return 1;
 	}
+	ui_suppress_stderr();
 
 	char settings_err[SC_ERR_MAX];
 	if (tui_settings_load(settings_err, sizeof(settings_err)) < 0)
@@ -207,5 +210,6 @@ int main(int argc, char **argv) {
 	}
 
 	ui_shutdown();
+	ui_restore_stderr();
 	return rc;
 }

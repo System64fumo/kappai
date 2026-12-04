@@ -23,6 +23,8 @@ extern volatile sig_atomic_t ui_interrupt;
 int	 ui_init(void);
 void ui_shutdown(void);
 void ui_after_resume(void);
+void ui_suppress_stderr(void);
+void ui_restore_stderr(void);
 void ui_install_interrupt(void);
 int	 ui_getch(void);
 int	 ui_poll(void);

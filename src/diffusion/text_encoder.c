@@ -74,6 +74,7 @@ status_code text_encoder_open(const text_encoder_spec *spec, text_encoder **out)
 
 status_code text_encoder_run(text_encoder *enc, const char *const *texts, int n,
 							 text_encoding *out) {
+	backend_host_use(enc->ctx.backend);
 	status_code s = OK;
 	for (int i = 0; i < n && s == OK; i++)
 		s = encode_one(&enc->ctx, &enc->spec, texts[i], enc->skip, enc->ids, &out[i]);

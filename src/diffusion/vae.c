@@ -267,6 +267,7 @@ static int output_scale(const diffusion_vae *v) {
 
 status_code diffusion_vae_decode(diffusion_vae *v, cg_arena *arena, const float *latent,
 								 latent_shape shape, diffusion_image *out) {
+	backend_host_use(v->be);
 	cg_plan	   *plan;
 	status_code s = cg_plan_build(vae_graph(v, shape.lh, shape.lw), v->be, "vae", &plan);
 	if (s != OK)

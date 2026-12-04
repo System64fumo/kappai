@@ -3,9 +3,11 @@
 
 #include "log.h"
 
+#include <fcntl.h>
 #include <locale.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
 	UI_PAIR_TITLE = 1,
@@ -46,6 +48,34 @@ chtype ui_attr(int kind) {
 	default:
 		return A_DIM;
 	}
+}
+
+static int g_saved_stderr = -1;
+
+void ui_suppress_stderr(void) {
+	if (g_saved_stderr >= 0)
+		return;
+	int saved = dup(STDERR_FILENO);
+	if (saved < 0)
+		return;
+	int nullfd = open("/dev/null", O_WRONLY);
+	if (nullfd < 0) {
+		close(saved);
+		return;
+	}
+	fflush(stderr);
+	dup2(nullfd, STDERR_FILENO);
+	close(nullfd);
+	g_saved_stderr = saved;
+}
+
+void ui_restore_stderr(void) {
+	if (g_saved_stderr < 0)
+		return;
+	fflush(stderr);
+	dup2(g_saved_stderr, STDERR_FILENO);
+	close(g_saved_stderr);
+	g_saved_stderr = -1;
 }
 
 int ui_init(void) {

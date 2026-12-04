@@ -394,10 +394,12 @@ static status_code make_backend(backend_reg_entry *e, int device_index, backend 
 	return OK;
 }
 
+static status_code backend_create_host_at(int device_index, backend **out);
+
 status_code backend_create(const char *name, int device_index, backend **out) {
 	backend_load();
 	if (strcmp(name, "cpu") == 0)
-		return backend_create_host(out);
+		return backend_create_host_at(device_index, out);
 	for (int i = 0; i < g_registry_count; i++) {
 		if (strcmp(g_registry[i].name, name) != 0)
 			continue;
@@ -454,7 +456,7 @@ static status_code backend_host_template(backend *out) {
 	return best_ctor(out);
 }
 
-status_code backend_create_host(backend **out) {
+static status_code backend_create_host_at(int device_index, backend **out) {
 	backend	   *b = xcalloc(1, sizeof(backend));
 	status_code s = backend_host_template(b);
 	if (s != OK) {
@@ -465,14 +467,19 @@ status_code backend_create_host(backend **out) {
 		xfree(b);
 		return ERR_UNSUPPORTED;
 	}
-	s = b->init(b, 0);
+	s = b->init(b, device_index);
 	if (s != OK) {
 		xfree(b);
 		return s;
 	}
+	b->device_index = device_index >= 0 ? device_index : 0;
 	log_op_homes(b);
 	*out = b;
 	return OK;
+}
+
+status_code backend_create_host(backend **out) {
+	return backend_create_host_at(-1, out);
 }
 
 static cpu_cache_info (*g_host_cpu_info)(void);
