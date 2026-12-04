@@ -1009,6 +1009,7 @@ static status_code rkt_add_scaled(backend *self, buffer *x, const buffer *y, int
 	backend *host_first = backend_host();
 	if (host_first &&
 		(out_scale == 1.0f ? host_first->add_batch != NULL : host_first->ple_combine != NULL)) {
+		ensure_sync(self);
 		if (out_scale == 1.0f)
 			return host_first->add_batch(host_first, x, y, n, m);
 		return host_first->ple_combine(host_first, x, y, n * m, out_scale);
@@ -1059,6 +1060,7 @@ static status_code ffn_activate_host(backend *self, const buffer *gate, const bu
 		return ERR_UNSUPPORTED;
 	backend_report_host_fallback(self, "ffn_activate", HFB_OP_NOT_NATIVE, "shape n=%d m=%d act=%d",
 								 n, m, activation);
+	ensure_sync(self);
 	backend *host = backend_host();
 	if (!host || !host->ffn_activate_batch)
 		return ERR_UNSUPPORTED;
@@ -1812,8 +1814,10 @@ static status_code rkt_scale_inplace(backend *self, buffer *x, float scale, int 
 	if (n <= 0 || scale == 1.0f)
 		return OK;
 	backend *host_first = backend_host();
-	if (host_first && host_first->scale_inplace)
+	if (host_first && host_first->scale_inplace) {
+		ensure_sync(self);
 		return host_first->scale_inplace(host_first, x, scale, n);
+	}
 	status_code s = ERR_UNSUPPORTED;
 	if (!p->npu_failed) {
 		pthread_mutex_lock(&p->lock);

@@ -2,7 +2,6 @@
 #include "rocket.h"
 
 #define RKT_LUT_HQ_SEL 7
-#define RKT_LUT_GELU_SEL 6
 #define RKT_ADD_MAX_SCALED 65000.0f
 #define RKT_LUT_HOST_LIMIT 7.5f
 
@@ -54,7 +53,7 @@ static float lut_eval_f32(rkt_lut_kind kind, float x) {
 
 void rkt_lut_configure(rkt_lut_cfg *cfg, rkt_lut_kind kind) {
 	cfg->kind = kind;
-	cfg->sel  = kind == RKT_LUT_GELU_GATE ? RKT_LUT_GELU_SEL : RKT_LUT_HQ_SEL;
+	cfg->sel  = RKT_LUT_HQ_SEL;
 	cfg->S	  = 4096;
 	cfg->F	  = lut_is_gate(kind) || kind == RKT_LUT_TANH || kind == RKT_LUT_SIGMOID ? 32767 : 4096;
 	cfg->start = -(RKT_LUT_WINDOW_HALF << cfg->sel);

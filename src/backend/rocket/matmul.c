@@ -2437,8 +2437,10 @@ status_code rkt_matmul_batch(backend *self, const buffer *wbuf, uint32_t w_type,
 							 buffer *y, int n, int k, int m) {
 	rkt_priv *p = self->priv;
 	rkt_log_pipeline_usage(p);
-	if (wbuf->host_ptr)
+	if (wbuf->host_ptr) {
+		ensure_sync(self);
 		return host_scratch_matmul(wbuf, w_type, x, y, n, k, m);
+	}
 	rkt_weight *w = wbuf->handle;
 	if (!w || w->magic != RKT_WEIGHT_MAGIC) {
 		ERROR("rocket: matmul weight is not a rocket weight (owner=%s)",
@@ -2494,8 +2496,10 @@ status_code rkt_matmul_batch(backend *self, const buffer *wbuf, uint32_t w_type,
 
 	const float *xf = rkt_ptr(x);
 	float		*yf = rkt_ptr(y);
-	if (w->host_copy)
+	if (w->host_copy) {
+		ensure_sync(self);
 		return host_matmul(w, row0, n, x, y, m);
+	}
 
 	pthread_mutex_lock(&p->lock);
 	status_code s = p->npu_failed ? ERR_COMPUTE_FAIL : rkt_dense_matmul(p, w, row0, n, xf, yf, m);

@@ -645,7 +645,8 @@ static int weight_retains_host_copy(const model *m, const gguf_tensor *t) {
 	if (!m->has_per_layer_embeddings)
 		return 0;
 	int is_ple_host = t->data == m->layer_dims.per_layer_tok_embd.host_ptr ||
-					  t->data == m->layer_dims.per_layer_model_proj.host_ptr;
+					  t->data == m->layer_dims.per_layer_model_proj.host_ptr ||
+					  t->data == m->layer_dims.per_layer_proj_norm_w.host_ptr;
 	int host_needed = !ple_device_path_possible(m) || !m->backend || !m->backend->embd_lookup;
 	return is_ple_host && host_needed;
 }
@@ -1222,20 +1223,13 @@ static status_code upload_one_to(model *m, weight_ref *ref, uint32_t wtype, int 
 							  ref->dequant_rows);
 		release_original_weight_data(m, orig, bytes);
 	}
-	status_code s =
-		upload_tensor_to(m, ref->host_ptr, ref->type, ndims, d0, d1, wc, target, &ref->buf, 0);
-	if (s == OK)
-		ref->host_ptr = ref->buf.host_ptr;
-	return s;
+	return upload_tensor_to(m, ref->host_ptr, ref->type, ndims, d0, d1, wc, target, &ref->buf, 0);
 }
 
 static status_code upload_one_repack_to(model *m, weight_ref *ref, int ndims, uint64_t d0,
 										uint64_t d1, weight_class wc, backend *target) {
-	status_code s =
-		upload_tensor_repack_to(m, ref->host_ptr, &ref->type, ndims, d0, d1, wc, target, &ref->buf);
-	if (s == OK)
-		ref->host_ptr = ref->buf.host_ptr;
-	return s;
+	return upload_tensor_repack_to(m, ref->host_ptr, &ref->type, ndims, d0, d1, wc, target,
+								   &ref->buf);
 }
 
 static status_code upload_bound_tensors(model *m, int li) {

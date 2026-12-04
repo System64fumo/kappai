@@ -464,10 +464,6 @@ void recipe_build_post_ops(model_recipe *r, const model *m) {
 	ops[i++] = mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_OUTPUT_NORM, eps, STAGE_LOGITS_NORM);
 	ops[i++] = mk_matmul(RECIPE_SLOT_XB, RECIPE_SLOT_LOGITS, WIDX_OUTPUT_W, m->vocab_size, dim,
 						 STAGE_LOGITS_MATMUL);
-
-	if (m->final_logit_softcap > 0.0f)
-		ops[i - 1].u.matmul.softcap = m->final_logit_softcap;
-
 	ops[i++] = mk_logits_readback();
 
 	r->post_ops	  = ops;

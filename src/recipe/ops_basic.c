@@ -855,8 +855,19 @@ status_code op_softcap(exec_ctx *ctx) {
 status_code op_logits_readback(exec_ctx *ctx) {
 	if (!ctx->logits_out)
 		return OK;
-	ensure_sync(ctx->m->backend);
 	buffer *logits = exec_slot(ctx, ctx->op->in[0]);
+	if (ctx->m->final_logit_softcap > 0.0f) {
+		backend *owner = logits->owner ? logits->owner : ctx->m->backend;
+		backend *t	   = owner->softcap ? owner : backend_host();
+		if (!t || !t->softcap)
+			return ERR_UNSUPPORTED;
+		ensure_sync(owner);
+		status_code st = t->softcap(t, logits, ctx->m->final_logit_softcap,
+									ctx->rows.n_rows * model_output_size(ctx->m));
+		if (st != OK)
+			return st;
+	}
+	ensure_sync(ctx->m->backend);
 	return logits->owner->buffer_read_f32(logits->owner, logits, ctx->logits_out,
 										  ctx->rows.n_rows * model_output_size(ctx->m));
 }
