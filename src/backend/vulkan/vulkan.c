@@ -6371,6 +6371,8 @@ static status_code vk_softcap(backend *self, buffer *x, float cap, int n) {
 							 groups, 1, 0x1);
 }
 
+static status_code vk_copy_buffer(backend *self, const buffer *src, buffer *dst, int n);
+
 static status_code vk_split_qgate(backend *self, const buffer *mixed, buffer *q, buffer *gate,
 								  int n_heads, int head_dim, int n_rows) {
 	vk_priv *p = self->priv;
@@ -6379,6 +6381,20 @@ static status_code vk_split_qgate(backend *self, const buffer *mixed, buffer *q,
 	if (!p->p_elementwise_batch.pipeline)
 		return ERR_UNSUPPORTED;
 
+	buffer		  stage = {0};
+	const buffer *src	= mixed;
+	if (as_vkbuf(mixed) == as_vkbuf(q) || as_vkbuf(mixed) == as_vkbuf(gate)) {
+		status_code s = self->buffer_alloc_scratch(self, mixed->size, &stage);
+		if (s != OK)
+			return s;
+		s = vk_copy_buffer(self, mixed, &stage, (int)(mixed->size / sizeof(float)));
+		if (s != OK) {
+			self->buffer_free(self, &stage);
+			return s;
+		}
+		src = &stage;
+	}
+
 	int n = n_heads * head_dim;
 	struct {
 		int32_t n, mode;
@@ -6386,11 +6402,14 @@ static status_code vk_split_qgate(backend *self, const buffer *mixed, buffer *q,
 		int32_t _pad;
 		int32_t m;
 	} push				  = {n, ELEM_MODE_SPLIT_QGATE, 0.0f, head_dim, n_rows};
-	vk_buf		*bufs[3]  = {as_vkbuf(q), as_vkbuf(mixed), as_vkbuf(gate)};
-	VkDeviceSize offs[3]  = {q->offset, mixed->offset, gate->offset};
+	vk_buf		*bufs[3]  = {as_vkbuf(q), as_vkbuf(src), as_vkbuf(gate)};
+	VkDeviceSize offs[3]  = {q->offset, src->offset, gate->offset};
 	uint32_t	 groups_x = (uint32_t)((n + 127) / 128);
-	return vk_dispatch_2d_ex(p, &p->p_elementwise_batch, bufs, offs, NULL, 3, &push, sizeof(push),
-							 groups_x, (uint32_t)n_rows, 0x5);
+	status_code	 s = vk_dispatch_2d_ex(p, &p->p_elementwise_batch, bufs, offs, NULL, 3, &push,
+									   sizeof(push), groups_x, (uint32_t)n_rows, 0x5);
+	if (stage.owner)
+		self->buffer_free(self, &stage);
+	return s;
 }
 
 static status_code vk_attn_output_gate(backend *self, buffer *out, const buffer *gate, int n,

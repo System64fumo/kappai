@@ -218,7 +218,7 @@ typedef struct {
 static char *derive_model_id(const char *model_path) {
 	const char *base = path_basename(model_path);
 	size_t		len	 = strlen(base);
-	if (len > 5 && !strcasecmp(base + len - 5, ".gguf"))
+	if (str_has_suffix_ci(base, ".gguf"))
 		len -= 5;
 	char *id = xmalloc(len + 1);
 	memcpy(id, base, len);

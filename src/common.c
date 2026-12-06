@@ -19,6 +19,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #if HAVE_MALLOC
 #include <malloc.h>
@@ -447,6 +448,22 @@ const char *path_basename(const char *path) {
 		return "";
 	const char *slash = strrchr(path, '/');
 	return slash ? slash + 1 : path;
+}
+
+bool str_has_suffix(const char *s, const char *suffix) {
+	if (!s || !suffix)
+		return false;
+	size_t ls = strlen(s);
+	size_t lx = strlen(suffix);
+	return ls >= lx && memcmp(s + ls - lx, suffix, lx) == 0;
+}
+
+bool str_has_suffix_ci(const char *s, const char *suffix) {
+	if (!s || !suffix)
+		return false;
+	size_t ls = strlen(s);
+	size_t lx = strlen(suffix);
+	return ls >= lx && strcasecmp(s + ls - lx, suffix) == 0;
 }
 
 str_span span_trim(const char *s, size_t len) {

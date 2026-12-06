@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -399,11 +398,6 @@ static int search_models(const char *query, hf_model *out, int max, char *err, s
 	return n > 0 ? n : -1;
 }
 
-static bool has_gguf_suffix(const char *path) {
-	size_t n = strlen(path);
-	return n > 5 && strcasecmp(path + n - 5, ".gguf") == 0;
-}
-
 static size_t entry_size(json_object *file) {
 	json_object *lfs  = json_get(file, "lfs");
 	json_object *size = json_get(lfs ? lfs : file, "size");
@@ -453,7 +447,8 @@ static int fetch_repo(const char *repo, hf_entry *files, int max, hf_repo_info *
 	for (size_t i = 0; i < count && n < max; i++) {
 		json_object *f	  = json_object_array_get_idx(siblings, i);
 		const char	*path = json_get_str(f, "rfilename", NULL);
-		if (!path || !has_gguf_suffix(path) || !path_is_safe(path) || strlen(path) >= HF_NAME_MAX)
+		if (!path || !model_has_gguf_suffix(path) || !path_is_safe(path) ||
+			strlen(path) >= HF_NAME_MAX)
 			continue;
 		fill_file(&files[n], path, entry_size(f));
 		if (quant_unsupported(files[n].quant))

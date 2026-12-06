@@ -2168,6 +2168,7 @@ static status_code gl_copy_buffer(backend *self, const buffer *src, buffer *dst,
 		ERROR("gl: copy_buffer device copy(%zu bytes) failed (glErr=0x%04x)", bytes, (unsigned)err);
 		return ERR_INTERNAL;
 	}
+	gl_barrier(p);
 	db->device_dirty = 1;
 	db->host_dirty	 = 0;
 	gl_xq_cache_invalidate(p, db);

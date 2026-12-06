@@ -2617,13 +2617,21 @@ status_code cpu_split_qgate(backend *self, const buffer *mixed, buffer *q, buffe
 	(void)self;
 	if (n_rows <= 0 || n_heads <= 0 || head_dim <= 0)
 		return OK;
-	cpu_split_qgate_job job = {.mixed	 = cpu_ptr(mixed),
-							   .q		 = cpu_ptr(q),
-							   .gate	 = cpu_ptr(gate),
-							   .n_heads	 = n_heads,
-							   .head_dim = head_dim};
-	cpu_priv		   *p	= self->priv;
+	const float *src = cpu_ptr(mixed);
+	float		*qd	 = cpu_ptr(q);
+	float		*gd	 = cpu_ptr(gate);
+	float		*tmp = NULL;
+	if (src == qd || src == gd) {
+		size_t n = (size_t)n_rows * (size_t)n_heads * (size_t)head_dim * 2;
+		tmp		 = xmalloc(n * sizeof(float));
+		memcpy(tmp, src, n * sizeof(float));
+		src = tmp;
+	}
+	cpu_split_qgate_job job = {
+		.mixed = src, .q = qd, .gate = gd, .n_heads = n_heads, .head_dim = head_dim};
+	cpu_priv *p = self->priv;
 	cpu_run_batch(p ? p->pool : NULL, n_rows, cpu_split_qgate_chunk, &job);
+	xfree(tmp);
 	return OK;
 }
 

@@ -1,27 +1,22 @@
 #include "model_names.h"
 
+#include "common.h"
+
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
 
 #define QUANT_PATH_MAX 512
 #define SHARD_TAIL 20
 #define SAFETENSORS_SUFFIX ".safetensors"
 
-static bool has_suffix_ci(const char *name, const char *suffix) {
-	size_t n = strlen(name);
-	size_t s = strlen(suffix);
-	return n > s && strcasecmp(name + n - s, suffix) == 0;
-}
-
 bool model_has_gguf_suffix(const char *name) {
-	return has_suffix_ci(name, ".gguf");
+	return str_has_suffix_ci(name, ".gguf");
 }
 
 bool model_has_safetensors_suffix(const char *name) {
-	return has_suffix_ci(name, SAFETENSORS_SUFFIX);
+	return str_has_suffix_ci(name, SAFETENSORS_SUFFIX);
 }
 
 const char *const MODEL_TYPE_NAMES[MODEL_TYPE_COUNT] = {"language",	 "image",	 "audio",

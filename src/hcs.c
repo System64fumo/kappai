@@ -36,6 +36,15 @@ static bool next_token(const char **cursor, char *tok, size_t cap) {
 	return true;
 }
 
+static int trimmed_copy(const char *text, char *buf, size_t cap) {
+	str_span trim = span_trim(text, strlen(text));
+	if (trim.len == 0 || trim.len >= cap)
+		return -1;
+	memcpy(buf, trim.p, trim.len);
+	buf[trim.len] = '\0';
+	return 0;
+}
+
 static int parse_bounded_int(const char *text, int *out) {
 	if (!*text)
 		return -1;
@@ -48,12 +57,9 @@ static int parse_bounded_int(const char *text, int *out) {
 }
 
 int hcs_parse_count(const char *text, int *out) {
-	str_span trim = span_trim(text, strlen(text));
-	char	 buf[32];
-	if (trim.len == 0 || trim.len >= sizeof(buf))
+	char buf[32];
+	if (trimmed_copy(text, buf, sizeof(buf)) < 0)
 		return -1;
-	memcpy(buf, trim.p, trim.len);
-	buf[trim.len] = '\0';
 	if (strcmp(buf, "*") == 0) {
 		*out = HCS_COUNT_ALL;
 		return 0;
@@ -71,12 +77,9 @@ const char *hcs_format_count(int value, char *buf, size_t cap) {
 }
 
 int hcs_parse_priority(const char *text, int *out) {
-	str_span trim = span_trim(text, strlen(text));
-	char	 buf[32];
-	if (trim.len == 0 || trim.len >= sizeof(buf))
+	char buf[32];
+	if (trimmed_copy(text, buf, sizeof(buf)) < 0)
 		return -1;
-	memcpy(buf, trim.p, trim.len);
-	buf[trim.len] = '\0';
 	return parse_bounded_int(buf, out);
 }
 
@@ -136,20 +139,22 @@ void hcs_format_tasks(unsigned tasks, char *buf, size_t cap) {
 			 tasks == HCS_TASKS_ALL ? ", " : "", (tasks & HCS_TASK_DECODE) ? "decode" : "");
 }
 
-void hcs_format_devices(const hcs_config *h, char *buf, size_t cap) {
+void hcs_format_devices_subset(const hcs_config *h, const int *idx, int n, char *buf, size_t cap) {
+	if (!buf || cap == 0)
+		return;
 	size_t used = 0;
 	buf[0]		= '\0';
-	for (int i = 0; i < h->n_devices; i++)
-		used += snprintf(buf + used, used < cap ? cap - used : 0, "%s%s", i ? ", " : "",
-						 h->devices[i].name);
+	for (int k = 0; k < n && used < cap; k++) {
+		int device = idx ? idx[k] : k;
+		if (device < 0 || device >= h->n_devices)
+			continue;
+		used += (size_t)snprintf(buf + used, cap - used, "%s%s", used ? ", " : "",
+								 h->devices[device].name);
+	}
 }
 
-void hcs_format_devices_subset(const hcs_config *h, const int *idx, int n, char *buf, size_t cap) {
-	size_t used = 0;
-	buf[0]		= '\0';
-	for (int k = 0; k < n; k++)
-		used += snprintf(buf + used, used < cap && idx[k] < h->n_devices ? cap - used : 0, "%s%s",
-						 k ? ", " : "", h->devices[idx[k]].name);
+void hcs_format_devices(const hcs_config *h, char *buf, size_t cap) {
+	hcs_format_devices_subset(h, NULL, h->n_devices, buf, cap);
 }
 
 static void device_defaults(hcs_device *d) {
