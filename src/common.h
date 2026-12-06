@@ -163,6 +163,7 @@ typedef struct {
 } str_span;
 
 str_span span_trim(const char *s, size_t len);
+bool	 kv_line_parse(const char *line, str_span *key, str_span *val);
 size_t	 marker_tail_len(const char *s, size_t len, const char *marker);
 
 typedef struct {

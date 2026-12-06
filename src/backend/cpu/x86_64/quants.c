@@ -1228,16 +1228,6 @@ void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 		}
 		n = n_full;
 	}
-	{
-		int n_full = n - (n % Q8_0_REPACKED_ROWS);
-		if (n_full < n) {
-			for (int t = 0; t < m; t++)
-				matmul_q8_0_repacked_q8_qonly_f32_rows_range(
-					w, xq + ((size_t)t * xq_row_stride_blocks), y + ((size_t)t * y_row_stride),
-					n_full, n, k);
-		}
-		n = n_full;
-	}
 	const int	   blocks_per_row = k / 32;
 	const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q8_0_block);
 	const uint8_t *Wb			  = w;
@@ -1367,16 +1357,6 @@ static void matmul_q4_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_bloc
 void matmul_q4_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m) {
-	{
-		int n_full = n - (n % Q4_0_REPACKED_ROWS);
-		if (n_full < n) {
-			for (int t = 0; t < m; t++)
-				matmul_q4_0_repacked_q8_qonly_f32_rows_range(
-					w, xq + ((size_t)t * xq_row_stride_blocks), y + ((size_t)t * y_row_stride),
-					n_full, n, k);
-		}
-		n = n_full;
-	}
 	{
 		int n_full = n - (n % Q4_0_REPACKED_ROWS);
 		if (n_full < n) {
@@ -1521,16 +1501,6 @@ static void matmul_iq4_nl_repacked_q8_qonly_f32_row(const void *w, const q8_0_bl
 void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m) {
-	{
-		int n_full = n - (n % IQ4_NL_REPACKED_ROWS);
-		if (n_full < n) {
-			for (int t = 0; t < m; t++)
-				matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(
-					w, xq + ((size_t)t * xq_row_stride_blocks), y + ((size_t)t * y_row_stride),
-					n_full, n, k);
-		}
-		n = n_full;
-	}
 	{
 		int n_full = n - (n % IQ4_NL_REPACKED_ROWS);
 		if (n_full < n) {

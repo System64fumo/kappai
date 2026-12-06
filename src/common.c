@@ -477,6 +477,18 @@ str_span span_trim(const char *s, size_t len) {
 	return sp;
 }
 
+bool kv_line_parse(const char *line, str_span *key, str_span *val) {
+	str_span sp = span_trim(line, strlen(line));
+	if (sp.len == 0 || sp.p[0] == '#' || sp.p[0] == ';' || sp.p[0] == '[')
+		return false;
+	const char *eq = memchr(sp.p, '=', sp.len);
+	if (!eq)
+		return false;
+	*key = span_trim(sp.p, (size_t)(eq - sp.p));
+	*val = span_trim(eq + 1, sp.len - (size_t)(eq - sp.p) - 1);
+	return true;
+}
+
 size_t marker_tail_len(const char *s, size_t len, const char *marker) {
 	if (!marker)
 		return 0;

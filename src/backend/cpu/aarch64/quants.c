@@ -4346,121 +4346,12 @@ void matmul_iq3_s_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 						const int8_t *restrict qg1_2 = q8p[2] + ((ib32 + 1) * 32);
 						const int8_t *restrict qg1_3 = q8p[3] + ((ib32 + 1) * 32);
 
-#if defined(__ARM_FEATURE_DOTPROD)
-						int32x4_t a0_c0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_0)),
-													c01, vld1q_s8(qg0_0 + 16));
-						int32x4_t a0_c1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_1)),
-													c01, vld1q_s8(qg0_1 + 16));
-						int32x4_t a0_c2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_2)),
-													c01, vld1q_s8(qg0_2 + 16));
-						int32x4_t a0_c3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_3)),
-													c01, vld1q_s8(qg0_3 + 16));
-
-						int32x4_t a1_c0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_0)),
-													c11, vld1q_s8(qg1_0 + 16));
-						int32x4_t a1_c1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_1)),
-													c11, vld1q_s8(qg1_1 + 16));
-						int32x4_t a1_c2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_2)),
-													c11, vld1q_s8(qg1_2 + 16));
-						int32x4_t a1_c3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_3)),
-													c11, vld1q_s8(qg1_3 + 16));
-#else
-						int16x8_t p00_0 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_0)));
-						int16x8_t p01_0 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_0)));
-						int16x8_t p02_0 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_0 + 16)));
-						int16x8_t p03_0 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_0 + 16)));
-						int32x4_t a0_c0 = vpaddlq_s16(p00_0);
-						a0_c0			= vpadalq_s16(a0_c0, p01_0);
-						a0_c0			= vpadalq_s16(a0_c0, p02_0);
-						a0_c0			= vpadalq_s16(a0_c0, p03_0);
-
-						int16x8_t p00_1 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_1)));
-						int16x8_t p01_1 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_1)));
-						int16x8_t p02_1 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_1 + 16)));
-						int16x8_t p03_1 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_1 + 16)));
-						int32x4_t a0_c1 = vpaddlq_s16(p00_1);
-						a0_c1			= vpadalq_s16(a0_c1, p01_1);
-						a0_c1			= vpadalq_s16(a0_c1, p02_1);
-						a0_c1			= vpadalq_s16(a0_c1, p03_1);
-
-						int16x8_t p00_2 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_2)));
-						int16x8_t p01_2 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_2)));
-						int16x8_t p02_2 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_2 + 16)));
-						int16x8_t p03_2 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_2 + 16)));
-						int32x4_t a0_c2 = vpaddlq_s16(p00_2);
-						a0_c2			= vpadalq_s16(a0_c2, p01_2);
-						a0_c2			= vpadalq_s16(a0_c2, p02_2);
-						a0_c2			= vpadalq_s16(a0_c2, p03_2);
-
-						int16x8_t p00_3 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_3)));
-						int16x8_t p01_3 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_3)));
-						int16x8_t p02_3 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_3 + 16)));
-						int16x8_t p03_3 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_3 + 16)));
-						int32x4_t a0_c3 = vpaddlq_s16(p00_3);
-						a0_c3			= vpadalq_s16(a0_c3, p01_3);
-						a0_c3			= vpadalq_s16(a0_c3, p02_3);
-						a0_c3			= vpadalq_s16(a0_c3, p03_3);
-
-						int16x8_t p10_0 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_0)));
-						int16x8_t p11_0 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_0)));
-						int16x8_t p12_0 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_0 + 16)));
-						int16x8_t p13_0 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_0 + 16)));
-						int32x4_t a1_c0 = vpaddlq_s16(p10_0);
-						a1_c0			= vpadalq_s16(a1_c0, p11_0);
-						a1_c0			= vpadalq_s16(a1_c0, p12_0);
-						a1_c0			= vpadalq_s16(a1_c0, p13_0);
-
-						int16x8_t p10_1 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_1)));
-						int16x8_t p11_1 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_1)));
-						int16x8_t p12_1 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_1 + 16)));
-						int16x8_t p13_1 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_1 + 16)));
-						int32x4_t a1_c1 = vpaddlq_s16(p10_1);
-						a1_c1			= vpadalq_s16(a1_c1, p11_1);
-						a1_c1			= vpadalq_s16(a1_c1, p12_1);
-						a1_c1			= vpadalq_s16(a1_c1, p13_1);
-
-						int16x8_t p10_2 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_2)));
-						int16x8_t p11_2 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_2)));
-						int16x8_t p12_2 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_2 + 16)));
-						int16x8_t p13_2 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_2 + 16)));
-						int32x4_t a1_c2 = vpaddlq_s16(p10_2);
-						a1_c2			= vpadalq_s16(a1_c2, p11_2);
-						a1_c2			= vpadalq_s16(a1_c2, p12_2);
-						a1_c2			= vpadalq_s16(a1_c2, p13_2);
-
-						int16x8_t p10_3 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_3)));
-						int16x8_t p11_3 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_3)));
-						int16x8_t p12_3 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_3 + 16)));
-						int16x8_t p13_3 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_3 + 16)));
-						int32x4_t a1_c3 = vpaddlq_s16(p10_3);
-						a1_c3			= vpadalq_s16(a1_c3, p11_3);
-						a1_c3			= vpadalq_s16(a1_c3, p12_3);
-						a1_c3			= vpadalq_s16(a1_c3, p13_3);
-#endif
+						int32x4_t a0_c0, a0_c1, a0_c2, a0_c3;
+						int32x4_t a1_c0, a1_c1, a1_c2, a1_c3;
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_0, qg1_0, &a0_c0, &a1_c0);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_1, qg1_1, &a0_c1, &a1_c1);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_2, qg1_2, &a0_c2, &a1_c2);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_3, qg1_3, &a0_c3, &a1_c3);
 						int32x4_t a0_s01	= vpaddq_s32(a0_c0, a0_c1);
 						int32x4_t a0_s23	= vpaddq_s32(a0_c2, a0_c3);
 						int32x4_t a0_packed = vpaddq_s32(a0_s01, a0_s23);
@@ -6089,121 +5980,12 @@ void matmul_iq3_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 						const int8_t *restrict qg1_2 = q8p[2] + (g + 1) * 32;
 						const int8_t *restrict qg1_3 = q8p[3] + (g + 1) * 32;
 
-#if defined(__ARM_FEATURE_DOTPROD)
-						int32x4_t a0_c0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_0)),
-													c01, vld1q_s8(qg0_0 + 16));
-						int32x4_t a0_c1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_1)),
-													c01, vld1q_s8(qg0_1 + 16));
-						int32x4_t a0_c2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_2)),
-													c01, vld1q_s8(qg0_2 + 16));
-						int32x4_t a0_c3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c00, vld1q_s8(qg0_3)),
-													c01, vld1q_s8(qg0_3 + 16));
-
-						int32x4_t a1_c0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_0)),
-													c11, vld1q_s8(qg1_0 + 16));
-						int32x4_t a1_c1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_1)),
-													c11, vld1q_s8(qg1_1 + 16));
-						int32x4_t a1_c2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_2)),
-													c11, vld1q_s8(qg1_2 + 16));
-						int32x4_t a1_c3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), c10, vld1q_s8(qg1_3)),
-													c11, vld1q_s8(qg1_3 + 16));
-#else
-						int16x8_t p00_0 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_0)));
-						int16x8_t p01_0 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_0)));
-						int16x8_t p02_0 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_0 + 16)));
-						int16x8_t p03_0 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_0 + 16)));
-						int32x4_t a0_c0 = vpaddlq_s16(p00_0);
-						a0_c0			= vpadalq_s16(a0_c0, p01_0);
-						a0_c0			= vpadalq_s16(a0_c0, p02_0);
-						a0_c0			= vpadalq_s16(a0_c0, p03_0);
-
-						int16x8_t p00_1 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_1)));
-						int16x8_t p01_1 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_1)));
-						int16x8_t p02_1 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_1 + 16)));
-						int16x8_t p03_1 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_1 + 16)));
-						int32x4_t a0_c1 = vpaddlq_s16(p00_1);
-						a0_c1			= vpadalq_s16(a0_c1, p01_1);
-						a0_c1			= vpadalq_s16(a0_c1, p02_1);
-						a0_c1			= vpadalq_s16(a0_c1, p03_1);
-
-						int16x8_t p00_2 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_2)));
-						int16x8_t p01_2 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_2)));
-						int16x8_t p02_2 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_2 + 16)));
-						int16x8_t p03_2 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_2 + 16)));
-						int32x4_t a0_c2 = vpaddlq_s16(p00_2);
-						a0_c2			= vpadalq_s16(a0_c2, p01_2);
-						a0_c2			= vpadalq_s16(a0_c2, p02_2);
-						a0_c2			= vpadalq_s16(a0_c2, p03_2);
-
-						int16x8_t p00_3 = vmull_s8(vget_low_s8(c00), vget_low_s8(vld1q_s8(qg0_3)));
-						int16x8_t p01_3 =
-							vmull_s8(vget_high_s8(c00), vget_high_s8(vld1q_s8(qg0_3)));
-						int16x8_t p02_3 =
-							vmull_s8(vget_low_s8(c01), vget_low_s8(vld1q_s8(qg0_3 + 16)));
-						int16x8_t p03_3 =
-							vmull_s8(vget_high_s8(c01), vget_high_s8(vld1q_s8(qg0_3 + 16)));
-						int32x4_t a0_c3 = vpaddlq_s16(p00_3);
-						a0_c3			= vpadalq_s16(a0_c3, p01_3);
-						a0_c3			= vpadalq_s16(a0_c3, p02_3);
-						a0_c3			= vpadalq_s16(a0_c3, p03_3);
-
-						int16x8_t p10_0 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_0)));
-						int16x8_t p11_0 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_0)));
-						int16x8_t p12_0 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_0 + 16)));
-						int16x8_t p13_0 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_0 + 16)));
-						int32x4_t a1_c0 = vpaddlq_s16(p10_0);
-						a1_c0			= vpadalq_s16(a1_c0, p11_0);
-						a1_c0			= vpadalq_s16(a1_c0, p12_0);
-						a1_c0			= vpadalq_s16(a1_c0, p13_0);
-
-						int16x8_t p10_1 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_1)));
-						int16x8_t p11_1 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_1)));
-						int16x8_t p12_1 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_1 + 16)));
-						int16x8_t p13_1 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_1 + 16)));
-						int32x4_t a1_c1 = vpaddlq_s16(p10_1);
-						a1_c1			= vpadalq_s16(a1_c1, p11_1);
-						a1_c1			= vpadalq_s16(a1_c1, p12_1);
-						a1_c1			= vpadalq_s16(a1_c1, p13_1);
-
-						int16x8_t p10_2 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_2)));
-						int16x8_t p11_2 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_2)));
-						int16x8_t p12_2 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_2 + 16)));
-						int16x8_t p13_2 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_2 + 16)));
-						int32x4_t a1_c2 = vpaddlq_s16(p10_2);
-						a1_c2			= vpadalq_s16(a1_c2, p11_2);
-						a1_c2			= vpadalq_s16(a1_c2, p12_2);
-						a1_c2			= vpadalq_s16(a1_c2, p13_2);
-
-						int16x8_t p10_3 = vmull_s8(vget_low_s8(c10), vget_low_s8(vld1q_s8(qg1_3)));
-						int16x8_t p11_3 =
-							vmull_s8(vget_high_s8(c10), vget_high_s8(vld1q_s8(qg1_3)));
-						int16x8_t p12_3 =
-							vmull_s8(vget_low_s8(c11), vget_low_s8(vld1q_s8(qg1_3 + 16)));
-						int16x8_t p13_3 =
-							vmull_s8(vget_high_s8(c11), vget_high_s8(vld1q_s8(qg1_3 + 16)));
-						int32x4_t a1_c3 = vpaddlq_s16(p10_3);
-						a1_c3			= vpadalq_s16(a1_c3, p11_3);
-						a1_c3			= vpadalq_s16(a1_c3, p12_3);
-						a1_c3			= vpadalq_s16(a1_c3, p13_3);
-#endif
+						int32x4_t a0_c0, a0_c1, a0_c2, a0_c3;
+						int32x4_t a1_c0, a1_c1, a1_c2, a1_c3;
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_0, qg1_0, &a0_c0, &a1_c0);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_1, qg1_1, &a0_c1, &a1_c1);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_2, qg1_2, &a0_c2, &a1_c2);
+						iq3s_pair_dot(c00, c01, c10, c11, qg0_3, qg1_3, &a0_c3, &a1_c3);
 						int32x4_t a0_s01	= vpaddq_s32(a0_c0, a0_c1);
 						int32x4_t a0_s23	= vpaddq_s32(a0_c2, a0_c3);
 						int32x4_t a0_packed = vpaddq_s32(a0_s01, a0_s23);

@@ -66,14 +66,9 @@ static bool parse_flag(str_span val, bool fallback) {
 }
 
 static void apply_line(const char *line) {
-	str_span sp = span_trim(line, strlen(line));
-	if (sp.len == 0 || sp.p[0] == '#' || sp.p[0] == ';' || sp.p[0] == '[')
+	str_span key, val;
+	if (!kv_line_parse(line, &key, &val))
 		return;
-	const char *eq = memchr(sp.p, '=', sp.len);
-	if (!eq)
-		return;
-	str_span key = span_trim(sp.p, (size_t)(eq - sp.p));
-	str_span val = span_trim(eq + 1, sp.len - (size_t)(eq - sp.p) - 1);
 	if (key_is(key, "models_dir"))
 		copy_value(current.models_dir, sizeof(current.models_dir), val);
 	else if (key_is(key, "default_mode"))

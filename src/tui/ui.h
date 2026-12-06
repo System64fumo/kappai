@@ -29,6 +29,12 @@ void ui_install_interrupt(void);
 int	 ui_getch(void);
 int	 ui_poll(void);
 
+bool ui_list_key(int ch, int *sel, int n, int rows, int jump);
+void ui_keep_visible(int sel, int *top, int n, int rows);
+bool ui_panel_visible(int min_cols);
+int	 ui_list_rows(int top);
+int	 ui_list_width(int min_cols, int panel_w);
+
 int	 ui_disp_width(const char *s);
 void ui_center(int y, const char *s, chtype attr);
 void ui_putn(int y, int x, const char *s, int max_cols, chtype attr);

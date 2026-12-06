@@ -603,26 +603,6 @@ static bool tab_visible(const hf_page *pg, int tab) {
 	return tab == TAB_SEARCH || pg->repo[0];
 }
 
-static bool panel_visible(void) {
-	return COLS >= HF_PANEL_MIN_COLS;
-}
-
-static int list_rows(void) {
-	return MAX(LINES - HF_LIST_TOP - 2, 1);
-}
-
-static int list_width(void) {
-	return panel_visible() ? COLS - HF_PANEL_W - 4 : COLS - 4;
-}
-
-static void keep_visible(int sel, int *top, int n, int rows) {
-	if (sel < *top)
-		*top = sel;
-	if (sel >= *top + rows)
-		*top = sel - rows + 1;
-	*top = MAX(MIN(*top, n - rows), 0);
-}
-
 static int put_wrapped(int y, int x, int w, const char *text, chtype attr) {
 	int lines = ui_wrap_count(text, w);
 	if (y + lines <= LINES - 2)
@@ -704,20 +684,22 @@ static void draw_disk_tag(const hf_page *pg, int idx, int y, bool selected) {
 		return;
 	snprintf(tag, sizeof(tag), "partial %d%%", percent);
 	chtype attr = selected ? (A_REVERSE | A_BOLD) : A_BOLD | ui_attr(UI_WARN);
-	ui_putn(y, 3 + list_width() - HF_DISK_TAG_W, tag, HF_DISK_TAG_W, attr);
+	ui_putn(y, 3 + ui_list_width(HF_PANEL_MIN_COLS, HF_PANEL_W) - HF_DISK_TAG_W, tag, HF_DISK_TAG_W,
+			attr);
 }
 
 static void draw_list(const hf_page *pg, int n, int sel, int top,
 					  const char *(*label)(const hf_page *, int), bool show_disk) {
-	int rows	= MIN(list_rows(), n - top);
-	int label_w = show_disk ? list_width() - HF_DISK_TAG_W - 1 : list_width();
+	int rows	= MIN(ui_list_rows(HF_LIST_TOP), n - top);
+	int label_w = show_disk ? ui_list_width(HF_PANEL_MIN_COLS, HF_PANEL_W) - HF_DISK_TAG_W - 1
+							: ui_list_width(HF_PANEL_MIN_COLS, HF_PANEL_W);
 	for (int i = 0; i < rows; i++) {
 		int	 idx	  = top + i;
 		int	 y		  = HF_LIST_TOP + i;
 		bool selected = idx == sel;
 		if (selected) {
 			ui_putn(y, 1, ">", 1, A_BOLD);
-			ui_fill(y, 3, 1, list_width(), A_REVERSE);
+			ui_fill(y, 3, 1, ui_list_width(HF_PANEL_MIN_COLS, HF_PANEL_W), A_REVERSE);
 		}
 		ui_putn(y, 3, label(pg, idx), label_w, selected ? (A_REVERSE | A_BOLD) : 0);
 		if (show_disk)
@@ -976,7 +958,7 @@ static int confirm_layout(const hf_page *pg, bool draw, int x, int y, int w) {
 }
 
 static int left_width(void) {
-	return panel_visible() ? COLS - HF_PANEL_W : COLS;
+	return ui_panel_visible(HF_PANEL_MIN_COLS) ? COLS - HF_PANEL_W : COLS;
 }
 
 static void modal_frame(int h, int w, const char *title, chtype attr, int *bx, int *by) {
@@ -1105,7 +1087,7 @@ static void page_draw(const hf_page *pg) {
 		if (pg->n_files == 0)
 			ui_putn(HF_LIST_TOP, 3, "(nothing left to download here)", COLS - 6, ui_attr(UI_DIM));
 	}
-	if (panel_visible())
+	if (ui_panel_visible(HF_PANEL_MIN_COLS))
 		draw_panel(pg);
 	if (pg->status[0] && pg->modal == MODAL_NONE)
 		ui_putn(LINES - 2, 2, pg->status, COLS - 4, ui_attr(pg->status_kind));
@@ -1371,14 +1353,6 @@ static bool handle_confirm_key(hf_page *pg, int ch) {
 	return true;
 }
 
-static void move_selection(hf_page *pg, int delta) {
-	bool search	  = pg->tab == TAB_SEARCH;
-	int	 n		  = search ? pg->n_models : pg->n_files;
-	int *sel	  = search ? &pg->model_sel : &pg->file_sel;
-	*sel		  = MAX(MIN(*sel + delta, n - 1), 0);
-	pg->status[0] = '\0';
-}
-
 static void switch_tab(hf_page *pg, int dir) {
 	int tab = pg->tab;
 	do {
@@ -1399,25 +1373,14 @@ static void activate(hf_page *pg) {
 static bool handle_key(hf_page *pg, int ch) {
 	if (pg->modal == MODAL_CONFIRM)
 		return handle_confirm_key(pg, ch);
+	bool search = pg->tab == TAB_SEARCH;
+	int *sel	= search ? &pg->model_sel : &pg->file_sel;
+	int	 n		= search ? pg->n_models : pg->n_files;
+	if (ui_list_key(ch, sel, n, ui_list_rows(HF_LIST_TOP), HF_MAX_FILES)) {
+		pg->status[0] = '\0';
+		return true;
+	}
 	switch (ch) {
-	case KEY_UP:
-		move_selection(pg, -1);
-		break;
-	case KEY_DOWN:
-		move_selection(pg, 1);
-		break;
-	case KEY_PPAGE:
-		move_selection(pg, -list_rows());
-		break;
-	case KEY_NPAGE:
-		move_selection(pg, list_rows());
-		break;
-	case KEY_HOME:
-		move_selection(pg, -HF_MAX_FILES);
-		break;
-	case KEY_END:
-		move_selection(pg, HF_MAX_FILES);
-		break;
 	case KEY_RIGHT:
 		switch_tab(pg, 1);
 		break;
@@ -1451,8 +1414,8 @@ void hf_page_run(void) {
 	run_search(pg);
 
 	for (;;) {
-		keep_visible(pg->model_sel, &pg->model_top, pg->n_models, list_rows());
-		keep_visible(pg->file_sel, &pg->file_top, pg->n_files, list_rows());
+		ui_keep_visible(pg->model_sel, &pg->model_top, pg->n_models, ui_list_rows(HF_LIST_TOP));
+		ui_keep_visible(pg->file_sel, &pg->file_top, pg->n_files, ui_list_rows(HF_LIST_TOP));
 		page_draw(pg);
 		int ch = ui_getch();
 		if (ch == KBD_INTERRUPT || !handle_key(pg, ch))

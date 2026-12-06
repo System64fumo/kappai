@@ -35,6 +35,54 @@ void ui_install_interrupt(void) {
 	signal(SIGINT, on_sigint);
 }
 
+bool ui_list_key(int ch, int *sel, int n, int rows, int jump) {
+	int delta;
+	switch (ch) {
+	case KEY_UP:
+		delta = -1;
+		break;
+	case KEY_DOWN:
+		delta = 1;
+		break;
+	case KEY_PPAGE:
+		delta = -rows;
+		break;
+	case KEY_NPAGE:
+		delta = rows;
+		break;
+	case KEY_HOME:
+		delta = -jump;
+		break;
+	case KEY_END:
+		delta = jump;
+		break;
+	default:
+		return false;
+	}
+	*sel = MAX(MIN(*sel + delta, n - 1), 0);
+	return true;
+}
+
+void ui_keep_visible(int sel, int *top, int n, int rows) {
+	if (sel < *top)
+		*top = sel;
+	if (sel >= *top + rows)
+		*top = sel - rows + 1;
+	*top = MAX(MIN(*top, n - rows), 0);
+}
+
+bool ui_panel_visible(int min_cols) {
+	return COLS >= min_cols;
+}
+
+int ui_list_rows(int top) {
+	return MAX(LINES - top - 2, 1);
+}
+
+int ui_list_width(int min_cols, int panel_w) {
+	return ui_panel_visible(min_cols) ? COLS - panel_w - 4 : COLS - 4;
+}
+
 chtype ui_attr(int kind) {
 	switch (kind) {
 	case UI_TITLE:

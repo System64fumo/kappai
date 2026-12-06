@@ -118,27 +118,6 @@ static void set_status(browser *b, int kind, const char *msg) {
 	b->status_kind = kind;
 }
 
-static bool panel_visible(void) {
-	return COLS >= BROWSER_PANEL_MIN_COLS;
-}
-
-static int list_rows(void) {
-	return MAX(LINES - BROWSER_LIST_TOP - 2, 1);
-}
-
-static int list_width(void) {
-	return panel_visible() ? COLS - BROWSER_PANEL_W - 4 : COLS - 4;
-}
-
-static void keep_visible(browser *b) {
-	int rows = list_rows();
-	if (b->sel < b->top)
-		b->top = b->sel;
-	if (b->sel >= b->top + rows)
-		b->top = b->sel - rows + 1;
-	b->top = MAX(MIN(b->top, b->n_visible - rows), 0);
-}
-
 static void draw_tabs(const browser *b) {
 	int tx = 2;
 	for (int t = 0; t < b->n_tabs; t++) {
@@ -164,7 +143,7 @@ static void format_label(const browser *b, const lib_model *m, char *out, size_t
 }
 
 static void draw_list(const browser *b) {
-	int rows = MIN(list_rows(), b->n_visible - b->top);
+	int rows = MIN(ui_list_rows(BROWSER_LIST_TOP), b->n_visible - b->top);
 	for (int i = 0; i < rows; i++) {
 		int	 idx	  = b->top + i;
 		int	 y		  = BROWSER_LIST_TOP + i;
@@ -173,15 +152,16 @@ static void draw_list(const browser *b) {
 		format_label(b, &b->lib.items[b->visible[idx]], label, sizeof(label));
 		if (selected) {
 			ui_putn(y, 1, ">", 1, A_BOLD);
-			ui_fill(y, 3, 1, list_width(), A_REVERSE);
+			ui_fill(y, 3, 1, ui_list_width(BROWSER_PANEL_MIN_COLS, BROWSER_PANEL_W), A_REVERSE);
 		}
-		ui_putn(y, 3, label, list_width(), selected ? (A_REVERSE | A_BOLD) : 0);
+		ui_putn(y, 3, label, ui_list_width(BROWSER_PANEL_MIN_COLS, BROWSER_PANEL_W),
+				selected ? (A_REVERSE | A_BOLD) : 0);
 	}
 	if (b->n_visible == 0)
 		ui_putn(BROWSER_LIST_TOP, 3,
 				b->manage ? "(no models yet; press D to download or C to add a custom one)"
 						  : "(no models here; press D to download or C to add a custom one)",
-				list_width(), ui_attr(UI_DIM));
+				ui_list_width(BROWSER_PANEL_MIN_COLS, BROWSER_PANEL_W), ui_attr(UI_DIM));
 }
 
 static int put_field(int y, int x, int w, const char *label, const char *value) {
@@ -240,7 +220,7 @@ static void draw(const browser *b, const char *title) {
 				 "%s   (no models directory set; configure one in settings)", title);
 	ui_putn(2, 3, header, COLS - 6, A_BOLD);
 	draw_list(b);
-	if (panel_visible())
+	if (ui_panel_visible(BROWSER_PANEL_MIN_COLS))
 		draw_panel(b);
 	if (b->status[0])
 		ui_putn(LINES - 2, 2, b->status, COLS - 4, ui_attr(b->status_kind));
@@ -253,11 +233,6 @@ static void switch_tab(browser *b, int dir) {
 	b->sel = 0;
 	b->top = 0;
 	build_visible(b);
-}
-
-static void move_selection(browser *b, int delta) {
-	b->sel		 = MAX(MIN(b->sel + delta, b->n_visible - 1), 0);
-	b->status[0] = '\0';
 }
 
 static int validate_custom(const char *value, char *err, size_t errlen, void *ud) {
@@ -308,31 +283,18 @@ static void delete_selected(browser *b) {
 
 static model_pick_result run_loop(browser *b, const char *title, char *out, size_t cap) {
 	for (;;) {
-		keep_visible(b);
+		ui_keep_visible(b->sel, &b->top, b->n_visible, ui_list_rows(BROWSER_LIST_TOP));
 		draw(b, title);
 		int ch = ui_getch();
+		if (ui_list_key(ch, &b->sel, b->n_visible, ui_list_rows(BROWSER_LIST_TOP),
+						LIB_MAX_MODELS)) {
+			b->status[0] = '\0';
+			continue;
+		}
 		switch (ch) {
 		case KBD_INTERRUPT:
 		case 27:
 			return MODEL_PICK_CANCEL;
-		case KEY_UP:
-			move_selection(b, -1);
-			break;
-		case KEY_DOWN:
-			move_selection(b, 1);
-			break;
-		case KEY_PPAGE:
-			move_selection(b, -list_rows());
-			break;
-		case KEY_NPAGE:
-			move_selection(b, list_rows());
-			break;
-		case KEY_HOME:
-			move_selection(b, -LIB_MAX_MODELS);
-			break;
-		case KEY_END:
-			move_selection(b, LIB_MAX_MODELS);
-			break;
 		case KEY_RIGHT:
 			switch_tab(b, 1);
 			break;
