@@ -3682,3 +3682,212 @@ cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffe
 								.p			= p,
 								.kv_rows	= n_rows};
 }
+
+status_code cpu_attention(backend *self, const buffer *q, const buffer *k_cache,
+						  const buffer *v_cache, buffer *out, int layer, int pos, int n_heads,
+						  int n_kv_heads, int head_dim, int n_ctx, int flash_attn, float scale,
+						  int n_kv_heads_active) {
+	return cpu_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads, n_kv_heads,
+							  head_dim, n_ctx, flash_attn, scale, 0, n_kv_heads_active);
+}
+
+status_code cpu_attention_swa(backend *self, const buffer *q, const buffer *k_cache,
+							  const buffer *v_cache, buffer *out, int layer, int pos, int n_heads,
+							  int n_kv_heads, int head_dim, int n_ctx, int flash_attn, float scale,
+							  int sliding_window, int n_kv_heads_active) {
+	return cpu_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads, n_kv_heads,
+							  head_dim, n_ctx, flash_attn, scale, sliding_window,
+							  n_kv_heads_active);
+}
+
+status_code cpu_attention_batch(backend *self, const buffer *q, const buffer *k_cache,
+								const buffer *v_cache, buffer *out, int layer, int pos_start,
+								int n_heads, int n_kv_heads, int head_dim, int n_ctx,
+								int flash_attn, float scale, int n_kv_heads_active, int m) {
+	return cpu_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+									n_kv_heads, head_dim, n_ctx, flash_attn, scale, 0,
+									n_kv_heads_active, m);
+}
+
+status_code cpu_attention_swa_batch(backend *self, const buffer *q, const buffer *k_cache,
+									const buffer *v_cache, buffer *out, int layer, int pos_start,
+									int n_heads, int n_kv_heads, int head_dim, int n_ctx,
+									int flash_attn, float scale, int sliding_window,
+									int n_kv_heads_active, int m) {
+	return cpu_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+									n_kv_heads, head_dim, n_ctx, flash_attn, scale, sliding_window,
+									n_kv_heads_active, m);
+}
+
+status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffer *k,
+									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
+									 int head_dim, int n_rows, int flash_attn, float scale) {
+	if (n_rows < 1 || n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || head_dim < 1 ||
+		head_dim > HEAD_DIM_MAX)
+		return ERR_INVALID_ARG;
+	cpu_attn_batch_job job	 = cpu_full_attn_job(self, q, k, v, out, n_heads, n_kv_heads, head_dim,
+												 n_rows, flash_attn, scale);
+	cpu_priv		  *p	 = self->priv;
+	int				   total = n_rows * n_heads;
+	if (p->pool && p->thread_scratch && tpool_current_tid() < 0 && total >= 2)
+		tpool_parallel_for(p->pool, total, 1, cpu_attn_batch_chunk, &job);
+	else
+		cpu_attn_batch_chunk(0, total, 0, &job);
+	return OK;
+}
+
+status_code cpu_add_batch(backend *self, buffer *x, const buffer *y, int n, int m) {
+	cpu_priv		 *p	  = self->priv;
+	cpu_add_batch_job job = {.x = cpu_ptr(x), .y = cpu_ptr(y), .n = n};
+	cpu_run_batch(p->pool, m, cpu_add_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
+								  const buffer *residual, buffer *y, int n, float eps,
+								  float out_scale, int m) {
+	cpu_priv				 *p	  = self->priv;
+	cpu_rmsnorm_add_batch_job job = {.x			= cpu_ptr(x),
+									 .w			= cpu_ptr(w),
+									 .residual	= cpu_ptr(residual),
+									 .y			= cpu_ptr(y),
+									 .n			= n,
+									 .eps		= eps,
+									 .out_scale = out_scale};
+	cpu_run_batch(p->pool, m, cpu_rmsnorm_add_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_argmax(backend *self, const buffer *logits, int n, int32_t *out_idx) {
+	(void)self;
+	*out_idx = cpu_argmax_f32(cpu_ptr(logits), n);
+	return OK;
+}
+
+status_code cpu_rope(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
+					 const float *rope_cos_base, const float *rope_sin_base) {
+	int			 half	  = head_dim / 2;
+	const float *rope_cos = rope_cos_base + ((size_t)pos * half);
+	const float *rope_sin = rope_sin_base + ((size_t)pos * half);
+	cpu_rope_one((float *)cpu_ptr(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
+	return OK;
+}
+
+status_code cpu_rope_qk(backend *self, buffer *q, buffer *k, int n_heads, int n_kv_heads,
+						int head_dim, int pos, const float *rope_cos_base,
+						const float *rope_sin_base) {
+	int			 half	  = head_dim / 2;
+	const float *rope_cos = rope_cos_base + ((size_t)pos * half);
+	const float *rope_sin = rope_sin_base + ((size_t)pos * half);
+	int			 neox	  = self->rope_neox;
+	cpu_rope_one((float *)cpu_ptr(q), n_heads, head_dim, rope_cos, rope_sin, neox);
+	cpu_rope_one((float *)cpu_ptr(k), n_kv_heads, head_dim, rope_cos, rope_sin, neox);
+	return OK;
+}
+
+void cpu_rope_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rope_batch_job *j	 = ctx;
+	int					half = j->head_dim / 2;
+	int					neox = j->rope_neox;
+	for (int row = begin; row < end; row++) {
+		int			 pos = j->pos_start + row;
+		const float *rc	 = j->rope_cos_base + ((size_t)pos * half);
+		const float *rs	 = j->rope_sin_base + ((size_t)pos * half);
+		cpu_rope_one(j->vec + ((size_t)row * j->n_heads * j->head_dim), j->n_heads, j->head_dim, rc,
+					 rs, neox);
+	}
+}
+
+void cpu_rope_qk_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rope_qk_batch_job *j	= ctx;
+	int					   half = j->head_dim / 2;
+	int					   neox = j->rope_neox;
+	for (int row = begin; row < end; row++) {
+		int			 pos = j->pos_start + row;
+		const float *rc	 = j->rope_cos_base + ((size_t)pos * half);
+		const float *rs	 = j->rope_sin_base + ((size_t)pos * half);
+		cpu_rope_one(j->q + ((size_t)row * j->n_heads * j->head_dim), j->n_heads, j->head_dim, rc,
+					 rs, neox);
+		cpu_rope_one(j->k + ((size_t)row * j->n_kv_heads * j->head_dim), j->n_kv_heads, j->head_dim,
+					 rc, rs, neox);
+	}
+}
+
+status_code cpu_rope_batch(backend *self, buffer *vec, int n_heads, int head_dim, int pos_start,
+						   const float *rope_cos_base, const float *rope_sin_base, int m) {
+	cpu_priv		  *p   = self->priv;
+	cpu_rope_batch_job job = {.vec			 = (float *)cpu_ptr(vec),
+							  .n_heads		 = n_heads,
+							  .head_dim		 = head_dim,
+							  .pos_start	 = pos_start,
+							  .rope_cos_base = rope_cos_base,
+							  .rope_sin_base = rope_sin_base,
+							  .rope_neox	 = self->rope_neox};
+	cpu_run_batch(p->pool, m, cpu_rope_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rope_qk_batch(backend *self, buffer *q, buffer *k, int n_heads, int n_kv_heads,
+							  int head_dim, int pos_start, const float *rope_cos_base,
+							  const float *rope_sin_base, int m) {
+	cpu_priv			 *p	  = self->priv;
+	cpu_rope_qk_batch_job job = {.q				= (float *)cpu_ptr(q),
+								 .k				= (float *)cpu_ptr(k),
+								 .n_heads		= n_heads,
+								 .n_kv_heads	= n_kv_heads,
+								 .head_dim		= head_dim,
+								 .pos_start		= pos_start,
+								 .rope_cos_base = rope_cos_base,
+								 .rope_sin_base = rope_sin_base,
+								 .rope_neox		= self->rope_neox};
+	cpu_run_batch(p->pool, m, cpu_rope_qk_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head_dim, int pos_start,
+							   const float *rope_cos_base, const float *rope_sin_base,
+							   const float *freq_factors, int m) {
+	if (m <= 1)
+		return cpu_rope_ext(self, vec, n_heads, head_dim, pos_start, rope_cos_base, rope_sin_base,
+							freq_factors);
+
+	cpu_priv			  *p   = self->priv;
+	cpu_rope_ext_batch_job job = {.base			= (float *)cpu_ptr(vec),
+								  .n_heads		= n_heads,
+								  .head_dim		= head_dim,
+								  .row_stride	= n_heads * head_dim,
+								  .pos_start	= pos_start,
+								  .theta		= self->rope_theta,
+								  .neox			= self->rope_neox,
+								  .freq_factors = freq_factors,
+								  .cos_base		= rope_cos_base,
+								  .sin_base		= rope_sin_base};
+	cpu_run_batch(p->pool, m, cpu_rope_ext_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_add_inplace(backend *self, buffer *x, const buffer *y, int n) {
+	cpu_priv *p		  = self->priv;
+	float	 *args[2] = {cpu_ptr(x), (float *)cpu_ptr(y)};
+	cpu_run_batch_full(p->pool, n, CPU_ELEMWISE_MIN_PER_THREAD, 2 * CPU_ELEMWISE_MIN_PER_THREAD,
+					   cpu_add_inplace_chunk, args);
+	return OK;
+}
+
+status_code cpu_matmul_vec(backend *self, const backend_weight *w, const float *x, float *y, int n,
+						   int k) {
+	buffer		xb = buffer_host_view(self, (void *)x, (size_t)k * sizeof(float));
+	buffer		yb = buffer_host_view(self, y, (size_t)n * sizeof(float));
+	status_code st = self->matmul(self, w->buf, w->type, &xb, &yb, n, k);
+	ensure_sync(self);
+	return st;
+}
+
+status_code cpu_hc_init(backend *self, const hc_init_host_desc *d) {
+	(void)self;
+	for (int h = 0; h < d->n_hc; h++)
+		memcpy(d->hc + (size_t)h * d->dim, d->x, (size_t)d->dim * sizeof(float));
+	return OK;
+}

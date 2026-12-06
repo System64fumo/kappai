@@ -68,6 +68,7 @@ static inline size_t cpu_host_mem_total(void) {
 #define CPU_ELEMWISE_MIN_PER_THREAD 4096
 #define MLA_KROT_PARALLEL_MIN_POS 64
 #define ATTN_BITREV_MIN_M 8
+#define HC_SUPPORTED 4
 
 #define CPU_BACKEND_CAPS                                                                           \
 	(BCAP_IS_HOST | BCAP_MULTI_MATMUL | BCAP_ROPE_QK_FUSED | BCAP_MATMUL_RESIDUAL |                \
@@ -514,6 +515,15 @@ typedef struct {
 } cpu_rope_qk_batch_job;
 
 typedef struct {
+	float		*base;
+	int			 n_heads, head_dim, row_stride, pos_start;
+	float		 theta;
+	int			 neox;
+	const float *freq_factors;
+	const float *cos_base, *sin_base;
+} cpu_rope_ext_batch_job;
+
+typedef struct {
 	float		*x;
 	const float *y;
 	int			 n;
@@ -786,10 +796,34 @@ status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w
 void		cpu_kv_free(backend *self, buffer *k, buffer *v);
 void		cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx);
 
-void		cpu_softcap_chunk(int begin, int end, int tid, void *ctx);
-void		cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx);
-void		cpu_attn_output_gate_chunk(int begin, int end, int tid, void *ctx);
-void		cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx);
+void cpu_softcap_chunk(int begin, int end, int tid, void *ctx);
+void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx);
+void cpu_attn_output_gate_chunk(int begin, int end, int tid, void *ctx);
+void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx);
+void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, const float *rope_sin,
+				  int neox);
+void cpu_rope_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_rope_qk_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx);
+void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx);
+void cpu_attention_mla_head(int begin, int end, int tid, void *ctx);
+void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t);
+void cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx);
+status_code cpu_matmul_vec(backend *self, const backend_weight *w, const float *x, float *y, int n,
+						   int k);
+status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_cache,
+							   const buffer *v_cache, buffer *out, int layer, int pos, int n_heads,
+							   int n_kv_heads, int head_dim, int n_ctx, int flash_attn, float scale,
+							   int sliding_window, int n_kv_heads_active);
+status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffer *k_cache,
+									 const buffer *v_cache, buffer *out, int layer, int pos_start,
+									 int n_heads, int n_kv_heads, int head_dim, int n_ctx,
+									 int flash_attn, float scale, int sliding_window,
+									 int n_kv_heads_active, int m);
 status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 							   const float *freq_factors, float **cs_out);
 

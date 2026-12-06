@@ -1188,9 +1188,7 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 		status = coop_st;
 		goto fail;
 	}
-	if (coop_st == OK)
-		chunk_offset = n;
-	else if (n > chunk && compute_prefill_pipelinable(&c->m)) {
+	if (coop_st != OK && n > chunk && compute_prefill_pipelinable(&c->m)) {
 		pipelined_prefill pf = {.c = c, .prog = show_progress ? &prog : NULL, .n = n};
 		compute_set_layer_progress_cb(&c->scratch, NULL, NULL);
 		status_code pst = compute_forward_prefill_pipelined(
@@ -1208,7 +1206,7 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 			status = ERR_COMPUTE_FAIL;
 			goto fail;
 		}
-	} else
+	} else if (coop_st != OK)
 		for (chunk_offset = 0; chunk_offset < n; chunk_offset += chunk) {
 			if (c->interrupt) {
 				status = ERR_INTERRUPTED;

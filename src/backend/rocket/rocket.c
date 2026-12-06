@@ -1567,7 +1567,6 @@ static status_code rkt_rmsnorm_core(backend *self, const buffer *x, const buffer
 	int step = 0;
 	s		 = rmsnorm_inv_locked(p, xf, n, eps, m, sum, p->rms_inv, 1);
 	if (s == OK) {
-		step = 1;
 		for (int r = 0; r < m; r++) {
 			float  inv = p->rms_inv[r];
 			size_t off = (size_t)r * n;

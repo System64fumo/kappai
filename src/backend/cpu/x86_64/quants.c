@@ -46,16 +46,6 @@ static inline __m128 loadu_f16x4_to_ps_128(const uint16_t *p) {
 	return _mm_cvtph_ps(h);
 }
 
-static inline __m256 loadu_f16x8_to_ps_256(const uint16_t *p) {
-	return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p)));
-}
-
-static inline float vreduce_add_ps_128(__m128 v) {
-	v = _mm_add_ps(v, _mm_movehl_ps(v, v));
-	v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
-	return _mm_cvtss_f32(v);
-}
-
 void dequant_iq3_s_row(const void *blocks, size_t n_blocks, float *dst) {
 	const iq3s_block *b = blocks;
 
@@ -2128,12 +2118,6 @@ void matmul_q5_1_q8_f32(const void *w, const float *restrict x, float *restrict 
 	matmul_q5_1_q8_qonly_f32_row(w, (const q8_1_block *)qs->q8_buf, y, n, k);
 }
 
-static inline int32_t dot16_s8_s8(__m128i a, __m128i b) {
-	__m256i a32 = _mm256_zextsi128_si256(a);
-	__m256i b32 = _mm256_zextsi128_si256(b);
-	return vreduce_add_epi32(dotprod_s8_s8_i32(a32, b32));
-}
-
 static inline int32_t dot16_u8_s8(__m128i a, __m128i b) {
 	__m256i a32 = _mm256_zextsi128_si256(a);
 	__m256i b32 = _mm256_zextsi128_si256(b);
@@ -3948,6 +3932,92 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
+static float f16_to_f32_table[65536];
+
+static inline uint32_t f32_to_bits(float f) {
+	union {
+		float	 v;
+		uint32_t b;
+	} u = {.v = f};
+	return u.b;
+}
+
+static inline float f32_from_bits(uint32_t b) {
+	union {
+		uint32_t b;
+		float	 v;
+	} u = {.b = b};
+	return u.v;
+}
+
+static float f16_to_f32_compute(uint16_t h) {
+	uint32_t w			  = (uint32_t)h << 16;
+	uint32_t sign		  = w & 0x80000000u;
+	uint32_t two_w		  = w + w;
+	uint32_t exp_offset	  = 0xE0u << 23;
+	float	 exp_scale	  = 0x1.0p-112f;
+	float	 normalized	  = f32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
+	uint32_t magic_mask	  = 126u << 23;
+	float	 denormalized = f32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
+	uint32_t cutoff		  = 1u << 27;
+	uint32_t bits		  = two_w < cutoff ? f32_to_bits(denormalized) : f32_to_bits(normalized);
+	return f32_from_bits(sign | bits);
+}
+
+__attribute__((constructor)) static void f16_to_f32_table_init(void) {
+	for (uint32_t h = 0; h < 65536; h++)
+		f16_to_f32_table[h] = f16_to_f32_compute((uint16_t)h);
+}
+
+float f16_to_f32(uint16_t h) {
+	return f16_to_f32_table[h];
+}
+
+float bf16_to_f32(uint16_t h) {
+	union {
+		uint32_t u;
+		float	 f;
+	} v;
+	v.u = ((uint32_t)h) << 16;
+	return v.f;
+}
+
+void f32_to_f16_row(const float *src, uint16_t *dst, int n) {
+	for (int i = 0; i < n; i++)
+		dst[i] = f32_to_f16(src[i]);
+}
+
+void scale_f32(float *x, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] *= s;
+}
+
+void add_scale_f32(float *x, const float *y, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] = (x[i] + y[i]) * s;
+}
+
+void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] *= decay;
+		mem[i] = fmaf(row[i], ks, mem[i]);
+	}
+}
+
+void gdn_update_accum_f32(float *restrict row, float *restrict y, const float *restrict delta,
+						  float ks, float qs, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] = fmaf(ks, delta[i], row[i]);
+		y[i]   = fmaf(row[i], qs, y[i]);
+	}
+}
+
+void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
+					  float inv_rms, int n) {
+	for (int i = 0; i < n; i++)
+		y[i] = y[i] * inv_rms * norm_w[i] * silu(z[i]);
+}
+
 void dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
 	const q8_0_block *b = blocks;
 	for (size_t bi = 0; bi < n_blocks; bi++) {
@@ -4058,90 +4128,4 @@ void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
 			qs += 16;
 		}
 	}
-}
-
-static float f16_to_f32_table[65536];
-
-static inline uint32_t f32_to_bits(float f) {
-	union {
-		float	 v;
-		uint32_t b;
-	} u = {.v = f};
-	return u.b;
-}
-
-static inline float f32_from_bits(uint32_t b) {
-	union {
-		uint32_t b;
-		float	 v;
-	} u = {.b = b};
-	return u.v;
-}
-
-static float f16_to_f32_compute(uint16_t h) {
-	uint32_t w			  = (uint32_t)h << 16;
-	uint32_t sign		  = w & 0x80000000u;
-	uint32_t two_w		  = w + w;
-	uint32_t exp_offset	  = 0xE0u << 23;
-	float	 exp_scale	  = 0x1.0p-112f;
-	float	 normalized	  = f32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
-	uint32_t magic_mask	  = 126u << 23;
-	float	 denormalized = f32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
-	uint32_t cutoff		  = 1u << 27;
-	uint32_t bits		  = two_w < cutoff ? f32_to_bits(denormalized) : f32_to_bits(normalized);
-	return f32_from_bits(sign | bits);
-}
-
-__attribute__((constructor)) static void f16_to_f32_table_init(void) {
-	for (uint32_t h = 0; h < 65536; h++)
-		f16_to_f32_table[h] = f16_to_f32_compute((uint16_t)h);
-}
-
-float f16_to_f32(uint16_t h) {
-	return f16_to_f32_table[h];
-}
-
-float bf16_to_f32(uint16_t h) {
-	union {
-		uint32_t u;
-		float	 f;
-	} v;
-	v.u = ((uint32_t)h) << 16;
-	return v.f;
-}
-
-void f32_to_f16_row(const float *src, uint16_t *dst, int n) {
-	for (int i = 0; i < n; i++)
-		dst[i] = f32_to_f16(src[i]);
-}
-
-void scale_f32(float *x, float s, int n) {
-	for (int i = 0; i < n; i++)
-		x[i] *= s;
-}
-
-void add_scale_f32(float *x, const float *y, float s, int n) {
-	for (int i = 0; i < n; i++)
-		x[i] = (x[i] + y[i]) * s;
-}
-
-void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n) {
-	for (int i = 0; i < n; i++) {
-		row[i] *= decay;
-		mem[i] = fmaf(row[i], ks, mem[i]);
-	}
-}
-
-void gdn_update_accum_f32(float *restrict row, float *restrict y, const float *restrict delta,
-						  float ks, float qs, int n) {
-	for (int i = 0; i < n; i++) {
-		row[i] = fmaf(ks, delta[i], row[i]);
-		y[i]   = fmaf(row[i], qs, y[i]);
-	}
-}
-
-void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
-					  float inv_rms, int n) {
-	for (int i = 0; i < n; i++)
-		y[i] = y[i] * inv_rms * norm_w[i] * silu(z[i]);
 }
