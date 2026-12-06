@@ -21,31 +21,37 @@ precision highp int;
 #define MT 1
 #endif
 
+#ifdef IQ4_NL
+layout(std430, binding = 4) readonly buffer LutBuf {
+	uint lut[];
+};
+#endif
+
 #include "matmul_repack.glsl"
 
-#ifndef REPACKED
-void load_block(uint rowg, int bi, out float wd, out uint q0, out uint q1, out uint q2,
-				out uint q3) {
-	uint bo	 = rowg * uint(u_k_blocks) * 18u + uint(bi) * 18u;
-	uint wi	 = bo >> 2u;
-	uint odd = (bo >> 1u) & 1u;
-	uint w0	 = w[wi];
-	uint w1	 = w[wi + 1u];
-	uint w2	 = w[wi + 2u];
-	uint w3	 = w[wi + 3u];
-	uint w4	 = w[wi + 4u];
-	wd		 = h2f(odd != 0u ? w0 >> 16u : w0);
-	q0		 = sh2(w0, w1, odd);
-	q1		 = sh2(w1, w2, odd);
-	q2		 = sh2(w2, w3, odd);
-	q3		 = sh2(w3, w4, odd);
+#ifdef IQ4_NL
+shared uint s_lut[256];
+
+void load_lut(void) {
+	for (uint i = gl_LocalInvocationID.x; i < 256u; i += gl_WorkGroupSize.x)
+		s_lut[i] = lut[i];
+	barrier();
 }
 
+int dot_word(uint qw, uvec4 yv) {
+	return pair_field_sum(s_lut[qw & 0xFFu] * yv.x) +
+		   pair_field_sum(s_lut[(qw >> 8u) & 0xFFu] * yv.y) +
+		   pair_field_sum(s_lut[(qw >> 16u) & 0xFFu] * yv.z) +
+		   pair_field_sum(s_lut[qw >> 24u] * yv.w);
+}
+#else
+void load_lut(void) {}
 #endif
 
 #ifdef REPACKED
 #if RP_SPLITS > 1
 void main(void) {
+	load_lut();
 	rp_split_ctx c = rp_split_begin(9u);
 	float		 acc[MT];
 	for (int i = 0; i < MT; i++)
@@ -58,10 +64,15 @@ void main(void) {
 		for (int i = 0; i < MT; i++) {
 			uint  xi = min(c.col0 + uint(i), c.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 			uvec4 xs = xq4[xi + 2u];
-			int	  sumi =
+#ifdef IQ4_NL
+			int sumi = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
+					   dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
+#else
+			int sumi =
 				pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
 				pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u])) -
 				8 * int(xs.z);
+#endif
 			acc[i] += wd * uintBitsToFloat(xs.x) * float(sumi);
 		}
 	}
@@ -69,6 +80,7 @@ void main(void) {
 }
 #else
 void main(void) {
+	load_lut();
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	   = uint(max(u_m, 1));
 	uint mt	   = (mb + uint(MT) - 1u) / uint(MT);
@@ -90,10 +102,15 @@ void main(void) {
 		for (int c = 0; c < MT; c++) {
 			uint  xi = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 			uvec4 xs = xq4[xi + 2u];
-			int	  sumi =
+#ifdef IQ4_NL
+			int sumi = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
+					   dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
+#else
+			int sumi =
 				pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
 				pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u])) -
 				8 * int(xs.z);
+#endif
 			acc[c] += wd * uintBitsToFloat(xs.x) * float(sumi);
 		}
 	}
@@ -137,11 +154,16 @@ void main(void) {
 			uvec4 q2 = unpack_w(r2w);
 			uvec4 q3 = unpack_w(r3w);
 			for (int c = 0; c < MT; c++) {
-				uint  xi   = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs   = xq4[xi + 2u];
-				int	  sumi = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
-							 pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u])) -
-							 8 * int(xs.z);
+				uint  xi = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs = xq4[xi + 2u];
+#ifdef IQ4_NL
+				int sumi = dot_word(r0w, xq4[xi + 7u]) + dot_word(r1w, xq4[xi + 8u]) +
+						   dot_word(r2w, xq4[xi + 9u]) + dot_word(r3w, xq4[xi + 10u]);
+#else
+				int sumi = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
+						   pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u])) -
+						   8 * int(xs.z);
+#endif
 				acc[r * MT + c] += wd * uintBitsToFloat(xs.x) * float(sumi);
 			}
 		}
@@ -167,6 +189,7 @@ void main(void) {
 }
 #else
 void main(void) {
+	load_lut();
 	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	  = uint(max(u_m, 1));
 	g_mi	  = wgid % mb;
@@ -181,18 +204,30 @@ void main(void) {
 	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
 		uint  xi  = g_mi * uint(u_x_stride) + uint(bi) * 11u;
 		uvec4 xs  = xq4[xi + 2u];
+		float dxq = uintBitsToFloat(xs.x);
+#ifdef IQ4_NL
+		uvec4 y0 = xq4[xi + 7u];
+		uvec4 y1 = xq4[xi + 8u];
+		uvec4 y2 = xq4[xi + 9u];
+		uvec4 y3 = xq4[xi + 10u];
+#else
 		uvec4 xp0 = xq4[xi + 3u];
 		uvec4 xp1 = xq4[xi + 4u];
 		uvec4 xp2 = xq4[xi + 5u];
 		uvec4 xp3 = xq4[xi + 6u];
-		float dxq = uintBitsToFloat(xs.x);
 		int	  off = 8 * int(xs.z);
+#endif
 		for (int r = 0; r < ROWS; r++) {
 			float wd;
 			uint  r0w, r1w, r2w, r3w;
 			load_block(min(row0 + uint(r), last), bi, wd, r0w, r1w, r2w, r3w);
+#ifdef IQ4_NL
+			int sumi =
+				dot_word(r0w, y0) + dot_word(r1w, y1) + dot_word(r2w, y2) + dot_word(r3w, y3);
+#else
 			int sumi = pair_field_sum(dot_pairs(r0w, xp0) + dot_pairs(r1w, xp1)) +
 					   pair_field_sum(dot_pairs(r2w, xp2) + dot_pairs(r3w, xp3)) - off;
+#endif
 			acc[r] += wd * dxq * float(sumi);
 		}
 	}

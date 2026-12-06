@@ -39,6 +39,14 @@ struct toolcall_scanner {
 	json_object *calls;
 };
 
+#define CC_STR_DELIM "<|\"|>"
+
+typedef struct {
+	const char *p;
+	size_t		len;
+	size_t		pos;
+} cc_lex;
+
 static long find_marker(const char *s, size_t len, size_t from, const char *marker) {
 	if (!marker || !marker[0])
 		return -1;
@@ -56,14 +64,6 @@ static size_t partial_open_hold(const char *s, size_t len, const marker_pair *fm
 	size_t h2 = fmt->stop ? marker_tail_len(s, len, fmt->stop) : 0;
 	return h1 > h2 ? h1 : h2;
 }
-
-#define CC_STR_DELIM "<|\"|>"
-
-typedef struct {
-	const char *p;
-	size_t		len;
-	size_t		pos;
-} cc_lex;
 
 static void cc_ws(cc_lex *s) {
 	while (s->pos < s->len && isspace((unsigned char)s->p[s->pos]))

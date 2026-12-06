@@ -9,6 +9,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct {
+	size_t embd;
+	size_t attn;
+	size_t dense_ffn;
+	size_t shexp;
+	size_t router;
+	size_t total;
+} non_expert_breakdown;
+
+struct mem_store {
+	backend			 *provider;
+	mem_alloc		**allocs;
+	int				  n_allocs;
+	int				  cap_allocs;
+	size_t			  bytes;
+	int				  n_members;
+	backend			**members;
+	mem_role		 *roles;
+	mem_store_summary summary;
+};
+
 static bool shares_host_memory(const backend *b) {
 	return backend_has_cap(b, BCAP_IS_HOST) || backend_has_cap(b, BCAP_UNIFIED_MEMORY);
 }
@@ -141,15 +162,6 @@ size_t mem_topology_total(const mem_topology *t) {
 		total += mem_pool_total(&t->pools[i]);
 	return total;
 }
-
-typedef struct {
-	size_t embd;
-	size_t attn;
-	size_t dense_ffn;
-	size_t shexp;
-	size_t router;
-	size_t total;
-} non_expert_breakdown;
 
 static size_t calc_embeddings_bytes(const model *m) {
 	size_t total = ggml_row_size(m->tok_embd.type, m->dim) * m->vocab_size;
@@ -583,18 +595,6 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 			DEBUG("  Other allocations: %s", format_size(other, sz, sizeof(sz)));
 	}
 }
-struct mem_store {
-	backend			 *provider;
-	mem_alloc		**allocs;
-	int				  n_allocs;
-	int				  cap_allocs;
-	size_t			  bytes;
-	int				  n_members;
-	backend			**members;
-	mem_role		 *roles;
-	mem_store_summary summary;
-};
-
 static mem_role mem_role_for(const backend *provider, const backend *be) {
 	if (!provider || !be)
 		return MEM_ROLE_NONE;

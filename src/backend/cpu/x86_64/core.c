@@ -279,6 +279,31 @@ static inline void x86_fma_f16(float *acc, const uint16_t *v, float w, int n) {
 		acc[d] = fmaf(f16_to_f32_fast(v[d]), w, acc[d]);
 }
 
+static void zero_f32_avx(float *out, int n) {
+	__m256 zero = _mm256_setzero_ps();
+	int	   d	= 0;
+	for (; d + 64 <= n; d += 64) {
+		_mm256_storeu_ps(out + d, zero);
+		_mm256_storeu_ps(out + d + 8, zero);
+		_mm256_storeu_ps(out + d + 16, zero);
+		_mm256_storeu_ps(out + d + 24, zero);
+		_mm256_storeu_ps(out + d + 32, zero);
+		_mm256_storeu_ps(out + d + 40, zero);
+		_mm256_storeu_ps(out + d + 48, zero);
+		_mm256_storeu_ps(out + d + 56, zero);
+	}
+	for (; d + 32 <= n; d += 32) {
+		_mm256_storeu_ps(out + d, zero);
+		_mm256_storeu_ps(out + d + 8, zero);
+		_mm256_storeu_ps(out + d + 16, zero);
+		_mm256_storeu_ps(out + d + 24, zero);
+	}
+	for (; d + 8 <= n; d += 8)
+		_mm256_storeu_ps(out + d, zero);
+	for (; d < n; d++)
+		out[d] = 0.0f;
+}
+
 static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v_slice,
 								int kv_stride, const float *qh, float *out_h, int head_dim,
 								int n_pos, float scale, int flash_attn, float *restrict scores) {
@@ -331,28 +356,7 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 	softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
-		__m256 zero = _mm256_setzero_ps();
-		int	   d	= 0;
-		for (; d + 64 <= head_dim; d += 64) {
-			_mm256_storeu_ps(out_h + d, zero);
-			_mm256_storeu_ps(out_h + d + 8, zero);
-			_mm256_storeu_ps(out_h + d + 16, zero);
-			_mm256_storeu_ps(out_h + d + 24, zero);
-			_mm256_storeu_ps(out_h + d + 32, zero);
-			_mm256_storeu_ps(out_h + d + 40, zero);
-			_mm256_storeu_ps(out_h + d + 48, zero);
-			_mm256_storeu_ps(out_h + d + 56, zero);
-		}
-		for (; d + 32 <= head_dim; d += 32) {
-			_mm256_storeu_ps(out_h + d, zero);
-			_mm256_storeu_ps(out_h + d + 8, zero);
-			_mm256_storeu_ps(out_h + d + 16, zero);
-			_mm256_storeu_ps(out_h + d + 24, zero);
-		}
-		for (; d + 8 <= head_dim; d += 8)
-			_mm256_storeu_ps(out_h + d, zero);
-		for (; d < head_dim; d++)
-			out_h[d] = 0.0f;
+		zero_f32_avx(out_h, head_dim);
 		return;
 	}
 
@@ -659,28 +663,7 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 	softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
-		__m256 zero = _mm256_setzero_ps();
-		int	   d	= 0;
-		for (; d + 64 <= head_dim; d += 64) {
-			_mm256_storeu_ps(out_h + d, zero);
-			_mm256_storeu_ps(out_h + d + 8, zero);
-			_mm256_storeu_ps(out_h + d + 16, zero);
-			_mm256_storeu_ps(out_h + d + 24, zero);
-			_mm256_storeu_ps(out_h + d + 32, zero);
-			_mm256_storeu_ps(out_h + d + 40, zero);
-			_mm256_storeu_ps(out_h + d + 48, zero);
-			_mm256_storeu_ps(out_h + d + 56, zero);
-		}
-		for (; d + 32 <= head_dim; d += 32) {
-			_mm256_storeu_ps(out_h + d, zero);
-			_mm256_storeu_ps(out_h + d + 8, zero);
-			_mm256_storeu_ps(out_h + d + 16, zero);
-			_mm256_storeu_ps(out_h + d + 24, zero);
-		}
-		for (; d + 8 <= head_dim; d += 8)
-			_mm256_storeu_ps(out_h + d, zero);
-		for (; d < head_dim; d++)
-			out_h[d] = 0.0f;
+		zero_f32_avx(out_h, head_dim);
 		return;
 	}
 

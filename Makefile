@@ -210,7 +210,7 @@ ifneq ($(HAS_VULKAN),)
 
 VK_SRC      := $(SRC_DIR)/backend/vulkan/shaders
 VK_OUT      := $(OBJ_DIR)/backend/vulkan
-VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl $(VK_SRC)/*.inc)
+VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl $(VK_SRC)/*.inc) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
 VK_SPVS     :=
 
 define vk_rule
@@ -218,7 +218,7 @@ VK_SPVS += $(VK_OUT)/$(1).spv
 $(VK_OUT)/$(1).spv: $(VK_SRC)/$(2).comp $(VK_INCLUDES)
 	@mkdir -p $$(@D)
 	@echo "  GLSLC   $(1).spv"
-	@$(GLSLC) -O --target-env=vulkan1.1 -I$(VK_SRC) $(3) $$< -o $$@
+	@$(GLSLC) -O --target-env=vulkan1.1 -I$(VK_SRC) -I$(SRC_DIR)/backend/opengl/shaders $(3) $$< -o $$@
 endef
 
 vk  = $(eval $(call vk_rule,$(1),$(2),$(3)))

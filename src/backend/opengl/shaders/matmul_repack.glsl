@@ -1,6 +1,25 @@
 #ifndef MATMUL_REPACK_GLSL
 #define MATMUL_REPACK_GLSL
 
+#ifndef REPACKED
+void load_block(uint rowg, int bi, out float wd, out uint q0, out uint q1, out uint q2,
+				out uint q3) {
+	uint bo	 = rowg * uint(u_k_blocks) * 18u + uint(bi) * 18u;
+	uint wi	 = bo >> 2u;
+	uint odd = (bo >> 1u) & 1u;
+	uint w0	 = w[wi];
+	uint w1	 = w[wi + 1u];
+	uint w2	 = w[wi + 2u];
+	uint w3	 = w[wi + 3u];
+	uint w4	 = w[wi + 4u];
+	wd		 = h2f(odd != 0u ? w0 >> 16u : w0);
+	q0		 = sh2(w0, w1, odd);
+	q1		 = sh2(w1, w2, odd);
+	q2		 = sh2(w2, w3, odd);
+	q3		 = sh2(w3, w4, odd);
+}
+#endif
+
 #ifdef REPACKED
 layout(local_size_x = RP_WG) in;
 #else

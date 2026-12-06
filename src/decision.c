@@ -22,6 +22,19 @@ struct decision_model {
 static const decision_ops *g_decision_registry[DECISION_MAX_TYPES];
 static int				   g_decision_count;
 
+typedef struct {
+	const char *text;
+	int			limit;
+	bool		is_state;
+	bool		shared;
+} decision_piece;
+
+typedef struct {
+	float *conv;
+	float *recurrent;
+	int	   pos;
+} decision_state_snapshot;
+
 void decision_register(const decision_ops *ops) {
 	if (g_decision_count < DECISION_MAX_TYPES)
 		g_decision_registry[g_decision_count++] = ops;
@@ -427,13 +440,6 @@ static status_code decision_encode(tokenizer *tok, const char *text, profile *pr
 	return OK;
 }
 
-typedef struct {
-	const char *text;
-	int			limit;
-	bool		is_state;
-	bool		shared;
-} decision_piece;
-
 static status_code decision_assemble(tokenizer *tok, char *prompt, const decision_ops *ops,
 									 const decision_limits *lim, decision_span_cache *cache,
 									 int32_t **out_ids, int *out_n) {
@@ -780,12 +786,6 @@ static void answer_question(const decision_model *dm, const decision_question *q
 	json_object_object_add(out, q->id, answer_json(q, probs));
 	xfree(probs);
 }
-
-typedef struct {
-	float *conv;
-	float *recurrent;
-	int	   pos;
-} decision_state_snapshot;
 
 static bool decision_hybrid_host_backed(const context *c) {
 	const kvcache_hybrid *h = c->kv.hybrid;

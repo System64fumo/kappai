@@ -63,6 +63,37 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
+static void dequant_iq3s_quad(float *y, const uint8_t *qs, const uint8_t *signs, uint8_t qh,
+							  float db) {
+	for (int l = 0; l < 4; l++) {
+		const uint8_t *grid1 =
+			(const uint8_t *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh << (8 - (2 * l))) & 256)]);
+		const uint8_t *grid2 =
+			(const uint8_t *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh << (7 - (2 * l))) & 256)]);
+
+		const uint8_t sign_byte = signs[l];
+		const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db : db;
+		const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db : db;
+		const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db : db;
+		const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db : db;
+		const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db : db;
+		const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db : db;
+		const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db : db;
+		const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db : db;
+
+		y[0] = s0 * grid1[0];
+		y[1] = s1 * grid1[1];
+		y[2] = s2 * grid1[2];
+		y[3] = s3 * grid1[3];
+		y[4] = s4 * grid2[0];
+		y[5] = s5 * grid2[1];
+		y[6] = s6 * grid2[2];
+		y[7] = s7 * grid2[3];
+
+		y += 8;
+	}
+}
+
 void dequant_iq3_s_row(const void *blocks, size_t n_blocks, float *dst) {
 	const iq3s_block *b = blocks;
 
@@ -78,67 +109,13 @@ void dequant_iq3_s_row(const void *blocks, size_t n_blocks, float *dst) {
 			const float	  db1		  = d * (1.0f + (2.0f * (scales_byte & 0xf)));
 			const float	  db2		  = d * (1.0f + (2.0f * (scales_byte >> 4)));
 
-			for (int l = 0; l < 4; l++) {
-				const uint8_t *grid1 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh[0] << (8 - (2 * l))) & 256)]);
-				const uint8_t *grid2 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh[0] << (7 - (2 * l))) & 256)]);
-
-				const uint8_t sign_byte = signs[l];
-				const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db1 : db1;
-				const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db1 : db1;
-				const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db1 : db1;
-				const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db1 : db1;
-				const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db1 : db1;
-				const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db1 : db1;
-				const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db1 : db1;
-				const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db1 : db1;
-
-				y[0] = s0 * grid1[0];
-				y[1] = s1 * grid1[1];
-				y[2] = s2 * grid1[2];
-				y[3] = s3 * grid1[3];
-				y[4] = s4 * grid2[0];
-				y[5] = s5 * grid2[1];
-				y[6] = s6 * grid2[2];
-				y[7] = s7 * grid2[3];
-
-				y += 8;
-			}
+			dequant_iq3s_quad(y, qs, signs, qh[0], db1);
+			y += 32;
 			qs += 8;
 			signs += 4;
 
-			for (int l = 0; l < 4; l++) {
-				const uint8_t *grid1 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh[1] << (8 - (2 * l))) & 256)]);
-				const uint8_t *grid2 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh[1] << (7 - (2 * l))) & 256)]);
-
-				const uint8_t sign_byte = signs[l];
-				const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db2 : db2;
-				const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db2 : db2;
-				const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db2 : db2;
-				const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db2 : db2;
-				const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db2 : db2;
-				const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db2 : db2;
-				const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db2 : db2;
-				const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db2 : db2;
-
-				y[0] = s0 * grid1[0];
-				y[1] = s1 * grid1[1];
-				y[2] = s2 * grid1[2];
-				y[3] = s3 * grid1[3];
-				y[4] = s4 * grid2[0];
-				y[5] = s5 * grid2[1];
-				y[6] = s6 * grid2[2];
-				y[7] = s7 * grid2[3];
-
-				y += 8;
-			}
+			dequant_iq3s_quad(y, qs, signs, qh[1], db2);
+			y += 32;
 			qh += 2;
 			qs += 8;
 			signs += 4;
