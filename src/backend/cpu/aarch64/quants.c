@@ -668,7 +668,49 @@ void matmul_q5_0_q8_f32(const void *w, const float *restrict x, float *restrict 
 
 MK_A64_ROW_DRIVER(matmul_q5_1_q8_qonly_f32_row, q5_1_block, q8_1_block, 32, mk_a64_q5_1_acc)
 
+static inline int q4_cached_tiles_nr(const q8_0_block *xq, size_t xq_row_stride_blocks,
+									 int blocks_per_row, float *restrict y, int y_row_stride, int i,
+									 int m, const int8x16_t (*lo_cache)[MR],
+									 const int8x16_t (*hi_cache)[MR],
+									 const float (*d_w_cache)[MR]) {
+	int t = 0;
+	for (; t + 4 <= m; t += 4) {
+		float32x4_t acc_row[MR];
+		for (int r = 0; r < MR; r++)
+			acc_row[r] = vdupq_n_f32(0.0f);
+
+		const q8_0_block *xrow[4];
+		for (int c = 0; c < 4; c++)
+			xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
+
+		for (int bi = 0; bi < blocks_per_row; bi++) {
+			float	  xd[4];
+			int8x16_t xq_lo[4];
+			int8x16_t xq_hi[4];
+			for (int c = 0; c < 4; c++) {
+				xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
+				xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
+				xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
+			}
+			const float32x4_t xd_vec = vld1q_f32(xd);
+
+			for (int r = 0; r < MR; r++) {
+				const int8x16_t lo	= lo_cache[bi][r];
+				const int8x16_t hi	= hi_cache[bi][r];
+				const float		d_w = d_w_cache[bi][r];
+
+				const int32x4_t	  sumi4	 = q4_dot_x4_sumi4(lo, hi, xq_lo, xq_hi);
+				const float32x4_t sumi_f = vcvtq_f32_s32(sumi4);
+				acc_row[r]				 = vfmaq_f32(acc_row[r], xd_vec, vmulq_n_f32(sumi_f, d_w));
+			}
+		}
+
+		store_acc_row_mr_nr(acc_row, y, y_row_stride, i, t, 4);
+	}
+	return t;
+}
 #if defined(__ARM_FEATURE_MATMUL_INT8)
+
 static void matmul_q5_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restrict xq,
 										  size_t	  xq_row_stride_blocks, float *restrict y,
 										  int y_row_stride, int n, int k, int m) {
@@ -2251,40 +2293,9 @@ void matmul_q5_0_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 		}
 
 		int t = 0;
-		for (; tile_ok && n_bi_tiles > 0 && t + NR <= m; t += NR) {
-			float32x4_t acc_row[MR];
-			for (int r = 0; r < MR; r++)
-				acc_row[r] = vdupq_n_f32(0.0f);
-
-			const q8_0_block *xrow[NR];
-			for (int c = 0; c < NR; c++)
-				xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
-
-			for (int bi = 0; bi < blocks_per_row; bi++) {
-				int8x16_t xq_lo[NR];
-				int8x16_t xq_hi[NR];
-				float	  xd[NR];
-				for (int c = 0; c < NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
-				const float32x4_t xd_vec = vld1q_f32(xd);
-
-				for (int r = 0; r < MR; r++) {
-					const int8x16_t lo	= lo_cache[bi][r];
-					const int8x16_t hi	= hi_cache[bi][r];
-					const float		d_w = d_w_cache[bi][r];
-
-					const int32x4_t sumi4 = q4_dot_x4_sumi4(lo, hi, xq_lo, xq_hi);
-
-					const float32x4_t sumi_f = vcvtq_f32_s32(sumi4);
-					acc_row[r] = vfmaq_f32(acc_row[r], xd_vec, vmulq_n_f32(sumi_f, d_w));
-				}
-			}
-
-			store_acc_row_mr_nr(acc_row, y, y_row_stride, i, t, NR);
-		}
+		if (tile_ok && n_bi_tiles > 0)
+			t = q4_cached_tiles_nr(xq, xq_row_stride_blocks, blocks_per_row, y, y_row_stride, i, m,
+								   lo_cache, hi_cache, d_w_cache);
 
 		for (; t < m; t++) {
 			matmul_q5_0_q8_qonly_f32_row(row_base[0], xq + ((size_t)t * xq_row_stride_blocks),
@@ -3828,40 +3839,9 @@ void matmul_iq4_nl_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 		}
 
 		int t = 0;
-		for (; tile_ok && n_bi_tiles > 0 && t + NR <= m; t += NR) {
-			float32x4_t acc_row[MR];
-			for (int r = 0; r < MR; r++)
-				acc_row[r] = vdupq_n_f32(0.0f);
-
-			const q8_0_block *xrow[NR];
-			for (int c = 0; c < NR; c++)
-				xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
-
-			for (int bi = 0; bi < blocks_per_row; bi++) {
-				float	  xd[NR];
-				int8x16_t xq_lo[NR];
-				int8x16_t xq_hi[NR];
-				for (int c = 0; c < NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
-				const float32x4_t xd_vec = vld1q_f32(xd);
-
-				for (int r = 0; r < MR; r++) {
-					const float		d_w = d_w_cache[bi][r];
-					const int8x16_t lo	= lo_cache[bi][r];
-					const int8x16_t hi	= hi_cache[bi][r];
-
-					const int32x4_t sumi4 = q4_dot_x4_sumi4(lo, hi, xq_lo, xq_hi);
-
-					const float32x4_t sumi_f = vcvtq_f32_s32(sumi4);
-					acc_row[r] = vfmaq_f32(acc_row[r], xd_vec, vmulq_n_f32(sumi_f, d_w));
-				}
-			}
-
-			store_acc_row_mr_nr(acc_row, y, y_row_stride, i, t, NR);
-		}
+		if (tile_ok && n_bi_tiles > 0)
+			t = q4_cached_tiles_nr(xq, xq_row_stride_blocks, blocks_per_row, y, y_row_stride, i, m,
+								   lo_cache, hi_cache, d_w_cache);
 
 		for (; t < m; t++) {
 			matmul_iq4_nl_q8_qonly_f32_row(row_base[0], xq + ((size_t)t * xq_row_stride_blocks),
