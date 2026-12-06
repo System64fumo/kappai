@@ -1296,6 +1296,45 @@ void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 }
 #undef NR
 
+static inline void matmul_4bit_repacked_row_accum(const uint8_t *group, int blocks_per_row,
+												  const q8_0_block *restrict xq, size_t group_bytes,
+												  int prefetch_groups, __m128i values, __m128i mask,
+												  __m128 *acc_lo, __m128 *acc_hi) {
+	for (int bi = 0; bi < blocks_per_row; bi++) {
+		const uint8_t *blk = group + (size_t)bi * group_bytes;
+
+		if (bi + prefetch_groups < blocks_per_row)
+			__builtin_prefetch(blk + (size_t)prefetch_groups * group_bytes, 0, 1);
+
+		const float	  d_xq = f16_to_f32_fast(xq[bi].d);
+		const __m256i xq8  = _mm256_loadu_si256((const __m256i *)(xq[bi].qs));
+
+		const uint16_t *d_ptr  = (const uint16_t *)blk;
+		const uint8_t  *qs_ptr = blk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
+
+		__m256i dots[Q4_0_REPACKED_ROWS];
+		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
+			const __m128i q		 = _mm_loadu_si128((const __m128i *)(qs_ptr + (size_t)r * 16));
+			const __m128i lo_idx = _mm_and_si128(q, mask);
+			const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
+			const __m128i lo	 = _mm_shuffle_epi8(values, lo_idx);
+			const __m128i hi	 = _mm_shuffle_epi8(values, hi_idx);
+			const __m256i q32	 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+			dots[r]				 = dotprod_s8_s8_i32(q32, xq8);
+		}
+
+		__m128i sumi_lo = vreduce4_add_epi32(dots[0], dots[1], dots[2], dots[3]);
+		__m128i sumi_hi = vreduce4_add_epi32(dots[4], dots[5], dots[6], dots[7]);
+
+		__m128 d_w0	  = loadu_f16x4_to_ps_128(d_ptr);
+		__m128 d_w1	  = loadu_f16x4_to_ps_128(d_ptr + 4);
+		__m128 d_xq_v = _mm_set1_ps(d_xq);
+
+		*acc_lo = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_lo), _mm_mul_ps(d_w0, d_xq_v), *acc_lo);
+		*acc_hi = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_hi), _mm_mul_ps(d_w1, d_xq_v), *acc_hi);
+	}
+}
+
 static void matmul_q4_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int n, int k) {
 	const int	   blocks_per_row = k / 32;
@@ -1309,39 +1348,10 @@ static void matmul_q4_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_bloc
 
 		const uint8_t *group = Wb + ((size_t)i * row_stride);
 
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			const uint8_t *blk = group + (size_t)bi * Q4_0_REPACKED_GROUP_BYTES;
-
-			if (bi + 1 < blocks_per_row)
-				__builtin_prefetch(blk + Q4_0_REPACKED_GROUP_BYTES, 0, 1);
-
-			const float	  d_xq = f16_to_f32_fast(xq[bi].d);
-			const __m256i xq8  = _mm256_loadu_si256((const __m256i *)(xq[bi].qs));
-
-			const uint16_t *d_ptr  = (const uint16_t *)blk;
-			const uint8_t  *qs_ptr = blk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
-
-			__m256i dots[8];
-			for (int r = 0; r < 8; r++) {
-				const __m128i q	   = _mm_loadu_si128((const __m128i *)(qs_ptr + (size_t)r * 16));
-				const __m128i lo_u = _mm_and_si128(q, _mm_set1_epi8(0x0F));
-				const __m128i hi_u = _mm_and_si128(_mm_srli_epi16(q, 4), _mm_set1_epi8(0x0F));
-				const __m128i lo   = _mm_sub_epi8(lo_u, _mm_set1_epi8(8));
-				const __m128i hi   = _mm_sub_epi8(hi_u, _mm_set1_epi8(8));
-				__m256i		  q32  = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-				dots[r]			   = dotprod_s8_s8_i32(q32, xq8);
-			}
-
-			__m128i sumi_lo = vreduce4_add_epi32(dots[0], dots[1], dots[2], dots[3]);
-			__m128i sumi_hi = vreduce4_add_epi32(dots[4], dots[5], dots[6], dots[7]);
-
-			__m128 d_w0	  = loadu_f16x4_to_ps_128(d_ptr);
-			__m128 d_w1	  = loadu_f16x4_to_ps_128(d_ptr + 4);
-			__m128 d_xq_v = _mm_set1_ps(d_xq);
-
-			acc_lo = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_lo), _mm_mul_ps(d_w0, d_xq_v), acc_lo);
-			acc_hi = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_hi), _mm_mul_ps(d_w1, d_xq_v), acc_hi);
-		}
+		matmul_4bit_repacked_row_accum(
+			group, blocks_per_row, xq, Q4_0_REPACKED_GROUP_BYTES, 1,
+			_mm_setr_epi8(-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7),
+			_mm_set1_epi8(0x0F), &acc_lo, &acc_hi);
 
 		float tmp0[4], tmp1[4];
 		_mm_storeu_ps(tmp0, acc_lo);
@@ -1453,39 +1463,8 @@ static void matmul_iq4_nl_repacked_q8_qonly_f32_row(const void *w, const q8_0_bl
 
 		const uint8_t *group = Wb + ((size_t)i * row_stride);
 
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			const uint8_t *blk = group + (size_t)bi * IQ4_NL_REPACKED_GROUP_BYTES;
-
-			if (bi + 8 < blocks_per_row)
-				__builtin_prefetch(blk + 8 * IQ4_NL_REPACKED_GROUP_BYTES, 0, 1);
-
-			const float	  d_xq = f16_to_f32_fast(xq[bi].d);
-			const __m256i xq8  = _mm256_loadu_si256((const __m256i *)(xq[bi].qs));
-
-			const uint16_t *d_ptr  = (const uint16_t *)blk;
-			const uint8_t  *qs_ptr = blk + IQ4_NL_REPACKED_ROWS * sizeof(uint16_t);
-
-			__m256i dots[8];
-			for (int r = 0; r < 8; r++) {
-				const __m128i q		 = _mm_loadu_si128((const __m128i *)(qs_ptr + (size_t)r * 16));
-				const __m128i lo_idx = _mm_and_si128(q, lo_mask);
-				const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(q, 4), lo_mask);
-				const __m128i lo	 = _mm_shuffle_epi8(kvalues_u, lo_idx);
-				const __m128i hi	 = _mm_shuffle_epi8(kvalues_u, hi_idx);
-				const __m256i q32	 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-				dots[r]				 = dotprod_s8_s8_i32(q32, xq8);
-			}
-
-			__m128i sumi_lo = vreduce4_add_epi32(dots[0], dots[1], dots[2], dots[3]);
-			__m128i sumi_hi = vreduce4_add_epi32(dots[4], dots[5], dots[6], dots[7]);
-
-			__m128 d_w0	  = loadu_f16x4_to_ps_128(d_ptr);
-			__m128 d_w1	  = loadu_f16x4_to_ps_128(d_ptr + 4);
-			__m128 d_xq_v = _mm_set1_ps(d_xq);
-
-			acc_lo = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_lo), _mm_mul_ps(d_w0, d_xq_v), acc_lo);
-			acc_hi = _mm_fmadd_ps(_mm_cvtepi32_ps(sumi_hi), _mm_mul_ps(d_w1, d_xq_v), acc_hi);
-		}
+		matmul_4bit_repacked_row_accum(group, blocks_per_row, xq, IQ4_NL_REPACKED_GROUP_BYTES, 8,
+									   kvalues_u, lo_mask, &acc_lo, &acc_hi);
 
 		float tmp0[4], tmp1[4];
 		_mm_storeu_ps(tmp0, acc_lo);

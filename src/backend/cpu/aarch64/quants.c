@@ -287,6 +287,57 @@ static inline void i8mm_accum_affine(float32x4_t	 facc[I8MM_NR / 2],
 }
 
 static inline void store_i8mm_acc_2x2(const float32x4_t facc[MR / 2][I8MM_NR / 2],
+									  float *restrict y, int y_row_stride, size_t i, size_t t);
+
+static inline int i8mm_cached_tiles(const q8_0_block *xq, size_t xq_row_stride_blocks,
+									int blocks_per_row, float *restrict y, int y_row_stride, int i,
+									int m, const int8x16_t (*lo_cache)[MR],
+									const int8x16_t (*hi_cache)[MR], const float (*d_w_cache)[MR]) {
+	int t = 0;
+	for (; t + I8MM_NR <= m; t += I8MM_NR) {
+		float32x4_t facc[MR / 2][I8MM_NR / 2];
+		for (int p = 0; p < MR / 2; p++)
+			for (int c = 0; c < I8MM_NR / 2; c++)
+				facc[p][c] = vdupq_n_f32(0.0f);
+
+		const q8_0_block *xrow[I8MM_NR];
+		for (int c = 0; c < I8MM_NR; c++)
+			xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
+
+		for (int bi = 0; bi < blocks_per_row; bi++) {
+			int8x16_t xq_lo[I8MM_NR];
+			int8x16_t xq_hi[I8MM_NR];
+			float	  xd[I8MM_NR];
+			i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
+
+			int8x16_t bvec[I8MM_NR / 2][4];
+			i8mm_make_bvec(xq_lo, xq_hi, bvec);
+
+			for (int p = 0; p < MR / 2; p++) {
+				const int8x16_t l0		= lo_cache[bi][2 * p];
+				const int8x16_t l1		= lo_cache[bi][2 * p + 1];
+				const int8x16_t h0		= hi_cache[bi][2 * p];
+				const int8x16_t h1		= hi_cache[bi][2 * p + 1];
+				const int8x16_t avec[4] = {
+					vcombine_s8(vget_low_s8(l0), vget_low_s8(l1)),
+					vcombine_s8(vget_high_s8(l0), vget_high_s8(l1)),
+					vcombine_s8(vget_low_s8(h0), vget_low_s8(h1)),
+					vcombine_s8(vget_high_s8(h0), vget_high_s8(h1)),
+				};
+
+				const float32x4_t srow = vcombine_f32(vdup_n_f32(d_w_cache[bi][2 * p]),
+													  vdup_n_f32(d_w_cache[bi][2 * p + 1]));
+
+				i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
+			}
+		}
+
+		store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
+	}
+	return t;
+}
+
+static inline void store_i8mm_acc_2x2(const float32x4_t facc[MR / 2][I8MM_NR / 2],
 									  float *restrict y, int y_row_stride, size_t i, size_t t) {
 	for (int p = 0; p < MR / 2; p++) {
 		for (int cp = 0; cp < I8MM_NR / 2; cp++) {
@@ -2123,46 +2174,9 @@ static void matmul_q5_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 		}
 
 		int t = 0;
-		for (; tile_ok && t + I8MM_NR <= m; t += I8MM_NR) {
-			float32x4_t facc[MR / 2][I8MM_NR / 2];
-			for (int p = 0; p < MR / 2; p++)
-				for (int c = 0; c < I8MM_NR / 2; c++)
-					facc[p][c] = vdupq_n_f32(0.0f);
-
-			const q8_0_block *xrow[I8MM_NR];
-			for (int c = 0; c < I8MM_NR; c++)
-				xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
-
-			for (int bi = 0; bi < blocks_per_row; bi++) {
-				int8x16_t xq_lo[I8MM_NR];
-				int8x16_t xq_hi[I8MM_NR];
-				float	  xd[I8MM_NR];
-				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
-
-				int8x16_t bvec[I8MM_NR / 2][4];
-				i8mm_make_bvec(xq_lo, xq_hi, bvec);
-
-				for (int p = 0; p < MR / 2; p++) {
-					const int8x16_t l0		= lo_cache[bi][2 * p];
-					const int8x16_t l1		= lo_cache[bi][2 * p + 1];
-					const int8x16_t h0		= hi_cache[bi][2 * p];
-					const int8x16_t h1		= hi_cache[bi][2 * p + 1];
-					const int8x16_t avec[4] = {
-						vcombine_s8(vget_low_s8(l0), vget_low_s8(l1)),
-						vcombine_s8(vget_high_s8(l0), vget_high_s8(l1)),
-						vcombine_s8(vget_low_s8(h0), vget_low_s8(h1)),
-						vcombine_s8(vget_high_s8(h0), vget_high_s8(h1)),
-					};
-
-					const float32x4_t srow = vcombine_f32(vdup_n_f32(d_w_cache[bi][2 * p]),
-														  vdup_n_f32(d_w_cache[bi][2 * p + 1]));
-
-					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
-				}
-			}
-
-			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
-		}
+		if (tile_ok)
+			t = i8mm_cached_tiles(xq, xq_row_stride_blocks, blocks_per_row, y, y_row_stride, i, m,
+								  lo_cache, hi_cache, d_w_cache);
 
 		for (; t < m; t++) {
 			matmul_q5_0_q8_qonly_f32_row(row_base[0], xq + ((size_t)t * xq_row_stride_blocks),
@@ -3733,46 +3747,9 @@ static void matmul_iq4_nl_q8_qonly_f32_i8mm(const void *w, const q8_0_block *res
 		}
 
 		int t = 0;
-		for (; tile_ok && t + I8MM_NR <= m; t += I8MM_NR) {
-			float32x4_t facc[MR / 2][I8MM_NR / 2];
-			for (int p = 0; p < MR / 2; p++)
-				for (int c = 0; c < I8MM_NR / 2; c++)
-					facc[p][c] = vdupq_n_f32(0.0f);
-
-			const q8_0_block *xrow[I8MM_NR];
-			for (int c = 0; c < I8MM_NR; c++)
-				xrow[c] = xq + ((size_t)(t + c) * xq_row_stride_blocks);
-
-			for (int bi = 0; bi < blocks_per_row; bi++) {
-				int8x16_t xq_lo[I8MM_NR];
-				int8x16_t xq_hi[I8MM_NR];
-				float	  xd[I8MM_NR];
-				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
-
-				int8x16_t bvec[I8MM_NR / 2][4];
-				i8mm_make_bvec(xq_lo, xq_hi, bvec);
-
-				for (int p = 0; p < MR / 2; p++) {
-					const int8x16_t l0		= lo_cache[bi][2 * p];
-					const int8x16_t l1		= lo_cache[bi][2 * p + 1];
-					const int8x16_t h0		= hi_cache[bi][2 * p];
-					const int8x16_t h1		= hi_cache[bi][2 * p + 1];
-					const int8x16_t avec[4] = {
-						vcombine_s8(vget_low_s8(l0), vget_low_s8(l1)),
-						vcombine_s8(vget_high_s8(l0), vget_high_s8(l1)),
-						vcombine_s8(vget_low_s8(h0), vget_low_s8(h1)),
-						vcombine_s8(vget_high_s8(h0), vget_high_s8(h1)),
-					};
-
-					const float32x4_t srow = vcombine_f32(vdup_n_f32(d_w_cache[bi][2 * p]),
-														  vdup_n_f32(d_w_cache[bi][2 * p + 1]));
-
-					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
-				}
-			}
-
-			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
-		}
+		if (tile_ok)
+			t = i8mm_cached_tiles(xq, xq_row_stride_blocks, blocks_per_row, y, y_row_stride, i, m,
+								  lo_cache, hi_cache, d_w_cache);
 
 		for (; t < m; t++) {
 			matmul_iq4_nl_q8_qonly_f32_row(row_base[0], xq + ((size_t)t * xq_row_stride_blocks),

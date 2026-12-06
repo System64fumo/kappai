@@ -465,6 +465,87 @@ static inline float vk_f32_from_bits(uint32_t b) {
 	return u.v;
 }
 
+static const size_t vk_simple_pipeline_offsets[] = {
+	offsetof(vk_priv, p_hc_init),
+	offsetof(vk_priv, p_hc_final),
+	offsetof(vk_priv, p_hc_post),
+	offsetof(vk_priv, p_hc_pre_coef),
+	offsetof(vk_priv, p_hc_pre_mix),
+	offsetof(vk_priv, p_kda_conv),
+	offsetof(vk_priv, p_kda_l2norm),
+	offsetof(vk_priv, p_kda_gate),
+	offsetof(vk_priv, p_kda_delta),
+	offsetof(vk_priv, p_kda_out),
+	offsetof(vk_priv, p_mla_absorb_q),
+	offsetof(vk_priv, p_mla_absorb_attn),
+	offsetof(vk_priv, p_mla_kv_put),
+	offsetof(vk_priv, p_mla_attention),
+	offsetof(vk_priv, p_gdn_conv),
+	offsetof(vk_priv, p_gdn_heads),
+	offsetof(vk_priv, p_shortconv),
+	offsetof(vk_priv, p_kv_put),
+	offsetof(vk_priv, p_kv_shift_gather),
+	offsetof(vk_priv, p_embd_lookup),
+	offsetof(vk_priv, p_argmax),
+	offsetof(vk_priv, p_argmax_reduce),
+	offsetof(vk_priv, p_sample_topk),
+	offsetof(vk_priv, p_sample_final),
+	offsetof(vk_priv, p_sample_penalty),
+	offsetof(vk_priv, p_sample_radix_hist),
+	offsetof(vk_priv, p_sample_radix_select),
+	offsetof(vk_priv, p_sample_gather),
+	offsetof(vk_priv, p_sample_large_final),
+	offsetof(vk_priv, p_sample_full_sum),
+	offsetof(vk_priv, p_sample_full_draw),
+	offsetof(vk_priv, p_moe_gather),
+	offsetof(vk_priv, p_moe_router),
+	offsetof(vk_priv, p_moe_combine),
+	offsetof(vk_priv, p_matmul_q4_0_batch),
+	offsetof(vk_priv, p_matmul_q4_0_dual_batch),
+	offsetof(vk_priv, p_matmul_q4_0_triple_batch),
+	offsetof(vk_priv, p_matmul_q4_1_batch),
+	offsetof(vk_priv, p_matmul_q5_0_batch),
+	offsetof(vk_priv, p_matmul_q5_1_batch),
+	offsetof(vk_priv, p_matmul_q8_0_batch),
+	offsetof(vk_priv, p_matmul_q4_k_batch),
+	offsetof(vk_priv, p_matmul_q4_k_dual_batch),
+	offsetof(vk_priv, p_matmul_q5_k_batch),
+	offsetof(vk_priv, p_matmul_q6_k_batch),
+	offsetof(vk_priv, p_matmul_q6_k_dual_batch),
+	offsetof(vk_priv, p_matmul_iq3_s_batch),
+	offsetof(vk_priv, p_matmul_iq2_s_batch),
+	offsetof(vk_priv, p_matmul_iq2_xxs_batch),
+	offsetof(vk_priv, p_matmul_iq3_xxs_batch),
+	offsetof(vk_priv, p_matmul_iq4_xs_batch),
+	offsetof(vk_priv, p_matmul_f32_batch),
+	offsetof(vk_priv, p_matmul_f16_batch),
+	offsetof(vk_priv, p_matmul_bf16_batch),
+	offsetof(vk_priv, p_matmul_f32_wide_batch),
+	offsetof(vk_priv, p_matmul_f16_wide_batch),
+	offsetof(vk_priv, p_matmul_bf16_wide_batch),
+	offsetof(vk_priv, p_matmul_iq4_nl_batch),
+	offsetof(vk_priv, p_rmsnorm_batch),
+	offsetof(vk_priv, p_rmsnorm_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_per_head_batch),
+	offsetof(vk_priv, p_rmsnorm_per_head_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_per_head_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_per_head_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_add_batch),
+	offsetof(vk_priv, p_rmsnorm_sg_quant),
+	offsetof(vk_priv, p_rmsnorm_add_norm),
+	offsetof(vk_priv, p_rope_batch),
+	offsetof(vk_priv, p_rope_ext_batch),
+	offsetof(vk_priv, p_qk_norm_rope),
+	offsetof(vk_priv, p_rope_qk_batch),
+	offsetof(vk_priv, p_dequant),
+	offsetof(vk_priv, p_mem_read),
+	offsetof(vk_priv, p_ffn_activate_batch),
+	offsetof(vk_priv, p_ffn_activate_fused_batch),
+	offsetof(vk_priv, p_elementwise_batch),
+};
+
 static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed);
 
 static status_code vk_ensure_staging_cap(vk_priv *p, size_t need);
@@ -1123,73 +1204,12 @@ static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed) {
 		}
 		p->dead_bufs[p->dead_buf_count++] = freed;
 	} else {
-		vk_pipeline_set *pipelines[] = {
 
-			&p->p_matmul_iq4_nl_batch,
-
-			&p->p_kv_put,
-			&p->p_kv_shift_gather,
-			&p->p_embd_lookup,
-			&p->p_argmax,
-			&p->p_argmax_reduce,
-			&p->p_sample_topk,
-			&p->p_sample_final,
-			&p->p_sample_penalty,
-			&p->p_sample_radix_hist,
-			&p->p_sample_radix_select,
-			&p->p_sample_gather,
-			&p->p_sample_large_final,
-			&p->p_sample_full_sum,
-			&p->p_sample_full_draw,
-			&p->p_moe_gather,
-			&p->p_moe_router,
-			&p->p_moe_combine,
-			&p->p_matmul_q4_0_batch,
-			&p->p_matmul_q4_0_dual_batch,
-			&p->p_matmul_q4_0_triple_batch,
-			&p->p_matmul_q4_1_batch,
-			&p->p_matmul_q5_0_batch,
-			&p->p_matmul_q5_1_batch,
-			&p->p_matmul_q8_0_batch,
-			&p->p_matmul_q4_k_batch,
-			&p->p_matmul_q4_k_dual_batch,
-			&p->p_matmul_q5_k_batch,
-			&p->p_matmul_q6_k_batch,
-			&p->p_matmul_q6_k_dual_batch,
-			&p->p_matmul_iq3_s_batch,
-			&p->p_matmul_iq2_s_batch,
-			&p->p_matmul_iq2_xxs_batch,
-			&p->p_matmul_iq3_xxs_batch,
-			&p->p_matmul_iq4_xs_batch,
-			&p->p_matmul_f32_batch,
-			&p->p_matmul_f16_batch,
-			&p->p_matmul_bf16_batch,
-			&p->p_matmul_iq4_nl_batch,
-			&p->p_rmsnorm_batch,
-			&p->p_rmsnorm_sg_batch,
-			&p->p_rmsnorm_noweight_batch,
-			&p->p_rmsnorm_noweight_sg_batch,
-			&p->p_rmsnorm_per_head_batch,
-			&p->p_rmsnorm_per_head_sg_batch,
-			&p->p_rmsnorm_noweight_per_head_batch,
-			&p->p_rmsnorm_noweight_per_head_sg_batch,
-			&p->p_rmsnorm_add_batch,
-			&p->p_rmsnorm_sg_quant,
-			&p->p_rmsnorm_add_norm,
-			&p->p_rope_batch,
-			&p->p_rope_ext_batch,
-			&p->p_qk_norm_rope,
-			&p->p_rope_qk_batch,
-			&p->p_ffn_activate_batch,
-			&p->p_elementwise_batch,
-			&p->p_dequant,
-			&p->p_mem_read,
-		};
 		for (int i = 0; i < VK_NN_COUNT; i++)
 			vk_desc_cache_drop_buf(p, &p->p_nn[i], freed);
-		const int n_pipelines = (int)(sizeof(pipelines) / sizeof(pipelines[0]));
-		for (int i = 0; i < n_pipelines; i++)
-			vk_desc_cache_drop_buf(p, pipelines[i], freed);
+		for (size_t i = 0; i < ARRAY_LEN(vk_simple_pipeline_offsets); i++)
+			vk_desc_cache_drop_buf(
+				p, (vk_pipeline_set *)((char *)p + vk_simple_pipeline_offsets[i]), freed);
 		for (int i = 0; i < VK_QCORE_PIPES; i++)
 			vk_desc_cache_drop_buf(p, vk_qcore_pipe(p, i), freed);
 		for (int ci = 0; ci < VK_ATTN_KIND_MAX; ci++) {
@@ -3045,90 +3065,14 @@ static void vk_free(backend *self) {
 		for (int ci = 0; ci < VK_ATTN_KIND_MAX; ci++)
 			for (int fi = 0; fi < VK_ATTN_CACHE_CAP; fi++)
 				vk_destroy_pipeline(p, &p->attn_cache[ci].set[fi]);
-		vk_destroy_pipeline(p, &p->p_hc_init);
-		vk_destroy_pipeline(p, &p->p_hc_final);
-		vk_destroy_pipeline(p, &p->p_hc_post);
-		vk_destroy_pipeline(p, &p->p_hc_pre_coef);
-		vk_destroy_pipeline(p, &p->p_hc_pre_mix);
-		vk_destroy_pipeline(p, &p->p_kda_conv);
-		vk_destroy_pipeline(p, &p->p_kda_l2norm);
-		vk_destroy_pipeline(p, &p->p_kda_gate);
-		vk_destroy_pipeline(p, &p->p_kda_delta);
-		vk_destroy_pipeline(p, &p->p_kda_out);
-		vk_destroy_pipeline(p, &p->p_mla_absorb_q);
-		vk_destroy_pipeline(p, &p->p_mla_absorb_attn);
-		vk_destroy_pipeline(p, &p->p_mla_kv_put);
-		vk_destroy_pipeline(p, &p->p_mla_attention);
-		vk_destroy_pipeline(p, &p->p_gdn_conv);
-		vk_destroy_pipeline(p, &p->p_gdn_heads);
-		vk_destroy_pipeline(p, &p->p_shortconv);
-		vk_destroy_pipeline(p, &p->p_kv_put);
-		vk_destroy_pipeline(p, &p->p_kv_shift_gather);
-		vk_destroy_pipeline(p, &p->p_embd_lookup);
-		vk_destroy_pipeline(p, &p->p_argmax);
-		vk_destroy_pipeline(p, &p->p_argmax_reduce);
-		vk_destroy_pipeline(p, &p->p_sample_topk);
-		vk_destroy_pipeline(p, &p->p_sample_final);
-		vk_destroy_pipeline(p, &p->p_sample_penalty);
-		vk_destroy_pipeline(p, &p->p_sample_radix_hist);
-		vk_destroy_pipeline(p, &p->p_sample_radix_select);
-		vk_destroy_pipeline(p, &p->p_sample_gather);
-		vk_destroy_pipeline(p, &p->p_sample_large_final);
-		vk_destroy_pipeline(p, &p->p_sample_full_sum);
-		vk_destroy_pipeline(p, &p->p_sample_full_draw);
-		vk_destroy_pipeline(p, &p->p_moe_gather);
-		vk_destroy_pipeline(p, &p->p_moe_router);
-		vk_destroy_pipeline(p, &p->p_moe_combine);
 
-		vk_destroy_pipeline(p, &p->p_matmul_q4_0_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q4_0_dual_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q4_0_triple_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q4_1_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q5_0_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q5_1_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q8_0_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q4_k_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q4_k_dual_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q5_k_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q6_k_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_q6_k_dual_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq3_s_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq2_s_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq2_xxs_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq3_xxs_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq4_xs_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_f32_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_f16_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_bf16_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_f32_wide_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_f16_wide_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_bf16_wide_batch);
-		vk_destroy_pipeline(p, &p->p_matmul_iq4_nl_batch);
+		for (size_t i = 0; i < ARRAY_LEN(vk_simple_pipeline_offsets); i++)
+			vk_destroy_pipeline(p, (vk_pipeline_set *)((char *)p + vk_simple_pipeline_offsets[i]));
 		for (int i = 0; i < VK_RP_TYPES; i++) {
 			vk_destroy_pipeline(p, &p->p_rp[i]);
 			vk_destroy_pipeline(p, &p->p_rp_tile[i]);
 			vk_destroy_pipeline(p, &p->p_rp_mv[i]);
 		}
-		vk_destroy_pipeline(p, &p->p_rmsnorm_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_sg_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_noweight_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_noweight_sg_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_per_head_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_per_head_sg_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_noweight_per_head_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_noweight_per_head_sg_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_add_batch);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_sg_quant);
-		vk_destroy_pipeline(p, &p->p_rmsnorm_add_norm);
-		vk_destroy_pipeline(p, &p->p_rope_batch);
-		vk_destroy_pipeline(p, &p->p_rope_ext_batch);
-		vk_destroy_pipeline(p, &p->p_qk_norm_rope);
-		vk_destroy_pipeline(p, &p->p_rope_qk_batch);
-		vk_destroy_pipeline(p, &p->p_dequant);
-		vk_destroy_pipeline(p, &p->p_mem_read);
-		vk_destroy_pipeline(p, &p->p_ffn_activate_batch);
-		vk_destroy_pipeline(p, &p->p_ffn_activate_fused_batch);
-		vk_destroy_pipeline(p, &p->p_elementwise_batch);
 		for (int i = 0; i < VK_NN_COUNT; i++)
 			vk_destroy_pipeline(p, &p->p_nn[i]);
 		for (int i = 0; i < VQ_COUNT; i++)
