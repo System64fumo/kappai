@@ -71,15 +71,6 @@ void load_lut(void) {
 	barrier();
 }
 
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
-
-int pair_field_sum(uint acc) {
-	uint low = uint(bitfieldExtract(int(acc), 0, 16));
-	return int(acc - low) >> 16;
-}
-
 int dot_word(uint qw, uvec4 yv) {
 	return pair_field_sum(s_lut[qw & 0xFFu] * yv.x) +
 		   pair_field_sum(s_lut[(qw >> 8u) & 0xFFu] * yv.y) +
@@ -88,10 +79,6 @@ int dot_word(uint qw, uvec4 yv) {
 }
 
 #ifndef REPACKED
-uint sh2(uint a, uint b, uint odd) {
-	return odd != 0u ? b : ((a >> 16u) | (b << 16u));
-}
-
 void load_block(uint rowg, int bi, out float wd, out uint q0, out uint q1, out uint q2,
 				out uint q3) {
 	uint bo	 = rowg * uint(u_k_blocks) * 18u + uint(bi) * 18u;

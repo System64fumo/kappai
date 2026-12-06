@@ -391,6 +391,33 @@ static inline int tls_realloc(void **ptr, size_t elem_size, int n_elems) {
 	return 1;
 }
 
+typedef struct {
+	void **ptr;
+	size_t elem_size;
+} a64_cache_slot;
+
+static int a64_cache_reserve(int *cap, int need, const a64_cache_slot *slots, int n_slots) {
+	if (need <= 0)
+		return 1;
+	int ready = *cap >= need;
+	for (int i = 0; i < n_slots; i++)
+		if (!*slots[i].ptr)
+			ready = 0;
+	if (ready)
+		return 1;
+	for (int i = 0; i < n_slots; i++)
+		if (!tls_realloc(slots[i].ptr, slots[i].elem_size, need))
+			return 0;
+	*cap = need;
+	for (int i = 0; i < n_slots; i++)
+		tlocal_register(slots[i].ptr);
+	return 1;
+}
+
+#define A64_CACHE_SLOTS(...)                                                                       \
+	(const a64_cache_slot[]){__VA_ARGS__},                                                         \
+		(int)(sizeof((const a64_cache_slot[]){__VA_ARGS__}) / sizeof(a64_cache_slot))
+
 static inline int32x4_t q4_dot_x4_sumi4(int8x16_t lo, int8x16_t hi, const int8x16_t xq_lo[4],
 										const int8x16_t xq_hi[4]) {
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -734,21 +761,11 @@ static void matmul_q5_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m_w_cache, sizeof(*m_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-					tlocal_register((void **)&m_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)},
+					{(void **)&m_w_cache, sizeof(*m_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -856,21 +873,11 @@ void matmul_q5_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m_w_cache, sizeof(*m_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-					tlocal_register((void **)&m_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)},
+					{(void **)&m_w_cache, sizeof(*m_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -1859,19 +1866,10 @@ void matmul_q4_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 
 		int tile_ok = 1;
 		if (use_cache) {
-			if (cache_cap < blocks_per_row || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), blocks_per_row) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), blocks_per_row) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), blocks_per_row);
-				if (!grew) {
-					tile_ok = 0;
-				} else {
-					cache_cap = blocks_per_row;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, blocks_per_row,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 			for (int bi = 0; tile_ok && bi < blocks_per_row; bi++) {
 				for (int r = 0; r < MR; r++)
 					prefetch_ahead(row_base[r] + ((size_t)bi * sizeof(q4_0_block)),
@@ -2188,19 +2186,10 @@ static void matmul_q5_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -2265,19 +2254,10 @@ void matmul_q5_0_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -3726,19 +3706,10 @@ static void matmul_iq4_nl_q8_qonly_f32_i8mm(const void *w, const q8_0_block *res
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -3807,19 +3778,10 @@ void matmul_iq4_nl_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)

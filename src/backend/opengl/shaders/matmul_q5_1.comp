@@ -55,83 +55,56 @@ float reduce_row(uint i) {
 	return v;
 }
 
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
-
-float round_f16(float f) {
-	float base = abs(f) * 4.0;
-	uint  w	   = floatBitsToUint(f);
-	uint  shl1 = w + w;
-	uint  sign = w & 0x80000000u;
-	uint  bias = shl1 & 0xFF000000u;
-	if (bias < 0x71000000u)
-		bias = 0x71000000u;
-	base		   = uintBitsToFloat((bias >> 1u) + 0x07800000u) + base;
-	uint bits	   = floatBitsToUint(base);
-	uint exp_bits  = (bits >> 13u) & 0x7C00u;
-	uint mant_bits = bits & 0x0FFFu;
-	uint hbits	   = (sign >> 16u) | (shl1 > 0xFF000000u ? 0x7E00u : exp_bits + mant_bits);
-	return h2f(hbits);
-}
-
-uint dot_pairs(uint qw, uvec4 xv) {
-	return (qw & 0x000F000Fu) * xv.x + ((qw >> 8u) & 0x000F000Fu) * xv.y +
-		   ((qw >> 4u) & 0x000F000Fu) * xv.z + ((qw >> 12u) & 0x000F000Fu) * xv.w;
-}
-
-uint hbit_dot(uint qh, uvec4 yv, uint j0) {
-	return ((qh >> j0) & 0x00010001u) * yv.x + ((qh >> (j0 + 1u)) & 0x00010001u) * yv.y +
-		   ((qh >> (j0 + 2u)) & 0x00010001u) * yv.z + ((qh >> (j0 + 3u)) & 0x00010001u) * yv.w;
-}
-
-int pair_field_sum(uint acc) {
-	uint low = uint(bitfieldExtract(int(acc), 0, 16));
-	return int(acc - low) >> 16;
-}
-
-uvec4 unpack_w(uint qw) {
-	return uvec4(qw & 0x000F000Fu, (qw >> 8u) & 0x000F000Fu, (qw >> 4u) & 0x000F000Fu,
-				 (qw >> 12u) & 0x000F000Fu);
-}
-
-uint dot_w(uvec4 wv, uvec4 xv) {
-	return wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
-}
+#ifdef Q4_1
+#define QX_WORDS 5u
+#define QX_GROUPS 4u
+#else
+#define QX_WORDS 6u
+#define QX_GROUPS 2u
+#endif
+#define QX_BLOCK_BYTES (QX_WORDS * 4u)
 
 #include "matmul_repack.glsl"
 
 #ifdef REPACKED
-#define RP_BLOCK_U128 12u
+#define RP_BLOCK_U128 (QX_WORDS * 2u)
 
-#define RP_GROUPS 2u
+#define RP_GROUPS QX_GROUPS
 
 #if RP_SPLITS > 1
 void main(void) {
-	rp_split_ctx ctx = rp_split_begin(12u);
+	rp_split_ctx ctx = rp_split_begin(RP_BLOCK_U128);
 	float		 acc[MT];
 	for (int i = 0; i < MT; i++)
 		acc[i] = 0.0;
 	for (int bi = int(ctx.split); bi < u_k_blocks; bi += RP_SPLITS) {
-		uint  base = ctx.gbase + uint(bi) * 12u;
+		uint  base = ctx.gbase + uint(bi) * RP_BLOCK_U128;
 		uint  dw   = w[base][ctx.lrow >> 1u];
 		uint  mw   = w[base + 1u][ctx.lrow >> 1u];
 		float d	   = h2f((ctx.lrow & 1u) != 0u ? dw >> 16u : dw);
 		float m	   = h2f((ctx.lrow & 1u) != 0u ? mw >> 16u : mw);
-		uint  qh   = w[base + 2u + (ctx.lrow >> 2u)][ctx.lrow & 3u];
-		uvec4 qv   = w[base + 4u + ctx.lrow];
+#ifdef Q4_1
+		uvec4 qv = w[base + 2u + ctx.lrow];
+#else
+		uint  qh = w[base + 2u + (ctx.lrow >> 2u)][ctx.lrow & 3u];
+		uvec4 qv = w[base + 4u + ctx.lrow];
+#endif
 		for (int c = 0; c < MT; c++) {
 			uint  xi  = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 			uvec4 xs  = xq4[xi + 2u];
 			float dxq = uintBitsToFloat(xs.x);
 			float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
-			int	  nib =
+			int nib =
 				pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
 				pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
+#ifdef Q4_1
+			acc[c] += d * dxq * float(nib) + m * sxq;
+#else
 			int hs =
 				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
 			acc[c] += d * dxq * float(nib + 16 * hs) + m * sxq;
+#endif
 		}
 	}
 	rp_split_end(ctx, acc);
@@ -147,32 +120,38 @@ void main(void) {
 	uint lane  = gl_LocalInvocationID.x;
 	uint ngrp  = (uint(u_n) + 7u) / 8u;
 
-	uint  gb[2];
-	uint  row[2];
-	bool  live[2];
-	float acc[2 * MT];
-	for (int g = 0; g < 2; g++) {
+	uint  gb[QX_GROUPS];
+	uint  row[QX_GROUPS];
+	bool  live[QX_GROUPS];
+	float acc[QX_GROUPS * MT];
+	for (int g = 0; g < QX_GROUPS; g++) {
 		uint gv = min(grp0 + uint(g), ngrp - 1u);
 		gb[g]	= gv * uint(u_k_blocks) * RP_BLOCK_U128;
 		row[g]	= gv * 8u + lane;
 		live[g] = (grp0 + uint(g) < ngrp) && (int(row[g]) < u_n);
 	}
-	for (int i = 0; i < 2 * MT; i++)
+	for (int i = 0; i < int(QX_GROUPS * MT); i++)
 		acc[i] = 0.0;
 
 	for (int bi = 0; bi < u_k_blocks; bi++) {
-		float d[2];
-		float m[2];
-		uint  qh[2];
-		uvec4 qv[2];
-		for (int g = 0; g < 2; g++) {
+		float d[QX_GROUPS];
+		float m[QX_GROUPS];
+#ifndef Q4_1
+		uint qh[QX_GROUPS];
+#endif
+		uvec4 qv[QX_GROUPS];
+		for (int g = 0; g < QX_GROUPS; g++) {
 			uint base = gb[g] + uint(bi) * RP_BLOCK_U128;
 			uint dw	  = w[base][lane >> 1u];
 			uint mw	  = w[base + 1u][lane >> 1u];
 			d[g]	  = h2f((lane & 1u) != 0u ? dw >> 16u : dw);
 			m[g]	  = h2f((lane & 1u) != 0u ? mw >> 16u : mw);
-			qh[g]	  = w[base + 2u + (lane >> 2u)][lane & 3u];
-			qv[g]	  = w[base + 4u + lane];
+#ifdef Q4_1
+			qv[g] = w[base + 2u + lane];
+#else
+			qh[g] = w[base + 2u + (lane >> 2u)][lane & 3u];
+			qv[g] = w[base + 4u + lane];
+#endif
 		}
 		for (int c = 0; c < MT; c++) {
 			uint  xi   = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
@@ -184,20 +163,26 @@ void main(void) {
 			uvec4 x1   = xq4[xi + 4u];
 			uvec4 x2   = xq4[xi + 5u];
 			uvec4 x3   = xq4[xi + 6u];
-			uvec4 h0   = xq4[xi + 7u];
-			uvec4 h1   = xq4[xi + 8u];
-			uvec4 h2   = xq4[xi + 9u];
-			uvec4 h3   = xq4[xi + 10u];
-			for (int g = 0; g < 2; g++) {
+#ifndef Q4_1
+			uvec4 h0 = xq4[xi + 7u];
+			uvec4 h1 = xq4[xi + 8u];
+			uvec4 h2 = xq4[xi + 9u];
+			uvec4 h3 = xq4[xi + 10u];
+#endif
+			for (int g = 0; g < QX_GROUPS; g++) {
 				int nib = pair_field_sum(dot_pairs(qv[g].x, x0) + dot_pairs(qv[g].y, x1)) +
 						  pair_field_sum(dot_pairs(qv[g].z, x2) + dot_pairs(qv[g].w, x3));
+#ifdef Q4_1
+				acc[g * MT + c] += d[g] * dxq * float(nib) + m[g] * sxq;
+#else
 				int hs	= pair_field_sum(hbit_dot(qh[g], h0, 0u) + hbit_dot(qh[g], h1, 4u) +
 										 hbit_dot(qh[g], h2, 8u) + hbit_dot(qh[g], h3, 12u));
 				acc[g * MT + c] += d[g] * dxq * float(nib + 16 * hs) + m[g] * sxq;
+#endif
 			}
 		}
 	}
-	for (int g = 0; g < 2; g++) {
+	for (int g = 0; g < QX_GROUPS; g++) {
 		if (!live[g])
 			continue;
 		for (int c = 0; c < MT; c++) {
@@ -229,29 +214,41 @@ void main(void) {
 	uint  row_off[ROWS];
 	float acc[ROWS * MT];
 	for (int r = 0; r < ROWS; r++)
-		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * 24u;
+		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * QX_BLOCK_BYTES;
 	for (int i = 0; i < ROWS * MT; i++)
 		acc[i] = 0.0;
 	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
 		for (int r = 0; r < ROWS; r++) {
-			uint  wi = (row_off[r] + uint(bi) * 24u) >> 2u;
+			uint  wi = (row_off[r] + uint(bi) * QX_BLOCK_BYTES) >> 2u;
 			uint  w0 = w[wi];
+#ifdef Q4_1
+			uvec4 q0 = unpack_w(w[wi + 1u]);
+			uvec4 q1 = unpack_w(w[wi + 2u]);
+			uvec4 q2 = unpack_w(w[wi + 3u]);
+			uvec4 q3 = unpack_w(w[wi + 4u]);
+#else
 			uint  qh = w[wi + 1u];
 			uvec4 q0 = unpack_w(w[wi + 2u]);
 			uvec4 q1 = unpack_w(w[wi + 3u]);
 			uvec4 q2 = unpack_w(w[wi + 4u]);
 			uvec4 q3 = unpack_w(w[wi + 5u]);
+#endif
 			for (int c = 0; c < MT; c++) {
 				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 				uvec4 xs  = xq4[xi + 2u];
 				int	  nib = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
 							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u]));
-				int	  hs  = pair_field_sum(
+				float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+#ifdef Q4_1
+				acc[r * MT + c] +=
+					h2f(w0) * uintBitsToFloat(xs.x) * float(nib) + h2f(w0 >> 16u) * sxq;
+#else
+				int hs = pair_field_sum(
 					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-				float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
 				acc[r * MT + c] +=
 					h2f(w0) * uintBitsToFloat(xs.x) * float(nib + 16 * hs) + h2f(w0 >> 16u) * sxq;
+#endif
 			}
 		}
 	}
@@ -287,7 +284,7 @@ void main(void) {
 	uint  row_off[ROWS];
 	float acc[ROWS];
 	for (int r = 0; r < ROWS; r++) {
-		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * 24u;
+		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * QX_BLOCK_BYTES;
 		acc[r]	   = 0.0;
 	}
 	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
@@ -297,20 +294,30 @@ void main(void) {
 		float xsum	   = float(int(xs.z));
 		float sxq_base = uintBitsToFloat(xs.y);
 		for (int r = 0; r < ROWS; r++) {
-			uint wi	 = (row_off[r] + uint(bi) * 24u) >> 2u;
-			uint w0	 = w[wi];
-			uint qh	 = w[wi + 1u];
-			uint w2	 = w[wi + 2u];
-			uint w3	 = w[wi + 3u];
-			uint w4	 = w[wi + 4u];
-			uint w5	 = w[wi + 5u];
-			int	 nib = pair_field_sum(dot_pairs(w2, xq4[xi + 3u]) + dot_pairs(w3, xq4[xi + 4u])) +
-					   pair_field_sum(dot_pairs(w4, xq4[xi + 5u]) + dot_pairs(w5, xq4[xi + 6u]));
-			int	 hs =
-				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
+			uint wi = (row_off[r] + uint(bi) * QX_BLOCK_BYTES) >> 2u;
+			uint w0 = w[wi];
+#ifdef Q4_1
+			uint w1 = w[wi + 1u];
+			uint w2 = w[wi + 2u];
+			uint w3 = w[wi + 3u];
+			uint w4 = w[wi + 4u];
+			int nib = pair_field_sum(dot_pairs(w1, xq4[xi + 3u]) + dot_pairs(w2, xq4[xi + 4u])) +
+					  pair_field_sum(dot_pairs(w3, xq4[xi + 5u]) + dot_pairs(w4, xq4[xi + 6u]));
+			float sxq = round_f16(sxq_base * xsum);
+			acc[r] += h2f(w0) * dxq * float(nib) + h2f(w0 >> 16u) * sxq;
+#else
+			uint qh = w[wi + 1u];
+			uint w2 = w[wi + 2u];
+			uint w3 = w[wi + 3u];
+			uint w4 = w[wi + 4u];
+			uint w5 = w[wi + 5u];
+			int nib = pair_field_sum(dot_pairs(w2, xq4[xi + 3u]) + dot_pairs(w3, xq4[xi + 4u])) +
+					  pair_field_sum(dot_pairs(w4, xq4[xi + 5u]) + dot_pairs(w5, xq4[xi + 6u]));
+			int hs = pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
+									hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
 			float sxq = round_f16(sxq_base * xsum);
 			acc[r] += h2f(w0) * dxq * float(nib + 16 * hs) + h2f(w0 >> 16u) * sxq;
+#endif
 		}
 	}
 	for (int r = 0; r < ROWS; r++)

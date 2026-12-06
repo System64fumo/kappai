@@ -70,10 +70,6 @@ float reduce_row(uint i) {
 }
 
 #endif
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
-
 int dot4_s8(uint qw, uint xw) {
 #ifdef HAS_DOT
 	return dotPacked4x8EXT(int(qw), int(xw));
@@ -86,10 +82,6 @@ int dot4_s8(uint qw, uint xw) {
 }
 
 #ifndef REPACKED
-uint sh2(uint a, uint b, uint odd) {
-	return odd != 0u ? b : ((a >> 16u) | (b << 16u));
-}
-
 void load_block(uint rowg, int bi, out float wd, out uint q[8]) {
 	uint bo	 = rowg * uint(u_k_blocks) * 34u + uint(bi) * 34u;
 	uint wi	 = bo >> 2u;
