@@ -64,6 +64,15 @@ static struct {
 static int g_n_lib_load_fails = 0;
 static int g_backend_path_env = 0;
 
+static backend			 *g_host_backend	= NULL;
+static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
+static _Atomic(backend *) g_host_override	= NULL;
+static const char		 *g_host_first_file = "?";
+static int				  g_host_first_line = 0;
+static const char		 *g_host_first_func = "?";
+static _Atomic bool		  g_host_requested	= false;
+
+
 static void lib_note_search_dir(const char *dir) {
 	if (!dir || !*dir || g_n_lib_search_dirs >= HFB_LIB_MAX)
 		return;
@@ -644,14 +653,6 @@ void backend_destroy(backend *b) {
 		b->free(b);
 	xfree(b);
 }
-
-static backend			 *g_host_backend	= NULL;
-static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
-static _Atomic(backend *) g_host_override	= NULL;
-static const char		 *g_host_first_file = "?";
-static int				  g_host_first_line = 0;
-static const char		 *g_host_first_func = "?";
-static _Atomic bool		  g_host_requested	= false;
 
 void backend_host_request(void) {
 	atomic_store(&g_host_requested, true);

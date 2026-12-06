@@ -47,6 +47,22 @@ typedef struct {
 	void *ud;
 } assistant_capture_ud;
 
+struct prefill_progress_handle {
+	progress		  prog;
+	prefill_progress  pp;
+	layer_progress_cb saved_cb;
+	void			 *saved_ud;
+};
+
+typedef struct {
+	context	 *c;
+	progress *prog;
+	int		  n;
+	int		  done;
+} pipelined_prefill;
+
+enum { PREFILL_BRANCHES_MAX_ROWS = 512 };
+
 static void sync_invalidate_cb(void *ud);
 static void sync_set(context *c, const char *render, size_t len, int32_t tok);
 
@@ -94,13 +110,6 @@ static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_pro
 	if (pp->chained_cb)
 		pp->chained_cb(layer_idx, n_layers, (int)done, batched, pp->chained_ud);
 }
-
-struct prefill_progress_handle {
-	progress		  prog;
-	prefill_progress  pp;
-	layer_progress_cb saved_cb;
-	void			 *saved_ud;
-};
 
 prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens) {
 	prefill_progress_handle *h = xcalloc(1, sizeof(*h));
@@ -1117,13 +1126,6 @@ static int context_prefill_chunk_size(const context *c, int n_threads) {
 	return chunk;
 }
 
-typedef struct {
-	context	 *c;
-	progress *prog;
-	int		  n;
-	int		  done;
-} pipelined_prefill;
-
 static status_code pipelined_prefill_done(void *ud, int offset, int size) {
 	pipelined_prefill *pf = ud;
 	pf->done			  = offset + size;
@@ -1258,8 +1260,6 @@ fail:
 		fed_ids_append(c, tokens[i]);
 	return status;
 }
-
-enum { PREFILL_BRANCHES_MAX_ROWS = 512 };
 
 status_code context_prefill_branches(context *c, const int32_t *const *seqs, const int *lens,
 									 int n_seq, float *logits_out) {

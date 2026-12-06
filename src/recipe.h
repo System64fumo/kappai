@@ -46,6 +46,20 @@
 #define RECIPE_NO_WEIGHT WIDX_NONE
 #define RECIPE_COALESCE_MAX 4
 
+#define RECIPE_REGISTER(id, arch_name_str, builder_fn)                                             \
+	static void __attribute__((constructor)) recipe_autoreg_##id(void) {                           \
+		recipe_register(arch_name_str, builder_fn);                                                \
+	}
+
+#define OP_EMIT(e, op_expr)                                                                        \
+	do {                                                                                           \
+		if ((e)->count >= (e)->cap) {                                                              \
+			ERROR("%s: recipe op emitter overflow (capacity %d)", (e)->arch_name, (e)->cap);       \
+			abort();                                                                               \
+		}                                                                                          \
+		(e)->ops[(e)->count++] = (op_expr);                                                        \
+	} while (0)
+
 struct model;
 struct kvcache;
 struct compute_scratch;
@@ -361,20 +375,6 @@ typedef struct {
 	const char *arch_name;
 } op_emitter;
 
-static inline op_emitter op_emitter_make(recipe_op *ops, int cap, const char *arch_name) {
-	op_emitter e = {ops, cap, 0, arch_name};
-	return e;
-}
-
-#define OP_EMIT(e, op_expr)                                                                        \
-	do {                                                                                           \
-		if ((e)->count >= (e)->cap) {                                                              \
-			ERROR("%s: recipe op emitter overflow (capacity %d)", (e)->arch_name, (e)->cap);       \
-			abort();                                                                               \
-		}                                                                                          \
-		(e)->ops[(e)->count++] = (op_expr);                                                        \
-	} while (0)
-
 typedef struct {
 	recipe_op *ops;
 	int		   n_ops;
@@ -435,6 +435,27 @@ typedef struct {
 
 typedef model_recipe *(*recipe_builder_fn)(const struct model *m);
 
+typedef status_code (*prefill_chunk_cb)(void *ud, int offset, int size);
+
+typedef struct recipe_layer_gate {
+	status_code (*before)(void *ud, int layer);
+	status_code (*after)(void *ud, int layer);
+	void *ud;
+} recipe_layer_gate;
+
+typedef enum {
+	CG_STATE_KV		   = 1 << 0,
+	CG_STATE_MLA	   = 1 << 1,
+	CG_STATE_RECURRENT = 1 << 2,
+	CG_STATE_PLE	   = 1 << 3,
+	CG_STATE_LOGITS	   = 1 << 4,
+} cg_state;
+
+static inline op_emitter op_emitter_make(recipe_op *ops, int cap, const char *arch_name) {
+	op_emitter e = {ops, cap, 0, arch_name};
+	return e;
+}
+
 void		  recipe_register(const char *arch_gguf_name, recipe_builder_fn builder);
 model_recipe *recipe_build(const struct model *m);
 void		  recipe_free(model_recipe *r);
@@ -464,20 +485,12 @@ status_code compute_hidden_states_recipe(struct model *m, struct kvcache *cache,
 
 int recipe_is_decode_batchable(const struct model *m);
 
-typedef status_code (*prefill_chunk_cb)(void *ud, int offset, int size);
-
 int recipe_prefill_pipelinable(const struct model *m);
 
 status_code compute_prefill_pipelined_recipe(struct model *m, struct kvcache *cache,
 											 struct compute_scratch *s, const int32_t *tokens,
 											 int n_tokens, int pos_start, int chunk, int flash_attn,
 											 float *logits_out, prefill_chunk_cb done, void *ud);
-
-typedef struct recipe_layer_gate {
-	status_code (*before)(void *ud, int layer);
-	status_code (*after)(void *ud, int layer);
-	void *ud;
-} recipe_layer_gate;
 
 status_code compute_logits_publish(struct model *m, struct compute_scratch *s, const float *logits);
 
@@ -562,14 +575,6 @@ void	  recipe_emit_moe_ffn(op_emitter *e, const struct model *m, uint8_t router_
 							  uint8_t experts_in_slot, uint8_t out_slot);
 
 const recipe_op *recipe_layer_ops(const model_recipe *r, int li);
-typedef enum {
-	CG_STATE_KV		   = 1 << 0,
-	CG_STATE_MLA	   = 1 << 1,
-	CG_STATE_RECURRENT = 1 << 2,
-	CG_STATE_PLE	   = 1 << 3,
-	CG_STATE_LOGITS	   = 1 << 4,
-} cg_state;
-
 const char *recipe_op_name(op_kind k);
 uint8_t		recipe_op_state_reads(op_kind k);
 uint8_t		recipe_op_state_writes(op_kind k);
@@ -586,11 +591,6 @@ int			recipe_op_has_matmul_substage(op_kind k);
 
 void recipe_build_post_ops(model_recipe *r, const struct model *m);
 void recipe_build_pre_ops(model_recipe *r, const struct model *m);
-
-#define RECIPE_REGISTER(id, arch_name_str, builder_fn)                                             \
-	static void __attribute__((constructor)) recipe_autoreg_##id(void) {                           \
-		recipe_register(arch_name_str, builder_fn);                                                \
-	}
 
 int ple_device_path_possible(const struct model *m);
 int ple_table_host_only(const struct model *m);

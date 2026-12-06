@@ -25,6 +25,13 @@
 
 #define GQA_GROUP_SIZE 8
 
+#define ATTN_DEC_WG 64
+
+#define ATTN_DEC_GROUP_MAX MAX(2 * ATTN_DEC_WG, HEAD_DIM_MAX)
+#define ATTN_DEC_SPLIT_ROWS (256 + GQA_GROUP_SIZE)
+
+#define ATTN_DEC_PASS_HEADS 4
+
 enum { MATMUL_MULTI_VEC_MAX = 8, MLA_QABS_MIN_ROWS_PER_THREAD = 16 };
 
 typedef struct {
@@ -56,6 +63,46 @@ typedef struct {
 	int			 n_pos, kv_lora, v_head, scratch_stride;
 	float		 scale;
 } mla_attn_job_neon;
+
+typedef struct {
+	float o_s[ATTN_DEC_SPLIT_ROWS * HEAD_DIM_MAX];
+	float o_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX];
+	float l_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX / 2];
+	float l_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float m_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float scor[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float etl[GQA_GROUP_SIZE][ATTN_DEC_WG];
+	float red[ATTN_DEC_WG];
+} attn_dec_scratch;
+
+static _Thread_local attn_dec_scratch attn_dec_ws;
+
+enum {
+	CPU_FEATURE_NEON	= 1u << 0,
+	CPU_FEATURE_FMA		= 1u << 1,
+	CPU_FEATURE_FP16	= 1u << 2,
+	CPU_FEATURE_DOTPROD = 1u << 3,
+	CPU_FEATURE_SVE		= 1u << 4,
+	CPU_FEATURE_I8MM	= 1u << 5,
+};
+
+typedef struct {
+	const char *name;
+	unsigned	need;
+	cpu_variant variant;
+} cpu_feature_desc;
+
+static const cpu_feature_desc k_aarch64_features[] = {
+	{"i8mm", CPU_FEATURE_I8MM | CPU_FEATURE_DOTPROD, CPU_VARIANT_I8MM},
+	{"sve", CPU_FEATURE_SVE, CPU_VARIANT_SVE},
+	{"dotprod", CPU_FEATURE_DOTPROD, CPU_VARIANT_DOTPROD},
+	{"neon", CPU_FEATURE_NEON, CPU_VARIANT_BASE},
+	{"fp16", CPU_FEATURE_FP16, CPU_VARIANT_COUNT},
+	{"fma", CPU_FEATURE_FMA, CPU_VARIANT_COUNT},
+};
+
+static cpu_features	  g_features;
+static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
 
 static inline void neon_zero_f32(float *dst, int n) {
 	float32x4_t zero = vdupq_n_f32(0.0f);
@@ -2030,9 +2077,6 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	return cpu_matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }
 
-static cpu_features	  g_features;
-static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
-
 static void detect_features_once(void) {
 #if defined(__linux__)
 	unsigned long hwcap	 = getauxval(AT_HWCAP);
@@ -2076,30 +2120,6 @@ const cpu_features *cpu_features_get(void) {
 const char *cpu_arch_name(void) {
 	return "aarch64";
 }
-
-enum {
-	CPU_FEATURE_NEON	= 1u << 0,
-	CPU_FEATURE_FMA		= 1u << 1,
-	CPU_FEATURE_FP16	= 1u << 2,
-	CPU_FEATURE_DOTPROD = 1u << 3,
-	CPU_FEATURE_SVE		= 1u << 4,
-	CPU_FEATURE_I8MM	= 1u << 5,
-};
-
-typedef struct {
-	const char *name;
-	unsigned	need;
-	cpu_variant variant;
-} cpu_feature_desc;
-
-static const cpu_feature_desc k_aarch64_features[] = {
-	{"i8mm", CPU_FEATURE_I8MM | CPU_FEATURE_DOTPROD, CPU_VARIANT_I8MM},
-	{"sve", CPU_FEATURE_SVE, CPU_VARIANT_SVE},
-	{"dotprod", CPU_FEATURE_DOTPROD, CPU_VARIANT_DOTPROD},
-	{"neon", CPU_FEATURE_NEON, CPU_VARIANT_BASE},
-	{"fp16", CPU_FEATURE_FP16, CPU_VARIANT_COUNT},
-	{"fma", CPU_FEATURE_FMA, CPU_VARIANT_COUNT},
-};
 
 static unsigned cpu_feature_mask(const cpu_features *f) {
 	unsigned mask = 0;
@@ -2314,8 +2334,6 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 
 CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, NULL, cpu_arch_init)
 
-#define ATTN_DEC_WG 64
-
 static inline float attn_dec_score_neon(const float *restrict qh, const uint16_t *restrict kt,
 										int dim) {
 	float32x4_t lo = vdupq_n_f32(0.0f);
@@ -2341,22 +2359,6 @@ static inline float attn_dec_score_neon(const float *restrict qh, const uint16_t
 	}
 	return vaddvq_f32(lo) + vaddvq_f32(hi);
 }
-
-#define ATTN_DEC_GROUP_MAX MAX(2 * ATTN_DEC_WG, HEAD_DIM_MAX)
-#define ATTN_DEC_SPLIT_ROWS (256 + GQA_GROUP_SIZE)
-
-typedef struct {
-	float o_s[ATTN_DEC_SPLIT_ROWS * HEAD_DIM_MAX];
-	float o_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX];
-	float l_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX / 2];
-	float l_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
-	float m_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
-	float scor[GQA_GROUP_SIZE][ATTN_DEC_WG];
-	float etl[GQA_GROUP_SIZE][ATTN_DEC_WG];
-	float red[ATTN_DEC_WG];
-} attn_dec_scratch;
-
-static _Thread_local attn_dec_scratch attn_dec_ws;
 
 static void attn_dec_merge(const float *o_s, const float *l_s, const float *m_s, int n_splits,
 						   int pairs, float *out_h, float *red) {
@@ -2534,8 +2536,6 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 
 	attn_dec_merge(o_s, l_s, m_s, n_splits, pairs, out_h, red);
 }
-
-#define ATTN_DEC_PASS_HEADS 4
 
 static inline __attribute__((always_inline)) void
 attn_dec_scores_row(const float *restrict qh, int head_dim, const uint16_t *restrict kt,

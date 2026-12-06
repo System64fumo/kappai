@@ -211,6 +211,42 @@ typedef struct {
 } quant_scratch;
 
 float				   f16_to_f32(uint16_t h);
+typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
+
+static const int8_t kvalues_iq4nl[16] = {
+	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+static const int8_t iq3_xxs_repacked_decode[16] = {
+	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
+};
+
+static const int8_t iq2_repacked_decode[16] = {
+	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+typedef iq3_s_block iq3s_block;
+
+static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+static const int8_t iq3_s_repacked_decode[16] = {
+	1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15,
+};
+
+#define MATMUL_Q8_F32(name, xq_t, qk, quantize_fn, qonly_fn)                                       \
+	void matmul_##name##_f32(const void *w, const float *restrict x, float *restrict y, int n,     \
+							 int k, quant_scratch *qs) {                                           \
+		int blocks_per_row = k / (qk);                                                             \
+		quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(xq_t));                           \
+		xq_t *xq = qs->q8_buf;                                                                     \
+		quantize_fn(x, xq, k);                                                                     \
+		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
+	}
+
+#define Q4_K_REPACKED_ROW_BYTES (Q4_K_REPACKED_GROUP_BYTES / Q4_K_REPACKED_ROWS)
+
+#define Q5_K_REPACKED_ROW_BYTES (Q5_K_REPACKED_GROUP_BYTES / Q5_K_REPACKED_ROWS)
+
 static inline uint16_t f32_to_f16(float f) {
 	return num_f32_to_f16(f);
 }
@@ -243,7 +279,6 @@ void dequant_bf16_row(const void *src, int n, float *dst);
 
 void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *dst);
 
-typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
 float rmsnorm_sum_sq(const float *x, int n);
@@ -569,46 +604,13 @@ static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t
 	}
 }
 
-static const int8_t kvalues_iq4nl[16] = {
-	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-};
-
-static const int8_t iq3_xxs_repacked_decode[16] = {
-	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
-};
-
 static inline uint8_t iq3_xxs_repacked_code(int v) {
 	return (uint8_t)(((((v < 0) ? -v : v) - 4) >> 3) | ((v < 0) ? 8 : 0));
 }
-
-static const int8_t iq2_repacked_decode[16] = {
-	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-};
 
 static inline uint8_t iq2_repacked_code(int v) {
 	const int a = (v < 0) ? -v : v;
 	return (uint8_t)(((a == 8) ? 0 : (a == 25) ? 1 : 2) | ((v < 0) ? 4 : 0));
 }
-
-typedef iq3_s_block iq3s_block;
-
-static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-
-static const int8_t iq3_s_repacked_decode[16] = {
-	1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15,
-};
-
-#define MATMUL_Q8_F32(name, xq_t, qk, quantize_fn, qonly_fn)                                       \
-	void matmul_##name##_f32(const void *w, const float *restrict x, float *restrict y, int n,     \
-							 int k, quant_scratch *qs) {                                           \
-		int blocks_per_row = k / (qk);                                                             \
-		quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(xq_t));                           \
-		xq_t *xq = qs->q8_buf;                                                                     \
-		quantize_fn(x, xq, k);                                                                     \
-		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
-	}
-
-#define Q4_K_REPACKED_ROW_BYTES (Q4_K_REPACKED_GROUP_BYTES / Q4_K_REPACKED_ROWS)
-#define Q5_K_REPACKED_ROW_BYTES (Q5_K_REPACKED_GROUP_BYTES / Q5_K_REPACKED_ROWS)
 
 #endif

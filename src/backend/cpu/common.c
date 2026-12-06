@@ -29,6 +29,154 @@
 #define CACHE_DEFAULT_L2 (512 * 1024)
 #define CACHE_MAX_INDEX 8
 
+#define KDA_L2_EPS_CANON 1e-6f
+#define MATMUL_KERNEL(wt, fn, q8) [(wt)] = {(qonly_fn)fn, wt, q8}
+#define GROUPED_KERNEL(wt, rows, fn) [(wt) - GGML_TYPE_Q8_0_REPACKED] = {wt, rows, fn}
+
+#define CPU_MATMUL_MIN_ROWS_PER_THREAD 32
+#define CPU_MATMUL_MULTI_MAX 8
+#define CPU_QUANTIZE_MIN_ROWS_PER_THREAD 8
+
+enum { FFN_ACTQ_TILE = 256 };
+
+typedef void (*qonly_fn)(const void *, const void *, size_t, float *, int, int, int, int);
+
+typedef struct {
+	const float *kf_base;
+	const float *vf_base;
+	uint8_t		*kd_u8;
+	uint8_t		*vd_u8;
+	uint16_t	*kd_u16;
+	uint16_t	*vd_u16;
+	size_t		 layer_base;
+	size_t		 blk_stride;
+	size_t		 kvh_stride;
+	size_t		 slot_start;
+	int			 in_row_stride;
+	int			 head_dim;
+	int			 n_active;
+	int			 is_q80;
+} cpu_kv_put_batch_job;
+
+typedef struct {
+	const float *x, *w;
+	float		*y;
+	int			 n;
+	float		 eps;
+} cpu_rmsnorm_batch_job;
+
+typedef struct {
+	const buffer *x;
+	const buffer *w;
+	buffer		 *y;
+	int			  n_heads, head_dim, row_stride;
+	float		  eps;
+	int			  noweight;
+} cpu_rmsnorm_row_batch_job;
+
+typedef struct {
+	float		*conv_out, *conv_state;
+	const float *mixed, *conv_w;
+	int			 conv_dim, conv_kernel, n_tokens, mixed_stride, history;
+} gdn_conv_job;
+
+typedef struct {
+	float		*state;
+	const float *conv;
+	const float *z;
+	const float *alpha;
+	const float *beta;
+	float		*out;
+	const float *dt;
+	const float *a;
+	const float *norm_w;
+	float		*scratch;
+	int			 n_tokens;
+	int			 conv_stride;
+	int			 z_stride;
+	int			 alpha_stride;
+	int			 beta_stride;
+	int			 out_stride;
+	int			 nkh;
+	int			 kd;
+	int			 vd;
+	int			 key_dim;
+	int			 scratch_stride;
+	float		 eps;
+} gdn_job;
+
+typedef struct {
+	qonly_fn qonly;
+	uint32_t w_type;
+	int		 q8_class;
+} matmul_kernel;
+
+typedef struct {
+	const void				 *W;
+	uint32_t				  w_type;
+	const void				 *xq;
+	const float				 *xf;
+	float					 *y;
+	int						  n, k, m;
+	size_t					  row_stride;
+	size_t					  xq_row_stride;
+	const float				 *bias;
+	const float				 *residual;
+	int						  group_rows;
+	const matmul_kernel		 *kernel;
+	const cpu_matmul_packing *packing;
+	const void				 *packed_xq;
+	size_t					  xq_row_stride_blocks;
+} cpu_matmul_job;
+
+typedef struct {
+	uint32_t	   w_type;
+	int			   group_rows;
+	tpool_chunk_fn chunk_fn;
+} grouped_matmul_kernel;
+
+typedef struct {
+	int			 q8_class;
+	const float *xf;
+	int			 k;
+	size_t		 row_stride;
+	uint8_t		*xq;
+} cpu_quantize_x_rows_job;
+
+typedef struct {
+	cpu_matmul_job jobs[CPU_MATMUL_MULTI_MAX];
+	int			   row_offset[CPU_MATMUL_MULTI_MAX + 1];
+	int			   n_matmuls;
+	int			   group_offset[CPU_MATMUL_MULTI_MAX + 1];
+	int			   group_rows;
+} cpu_matmul_multi_job;
+
+typedef struct {
+	const float *g, *u;
+	uint8_t		*xq;
+	int			 k;
+	size_t		 stride;
+	int			 activation;
+	int			 q8_class;
+} cpu_ffn_actq_job;
+
+typedef struct {
+	const uint64_t	*p;
+	int				 streams;
+	_Atomic uint64_t sum;
+} cpu_bw_job;
+
+#define REPACK_IDENTITY_ROWS(name, type) \
+	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
+											 int row_end, int k) {                                 \
+		size_t row = ggml_row_size(type, (size_t)k);                                               \
+		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
+			   (size_t)(row_end - row_begin) * row);                                               \
+	}
+
+static const int8_t q4_0_repacked_values[16] = {-8, -7, -6, -5, -4, -3, -2, -1,
+												0,	1,	2,	3,	4,	5,	6,	7};
+
 static int available_cpu_count(void) {
 #if defined(__linux__)
 	cpu_set_t set;
@@ -173,133 +321,6 @@ static cpu_cache_info cpu_info(void) {
 	info.n_cpus			= available_cpu_count();
 	return info;
 }
-
-#define CPU_MATMUL_MIN_ROWS_PER_THREAD 32
-#define CPU_MATMUL_MULTI_MAX 8
-#define CPU_QUANTIZE_MIN_ROWS_PER_THREAD 8
-
-enum { FFN_ACTQ_TILE = 256 };
-
-typedef void (*qonly_fn)(const void *, const void *, size_t, float *, int, int, int, int);
-
-typedef struct {
-	const float *kf_base;
-	const float *vf_base;
-	uint8_t		*kd_u8;
-	uint8_t		*vd_u8;
-	uint16_t	*kd_u16;
-	uint16_t	*vd_u16;
-	size_t		 layer_base;
-	size_t		 blk_stride;
-	size_t		 kvh_stride;
-	size_t		 slot_start;
-	int			 in_row_stride;
-	int			 head_dim;
-	int			 n_active;
-	int			 is_q80;
-} cpu_kv_put_batch_job;
-
-typedef struct {
-	const float *x, *w;
-	float		*y;
-	int			 n;
-	float		 eps;
-} cpu_rmsnorm_batch_job;
-
-typedef struct {
-	const buffer *x;
-	const buffer *w;
-	buffer		 *y;
-	int			  n_heads, head_dim, row_stride;
-	float		  eps;
-	int			  noweight;
-} cpu_rmsnorm_row_batch_job;
-
-typedef struct {
-	float		*conv_out, *conv_state;
-	const float *mixed, *conv_w;
-	int			 conv_dim, conv_kernel, n_tokens, mixed_stride, history;
-} gdn_conv_job;
-
-typedef struct {
-	float		*state;
-	const float *conv;
-	const float *z;
-	const float *alpha;
-	const float *beta;
-	float		*out;
-	const float *dt;
-	const float *a;
-	const float *norm_w;
-	float		*scratch;
-	int			 n_tokens;
-	int			 conv_stride;
-	int			 z_stride;
-	int			 alpha_stride;
-	int			 beta_stride;
-	int			 out_stride;
-	int			 nkh;
-	int			 kd;
-	int			 vd;
-	int			 key_dim;
-	int			 scratch_stride;
-	float		 eps;
-} gdn_job;
-
-typedef struct {
-	qonly_fn qonly;
-	uint32_t w_type;
-	int		 q8_class;
-} matmul_kernel;
-
-typedef struct {
-	const void				 *W;
-	uint32_t				  w_type;
-	const void				 *xq;
-	const float				 *xf;
-	float					 *y;
-	int						  n, k, m;
-	size_t					  row_stride;
-	size_t					  xq_row_stride;
-	const float				 *bias;
-	const float				 *residual;
-	int						  group_rows;
-	const matmul_kernel		 *kernel;
-	const cpu_matmul_packing *packing;
-	const void				 *packed_xq;
-	size_t					  xq_row_stride_blocks;
-} cpu_matmul_job;
-
-typedef struct {
-	uint32_t	   w_type;
-	int			   group_rows;
-	tpool_chunk_fn chunk_fn;
-} grouped_matmul_kernel;
-
-typedef struct {
-	int			 q8_class;
-	const float *xf;
-	int			 k;
-	size_t		 row_stride;
-	uint8_t		*xq;
-} cpu_quantize_x_rows_job;
-
-typedef struct {
-	cpu_matmul_job jobs[CPU_MATMUL_MULTI_MAX];
-	int			   row_offset[CPU_MATMUL_MULTI_MAX + 1];
-	int			   n_matmuls;
-	int			   group_offset[CPU_MATMUL_MULTI_MAX + 1];
-	int			   group_rows;
-} cpu_matmul_multi_job;
-
-typedef struct {
-	const float *g, *u;
-	uint8_t		*xq;
-	int			 k;
-	size_t		 stride;
-	int			 activation;
-	int			 q8_class;
-} cpu_ffn_actq_job;
 
 void dequant_q3_k_row(const void *blocks, size_t n_blocks, float *dst) {
 	const q3_k_block *b		 = blocks;
@@ -504,9 +525,6 @@ void dequant_q8_0_repacked_row(const void *repacked_buf, size_t n_blocks, float 
 		}
 	}
 }
-
-static const int8_t q4_0_repacked_values[16] = {-8, -7, -6, -5, -4, -3, -2, -1,
-												0,	1,	2,	3,	4,	5,	6,	7};
 
 static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *restrict xq,
 											   float *restrict y, int row_begin, int row_end, int k,
@@ -1629,14 +1647,6 @@ void cpu_kv_free(backend *self, buffer *k, buffer *v) {
 	cpu_buffer_free(self, v);
 }
 
-#define REPACK_IDENTITY_ROWS(name, type)                                                           \
-	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
-											 int row_end, int k) {                                 \
-		size_t row = ggml_row_size(type, (size_t)k);                                               \
-		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
-			   (size_t)(row_end - row_begin) * row);                                               \
-	}
-
 REPACK_IDENTITY_ROWS(repack_iq2_xxs_identity, GGML_TYPE_IQ2_XXS)
 REPACK_IDENTITY_ROWS(repack_iq2_s_identity, GGML_TYPE_IQ2_S)
 REPACK_IDENTITY_ROWS(repack_iq3_xxs_identity, GGML_TYPE_IQ3_XXS)
@@ -1774,12 +1784,6 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 		xfree(ws);
 	return st;
 }
-
-typedef struct {
-	const uint64_t	*p;
-	int				 streams;
-	_Atomic uint64_t sum;
-} cpu_bw_job;
 
 static void cpu_bw_read_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
@@ -2009,8 +2013,6 @@ void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h) {
 	for (int d = 0; d < a->v_head; d++)
 		out_h[d] = dot_f32(a->v_b_h + ((size_t)d * a->kv_lora), VKQ_latent, a->kv_lora) * S_inv;
 }
-
-#define KDA_L2_EPS_CANON 1e-6f
 
 void cpu_l2_normalize_heads(float *x, int n_heads, int head_dim) {
 	for (int h = 0; h < n_heads; h++) {
@@ -2651,8 +2653,6 @@ status_code cpu_partial_rope_qk(backend *self, buffer *q, buffer *k, int n_heads
 	return OK;
 }
 
-#define MATMUL_KERNEL(wt, fn, q8) [(wt)] = {(qonly_fn)fn, wt, q8}
-
 static const matmul_kernel k_kernel_by_type[GGML_TYPE_IQ4_XS_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_Q4_0, matmul_q4_q8_qonly_f32, 1),
 	MATMUL_KERNEL(GGML_TYPE_IQ4_NL, matmul_iq4_nl_q8_qonly_f32, 1),
@@ -2849,8 +2849,6 @@ static void cpu_matmul_groups_worker(int begin, int end, int tid, void *ctx) {
 		return;
 	cpu_matmul_rows_worker(row_begin, row_end, tid, ctx);
 }
-
-#define GROUPED_KERNEL(wt, rows, fn) [(wt) - GGML_TYPE_Q8_0_REPACKED] = {wt, rows, fn}
 
 static const grouped_matmul_kernel k_grouped_by_type[] = {
 	GROUPED_KERNEL(GGML_TYPE_Q8_0_REPACKED, Q8_0_REPACKED_ROWS, cpu_matmul_groups_worker),

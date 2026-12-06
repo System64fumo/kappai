@@ -29,6 +29,16 @@
 #define RKT_TILE_ROWS 16
 #define RKT_TILE_COLS 32
 
+#define RKT_QUANT_NTILE 2048
+#define RKT_QUANT_HILO_MAX_K 512
+#define RKT_QUANT_HEAD_ROWS 65536
+#define RKT_MAX_FUSE 8
+#define RKT_QUANT_MAX_CHILDREN RKT_MAX_FUSE
+#define RKT_QUANT_PREFILL_TOKENS 128
+#define RKT_QUANT_GROUP 480
+#define RKT_QUANT_REDUCE_MIN_BLOCKS 16
+#define RKT_QUANT_PACK_MIN_TOKENS 2
+
 #define RKT_FOLD_K_LEN RKT_K_ALIGN
 
 #define RKT_MAX_JOB_WEIGHT_BYTES ((size_t)12582912)
@@ -360,6 +370,43 @@ typedef struct {
 	slot_class			 queue_cls;
 } rkt_priv;
 
+typedef struct {
+	int		  n0;
+	int		  n;
+	int		  n_tasks;
+	rkt_bo	  in;
+	rkt_bo	  out;
+	rkt_bo	  out2;
+	rkt_bo	  wt;
+	rkt_bo	  reg;
+	rkt_bo	  reg2;
+	size_t	 *w_off;
+	size_t	 *out_off;
+	uint32_t *n_ops;
+	uint32_t *w_amounts;
+	uint8_t	 *w_comp;
+	rkt_bo	  pf_reg;
+	uint32_t *pf_n_ops;
+	size_t	  pf_cap;
+	int		  pf_tokens;
+	uint32_t  pf_in_dma;
+	uint32_t  pf_out_dma;
+	int		  kt_lo;
+	int		  kt_hi;
+} rkt_quant_core;
+
+struct rkt_quant {
+	int			   bits;
+	int			   group;
+	int			   n_ktiles;
+	int			   n64;
+	rkt_quant_core core[RKT_MAX_CORES];
+	float		  *s_w;
+	float		  *s_bias;
+	int16_t		  *corr;
+	int			   cross_split;
+};
+
 static inline uint16_t f32_to_f16_bits(float v) {
 	_Float16 h = (_Float16)v;
 	uint16_t bits;
@@ -408,53 +455,6 @@ static inline void *rkt_ptr(const buffer *b) {
 		rkt_native_settle();
 	return ptr;
 }
-
-#define RKT_QUANT_NTILE 2048
-#define RKT_QUANT_HILO_MAX_K 512
-#define RKT_QUANT_HEAD_ROWS 65536
-#define RKT_MAX_FUSE 8
-#define RKT_QUANT_MAX_CHILDREN RKT_MAX_FUSE
-#define RKT_QUANT_PREFILL_TOKENS 128
-#define RKT_QUANT_GROUP 480
-#define RKT_QUANT_REDUCE_MIN_BLOCKS 16
-#define RKT_QUANT_PACK_MIN_TOKENS 2
-
-typedef struct {
-	int		  n0;
-	int		  n;
-	int		  n_tasks;
-	rkt_bo	  in;
-	rkt_bo	  out;
-	rkt_bo	  out2;
-	rkt_bo	  wt;
-	rkt_bo	  reg;
-	rkt_bo	  reg2;
-	size_t	 *w_off;
-	size_t	 *out_off;
-	uint32_t *n_ops;
-	uint32_t *w_amounts;
-	uint8_t	 *w_comp;
-	rkt_bo	  pf_reg;
-	uint32_t *pf_n_ops;
-	size_t	  pf_cap;
-	int		  pf_tokens;
-	uint32_t  pf_in_dma;
-	uint32_t  pf_out_dma;
-	int		  kt_lo;
-	int		  kt_hi;
-} rkt_quant_core;
-
-struct rkt_quant {
-	int			   bits;
-	int			   group;
-	int			   n_ktiles;
-	int			   n64;
-	rkt_quant_core core[RKT_MAX_CORES];
-	float		  *s_w;
-	float		  *s_bias;
-	int16_t		  *corr;
-	int			   cross_split;
-};
 
 int			rkt_ensure_bo(rkt_priv *p, int core, size_t bytes, rkt_bo *bo);
 int			rkt_quant_type_bits(uint32_t type);

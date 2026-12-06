@@ -4,6 +4,81 @@
 
 #include <sys/sysinfo.h>
 
+#define RKT_PAR_MIN_ROWS 16
+
+typedef struct {
+	int status;
+	status_code (*fn)(void *ctx, int lo, int hi);
+	void *ctx;
+} par_job;
+
+typedef status_code (*row_source_fn)(void *ctx, int row, void *dst, float *tmp);
+
+typedef struct {
+	rkt_weight	 *w;
+	row_source_fn source;
+	void		 *ctx;
+	int			  only;
+} fill_job;
+
+typedef struct {
+	backend		  *host;
+	uint32_t	   type;
+	const uint8_t *data;
+	size_t		   row_bytes;
+	int			   k;
+	rkt_float_fmt  fmt;
+} gguf_rows;
+
+#define RKT_KV_MAGIC 0x524B5456u
+
+typedef struct {
+	rkt_weight *k;
+	rkt_weight *v;
+	int			hd;
+	int			kvh;
+	int			pos_pad;
+	int			hd_pad;
+} rkt_kv_slot;
+
+typedef struct {
+	uint32_t	 magic;
+	int			 n_slots;
+	rkt_kv_slot *slots;
+} rkt_kv;
+
+typedef struct {
+	rkt_priv		  *p;
+	const rkt_kv_slot *sl;
+	const float		  *qf;
+	float			  *outf;
+	size_t			   group_floats;
+	float			   scale;
+	int				   n_active;
+	int				   n_heads;
+	int				   n_groups;
+	int				   m;
+	int				   rows;
+	int				   span;
+	int				   span16;
+	int				   pos_start;
+	int				   window;
+	int				   head_dim;
+	int				   q_dim;
+} attn_job;
+
+typedef struct {
+	float *q;
+	float *out;
+	float *scores;
+	float *probs;
+} attn_head_buf;
+
+typedef struct {
+	const attn_job *j;
+	float		   *ws;
+} attn_sm_job;
+
 static int env_int(const char *name, int fallback, int lo, int hi) {
 	const char *e = getenv(name);
 	if (!e)
@@ -341,14 +416,6 @@ int rkt_flush_weight(rkt_priv *p, rkt_weight *w) {
 	return 1;
 }
 
-#define RKT_PAR_MIN_ROWS 16
-
-typedef struct {
-	int status;
-	status_code (*fn)(void *ctx, int lo, int hi);
-	void *ctx;
-} par_job;
-
 static void par_chunk(int begin, int end, int tid, void *arg) {
 	(void)tid;
 	par_job *j = arg;
@@ -364,15 +431,6 @@ status_code rkt_parallel_rows(int n, status_code (*fn)(void *ctx, int lo, int hi
 	tpool_parallel_for(tpool_fetch_pool(), n, RKT_PAR_MIN_ROWS, par_chunk, &job);
 	return (status_code)job.status;
 }
-
-typedef status_code (*row_source_fn)(void *ctx, int row, void *dst, float *tmp);
-
-typedef struct {
-	rkt_weight	 *w;
-	row_source_fn source;
-	void		 *ctx;
-	int			  only;
-} fill_job;
 
 static status_code fill_rows(void *arg, int lo, int hi) {
 	fill_job   *job = arg;
@@ -412,15 +470,6 @@ static status_code fill_weight(rkt_priv *p, rkt_weight *w, row_source_fn source,
 		s = ERR_IO;
 	return s;
 }
-
-typedef struct {
-	backend		  *host;
-	uint32_t	   type;
-	const uint8_t *data;
-	size_t		   row_bytes;
-	int			   k;
-	rkt_float_fmt  fmt;
-} gguf_rows;
 
 static status_code gguf_row_source(void *ctx, int row, void *dst, float *tmp) {
 	gguf_rows	  *q   = ctx;
@@ -569,23 +618,6 @@ void rkt_release_npu_state(rkt_priv *p, rkt_weight *w) {
 	w->kchunks	 = NULL;
 	w->n_kchunks = 0;
 }
-
-#define RKT_KV_MAGIC 0x524B5456u
-
-typedef struct {
-	rkt_weight *k;
-	rkt_weight *v;
-	int			hd;
-	int			kvh;
-	int			pos_pad;
-	int			hd_pad;
-} rkt_kv_slot;
-
-typedef struct {
-	uint32_t	 magic;
-	int			 n_slots;
-	rkt_kv_slot *slots;
-} rkt_kv;
 
 static int rkt_align_up(int v, int a) {
 	return (v + a - 1) / a * a;
@@ -2146,33 +2178,6 @@ static status_code rkt_attention_batch(backend *self, const buffer *q, const buf
 									   int flash_attn, float scale, int n_kv_heads_active, int m,
 									   int window);
 
-typedef struct {
-	rkt_priv		  *p;
-	const rkt_kv_slot *sl;
-	const float		  *qf;
-	float			  *outf;
-	size_t			   group_floats;
-	float			   scale;
-	int				   n_active;
-	int				   n_heads;
-	int				   n_groups;
-	int				   m;
-	int				   rows;
-	int				   span;
-	int				   span16;
-	int				   pos_start;
-	int				   window;
-	int				   head_dim;
-	int				   q_dim;
-} attn_job;
-
-typedef struct {
-	float *q;
-	float *out;
-	float *scores;
-	float *probs;
-} attn_head_buf;
-
 static attn_head_buf attn_head(const attn_job *j, float *ws, int i) {
 	float *q	  = ws + (size_t)i * j->group_floats;
 	float *scores = q + (size_t)2 * j->rows * j->q_dim;
@@ -2213,11 +2218,6 @@ static status_code attn_enqueue_scores(const attn_job *j, float *ws, int g0, int
 	}
 	return OK;
 }
-
-typedef struct {
-	const attn_job *j;
-	float		   *ws;
-} attn_sm_job;
 
 static void attn_softmax_rows(int lo, int hi, int tid, void *arg) {
 	(void)tid;

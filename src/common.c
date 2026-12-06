@@ -25,6 +25,28 @@
 #include <malloc.h>
 #endif
 
+typedef struct {
+	void   *ptr;
+	size_t	size;
+	uint8_t cls;
+	uint8_t state;
+	bool	mapped;
+} mem_entry;
+
+enum {
+	MEM_ENTRY_EMPTY = 0,
+	MEM_ENTRY_USED,
+	MEM_ENTRY_TOMB,
+};
+
+static mem_entry	  *g_mem_entries;
+static size_t		   g_mem_cap;
+static size_t		   g_mem_used;
+static size_t		   g_mem_tombs;
+static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t  g_mem_class_bytes[3];
+static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
+
 int mkdir_p(const char *path, char *err, size_t errlen) {
 	char tmp[PATH_MAX];
 	if (snprintf(tmp, sizeof(tmp), "%s", path) >= (int)sizeof(tmp)) {
@@ -88,28 +110,6 @@ void oom_abort(size_t bytes) {
 #endif
 	abort();
 }
-
-typedef struct {
-	void   *ptr;
-	size_t	size;
-	uint8_t cls;
-	uint8_t state;
-	bool	mapped;
-} mem_entry;
-
-enum {
-	MEM_ENTRY_EMPTY = 0,
-	MEM_ENTRY_USED,
-	MEM_ENTRY_TOMB,
-};
-
-static mem_entry	  *g_mem_entries;
-static size_t		   g_mem_cap;
-static size_t		   g_mem_used;
-static size_t		   g_mem_tombs;
-static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic size_t  g_mem_class_bytes[3];
-static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
 
 static size_t mem_alloc_size(void *p, size_t requested) {
 #if HAVE_MALLOC

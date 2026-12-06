@@ -37,6 +37,17 @@
 #define HF_JSON_TIMEOUT 30
 #define HF_HEADER_TIMEOUT 120
 
+#define HF_PANEL_W 42
+#define HF_PANEL_MIN_COLS 96
+#define HF_TAGS_MAX 192
+#define HF_PIPELINE_MAX 48
+#define HF_DATE_LEN 10
+#define HF_QUERY_MAX 160
+#define HF_LIST_TOP 3
+#define HF_DISK_TAG_W 12
+#define HF_META_CACHE 8
+#define HF_KEY_TIMEOUT_MS 500
+
 typedef struct {
 	pid_t pid;
 	int	  out_fd;
@@ -49,6 +60,220 @@ typedef struct {
 	char   quant[HF_QUANT_MAX];
 	char   label[HF_LABEL_MAX];
 } hf_entry;
+
+typedef struct {
+	bool (*enough)(const unsigned char *buf, size_t len, void *ud);
+	bool (*tick)(size_t used, void *ud);
+	void *ud;
+} fetch_hooks;
+
+typedef struct {
+	char	  pipeline[HF_PIPELINE_MAX];
+	char	  arch[HF_META_ARCH_MAX];
+	long long params;
+	long long ctx;
+	int		  hidden;
+} hf_repo_info;
+
+typedef struct {
+	char	  name[HF_NAME_MAX];
+	long long downloads;
+	long long likes;
+	char	  pipeline[HF_PIPELINE_MAX];
+	char	  created[HF_DATE_LEN + 1];
+	char	  tags[HF_TAGS_MAX];
+	char	  label[HF_LABEL_MAX];
+} hf_model;
+
+typedef struct {
+	bool   active;
+	char   file[HF_NAME_MAX];
+	int	   index;
+	int	   total;
+	size_t done;
+	size_t expected;
+	double speed;
+} hf_progress;
+
+typedef struct {
+	char	file[HF_NAME_MAX];
+	hf_meta meta;
+	bool	ok;
+} hf_meta_entry;
+
+enum { MODAL_NONE, MODAL_LOADING, MODAL_CONFIRM, MODAL_DOWNLOAD };
+
+enum { TAB_SEARCH, TAB_FILES, TAB_COUNT };
+
+typedef enum { DISK_NONE, DISK_PARTIAL, DISK_FULL } disk_state;
+typedef enum { DL_OK, DL_CANCELLED, DL_FAILED } dl_result;
+
+typedef struct {
+	int			  tab;
+	char		  query[HF_QUERY_MAX];
+	hf_model	 *models;
+	int			  n_models;
+	int			  model_sel;
+	int			  model_top;
+	char		  repo[HF_NAME_MAX];
+	hf_entry	 *files;
+	int			  n_files;
+	int			  file_sel;
+	int			  file_top;
+	hf_progress	  progress;
+	hf_repo_info  info;
+	int			  type_idx;
+	hf_meta		  meta;
+	bool		  meta_ok;
+	char		  meta_err[SC_ERR_MAX];
+	hf_meta_entry cache[HF_META_CACHE];
+	int			  cache_n;
+	int			  cache_next;
+	int			  downloaded;
+	int			  modal;
+	int			  focus;
+	size_t		  loading_bytes;
+	int			  spinner;
+	int			  group[HF_MAX_FILES];
+	int			  group_count;
+	char		  status[SC_ERR_MAX];
+	int			  status_kind;
+} hf_page;
+
+typedef struct {
+	const char *pipeline;
+	int			type;
+} type_rule;
+
+static const type_rule TYPE_RULES[] = {
+	{"text-generation", 0},
+	{"text2text-generation", 0},
+	{"image-text-to-text", 0},
+	{"question-answering", 0},
+	{"summarization", 0},
+	{"translation", 0},
+	{"text-to-image", 1},
+	{"image-to-image", 1},
+	{"text-to-video", 1},
+	{"image-to-video", 1},
+	{"unconditional-image-generation", 1},
+	{"automatic-speech-recognition", 2},
+	{"text-to-speech", 2},
+	{"text-to-audio", 2},
+	{"audio-to-audio", 2},
+	{"feature-extraction", 3},
+	{"sentence-similarity", 3},
+	{"reinforcement-learning", 4},
+	{"robotics", 4},
+};
+
+static int type_from_pipeline(const char *pipeline) {
+	for (size_t i = 0; i < sizeof(TYPE_RULES) / sizeof(TYPE_RULES[0]); i++)
+		if (strcmp(TYPE_RULES[i].pipeline, pipeline) == 0)
+			return TYPE_RULES[i].type;
+	return MODEL_TYPE_OTHER;
+}
+
+static double now_seconds(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static size_t file_size(const char *path) {
+	struct stat st;
+	return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
+}
+
+static void sanitize_dir(const char *in, char *out, size_t cap) {
+	size_t n = 0;
+	for (; *in && n + 1 < cap; in++) {
+		char c	 = (char)tolower((unsigned char)*in);
+		out[n++] = isalnum((unsigned char)c) || c == '.' ? c : '-';
+	}
+	out[n] = '\0';
+	if (!out[0])
+		snprintf(out, cap, "unknown");
+}
+
+static void arch_dir(const hf_page *pg, char *out, size_t cap) {
+	const char *arch = pg->info.arch[0] ? pg->info.arch : pg->meta_ok ? pg->meta.arch : "";
+	sanitize_dir(arch, out, cap);
+}
+
+static int dest_rel(const hf_page *pg, const char *name, char *out, size_t cap) {
+	char arch[HF_META_ARCH_MAX];
+	arch_dir(pg, arch, sizeof(arch));
+	return snprintf(out, cap, "%s/%s/%s", MODEL_TYPE_NAMES[pg->type_idx], arch, name) < (int)cap
+			   ? 0
+			   : -1;
+}
+
+static int dest_path(const hf_page *pg, const char *name, char *dest, size_t cap) {
+	char rel[SC_PATH_MAX];
+	if (dest_rel(pg, name, rel, sizeof(rel)) < 0)
+		return -1;
+	const char *base	 = tui_models_dir();
+	size_t		base_len = strlen(base);
+	size_t		rel_len	 = strlen(rel);
+	if (base_len + rel_len + 2 > cap)
+		return -1;
+	memcpy(dest, base, base_len);
+	dest[base_len] = '/';
+	memcpy(dest + base_len + 1, rel, rel_len + 1);
+	return 0;
+}
+
+static void set_status(hf_page *pg, int kind, const char *msg) {
+	size_t n = strlen(msg);
+	if (n >= sizeof(pg->status))
+		n = sizeof(pg->status) - 1;
+	memcpy(pg->status, msg, n);
+	pg->status[n]	= '\0';
+	pg->status_kind = kind;
+}
+
+static bool tab_visible(const hf_page *pg, int tab) {
+	return tab == TAB_SEARCH || pg->repo[0];
+}
+
+static int put_wrapped(int y, int x, int w, const char *text, chtype attr) {
+	int lines = ui_wrap_count(text, w);
+	if (y + lines <= LINES - 2)
+		ui_draw_wrapped(y, x, w, text, attr);
+	return y + lines;
+}
+
+static int put_field(int y, int x, int w, const char *label, const char *value) {
+	char line[HF_LABEL_MAX];
+	snprintf(line, sizeof(line), "%-11s %s", label, value);
+	return put_wrapped(y, x, w, line, 0);
+}
+
+static void draw_tabs(const hf_page *pg) {
+	static const char *const names[TAB_COUNT] = {"search", "files"};
+	int						 tx				  = 2;
+	for (int t = 0; t < TAB_COUNT; t++) {
+		if (!tab_visible(pg, t))
+			continue;
+		char label[48];
+		snprintf(label, sizeof(label), " %s ", names[t]);
+		ui_putn(0, tx, label, (int)strlen(label),
+				t == pg->tab ? (A_REVERSE | A_BOLD) : ui_attr(UI_DIM));
+		tx += (int)strlen(label) + 2;
+	}
+	move(1, 1);
+	attron(ui_attr(UI_DIM));
+	for (int i = 1; i < COLS - 1; i++)
+		addch(ACS_HLINE);
+	attroff(ui_attr(UI_DIM));
+}
+
+static const char *model_label(const hf_page *pg, int i) {
+	return pg->models[i].label;
+}
+
+
 
 static void url_encode(const char *in, char *out, size_t cap) {
 	size_t n = 0;
@@ -147,12 +372,6 @@ static void trim_text(char *s) {
 	while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' '))
 		s[--n] = '\0';
 }
-
-typedef struct {
-	bool (*enough)(const unsigned char *buf, size_t len, void *ud);
-	bool (*tick)(size_t used, void *ud);
-	void *ud;
-} fetch_hooks;
 
 static void fetch_abort(hf_proc *p, char *buf, char *err, size_t errlen) {
 	proc_kill(p);
@@ -256,87 +475,6 @@ static json_object *fetch_json(const char *url, json_type type, char *err, size_
 	}
 	return root;
 }
-
-#define HF_PANEL_W 42
-#define HF_PANEL_MIN_COLS 96
-#define HF_TAGS_MAX 192
-#define HF_PIPELINE_MAX 48
-#define HF_DATE_LEN 10
-#define HF_QUERY_MAX 160
-#define HF_LIST_TOP 3
-#define HF_DISK_TAG_W 12
-#define HF_META_CACHE 8
-#define HF_KEY_TIMEOUT_MS 500
-
-typedef struct {
-	char	  pipeline[HF_PIPELINE_MAX];
-	char	  arch[HF_META_ARCH_MAX];
-	long long params;
-	long long ctx;
-	int		  hidden;
-} hf_repo_info;
-
-typedef struct {
-	char	  name[HF_NAME_MAX];
-	long long downloads;
-	long long likes;
-	char	  pipeline[HF_PIPELINE_MAX];
-	char	  created[HF_DATE_LEN + 1];
-	char	  tags[HF_TAGS_MAX];
-	char	  label[HF_LABEL_MAX];
-} hf_model;
-
-typedef struct {
-	bool   active;
-	char   file[HF_NAME_MAX];
-	int	   index;
-	int	   total;
-	size_t done;
-	size_t expected;
-	double speed;
-} hf_progress;
-
-typedef struct {
-	char	file[HF_NAME_MAX];
-	hf_meta meta;
-	bool	ok;
-} hf_meta_entry;
-
-enum { MODAL_NONE, MODAL_LOADING, MODAL_CONFIRM, MODAL_DOWNLOAD };
-
-typedef struct {
-	int			  tab;
-	char		  query[HF_QUERY_MAX];
-	hf_model	 *models;
-	int			  n_models;
-	int			  model_sel;
-	int			  model_top;
-	char		  repo[HF_NAME_MAX];
-	hf_entry	 *files;
-	int			  n_files;
-	int			  file_sel;
-	int			  file_top;
-	hf_progress	  progress;
-	hf_repo_info  info;
-	int			  type_idx;
-	hf_meta		  meta;
-	bool		  meta_ok;
-	char		  meta_err[SC_ERR_MAX];
-	hf_meta_entry cache[HF_META_CACHE];
-	int			  cache_n;
-	int			  cache_next;
-	int			  downloaded;
-	int			  modal;
-	int			  focus;
-	size_t		  loading_bytes;
-	int			  spinner;
-	int			  group[HF_MAX_FILES];
-	int			  group_count;
-	char		  status[SC_ERR_MAX];
-	int			  status_kind;
-} hf_page;
-
-enum { TAB_SEARCH, TAB_FILES, TAB_COUNT };
 
 static bool tag_is_noise(const char *tag) {
 	return strncmp(tag, "region:", 7) == 0 || strcmp(tag, "gguf") == 0 ||
@@ -506,144 +644,9 @@ static int pick_group(const hf_entry *files, int n, int chosen, int *group) {
 	return count;
 }
 
-typedef struct {
-	const char *pipeline;
-	int			type;
-} type_rule;
-
-static const type_rule TYPE_RULES[] = {
-	{"text-generation", 0},
-	{"text2text-generation", 0},
-	{"image-text-to-text", 0},
-	{"question-answering", 0},
-	{"summarization", 0},
-	{"translation", 0},
-	{"text-to-image", 1},
-	{"image-to-image", 1},
-	{"text-to-video", 1},
-	{"image-to-video", 1},
-	{"unconditional-image-generation", 1},
-	{"automatic-speech-recognition", 2},
-	{"text-to-speech", 2},
-	{"text-to-audio", 2},
-	{"audio-to-audio", 2},
-	{"feature-extraction", 3},
-	{"sentence-similarity", 3},
-	{"reinforcement-learning", 4},
-	{"robotics", 4},
-};
-
-static int type_from_pipeline(const char *pipeline) {
-	for (size_t i = 0; i < sizeof(TYPE_RULES) / sizeof(TYPE_RULES[0]); i++)
-		if (strcmp(TYPE_RULES[i].pipeline, pipeline) == 0)
-			return TYPE_RULES[i].type;
-	return MODEL_TYPE_OTHER;
-}
-
-static double now_seconds(void) {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
-static size_t file_size(const char *path) {
-	struct stat st;
-	return stat(path, &st) == 0 ? (size_t)st.st_size : 0;
-}
-
-static void sanitize_dir(const char *in, char *out, size_t cap) {
-	size_t n = 0;
-	for (; *in && n + 1 < cap; in++) {
-		char c	 = (char)tolower((unsigned char)*in);
-		out[n++] = isalnum((unsigned char)c) || c == '.' ? c : '-';
-	}
-	out[n] = '\0';
-	if (!out[0])
-		snprintf(out, cap, "unknown");
-}
-
-static void arch_dir(const hf_page *pg, char *out, size_t cap) {
-	const char *arch = pg->info.arch[0] ? pg->info.arch : pg->meta_ok ? pg->meta.arch : "";
-	sanitize_dir(arch, out, cap);
-}
-
-static int dest_rel(const hf_page *pg, const char *name, char *out, size_t cap) {
-	char arch[HF_META_ARCH_MAX];
-	arch_dir(pg, arch, sizeof(arch));
-	return snprintf(out, cap, "%s/%s/%s", MODEL_TYPE_NAMES[pg->type_idx], arch, name) < (int)cap
-			   ? 0
-			   : -1;
-}
-
-static int dest_path(const hf_page *pg, const char *name, char *dest, size_t cap) {
-	char rel[SC_PATH_MAX];
-	if (dest_rel(pg, name, rel, sizeof(rel)) < 0)
-		return -1;
-	const char *base	 = tui_models_dir();
-	size_t		base_len = strlen(base);
-	size_t		rel_len	 = strlen(rel);
-	if (base_len + rel_len + 2 > cap)
-		return -1;
-	memcpy(dest, base, base_len);
-	dest[base_len] = '/';
-	memcpy(dest + base_len + 1, rel, rel_len + 1);
-	return 0;
-}
-
-static void set_status(hf_page *pg, int kind, const char *msg) {
-	size_t n = strlen(msg);
-	if (n >= sizeof(pg->status))
-		n = sizeof(pg->status) - 1;
-	memcpy(pg->status, msg, n);
-	pg->status[n]	= '\0';
-	pg->status_kind = kind;
-}
-
-static bool tab_visible(const hf_page *pg, int tab) {
-	return tab == TAB_SEARCH || pg->repo[0];
-}
-
-static int put_wrapped(int y, int x, int w, const char *text, chtype attr) {
-	int lines = ui_wrap_count(text, w);
-	if (y + lines <= LINES - 2)
-		ui_draw_wrapped(y, x, w, text, attr);
-	return y + lines;
-}
-
-static int put_field(int y, int x, int w, const char *label, const char *value) {
-	char line[HF_LABEL_MAX];
-	snprintf(line, sizeof(line), "%-11s %s", label, value);
-	return put_wrapped(y, x, w, line, 0);
-}
-
-static void draw_tabs(const hf_page *pg) {
-	static const char *const names[TAB_COUNT] = {"search", "files"};
-	int						 tx				  = 2;
-	for (int t = 0; t < TAB_COUNT; t++) {
-		if (!tab_visible(pg, t))
-			continue;
-		char label[48];
-		snprintf(label, sizeof(label), " %s ", names[t]);
-		ui_putn(0, tx, label, (int)strlen(label),
-				t == pg->tab ? (A_REVERSE | A_BOLD) : ui_attr(UI_DIM));
-		tx += (int)strlen(label) + 2;
-	}
-	move(1, 1);
-	attron(ui_attr(UI_DIM));
-	for (int i = 1; i < COLS - 1; i++)
-		addch(ACS_HLINE);
-	attroff(ui_attr(UI_DIM));
-}
-
-static const char *model_label(const hf_page *pg, int i) {
-	return pg->models[i].label;
-}
-
 static const char *file_label(const hf_page *pg, int i) {
 	return pg->files[i].label;
 }
-
-typedef enum { DISK_NONE, DISK_PARTIAL, DISK_FULL } disk_state;
 
 static disk_state file_disk_state(const hf_page *pg, const hf_entry *f, int *percent) {
 	char dest[SC_PATH_MAX];
@@ -1095,8 +1098,6 @@ static void page_draw(const hf_page *pg) {
 	draw_modal(pg);
 	refresh();
 }
-
-typedef enum { DL_OK, DL_CANCELLED, DL_FAILED } dl_result;
 
 static dl_result download_one(hf_page *pg, const hf_entry *f, const char *dest,
 							  size_t finished_before, char *err, size_t errlen) {

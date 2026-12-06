@@ -10,6 +10,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#define ATTN_DEC_WG 64
+
 typedef struct {
 	const float *qf;
 	float		*outf;
@@ -28,6 +30,23 @@ typedef struct {
 	int			 pos;
 	float		 scale;
 } cpu_attn_mla_job;
+
+typedef struct {
+	float		*state;
+	const float *q, *k, *v, *g, *beta;
+	float		*out;
+	int			 head_dim;
+} kda_job;
+
+typedef struct {
+	const float *q_abs;
+	const float *cache;
+	const float *v_b;
+	float		*out;
+	float		*scratch;
+	int			 n_pos, kv_lora, v_head, scratch_stride;
+	float		 scale;
+} mla_job;
 
 static const cpu_features g_features;
 
@@ -943,23 +962,6 @@ static void cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, 
 	}
 }
 
-typedef struct {
-	float		*state;
-	const float *q, *k, *v, *g, *beta;
-	float		*out;
-	int			 head_dim;
-} kda_job;
-
-typedef struct {
-	const float *q_abs;
-	const float *cache;
-	const float *v_b;
-	float		*out;
-	float		*scratch;
-	int			 n_pos, kv_lora, v_head, scratch_stride;
-	float		 scale;
-} mla_job;
-
 static void l2_normalize_heads(float *x, int n_heads, int head_dim) {
 	cpu_l2_normalize_heads(x, n_heads, head_dim);
 }
@@ -1144,8 +1146,6 @@ status_code cpu_hc_post(backend *self, const hc_post_host_desc *d) {
 }
 
 CPU_BACKEND_REGISTER("cpu_scalar", cpu_scalar_ctor, 0, NULL, cpu_init)
-
-#define ATTN_DEC_WG 64
 
 static inline float attn_dec_score_c(const float *restrict qh, const uint16_t *restrict kt,
 									 int dim) {

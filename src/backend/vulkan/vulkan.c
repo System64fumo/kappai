@@ -449,136 +449,6 @@ typedef struct {
 	} debug;
 } vk_priv;
 
-static inline uint32_t vk_f32_to_bits(float f) {
-	union {
-		float	 v;
-		uint32_t b;
-	} u = {.v = f};
-	return u.b;
-}
-
-static inline float vk_f32_from_bits(uint32_t b) {
-	union {
-		uint32_t b;
-		float	 v;
-	} u = {.b = b};
-	return u.v;
-}
-
-static const size_t vk_simple_pipeline_offsets[] = {
-	offsetof(vk_priv, p_hc_init),
-	offsetof(vk_priv, p_hc_final),
-	offsetof(vk_priv, p_hc_post),
-	offsetof(vk_priv, p_hc_pre_coef),
-	offsetof(vk_priv, p_hc_pre_mix),
-	offsetof(vk_priv, p_kda_conv),
-	offsetof(vk_priv, p_kda_l2norm),
-	offsetof(vk_priv, p_kda_gate),
-	offsetof(vk_priv, p_kda_delta),
-	offsetof(vk_priv, p_kda_out),
-	offsetof(vk_priv, p_mla_absorb_q),
-	offsetof(vk_priv, p_mla_absorb_attn),
-	offsetof(vk_priv, p_mla_kv_put),
-	offsetof(vk_priv, p_mla_attention),
-	offsetof(vk_priv, p_gdn_conv),
-	offsetof(vk_priv, p_gdn_heads),
-	offsetof(vk_priv, p_shortconv),
-	offsetof(vk_priv, p_kv_put),
-	offsetof(vk_priv, p_kv_shift_gather),
-	offsetof(vk_priv, p_embd_lookup),
-	offsetof(vk_priv, p_argmax),
-	offsetof(vk_priv, p_argmax_reduce),
-	offsetof(vk_priv, p_sample_topk),
-	offsetof(vk_priv, p_sample_final),
-	offsetof(vk_priv, p_sample_penalty),
-	offsetof(vk_priv, p_sample_radix_hist),
-	offsetof(vk_priv, p_sample_radix_select),
-	offsetof(vk_priv, p_sample_gather),
-	offsetof(vk_priv, p_sample_large_final),
-	offsetof(vk_priv, p_sample_full_sum),
-	offsetof(vk_priv, p_sample_full_draw),
-	offsetof(vk_priv, p_moe_gather),
-	offsetof(vk_priv, p_moe_router),
-	offsetof(vk_priv, p_moe_combine),
-	offsetof(vk_priv, p_matmul_q4_0_batch),
-	offsetof(vk_priv, p_matmul_q4_0_dual_batch),
-	offsetof(vk_priv, p_matmul_q4_0_triple_batch),
-	offsetof(vk_priv, p_matmul_q4_1_batch),
-	offsetof(vk_priv, p_matmul_q5_0_batch),
-	offsetof(vk_priv, p_matmul_q5_1_batch),
-	offsetof(vk_priv, p_matmul_q8_0_batch),
-	offsetof(vk_priv, p_matmul_q4_k_batch),
-	offsetof(vk_priv, p_matmul_q4_k_dual_batch),
-	offsetof(vk_priv, p_matmul_q5_k_batch),
-	offsetof(vk_priv, p_matmul_q6_k_batch),
-	offsetof(vk_priv, p_matmul_q6_k_dual_batch),
-	offsetof(vk_priv, p_matmul_iq3_s_batch),
-	offsetof(vk_priv, p_matmul_iq2_s_batch),
-	offsetof(vk_priv, p_matmul_iq2_xxs_batch),
-	offsetof(vk_priv, p_matmul_iq3_xxs_batch),
-	offsetof(vk_priv, p_matmul_iq4_xs_batch),
-	offsetof(vk_priv, p_matmul_f32_batch),
-	offsetof(vk_priv, p_matmul_f16_batch),
-	offsetof(vk_priv, p_matmul_bf16_batch),
-	offsetof(vk_priv, p_matmul_f32_wide_batch),
-	offsetof(vk_priv, p_matmul_f16_wide_batch),
-	offsetof(vk_priv, p_matmul_bf16_wide_batch),
-	offsetof(vk_priv, p_matmul_iq4_nl_batch),
-	offsetof(vk_priv, p_rmsnorm_batch),
-	offsetof(vk_priv, p_rmsnorm_sg_batch),
-	offsetof(vk_priv, p_rmsnorm_noweight_batch),
-	offsetof(vk_priv, p_rmsnorm_noweight_sg_batch),
-	offsetof(vk_priv, p_rmsnorm_per_head_batch),
-	offsetof(vk_priv, p_rmsnorm_per_head_sg_batch),
-	offsetof(vk_priv, p_rmsnorm_noweight_per_head_batch),
-	offsetof(vk_priv, p_rmsnorm_noweight_per_head_sg_batch),
-	offsetof(vk_priv, p_rmsnorm_add_batch),
-	offsetof(vk_priv, p_rmsnorm_sg_quant),
-	offsetof(vk_priv, p_rmsnorm_add_norm),
-	offsetof(vk_priv, p_rope_batch),
-	offsetof(vk_priv, p_rope_ext_batch),
-	offsetof(vk_priv, p_qk_norm_rope),
-	offsetof(vk_priv, p_rope_qk_batch),
-	offsetof(vk_priv, p_dequant),
-	offsetof(vk_priv, p_mem_read),
-	offsetof(vk_priv, p_ffn_activate_batch),
-	offsetof(vk_priv, p_ffn_activate_fused_batch),
-	offsetof(vk_priv, p_elementwise_batch),
-};
-
-static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed);
-
-static status_code vk_ensure_staging_cap(vk_priv *p, size_t need);
-static void		   vk_kv_store_free(vk_priv *p, vk_kv_store *store);
-static void		   vk_dirty_clear(vk_priv *p);
-
-static void vk_reads_clear(vk_priv *p) {
-	p->n_read		 = 0;
-	p->read_overflow = 0;
-}
-
-static int vk_reads_has(const vk_priv *p, VkBuffer buf) {
-	if (p->read_overflow)
-		return 1;
-	for (int i = 0; i < p->n_read; i++)
-		if (p->read_set[i] == buf)
-			return 1;
-	return 0;
-}
-
-static void vk_reads_add(vk_priv *p, VkBuffer buf) {
-	if (vk_reads_has(p, buf))
-		return;
-	if (p->n_read == VK_READ_SET_CAP)
-		p->read_overflow = 1;
-	else
-		p->read_set[p->n_read++] = buf;
-}
-
-static status_code vk_timeline_wait(vk_priv *p, uint64_t value);
-static void		   vk_timeline_poll(vk_priv *p);
-static int		   vk_timeline_done(vk_priv *p, uint64_t value);
-
 #define VK_SUBALLOC_BLOCK_SIZE (64ull << 20)
 #define VK_SUBALLOC_MAX_REQ (4ull << 20)
 #define VK_SUBALLOC_MAX_BLOCKS 8
@@ -663,6 +533,247 @@ static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
 	 32},
 };
 
+#define VK_WEIGHT_TAIL_PAD 32
+
+#define VK_WEIGHT_STAGE_CHUNK_BYTES ((size_t)(32 << 20))
+#define VK_WEIGHT_STAGE_BATCH_BYTES ((size_t)(64 << 20))
+
+#define FLASH_MAX_DPL 16
+#define FLASH_MAX_SPLIT 64
+#define FLASH_K_PAD 4
+
+#define VK_DENSE_ATTN_MAX_HEAD_DIM 2048
+
+#define VK_DEVICE_IDENTITY_CAP 48
+
+typedef struct {
+	int			uma;
+	status_code identity_rc;
+	char		identity[VK_DEVICE_IDENTITY_CAP];
+} vk_device_info;
+
+static pthread_once_t  g_device_infos_once = PTHREAD_ONCE_INIT;
+static vk_device_info *g_device_infos;
+static int			   g_device_total;
+
+#define VK_PIPE_OPT(field, shader, bindings, push)                                                 \
+	do {                                                                                           \
+		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
+		if (s == OK)                                                                               \
+			p->p_##field.name = #field;                                                            \
+	} while (0)
+
+#define VK_PIPE(field, shader, bindings, push)                                                     \
+	do {                                                                                           \
+		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
+		if (s != OK)                                                                               \
+			return s;                                                                              \
+		p->p_##field.name = #field;                                                                \
+	} while (0)
+
+#define VK_CREATE_BATCH_MATMUL_FIELD(field, spv_prefix, n_bind, push_sz, spec_arr)                 \
+	do {                                                                                           \
+		s = vk_create_pipeline_spec(p, shader_##spv_prefix##_batch_spv,                            \
+									shader_##spv_prefix##_batch_spv_len, n_bind, push_sz,          \
+									spec_arr, sizeof(spec_arr), &p->p_matmul_##field##_batch);     \
+		if (s != OK)                                                                               \
+			WARN("vulkan: failed to create " #spv_prefix "_batch pipeline");                       \
+		else                                                                                       \
+			p->p_matmul_##field##_batch.name = #spv_prefix "_batch";                               \
+	} while (0)
+
+#define VK_CREATE_BATCH_MATMUL_NMAT(qname, spv_prefix, variant, n_bind, push_sz, spec_arr)         \
+	do {                                                                                           \
+		s = vk_create_pipeline_spec(p, shader_##spv_prefix##_##variant##_batch_spv,                \
+									shader_##spv_prefix##_##variant##_batch_spv_len, n_bind,       \
+									push_sz, spec_arr, sizeof(spec_arr),                           \
+									&p->p_matmul_##qname##_##variant##_batch);                     \
+		if (s != OK)                                                                               \
+			WARN("vulkan: failed to create " #spv_prefix "_" #variant "_batch pipeline");          \
+		else                                                                                       \
+			p->p_matmul_##qname##_##variant##_batch.name = #spv_prefix "_" #variant "_batch";      \
+	} while (0)
+
+#define VK_CREATE_BATCH_MATMUL_DUAL(qname, spv_prefix, n_bind, push_sz, spec_arr)                  \
+	VK_CREATE_BATCH_MATMUL_NMAT(qname, spv_prefix, dual, n_bind, push_sz, spec_arr)
+
+#define VK_SAMPLE_CHUNK 2048
+#define VK_SAMPLE_MAX_GROUPS 128
+#define VK_SAMPLE_HIST_STRIDE (DEVICE_SAMPLE_HIST_CAP + 2)
+#define VK_SAMPLE_STATE_WORDS 1024
+
+#define VK_HC_MAX 8
+#define VK_KDA_MAX_HIST 8
+#define VK_KDA_L2_EPS 1e-6f
+#define VK_MLA_MAX_LORA 1024
+#define VK_MLA_MAX_KV_LORA 512
+#define VK_MLA_MAX_QK_HEAD 512
+#define VK_GDN_MAX_VD 512
+
+typedef struct {
+	vk_buf *kb;
+	vk_buf *vb;
+	size_t	first_off;
+	size_t	head_stride;
+	size_t	head_bytes;
+	int		n_heads;
+} vk_kv_range;
+
+typedef struct {
+	int32_t n0, n1, n2, k, m, res_mode;
+} vk_matmul_push;
+
+typedef struct {
+	vk_priv					   *p;
+	vk_buf					   *logits;
+	VkDeviceSize				logits_off;
+	const device_sample_params *params;
+	int							n;
+	int							chunk;
+	int							groups;
+	int							slot;
+	int							hist_base;
+} vk_sample_ctx;
+
+typedef struct {
+	buffer q, k, v, g, o, g2;
+	buffer tmp_f, tmp_g, beta;
+} vk_kda_scratch;
+
+typedef struct {
+	buffer conv_out;
+} vk_gdn_scratch;
+
+static const size_t vk_simple_pipeline_offsets[] = {
+	offsetof(vk_priv, p_hc_init),
+	offsetof(vk_priv, p_hc_final),
+	offsetof(vk_priv, p_hc_post),
+	offsetof(vk_priv, p_hc_pre_coef),
+	offsetof(vk_priv, p_hc_pre_mix),
+	offsetof(vk_priv, p_kda_conv),
+	offsetof(vk_priv, p_kda_l2norm),
+	offsetof(vk_priv, p_kda_gate),
+	offsetof(vk_priv, p_kda_delta),
+	offsetof(vk_priv, p_kda_out),
+	offsetof(vk_priv, p_mla_absorb_q),
+	offsetof(vk_priv, p_mla_absorb_attn),
+	offsetof(vk_priv, p_mla_kv_put),
+	offsetof(vk_priv, p_mla_attention),
+	offsetof(vk_priv, p_gdn_conv),
+	offsetof(vk_priv, p_gdn_heads),
+	offsetof(vk_priv, p_shortconv),
+	offsetof(vk_priv, p_kv_put),
+	offsetof(vk_priv, p_kv_shift_gather),
+	offsetof(vk_priv, p_embd_lookup),
+	offsetof(vk_priv, p_argmax),
+	offsetof(vk_priv, p_argmax_reduce),
+	offsetof(vk_priv, p_sample_topk),
+	offsetof(vk_priv, p_sample_final),
+	offsetof(vk_priv, p_sample_penalty),
+	offsetof(vk_priv, p_sample_radix_hist),
+	offsetof(vk_priv, p_sample_radix_select),
+	offsetof(vk_priv, p_sample_gather),
+	offsetof(vk_priv, p_sample_large_final),
+	offsetof(vk_priv, p_sample_full_sum),
+	offsetof(vk_priv, p_sample_full_draw),
+	offsetof(vk_priv, p_moe_gather),
+	offsetof(vk_priv, p_moe_router),
+	offsetof(vk_priv, p_moe_combine),
+	offsetof(vk_priv, p_matmul_q4_0_batch),
+	offsetof(vk_priv, p_matmul_q4_0_dual_batch),
+	offsetof(vk_priv, p_matmul_q4_0_triple_batch),
+	offsetof(vk_priv, p_matmul_q4_1_batch),
+	offsetof(vk_priv, p_matmul_q5_0_batch),
+	offsetof(vk_priv, p_matmul_q5_1_batch),
+	offsetof(vk_priv, p_matmul_q8_0_batch),
+	offsetof(vk_priv, p_matmul_q4_k_batch),
+	offsetof(vk_priv, p_matmul_q4_k_dual_batch),
+	offsetof(vk_priv, p_matmul_q5_k_batch),
+	offsetof(vk_priv, p_matmul_q6_k_batch),
+	offsetof(vk_priv, p_matmul_q6_k_dual_batch),
+	offsetof(vk_priv, p_matmul_iq3_s_batch),
+	offsetof(vk_priv, p_matmul_iq2_s_batch),
+	offsetof(vk_priv, p_matmul_iq2_xxs_batch),
+	offsetof(vk_priv, p_matmul_iq3_xxs_batch),
+	offsetof(vk_priv, p_matmul_iq4_xs_batch),
+	offsetof(vk_priv, p_matmul_f32_batch),
+	offsetof(vk_priv, p_matmul_f16_batch),
+	offsetof(vk_priv, p_matmul_bf16_batch),
+	offsetof(vk_priv, p_matmul_f32_wide_batch),
+	offsetof(vk_priv, p_matmul_f16_wide_batch),
+	offsetof(vk_priv, p_matmul_bf16_wide_batch),
+	offsetof(vk_priv, p_matmul_iq4_nl_batch),
+	offsetof(vk_priv, p_rmsnorm_batch),
+	offsetof(vk_priv, p_rmsnorm_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_per_head_batch),
+	offsetof(vk_priv, p_rmsnorm_per_head_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_per_head_batch),
+	offsetof(vk_priv, p_rmsnorm_noweight_per_head_sg_batch),
+	offsetof(vk_priv, p_rmsnorm_add_batch),
+	offsetof(vk_priv, p_rmsnorm_sg_quant),
+	offsetof(vk_priv, p_rmsnorm_add_norm),
+	offsetof(vk_priv, p_rope_batch),
+	offsetof(vk_priv, p_rope_ext_batch),
+	offsetof(vk_priv, p_qk_norm_rope),
+	offsetof(vk_priv, p_rope_qk_batch),
+	offsetof(vk_priv, p_dequant),
+	offsetof(vk_priv, p_mem_read),
+	offsetof(vk_priv, p_ffn_activate_batch),
+	offsetof(vk_priv, p_ffn_activate_fused_batch),
+	offsetof(vk_priv, p_elementwise_batch),
+};
+
+static inline uint32_t vk_f32_to_bits(float f) {
+	union {
+		float	 v;
+		uint32_t b;
+	} u = {.v = f};
+	return u.b;
+}
+
+static inline float vk_f32_from_bits(uint32_t b) {
+	union {
+		uint32_t b;
+		float	 v;
+	} u = {.b = b};
+	return u.v;
+}
+
+static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed);
+
+static status_code vk_ensure_staging_cap(vk_priv *p, size_t need);
+static void		   vk_kv_store_free(vk_priv *p, vk_kv_store *store);
+static void		   vk_dirty_clear(vk_priv *p);
+
+static void vk_reads_clear(vk_priv *p) {
+	p->n_read		 = 0;
+	p->read_overflow = 0;
+}
+
+static int vk_reads_has(const vk_priv *p, VkBuffer buf) {
+	if (p->read_overflow)
+		return 1;
+	for (int i = 0; i < p->n_read; i++)
+		if (p->read_set[i] == buf)
+			return 1;
+	return 0;
+}
+
+static void vk_reads_add(vk_priv *p, VkBuffer buf) {
+	if (vk_reads_has(p, buf))
+		return;
+	if (p->n_read == VK_READ_SET_CAP)
+		p->read_overflow = 1;
+	else
+		p->read_set[p->n_read++] = buf;
+}
+
+static status_code vk_timeline_wait(vk_priv *p, uint64_t value);
+static void		   vk_timeline_poll(vk_priv *p);
+static int		   vk_timeline_done(vk_priv *p, uint64_t value);
+
 static int vk_repacked_index(uint32_t type) {
 	for (int i = 0; i < VK_RP_TYPES; i++)
 		if (VK_RP_DEFS[i].type == type)
@@ -694,17 +805,6 @@ static int vk_repacked_qcore_index(uint32_t type) {
 		return -1;
 	}
 }
-
-#define VK_WEIGHT_TAIL_PAD 32
-
-#define VK_WEIGHT_STAGE_CHUNK_BYTES ((size_t)(32 << 20))
-#define VK_WEIGHT_STAGE_BATCH_BYTES ((size_t)(64 << 20))
-
-#define FLASH_MAX_DPL 16
-#define FLASH_MAX_SPLIT 64
-#define FLASH_K_PAD 4
-
-#define VK_DENSE_ATTN_MAX_HEAD_DIM 2048
 
 static const char *vk_result_str(int r) {
 	switch (r) {
@@ -810,18 +910,6 @@ static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, si
 	}
 	return ERR_UNSUPPORTED;
 }
-
-#define VK_DEVICE_IDENTITY_CAP 48
-
-typedef struct {
-	int			uma;
-	status_code identity_rc;
-	char		identity[VK_DEVICE_IDENTITY_CAP];
-} vk_device_info;
-
-static pthread_once_t  g_device_infos_once = PTHREAD_ONCE_INIT;
-static vk_device_info *g_device_infos;
-static int			   g_device_total;
 
 static void vk_device_infos_init(void) {
 	VkApplicationInfo	 app = {.sType		= VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -1643,21 +1731,6 @@ static status_code vk_wbatch_flush(vk_priv *p) {
 	p->wbatch_off	= 0;
 	return s;
 }
-
-#define VK_PIPE_OPT(field, shader, bindings, push)                                                 \
-	do {                                                                                           \
-		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
-		if (s == OK)                                                                               \
-			p->p_##field.name = #field;                                                            \
-	} while (0)
-
-#define VK_PIPE(field, shader, bindings, push)                                                     \
-	do {                                                                                           \
-		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
-		if (s != OK)                                                                               \
-			return s;                                                                              \
-		p->p_##field.name = #field;                                                                \
-	} while (0)
 
 static status_code vk_create_pipeline_spec(vk_priv *p, const uint32_t *spv, size_t spv_len,
 										   int n_bindings, uint32_t push_size,
@@ -2912,32 +2985,6 @@ static status_code vk_init(backend *self, int device_index) {
 			 "batched prefill will fall back to per-token dispatch");
 	else
 		p->p_matmul_f32_batch.name = "matmul_f32_batch";
-
-#define VK_CREATE_BATCH_MATMUL_FIELD(field, spv_prefix, n_bind, push_sz, spec_arr)                 \
-	do {                                                                                           \
-		s = vk_create_pipeline_spec(p, shader_##spv_prefix##_batch_spv,                            \
-									shader_##spv_prefix##_batch_spv_len, n_bind, push_sz,          \
-									spec_arr, sizeof(spec_arr), &p->p_matmul_##field##_batch);     \
-		if (s != OK)                                                                               \
-			WARN("vulkan: failed to create " #spv_prefix "_batch pipeline");                       \
-		else                                                                                       \
-			p->p_matmul_##field##_batch.name = #spv_prefix "_batch";                               \
-	} while (0)
-
-#define VK_CREATE_BATCH_MATMUL_NMAT(qname, spv_prefix, variant, n_bind, push_sz, spec_arr)         \
-	do {                                                                                           \
-		s = vk_create_pipeline_spec(p, shader_##spv_prefix##_##variant##_batch_spv,                \
-									shader_##spv_prefix##_##variant##_batch_spv_len, n_bind,       \
-									push_sz, spec_arr, sizeof(spec_arr),                           \
-									&p->p_matmul_##qname##_##variant##_batch);                     \
-		if (s != OK)                                                                               \
-			WARN("vulkan: failed to create " #spv_prefix "_" #variant "_batch pipeline");          \
-		else                                                                                       \
-			p->p_matmul_##qname##_##variant##_batch.name = #spv_prefix "_" #variant "_batch";      \
-	} while (0)
-
-#define VK_CREATE_BATCH_MATMUL_DUAL(qname, spv_prefix, n_bind, push_sz, spec_arr)                  \
-	VK_CREATE_BATCH_MATMUL_NMAT(qname, spv_prefix, dual, n_bind, push_sz, spec_arr)
 
 	VK_CREATE_BATCH_MATMUL_FIELD(q4_0, matmul_q4_0, 4, 24, spec_matmul);
 	VK_CREATE_BATCH_MATMUL_DUAL(q4_0, matmul_q4_0, 5, 24, spec_matmul);
@@ -4497,15 +4544,6 @@ static status_code vk_kv_put_batch(backend *self, buffer *k, buffer *v, int laye
 						  head_dim, n_ctx, n_kv_heads_active, m, 0);
 }
 
-typedef struct {
-	vk_buf *kb;
-	vk_buf *vb;
-	size_t	first_off;
-	size_t	head_stride;
-	size_t	head_bytes;
-	int		n_heads;
-} vk_kv_range;
-
 static vk_kv_range vk_kv_range_get(const buffer *k, const buffer *v, int layer, int pos_start,
 								   int n_rows, int head_dim, int n_ctx, int n_active) {
 	const vk_kv_handle *kh = (const vk_kv_handle *)k->handle;
@@ -5311,10 +5349,6 @@ static status_code vk_mv_run(vk_priv *p, const buffer *w, uint32_t w_type, const
 	return vk_mmf_dispatch(p, vk_mmf_index(w_type) + VK_MV_PIPE_OFFSET, w, x, y, residual,
 						   vk_iq_grid_buf(p, w_type), push, (uint32_t)((n + 7) / 8), 1);
 }
-
-typedef struct {
-	int32_t n0, n1, n2, k, m, res_mode;
-} vk_matmul_push;
 
 static status_code vk_matmul_legacy(vk_priv *p, const buffer *w, uint32_t w_type, const buffer *x,
 									const buffer *residual, buffer *y, int n, int k, int m) {
@@ -6541,11 +6575,6 @@ static status_code vk_argmax_to_reg(backend *self, const buffer *logits, int n, 
 	return OK;
 }
 
-#define VK_SAMPLE_CHUNK 2048
-#define VK_SAMPLE_MAX_GROUPS 128
-#define VK_SAMPLE_HIST_STRIDE (DEVICE_SAMPLE_HIST_CAP + 2)
-#define VK_SAMPLE_STATE_WORDS 1024
-
 static status_code vk_sample_upload(backend *self, vk_buf *vb, size_t off, const void *src,
 									size_t size) {
 	buffer tmp = {.handle = vb, .offset = off, .owner = self};
@@ -6585,18 +6614,6 @@ static status_code vk_sample_ensure(backend *self, vk_priv *p) {
 							true);
 	return s;
 }
-
-typedef struct {
-	vk_priv					   *p;
-	vk_buf					   *logits;
-	VkDeviceSize				logits_off;
-	const device_sample_params *params;
-	int							n;
-	int							chunk;
-	int							groups;
-	int							slot;
-	int							hist_base;
-} vk_sample_ctx;
 
 static status_code vk_sample_run(vk_sample_ctx *x, vk_pipeline_set *ps, vk_buf **bufs, int n_bufs,
 								 bool first_is_logits, const void *push, uint32_t push_size,
@@ -7964,14 +7981,6 @@ static status_code vk_moe_activate(backend *self, const buffer *gate, const buff
 										up_scale);
 }
 
-#define VK_HC_MAX 8
-#define VK_KDA_MAX_HIST 8
-#define VK_KDA_L2_EPS 1e-6f
-#define VK_MLA_MAX_LORA 1024
-#define VK_MLA_MAX_KV_LORA 512
-#define VK_MLA_MAX_QK_HEAD 512
-#define VK_GDN_MAX_VD 512
-
 static status_code vk_require_resident(backend *self, const char *op, const buffer *const *bufs,
 									   int n) {
 	for (int i = 0; i < n; i++) {
@@ -8138,11 +8147,6 @@ static status_code vk_kda_project(backend *self, const backend_weight *w, const 
 								  buffer *y, int n, int k) {
 	return vk_matmul(self, w->buf, w->type, x, y, n, k);
 }
-
-typedef struct {
-	buffer q, k, v, g, o, g2;
-	buffer tmp_f, tmp_g, beta;
-} vk_kda_scratch;
 
 static status_code vk_kda_scratch_alloc(backend *self, const kda_desc *d, buffer *root,
 										vk_kda_scratch *out) {
@@ -8533,10 +8537,6 @@ static status_code vk_attention_mla(backend *self, const buffer *q, const buffer
 	return vk_dispatch_ex(p, &p->p_mla_attention, bufs, offs, NULL, 7, &push, sizeof(push),
 						  (uint32_t)n_heads, 1, 0x40);
 }
-
-typedef struct {
-	buffer conv_out;
-} vk_gdn_scratch;
 
 static status_code vk_gdn_scratch_alloc(backend *self, const gdn_desc *d, buffer *root,
 										vk_gdn_scratch *out) {

@@ -65,6 +65,23 @@
 #define GL_DENSE_ATTN_MAX_HEAD_DIM 2048
 #define GL_THREADS_PER_GROUP 128
 
+#define GL_ENTER(p_)                                                                               \
+	do {                                                                                           \
+		status_code gl_enter_st_ = gl_ensure_context(p_);                                          \
+		if (gl_enter_st_ != OK)                                                                    \
+			return gl_enter_st_;                                                                   \
+	} while (0)
+#define GL_ENTER_VOID(p_)                                                                          \
+	do {                                                                                           \
+		if (gl_ensure_context(p_) != OK)                                                           \
+			return;                                                                                \
+	} while (0)
+
+#define GL_SAMPLE_HIST_STRIDE (DEVICE_SAMPLE_HIST_CAP + 2)
+#define GL_SAMPLE_STATE_WORDS 1024
+
+#define GL_GDN_MAX_VD 512
+
 static const struct {
 	const char *name;
 	const char *src;
@@ -72,6 +89,8 @@ static const struct {
 	{"numeric.glsl", gl_shader_numeric_src},
 	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
 };
+
+static pthread_mutex_t gl_warn_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 #define GL_SAMPLE_CHUNK 2048
 #define GL_SAMPLE_MAX_GROUPS 128
@@ -96,6 +115,21 @@ typedef struct {
 typedef struct {
 	buffer q, k, v, g, o, g2, tmp_f, tmp_g, beta;
 } gl_kda_scratch;
+
+typedef struct {
+	gl_priv					   *p;
+	const buffer			   *logits;
+	const device_sample_params *params;
+	int							n;
+	int							chunk;
+	int							groups;
+	int							slot;
+	int							hist_base;
+} gl_sample_ctx;
+
+typedef struct {
+	buffer conv_out;
+} gl_gdn_scratch;
 
 typedef enum {
 	GL_PIPE_ARGMAX_STAGE1,
@@ -527,18 +561,6 @@ static status_code gl_ensure_context(gl_priv *p) {
 	return OK;
 }
 
-#define GL_ENTER(p_)                                                                               \
-	do {                                                                                           \
-		status_code gl_enter_st_ = gl_ensure_context(p_);                                          \
-		if (gl_enter_st_ != OK)                                                                    \
-			return gl_enter_st_;                                                                   \
-	} while (0)
-#define GL_ENTER_VOID(p_)                                                                          \
-	do {                                                                                           \
-		if (gl_ensure_context(p_) != OK)                                                           \
-			return;                                                                                \
-	} while (0)
-
 static status_code gl_compile_shader(const char *src, GLenum type, GLuint *out_shader) {
 	GLuint shader = glCreateShader(type);
 	if (!shader) {
@@ -675,8 +697,6 @@ static void gl_pipeline_cache_uniforms(gl_pipeline *p) {
 		p->n_uni++;
 	}
 }
-
-static pthread_mutex_t gl_warn_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void gl_pipeline_warn_missing(const gl_pipeline *p, const char *name) {
 	static const gl_pipeline *warned[32];
@@ -2506,9 +2526,6 @@ static status_code gl_read_token_reg(backend *self, int reg, int32_t *out_token)
 	return OK;
 }
 
-#define GL_SAMPLE_HIST_STRIDE (DEVICE_SAMPLE_HIST_CAP + 2)
-#define GL_SAMPLE_STATE_WORDS 1024
-
 static gl_buf *gl_sample_buf(gl_priv *p, size_t bytes) {
 	void   *zeros = xcalloc(1, bytes);
 	gl_buf *b	  = gl_buf_alloc_ex(p, bytes, GL_DYNAMIC_COPY, zeros, false, NULL);
@@ -2534,17 +2551,6 @@ static status_code gl_sample_ensure(gl_priv *p) {
 			   ? OK
 			   : ERR_OUT_OF_MEMORY;
 }
-
-typedef struct {
-	gl_priv					   *p;
-	const buffer			   *logits;
-	const device_sample_params *params;
-	int							n;
-	int							chunk;
-	int							groups;
-	int							slot;
-	int							hist_base;
-} gl_sample_ctx;
 
 static void gl_sample_bind(gl_sample_ctx *x, int binding, const gl_buf *b, int write) {
 	gl_bind_raw(x->p, binding, b->name, 0, 0, write);
@@ -6599,12 +6605,6 @@ static status_code gl_mla_absorbed(backend *self, const mla_absorbed_desc *d) {
 	self->buffer_free(self, &root);
 	return s;
 }
-
-typedef struct {
-	buffer conv_out;
-} gl_gdn_scratch;
-
-#define GL_GDN_MAX_VD 512
 
 static status_code gl_gdn_scratch_alloc(backend *self, const gdn_desc *d, buffer *root,
 										gl_gdn_scratch *out) {
