@@ -11,51 +11,34 @@ precision highp int;
 #endif
 #define RP_SPLITS (RP_WG / 8)
 
-#ifdef REPACKED
-layout(local_size_x = RP_WG) in;
-layout(std430, binding = 0) readonly buffer WBuf {
-	uvec4 w[];
-};
-#else
-layout(local_size_x = WG) in;
-layout(std430, binding = 0) readonly buffer WBuf {
-	uint w[];
-};
-#endif
-layout(std430, binding = 1) readonly buffer XQBuf {
-	uvec4 xq4[];
-};
-layout(std430, binding = 2) buffer YBuf {
-	float y[];
-};
-layout(std430, binding = 3) readonly buffer ResBuf {
-	float res[];
-};
-layout(location = 0) uniform int u_n;
-layout(location = 1) uniform int u_k_blocks;
-layout(location = 2) uniform int u_add_residual;
-layout(location = 9) uniform int u_m;
-layout(location = 10) uniform int u_x_stride;
-layout(location = 11) uniform int u_wg_base;
-
-uint g_mi;
-
 #define ROWS 4
 
 #ifndef MT
 #define MT 1
 #endif
 
-shared float s_acc[ROWS * MT][WG + 1];
-
-float reduce_row(uint i) {
-	float v = 0.0;
-	for (int j = 0; j < WG; j++)
-		v += s_acc[i][j];
-	return v;
-}
-
 #include "matmul_repack.glsl"
+#ifndef REPACKED
+void load_block(uint rowg, int bi, out float wd, out uint qh, out uint q0, out uint q1,
+				out uint q2, out uint q3) {
+	uint bo	 = rowg * uint(u_k_blocks) * 22u + uint(bi) * 22u;
+	uint wi	 = bo >> 2u;
+	uint odd = (bo >> 1u) & 1u;
+	uint w0	 = w[wi];
+	uint w1	 = w[wi + 1u];
+	uint w2	 = w[wi + 2u];
+	uint w3	 = w[wi + 3u];
+	uint w4	 = w[wi + 4u];
+	uint w5	 = w[wi + 5u];
+	qh		 = sh2(w0, w1, odd);
+	wd		 = h2f(odd != 0u ? w0 >> 16u : w0);
+	q0		 = sh2(w1, w2, odd);
+	q1		 = sh2(w2, w3, odd);
+	q2		 = sh2(w3, w4, odd);
+	q3		 = sh2(w4, w5, odd);
+}
+#endif
+
 
 #ifdef REPACKED
 #define RP_BLOCK_U128 11u
@@ -182,21 +165,13 @@ void main(void) {
 		acc[i] = 0.0;
 	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
 		for (int r = 0; r < ROWS; r++) {
-			uint  bo  = row_off[r] + uint(bi) * 22u;
-			uint  wi  = bo >> 2u;
-			uint  odd = (bo >> 1u) & 1u;
-			uint  w0  = w[wi];
-			uint  w1  = w[wi + 1u];
-			uint  w2  = w[wi + 2u];
-			uint  w3  = w[wi + 3u];
-			uint  w4  = w[wi + 4u];
-			uint  w5  = w[wi + 5u];
-			uint  qh  = sh2(w0, w1, odd);
-			float wd  = h2f(odd != 0u ? w0 >> 16u : w0);
-			uvec4 q0  = unpack_w(sh2(w1, w2, odd));
-			uvec4 q1  = unpack_w(sh2(w2, w3, odd));
-			uvec4 q2  = unpack_w(sh2(w3, w4, odd));
-			uvec4 q3  = unpack_w(sh2(w4, w5, odd));
+			float wd;
+			uint  qh, r0, r1, r2, r3;
+			load_block(min(row0 + uint(r), last), bi, wd, qh, r0, r1, r2, r3);
+			uvec4 q0 = unpack_w(r0);
+			uvec4 q1 = unpack_w(r1);
+			uvec4 q2 = unpack_w(r2);
+			uvec4 q3 = unpack_w(r3);
 			for (int c = 0; c < MT; c++) {
 				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 				uvec4 xs  = xq4[xi + 2u];
@@ -251,21 +226,11 @@ void main(void) {
 		float dxq = uintBitsToFloat(xs.x);
 		int	  off = 16 * int(xs.z);
 		for (int r = 0; r < ROWS; r++) {
-			uint  bo  = row_off[r] + uint(bi) * 22u;
-			uint  wi  = bo >> 2u;
-			uint  odd = (bo >> 1u) & 1u;
-			uint  w0  = w[wi];
-			uint  w1  = w[wi + 1u];
-			uint  w2  = w[wi + 2u];
-			uint  w3  = w[wi + 3u];
-			uint  w4  = w[wi + 4u];
-			uint  w5  = w[wi + 5u];
-			uint  qh  = sh2(w0, w1, odd);
-			float wd  = h2f(odd != 0u ? w0 >> 16u : w0);
-			int	  nib = pair_field_sum(dot_pairs(sh2(w1, w2, odd), xq4[xi + 3u]) +
-									   dot_pairs(sh2(w2, w3, odd), xq4[xi + 4u])) +
-						pair_field_sum(dot_pairs(sh2(w3, w4, odd), xq4[xi + 5u]) +
-									   dot_pairs(sh2(w4, w5, odd), xq4[xi + 6u]));
+			float wd;
+			uint  qh, r0, r1, r2, r3;
+			load_block(min(row0 + uint(r), last), bi, wd, qh, r0, r1, r2, r3);
+			int nib = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
+					  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u]));
 			int	  hs =
 				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));

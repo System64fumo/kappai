@@ -339,19 +339,19 @@ typedef struct {
 
 typedef struct {
 	op_kind		  kind;
-	uint8_t		  in[4];
+	float		  norm_eps;
+	stage		  stage;
+	op_layer_geom geom;
+	op_params	  u;
 	uint8_t		  out;
 	uint8_t		  out1;
 	uint8_t		  out2;
 	uint8_t		  w_idx;
 	uint8_t		  w_idx2;
 	uint8_t		  inner_kind;
-	float		  norm_eps;
 	uint8_t		  coalesce_run_len;
 	uint8_t		  fuse_next;
-	stage		  stage;
-	op_params	  u;
-	op_layer_geom geom;
+	uint8_t		  in[4];
 } recipe_op;
 
 typedef struct {

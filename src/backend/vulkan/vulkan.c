@@ -606,60 +606,61 @@ static const uint32_t VQ_MV_FAM0_SPEC[4]	  = {64, 1, 8, 0};
 static const uint32_t VQ_MV_FAM0_SPEC_MALI[4] = {16, 1, 8, 1};
 
 typedef struct {
-	uint32_t		type;
 	const uint32_t *spv;
 	size_t			len;
 	const char	   *name;
-	int				block_elems;
-	int				q8k;
 	const uint32_t *tile_spv;
 	size_t			tile_len;
 	const uint32_t *mv_spv;
 	size_t			mv_len;
+	uint32_t		type;
+	int				block_elems;
+	int				q8k;
 	int				tile_cols;
 } vk_repacked_def;
 
 static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
-	{GGML_TYPE_Q4_0_REPACKED, shader_matmul_q4_0_repacked_batch_spv,
-	 sizeof(shader_matmul_q4_0_repacked_batch_spv), "matmul_q4_0_repacked", 32},
-	{GGML_TYPE_Q8_0_REPACKED, shader_matmul_q8_0_repacked_batch_spv,
-	 sizeof(shader_matmul_q8_0_repacked_batch_spv), "matmul_q8_0_repacked", 32},
-	{GGML_TYPE_IQ4_NL_REPACKED, shader_matmul_iq4_nl_repacked_batch_spv,
-	 sizeof(shader_matmul_iq4_nl_repacked_batch_spv), "matmul_iq4_nl_repacked", 32},
-	{GGML_TYPE_Q4_1_REPACKED, shader_matmul_q4_1_repacked_batch_spv,
-	 sizeof(shader_matmul_q4_1_repacked_batch_spv), "matmul_q4_1_repacked", 32},
-	{GGML_TYPE_Q5_0_REPACKED, shader_matmul_q5_0_repacked_batch_spv,
-	 sizeof(shader_matmul_q5_0_repacked_batch_spv), "matmul_q5_0_repacked", 32},
-	{GGML_TYPE_Q5_1_REPACKED, shader_matmul_q5_1_repacked_batch_spv,
-	 sizeof(shader_matmul_q5_1_repacked_batch_spv), "matmul_q5_1_repacked", 32},
-	{GGML_TYPE_Q4_K_REPACKED, shader_matmul_q4_k_repacked_batch_spv,
-	 sizeof(shader_matmul_q4_k_repacked_batch_spv), "matmul_q4_k_repacked", 256},
-	{GGML_TYPE_Q6_K_REPACKED, shader_matmul_q6_k_repacked_batch_spv,
-	 sizeof(shader_matmul_q6_k_repacked_batch_spv), "matmul_q6_k_repacked", 256},
-	{GGML_TYPE_Q5_K_REPACKED, shader_matmul_q5_k_repacked_iq_spv,
-	 sizeof(shader_matmul_q5_k_repacked_iq_spv), "matmul_q5_k_repacked_iq", 256, 1,
-	 shader_matmul_q5_k_repacked_iq_tile_spv, sizeof(shader_matmul_q5_k_repacked_iq_tile_spv), NULL,
-	 0, 32},
-	{GGML_TYPE_IQ4_XS_REPACKED, shader_matmul_iq4_xs_repacked_iq_spv,
-	 sizeof(shader_matmul_iq4_xs_repacked_iq_spv), "matmul_iq4_xs_repacked_iq", 256, 1,
-	 shader_matmul_iq4_xs_repacked_iq_tile_spv, sizeof(shader_matmul_iq4_xs_repacked_iq_tile_spv),
-	 shader_matvec_iq4_xs_repacked_iq_spv, sizeof(shader_matvec_iq4_xs_repacked_iq_spv), 32},
-	{GGML_TYPE_IQ2_XXS_REPACKED, shader_matmul_iq2_xxs_repacked_iq_spv,
-	 sizeof(shader_matmul_iq2_xxs_repacked_iq_spv), "matmul_iq2_xxs_repacked_iq", 256, 1,
-	 shader_matmul_iq2_xxs_repacked_iq_tile_spv, sizeof(shader_matmul_iq2_xxs_repacked_iq_tile_spv),
-	 NULL, 0, 32},
-	{GGML_TYPE_IQ2_S_REPACKED, shader_matmul_iq2_s_repacked_iq_spv,
-	 sizeof(shader_matmul_iq2_s_repacked_iq_spv), "matmul_iq2_s_repacked_iq", 256, 1,
-	 shader_matmul_iq2_s_repacked_iq_tile_spv, sizeof(shader_matmul_iq2_s_repacked_iq_tile_spv),
-	 NULL, 0, 32},
-	{GGML_TYPE_IQ3_XXS_REPACKED, shader_matmul_iq3_xxs_repacked_iq_spv,
-	 sizeof(shader_matmul_iq3_xxs_repacked_iq_spv), "matmul_iq3_xxs_repacked_iq", 256, 1,
-	 shader_matmul_iq3_xxs_repacked_iq_tile_spv, sizeof(shader_matmul_iq3_xxs_repacked_iq_tile_spv),
-	 NULL, 0, 32},
-	{GGML_TYPE_IQ3_S_REPACKED, shader_matmul_iq3_s_repacked_iq_spv,
-	 sizeof(shader_matmul_iq3_s_repacked_iq_spv), "matmul_iq3_s_repacked_iq", 256, 1,
-	 shader_matmul_iq3_s_repacked_iq_tile_spv, sizeof(shader_matmul_iq3_s_repacked_iq_tile_spv),
-	 NULL, 0, 32},
+	{shader_matmul_q4_0_repacked_batch_spv, sizeof(shader_matmul_q4_0_repacked_batch_spv),
+	 "matmul_q4_0_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q4_0_REPACKED, 32},
+	{shader_matmul_q8_0_repacked_batch_spv, sizeof(shader_matmul_q8_0_repacked_batch_spv),
+	 "matmul_q8_0_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q8_0_REPACKED, 32},
+	{shader_matmul_iq4_nl_repacked_batch_spv, sizeof(shader_matmul_iq4_nl_repacked_batch_spv),
+	 "matmul_iq4_nl_repacked", NULL, 0, NULL, 0, GGML_TYPE_IQ4_NL_REPACKED, 32},
+	{shader_matmul_q4_1_repacked_batch_spv, sizeof(shader_matmul_q4_1_repacked_batch_spv),
+	 "matmul_q4_1_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q4_1_REPACKED, 32},
+	{shader_matmul_q5_0_repacked_batch_spv, sizeof(shader_matmul_q5_0_repacked_batch_spv),
+	 "matmul_q5_0_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q5_0_REPACKED, 32},
+	{shader_matmul_q5_1_repacked_batch_spv, sizeof(shader_matmul_q5_1_repacked_batch_spv),
+	 "matmul_q5_1_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q5_1_REPACKED, 32},
+	{shader_matmul_q4_k_repacked_batch_spv, sizeof(shader_matmul_q4_k_repacked_batch_spv),
+	 "matmul_q4_k_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q4_K_REPACKED, 256},
+	{shader_matmul_q6_k_repacked_batch_spv, sizeof(shader_matmul_q6_k_repacked_batch_spv),
+	 "matmul_q6_k_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q6_K_REPACKED, 256},
+	{shader_matmul_q5_k_repacked_iq_spv, sizeof(shader_matmul_q5_k_repacked_iq_spv),
+	 "matmul_q5_k_repacked_iq", shader_matmul_q5_k_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_q5_k_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_Q5_K_REPACKED, 256, 1,
+	 32},
+	{shader_matmul_iq4_xs_repacked_iq_spv, sizeof(shader_matmul_iq4_xs_repacked_iq_spv),
+	 "matmul_iq4_xs_repacked_iq", shader_matmul_iq4_xs_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_iq4_xs_repacked_iq_tile_spv),
+	 shader_matvec_iq4_xs_repacked_iq_spv, sizeof(shader_matvec_iq4_xs_repacked_iq_spv),
+	 GGML_TYPE_IQ4_XS_REPACKED, 256, 1, 32},
+	{shader_matmul_iq2_xxs_repacked_iq_spv, sizeof(shader_matmul_iq2_xxs_repacked_iq_spv),
+	 "matmul_iq2_xxs_repacked_iq", shader_matmul_iq2_xxs_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_iq2_xxs_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ2_XXS_REPACKED, 256,
+	 1, 32},
+	{shader_matmul_iq2_s_repacked_iq_spv, sizeof(shader_matmul_iq2_s_repacked_iq_spv),
+	 "matmul_iq2_s_repacked_iq", shader_matmul_iq2_s_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_iq2_s_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ2_S_REPACKED, 256, 1,
+	 32},
+	{shader_matmul_iq3_xxs_repacked_iq_spv, sizeof(shader_matmul_iq3_xxs_repacked_iq_spv),
+	 "matmul_iq3_xxs_repacked_iq", shader_matmul_iq3_xxs_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_iq3_xxs_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ3_XXS_REPACKED, 256,
+	 1, 32},
+	{shader_matmul_iq3_s_repacked_iq_spv, sizeof(shader_matmul_iq3_s_repacked_iq_spv),
+	 "matmul_iq3_s_repacked_iq", shader_matmul_iq3_s_repacked_iq_tile_spv,
+	 sizeof(shader_matmul_iq3_s_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ3_S_REPACKED, 256, 1,
+	 32},
 };
 
 static int vk_repacked_index(uint32_t type) {

@@ -2529,29 +2529,15 @@ void matmul_q4_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew = tls_realloc((void **)&wlo_cache, sizeof(*wlo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&whi_cache, sizeof(*whi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&s_lo_cache, sizeof(*s_lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&s_hi_cache, sizeof(*s_hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m_lo_cache, sizeof(*m_lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m_hi_cache, sizeof(*m_hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&dmin_w_cache, sizeof(*dmin_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&wlo_cache);
-					tlocal_register((void **)&whi_cache);
-					tlocal_register((void **)&s_lo_cache);
-					tlocal_register((void **)&s_hi_cache);
-					tlocal_register((void **)&m_lo_cache);
-					tlocal_register((void **)&m_hi_cache);
-					tlocal_register((void **)&d_w_cache);
-					tlocal_register((void **)&dmin_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&wlo_cache, sizeof(*wlo_cache)},
+					{(void **)&whi_cache, sizeof(*whi_cache)},
+					{(void **)&s_lo_cache, sizeof(*s_lo_cache)},
+					{(void **)&s_hi_cache, sizeof(*s_hi_cache)},
+					{(void **)&m_lo_cache, sizeof(*m_lo_cache)},
+					{(void **)&m_hi_cache, sizeof(*m_hi_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)},
+					{(void **)&dmin_w_cache, sizeof(*dmin_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -2806,29 +2792,15 @@ void matmul_q5_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_cache) {
-				int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&s0_cache, sizeof(*s0_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&s1_cache, sizeof(*s1_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m0_cache, sizeof(*m0_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&m1_cache, sizeof(*m1_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&d_cache, sizeof(*d_cache), n_bi_tiles) &&
-						   tls_realloc((void **)&dmin_cache, sizeof(*dmin_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&lo_cache);
-					tlocal_register((void **)&hi_cache);
-					tlocal_register((void **)&s0_cache);
-					tlocal_register((void **)&s1_cache);
-					tlocal_register((void **)&m0_cache);
-					tlocal_register((void **)&m1_cache);
-					tlocal_register((void **)&d_cache);
-					tlocal_register((void **)&dmin_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+					{(void **)&hi_cache, sizeof(*hi_cache)},
+					{(void **)&s0_cache, sizeof(*s0_cache)},
+					{(void **)&s1_cache, sizeof(*s1_cache)},
+					{(void **)&m0_cache, sizeof(*m0_cache)},
+					{(void **)&m1_cache, sizeof(*m1_cache)},
+					{(void **)&d_cache, sizeof(*d_cache)},
+					{(void **)&dmin_cache, sizeof(*dmin_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MATMUL_MR; r++)
@@ -3091,18 +3063,9 @@ static void matmul_q6_k_q8_qonly_f32_i8mm(const void *w, const q8_k_block *restr
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew =
-					tls_realloc((void **)&q_unpack_cache, sizeof(*q_unpack_cache), n_bi_tiles) &&
-					tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&q_unpack_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&q_unpack_cache, sizeof(*q_unpack_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -3238,18 +3201,9 @@ void matmul_q6_k_q8_qonly_f32(const void *w, const q8_k_block *restrict xq,
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew =
-					tls_realloc((void **)&q_unpack_cache, sizeof(*q_unpack_cache), n_bi_tiles) &&
-					tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&q_unpack_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&q_unpack_cache, sizeof(*q_unpack_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				for (int r = 0; r < MR; r++)
@@ -5676,22 +5630,11 @@ void matmul_iq3_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 
 		int tile_ok = 1;
 		if (n_bi_tiles > 0) {
-			if (cache_cap < n_bi_tiles || !d_w_cache) {
-				int grew =
-					tls_realloc((void **)&decoded_cache, sizeof(*decoded_cache), n_bi_tiles) &&
-					tls_realloc((void **)&sc0_cache, sizeof(*sc0_cache), n_bi_tiles) &&
-					tls_realloc((void **)&sc1_cache, sizeof(*sc1_cache), n_bi_tiles) &&
-					tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), n_bi_tiles);
-				if (!grew)
-					tile_ok = 0;
-				else {
-					cache_cap = n_bi_tiles;
-					tlocal_register((void **)&decoded_cache);
-					tlocal_register((void **)&sc0_cache);
-					tlocal_register((void **)&sc1_cache);
-					tlocal_register((void **)&d_w_cache);
-				}
-			}
+			tile_ok = a64_cache_reserve(&cache_cap, n_bi_tiles,
+				A64_CACHE_SLOTS({(void **)&decoded_cache, sizeof(*decoded_cache)},
+					{(void **)&sc0_cache, sizeof(*sc0_cache)},
+					{(void **)&sc1_cache, sizeof(*sc1_cache)},
+					{(void **)&d_w_cache, sizeof(*d_w_cache)}));
 
 			for (int bi = 0; tile_ok && bi < n_bi_tiles; bi++) {
 				const uint8_t *blk = group + (size_t)bi * IQ3_S_REPACKED_GROUP_BYTES;
@@ -6633,27 +6576,18 @@ static void matmul_q4_k_repacked_q8_k_qonly_f32_vec(const void *w, const q8_k_bl
 		static _Thread_local float (*dmin_w_cache)[MR]	  = NULL;
 		static _Thread_local int cache_cap				  = 0;
 
-		if (cache_cap < blocks_per_row || !d_w_cache) {
-			int grew = tls_realloc((void **)&s_lo_cache, sizeof(*s_lo_cache), blocks_per_row) &&
-					   tls_realloc((void **)&s_hi_cache, sizeof(*s_hi_cache), blocks_per_row) &&
-					   tls_realloc((void **)&m_lo_cache, sizeof(*m_lo_cache), blocks_per_row) &&
-					   tls_realloc((void **)&m_hi_cache, sizeof(*m_hi_cache), blocks_per_row) &&
-					   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), blocks_per_row) &&
-					   tls_realloc((void **)&dmin_w_cache, sizeof(*dmin_w_cache), blocks_per_row);
-			if (!grew) {
-				for (int t = 0; t < m; t++)
-					matmul_q4_k_repacked_q8_k_qonly_f32_vec_single(
-						group, xq + ((size_t)t * xq_row_stride_blocks),
-						y + ((size_t)t * y_row_stride) + i, Q4_K_REPACKED_ROWS, k);
-				continue;
-			}
-			cache_cap = blocks_per_row;
-			tlocal_register((void **)&s_lo_cache);
-			tlocal_register((void **)&s_hi_cache);
-			tlocal_register((void **)&m_lo_cache);
-			tlocal_register((void **)&m_hi_cache);
-			tlocal_register((void **)&d_w_cache);
-			tlocal_register((void **)&dmin_w_cache);
+		if (!a64_cache_reserve(&cache_cap, blocks_per_row,
+							   A64_CACHE_SLOTS({(void **)&s_lo_cache, sizeof(*s_lo_cache)},
+											   {(void **)&s_hi_cache, sizeof(*s_hi_cache)},
+											   {(void **)&m_lo_cache, sizeof(*m_lo_cache)},
+											   {(void **)&m_hi_cache, sizeof(*m_hi_cache)},
+											   {(void **)&d_w_cache, sizeof(*d_w_cache)},
+											   {(void **)&dmin_w_cache, sizeof(*dmin_w_cache)}))) {
+			for (int t = 0; t < m; t++)
+				matmul_q4_k_repacked_q8_k_qonly_f32_vec_single(
+					group, xq + ((size_t)t * xq_row_stride_blocks),
+					y + ((size_t)t * y_row_stride) + i, Q4_K_REPACKED_ROWS, k);
+			continue;
 		}
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {
@@ -6966,25 +6900,18 @@ static void matmul_qk_repacked_i8mm(const qk_repacked_layout *l, const void *w,
 	static _Thread_local float (*dmin_w_cache)[MR]		   = NULL;
 	static _Thread_local int cache_cap					   = 0;
 
-	if (cache_cap < blocks_per_row || !d_w_cache) {
-		int grew = tls_realloc((void **)&q_unpack_cache, sizeof(*q_unpack_cache), blocks_per_row) &&
-				   tls_realloc((void **)&se_cache, sizeof(*se_cache), blocks_per_row) &&
-				   tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), blocks_per_row) &&
-				   tls_realloc((void **)&dmin_w_cache, sizeof(*dmin_w_cache), blocks_per_row);
-		if (!grew) {
-			for (int i = 0; i < n; i += MR) {
-				const uint8_t *group = Wb + ((size_t)(i / MR)) * blocks_per_row * l->group_bytes;
-				for (int t = 0; t < m; t++)
-					fallback(group, xq + ((size_t)t * xq_row_stride_blocks),
-							 y + ((size_t)t * y_row_stride) + i, MIN(MR, n - i), k);
-			}
-			return;
+	if (!a64_cache_reserve(&cache_cap, blocks_per_row,
+						   A64_CACHE_SLOTS({(void **)&q_unpack_cache, sizeof(*q_unpack_cache)},
+										   {(void **)&se_cache, sizeof(*se_cache)},
+										   {(void **)&d_w_cache, sizeof(*d_w_cache)},
+										   {(void **)&dmin_w_cache, sizeof(*dmin_w_cache)}))) {
+		for (int i = 0; i < n; i += MR) {
+			const uint8_t *group = Wb + ((size_t)(i / MR)) * blocks_per_row * l->group_bytes;
+			for (int t = 0; t < m; t++)
+				fallback(group, xq + ((size_t)t * xq_row_stride_blocks),
+						 y + ((size_t)t * y_row_stride) + i, MIN(MR, n - i), k);
 		}
-		cache_cap = blocks_per_row;
-		tlocal_register((void **)&q_unpack_cache);
-		tlocal_register((void **)&se_cache);
-		tlocal_register((void **)&d_w_cache);
-		tlocal_register((void **)&dmin_w_cache);
+		return;
 	}
 
 	for (int i = 0; i + MR <= n; i += MR) {
@@ -7386,31 +7313,20 @@ static void matmul_q5_k_repacked_q8_k_qonly_f32_vec(const void *w, const q8_k_bl
 		static _Thread_local float (*dmin_cache)[MR]		= NULL;
 		static _Thread_local int cache_cap					= 0;
 
-		if (cache_cap < blocks_per_row || !d_cache) {
-			int grew = tls_realloc((void **)&lo_cache, sizeof(*lo_cache), blocks_per_row) &&
-					   tls_realloc((void **)&hi_cache, sizeof(*hi_cache), blocks_per_row) &&
-					   tls_realloc((void **)&s0_cache, sizeof(*s0_cache), blocks_per_row) &&
-					   tls_realloc((void **)&s1_cache, sizeof(*s1_cache), blocks_per_row) &&
-					   tls_realloc((void **)&m0_cache, sizeof(*m0_cache), blocks_per_row) &&
-					   tls_realloc((void **)&m1_cache, sizeof(*m1_cache), blocks_per_row) &&
-					   tls_realloc((void **)&d_cache, sizeof(*d_cache), blocks_per_row) &&
-					   tls_realloc((void **)&dmin_cache, sizeof(*dmin_cache), blocks_per_row);
-			if (!grew) {
-				for (int t = 0; t < m; t++)
-					matmul_q5_k_repacked_q8_k_qonly_f32_vec_single(
-						group, xq + ((size_t)t * xq_row_stride_blocks),
-						y + ((size_t)t * y_row_stride) + i, Q5_K_REPACKED_ROWS, k);
-				continue;
-			}
-			cache_cap = blocks_per_row;
-			tlocal_register((void **)&lo_cache);
-			tlocal_register((void **)&hi_cache);
-			tlocal_register((void **)&s0_cache);
-			tlocal_register((void **)&s1_cache);
-			tlocal_register((void **)&m0_cache);
-			tlocal_register((void **)&m1_cache);
-			tlocal_register((void **)&d_cache);
-			tlocal_register((void **)&dmin_cache);
+		if (!a64_cache_reserve(&cache_cap, blocks_per_row,
+							   A64_CACHE_SLOTS({(void **)&lo_cache, sizeof(*lo_cache)},
+											   {(void **)&hi_cache, sizeof(*hi_cache)},
+											   {(void **)&s0_cache, sizeof(*s0_cache)},
+											   {(void **)&s1_cache, sizeof(*s1_cache)},
+											   {(void **)&m0_cache, sizeof(*m0_cache)},
+											   {(void **)&m1_cache, sizeof(*m1_cache)},
+											   {(void **)&d_cache, sizeof(*d_cache)},
+											   {(void **)&dmin_cache, sizeof(*dmin_cache)}))) {
+			for (int t = 0; t < m; t++)
+				matmul_q5_k_repacked_q8_k_qonly_f32_vec_single(
+					group, xq + ((size_t)t * xq_row_stride_blocks),
+					y + ((size_t)t * y_row_stride) + i, Q5_K_REPACKED_ROWS, k);
+			continue;
 		}
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {
@@ -7822,20 +7738,14 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec_i8mm(const void *w,
 		static _Thread_local float (*d_w_cache)[MR]			   = NULL;
 		static _Thread_local int cache_cap					   = 0;
 
-		if (cache_cap < blocks_per_row || !d_w_cache) {
-			int grew =
-				tls_realloc((void **)&q_unpack_cache, sizeof(*q_unpack_cache), blocks_per_row) &&
-				tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), blocks_per_row);
-			if (!grew) {
-				for (int t = 0; t < m; t++)
-					matmul_q6_k_repacked_q8_k_qonly_f32_vec_single(
-						group, xq + ((size_t)t * xq_row_stride_blocks),
-						y + ((size_t)t * y_row_stride) + i, Q6_K_REPACKED_ROWS, k);
-				continue;
-			}
-			cache_cap = blocks_per_row;
-			tlocal_register((void **)&q_unpack_cache);
-			tlocal_register((void **)&d_w_cache);
+		if (!a64_cache_reserve(&cache_cap, blocks_per_row,
+							   A64_CACHE_SLOTS({(void **)&q_unpack_cache, sizeof(*q_unpack_cache)},
+											   {(void **)&d_w_cache, sizeof(*d_w_cache)}))) {
+			for (int t = 0; t < m; t++)
+				matmul_q6_k_repacked_q8_k_qonly_f32_vec_single(
+					group, xq + ((size_t)t * xq_row_stride_blocks),
+					y + ((size_t)t * y_row_stride) + i, Q6_K_REPACKED_ROWS, k);
+			continue;
 		}
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {
@@ -7957,20 +7867,14 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec(const void *w, const q8_k_bl
 		static _Thread_local float (*d_w_cache)[MR]			   = NULL;
 		static _Thread_local int cache_cap					   = 0;
 
-		if (cache_cap < blocks_per_row || !d_w_cache) {
-			int grew =
-				tls_realloc((void **)&q_unpack_cache, sizeof(*q_unpack_cache), blocks_per_row) &&
-				tls_realloc((void **)&d_w_cache, sizeof(*d_w_cache), blocks_per_row);
-			if (!grew) {
-				for (int t = 0; t < m; t++)
-					matmul_q6_k_repacked_q8_k_qonly_f32_vec_single(
-						group, xq + ((size_t)t * xq_row_stride_blocks),
-						y + ((size_t)t * y_row_stride) + i, Q6_K_REPACKED_ROWS, k);
-				continue;
-			}
-			cache_cap = blocks_per_row;
-			tlocal_register((void **)&q_unpack_cache);
-			tlocal_register((void **)&d_w_cache);
+		if (!a64_cache_reserve(&cache_cap, blocks_per_row,
+							   A64_CACHE_SLOTS({(void **)&q_unpack_cache, sizeof(*q_unpack_cache)},
+											   {(void **)&d_w_cache, sizeof(*d_w_cache)}))) {
+			for (int t = 0; t < m; t++)
+				matmul_q6_k_repacked_q8_k_qonly_f32_vec_single(
+					group, xq + ((size_t)t * xq_row_stride_blocks),
+					y + ((size_t)t * y_row_stride) + i, Q6_K_REPACKED_ROWS, k);
+			continue;
 		}
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {

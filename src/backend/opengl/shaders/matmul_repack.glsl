@@ -1,6 +1,50 @@
 #ifndef MATMUL_REPACK_GLSL
 #define MATMUL_REPACK_GLSL
 
+#ifdef REPACKED
+layout(local_size_x = RP_WG) in;
+#else
+layout(local_size_x = WG) in;
+#endif
+
+#ifdef REPACKED
+layout(std430, binding = 0) readonly buffer WBuf {
+	uvec4 w[];
+};
+#else
+layout(std430, binding = 0) readonly buffer WBuf {
+	uint w[];
+};
+#endif
+layout(std430, binding = 1) readonly buffer XQBuf {
+	uvec4 xq4[];
+};
+layout(std430, binding = 2) buffer YBuf {
+	float y[];
+};
+layout(std430, binding = 3) readonly buffer ResBuf {
+	float res[];
+};
+layout(location = 0) uniform int u_n;
+layout(location = 1) uniform int u_k_blocks;
+layout(location = 2) uniform int u_add_residual;
+layout(location = 9) uniform int u_m;
+layout(location = 10) uniform int u_x_stride;
+layout(location = 11) uniform int u_wg_base;
+
+uint g_mi;
+
+#ifndef REPACKED
+shared float s_acc[ROWS * MT][WG + 1];
+
+float reduce_row(uint i) {
+	float v = 0.0;
+	for (int j = 0; j < WG; j++)
+		v += s_acc[i][j];
+	return v;
+}
+
+#endif
 float h2f(uint h) {
 	return unpackHalf2x16(h & 0xFFFFu).x;
 }
