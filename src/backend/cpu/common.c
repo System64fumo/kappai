@@ -505,41 +505,50 @@ void dequant_q8_0_repacked_row(const void *repacked_buf, size_t n_blocks, float 
 	}
 }
 
-void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
-													float *restrict y, int row_begin, int row_end,
-													int k) {
+static const int8_t q4_0_repacked_values[16] = {-8, -7, -6, -5, -4, -3, -2, -1,
+												0,	1,	2,	3,	4,	5,	6,	7};
+
+static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *restrict xq,
+											   float *restrict y, int row_begin, int row_end, int k,
+											   const int8_t *values) {
 	const int	   blocks_per_row = k / 32;
-	const size_t   group_bytes	  = (size_t)IQ4_NL_REPACKED_ROWS * sizeof(iq4_nl_block);
+	const size_t   group_bytes	  = (size_t)Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
 	const uint8_t *wb			  = w;
 
-	for (int g = row_begin - (row_begin % IQ4_NL_REPACKED_ROWS); g < row_end;
-		 g += IQ4_NL_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(iq4_nl_block);
-		float		   sumf[IQ4_NL_REPACKED_ROWS] = {0};
+	for (int g = row_begin - (row_begin % Q4_0_REPACKED_ROWS); g < row_end;
+		 g += Q4_0_REPACKED_ROWS) {
+		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(q4_0_block);
+		float		   sumf[Q4_0_REPACKED_ROWS] = {0};
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {
 			const uint8_t  *dblk	   = dgroup + (size_t)bi * group_bytes;
 			const uint16_t *d_w		   = (const uint16_t *)dblk;
-			const uint8_t  *qs_w	   = dblk + IQ4_NL_REPACKED_ROWS * sizeof(uint16_t);
+			const uint8_t  *qs_w	   = dblk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
 			const int8_t *restrict xq8 = xq[bi].qs;
 			const float d_xq		   = f16_to_f32(xq[bi].d);
 
-			for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++) {
+			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
 				const uint8_t *row_qs = qs_w + (size_t)r * 16;
 				int32_t		   sumi	  = 0;
 				for (int j = 0; j < 16; j++) {
-					sumi += (int32_t)kvalues_iq4nl[row_qs[j] & 0xF] * (int32_t)xq8[j];
-					sumi += (int32_t)kvalues_iq4nl[row_qs[j] >> 4] * (int32_t)xq8[j + 16];
+					sumi += (int32_t)values[row_qs[j] & 0xF] * (int32_t)xq8[j];
+					sumi += (int32_t)values[row_qs[j] >> 4] * (int32_t)xq8[j + 16];
 				}
 				sumf[r] = fmaf(f16_to_f32(d_w[r]) * d_xq, (float)sumi, sumf[r]);
 			}
 		}
-		for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++) {
+		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
 			int row = g + r;
 			if (row >= row_begin && row < row_end)
 				y[row] = sumf[r];
 		}
 	}
+}
+
+void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
+													float *restrict y, int row_begin, int row_end,
+													int k) {
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, kvalues_iq4nl);
 }
 
 MATMUL_Q8_F32(iq4_nl_repacked_q8, q8_0_block, 32, quantize_q8_0,
@@ -766,38 +775,7 @@ void matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 void matmul_q4_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	const int	   blocks_per_row = k / 32;
-	const size_t   group_bytes	  = (size_t)Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
-	const uint8_t *wb			  = w;
-
-	for (int g = row_begin - (row_begin % Q4_0_REPACKED_ROWS); g < row_end;
-		 g += Q4_0_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(q4_0_block);
-		float		   sumf[Q4_0_REPACKED_ROWS] = {0};
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			const uint8_t  *dblk	   = dgroup + (size_t)bi * group_bytes;
-			const uint16_t *d_w		   = (const uint16_t *)dblk;
-			const uint8_t  *qs_w	   = dblk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
-			const int8_t *restrict xq8 = xq[bi].qs;
-			const float d_xq		   = f16_to_f32(xq[bi].d);
-
-			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
-				const uint8_t *row_qs = qs_w + (size_t)r * 16;
-				int32_t		   sumi	  = 0;
-				for (int j = 0; j < 16; j++) {
-					sumi += ((int32_t)(row_qs[j] & 0xF) - 8) * (int32_t)xq8[j];
-					sumi += ((int32_t)(row_qs[j] >> 4) - 8) * (int32_t)xq8[j + 16];
-				}
-				sumf[r] = fmaf(f16_to_f32(d_w[r]) * d_xq, (float)sumi, sumf[r]);
-			}
-		}
-		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
-			int row = g + r;
-			if (row >= row_begin && row < row_end)
-				y[row] = sumf[r];
-		}
-	}
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, q4_0_repacked_values);
 }
 
 MATMUL_Q8_F32(q4_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q4_0_repacked_q8_qonly_f32)
@@ -3137,6 +3115,61 @@ static void cpu_matmul_multi_groups_worker(int begin, int end, int tid, void *ct
 	}
 }
 
+static bool cpu_matmul_multi_grouped(cpu_priv *p, cpu_matmul_multi_job *mj, const uint32_t *w_types,
+									 const int *n_list, int n_matmuls) {
+	int has_grouped = 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		if (grouped_matmul_kernel_lookup(w_types[i])) {
+			has_grouped = 1;
+			break;
+		}
+	}
+	if (!has_grouped)
+		return false;
+
+	int all_grouped = 1;
+	int gr			= 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
+		if (!gk) {
+			all_grouped = 0;
+			break;
+		}
+		if (gr == 0)
+			gr = gk->group_rows;
+		else if (gk->group_rows != gr) {
+			all_grouped = 0;
+			break;
+		}
+	}
+
+	if (all_grouped && gr > 0) {
+		mj->group_rows		= gr;
+		mj->group_offset[0] = 0;
+		int total_groups	= 0;
+		for (int i = 0; i < n_matmuls; i++) {
+			int n_groups_i = (n_list[i] + gr - 1) / gr;
+			total_groups += n_groups_i;
+			mj->group_offset[i + 1] = total_groups;
+			mj->jobs[i].group_rows	= gr;
+		}
+		int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
+		if (min_groups_per_thr < 1)
+			min_groups_per_thr = 1;
+		tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
+						   cpu_matmul_multi_groups_worker, mj);
+		return true;
+	}
+
+	for (int i = 0; i < n_matmuls; i++) {
+		cpu_matmul_job *j = &mj->jobs[i];
+		if (j->n == 0)
+			continue;
+		cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], j, cpu_matmul_rows_worker);
+	}
+	return true;
+}
+
 status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_types,
 							 const buffer *x, buffer **y, const int *n_list, int k, int n_matmuls) {
 	cpu_priv	*p	= self->priv;
@@ -3147,11 +3180,6 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		total_rows += n_list[i];
 
 	int cur_tid = tpool_current_tid();
-
-	int has_grouped = 0;
-	for (int i = 0; i < n_matmuls; i++)
-		if (grouped_matmul_kernel_lookup(w_types[i]))
-			has_grouped = 1;
 
 	if (!p->pool || n_matmuls > CPU_MATMUL_MULTI_MAX ||
 		total_rows < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
@@ -3205,46 +3233,8 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		j->row_stride = cpu_matmul_w_row_stride(w_types[i], k);
 	}
 
-	if (has_grouped) {
-		int all_grouped = 1;
-		int gr			= 0;
-		for (int i = 0; i < n_matmuls; i++) {
-			const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
-			if (!gk) {
-				all_grouped = 0;
-				break;
-			}
-			if (gr == 0)
-				gr = gk->group_rows;
-			else if (gk->group_rows != gr) {
-				all_grouped = 0;
-				break;
-			}
-		}
-
-		if (all_grouped && gr > 0) {
-			mj.group_rows	   = gr;
-			mj.group_offset[0] = 0;
-			int total_groups   = 0;
-			for (int i = 0; i < n_matmuls; i++) {
-				int n_groups_i = (n_list[i] + gr - 1) / gr;
-				total_groups += n_groups_i;
-				mj.group_offset[i + 1] = total_groups;
-				mj.jobs[i].group_rows  = gr;
-			}
-			int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
-			if (min_groups_per_thr < 1)
-				min_groups_per_thr = 1;
-			tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
-							   cpu_matmul_multi_groups_worker, &mj);
-			return OK;
-		}
-
-		for (int i = 0; i < n_matmuls; i++)
-			cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], &mj.jobs[i],
-									 cpu_matmul_rows_worker);
+	if (cpu_matmul_multi_grouped(p, &mj, w_types, n_list, n_matmuls))
 		return OK;
-	}
 
 	tpool_parallel_for(p->pool, total_rows, CPU_MATMUL_MIN_ROWS_PER_THREAD, cpu_matmul_multi_worker,
 					   &mj);
@@ -3275,7 +3265,6 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 
 	cpu_matmul_multi_job mj = {.n_matmuls = n_matmuls};
 	mj.row_offset[0]		= 0;
-	int has_grouped			= 0;
 	for (int i = 0; i < n_matmuls; i++) {
 		cpu_matmul_job *j = &mj.jobs[i];
 		j->W			  = cpu_ptr(w[i]);
@@ -3303,8 +3292,6 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 		status_code st		 = cpu_matmul_job_pack(p, j, &packed);
 		if (st != OK)
 			return st;
-		if (grouped_matmul_kernel_lookup(w_types[i]))
-			has_grouped = 1;
 	}
 
 	int total_rows = mj.row_offset[n_matmuls];
@@ -3319,49 +3306,8 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 		return OK;
 	}
 
-	if (has_grouped) {
-		int all_grouped = 1;
-		int gr			= 0;
-		for (int i = 0; i < n_matmuls; i++) {
-			const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
-			if (!gk) {
-				all_grouped = 0;
-				break;
-			}
-			if (gr == 0)
-				gr = gk->group_rows;
-			else if (gk->group_rows != gr) {
-				all_grouped = 0;
-				break;
-			}
-		}
-
-		if (all_grouped && gr > 0) {
-			mj.group_rows	   = gr;
-			mj.group_offset[0] = 0;
-			int total_groups   = 0;
-			for (int i = 0; i < n_matmuls; i++) {
-				int n_groups_i = (n_list[i] + gr - 1) / gr;
-				total_groups += n_groups_i;
-				mj.group_offset[i + 1] = total_groups;
-				mj.jobs[i].group_rows  = gr;
-			}
-			int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
-			if (min_groups_per_thr < 1)
-				min_groups_per_thr = 1;
-			tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
-							   cpu_matmul_multi_groups_worker, &mj);
-			return OK;
-		}
-
-		for (int i = 0; i < n_matmuls; i++) {
-			cpu_matmul_job *j = &mj.jobs[i];
-			if (j->n == 0)
-				continue;
-			cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], j, cpu_matmul_rows_worker);
-		}
+	if (cpu_matmul_multi_grouped(p, &mj, w_types, n_list, n_matmuls))
 		return OK;
-	}
 
 	tpool_parallel_for(p->pool, total_rows, CPU_MATMUL_MIN_ROWS_PER_THREAD, cpu_matmul_multi_worker,
 					   &mj);

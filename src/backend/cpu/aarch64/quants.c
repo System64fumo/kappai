@@ -221,6 +221,85 @@ static inline void q5_1_rp_block_accum(const uint8_t *blk, float d_xq, float s_x
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
 #define I8MM_NR 4
+
+static inline void i8mm_load_x_q8_0(const q8_0_block *const xrow[I8MM_NR], int bi,
+									int8x16_t xq_lo[I8MM_NR], int8x16_t xq_hi[I8MM_NR],
+									float xd[I8MM_NR]) {
+	for (int c = 0; c < I8MM_NR; c++) {
+		xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
+		xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
+		xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
+	}
+}
+
+static inline void i8mm_load_x_q8_1(const q8_1_block *const xrow[I8MM_NR], int bi,
+									int8x16_t xq_lo[I8MM_NR], int8x16_t xq_hi[I8MM_NR],
+									float xd[I8MM_NR], float xs[I8MM_NR]) {
+	for (int c = 0; c < I8MM_NR; c++) {
+		xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
+		xs[c]	 = f16_to_f32_fast(xrow[c][bi].s);
+		xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
+		xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
+	}
+}
+
+static inline void i8mm_make_bvec(const int8x16_t xq_lo[I8MM_NR], const int8x16_t xq_hi[I8MM_NR],
+								  int8x16_t bvec[I8MM_NR / 2][4]) {
+	for (int cp = 0; cp < I8MM_NR / 2; cp++) {
+		const int ca = 2 * cp;
+		const int cb = 2 * cp + 1;
+		bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
+		bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
+		bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
+		bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
+	}
+}
+
+static inline void i8mm_accum_plain(float32x4_t		facc[I8MM_NR / 2],
+									const int8x16_t bvec[I8MM_NR / 2][4], const int8x16_t avec[4],
+									float32x4_t srow, const float xd[I8MM_NR]) {
+	for (int cp = 0; cp < I8MM_NR / 2; cp++) {
+		const float32x4_t dcol = vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
+		int32x4_t		  s	   = vdupq_n_s32(0);
+		s					   = vmmlaq_s32(s, avec[0], bvec[cp][0]);
+		s					   = vmmlaq_s32(s, avec[1], bvec[cp][1]);
+		s					   = vmmlaq_s32(s, avec[2], bvec[cp][2]);
+		s					   = vmmlaq_s32(s, avec[3], bvec[cp][3]);
+		facc[cp]			   = vfmaq_f32(facc[cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
+	}
+}
+
+static inline void i8mm_accum_affine(float32x4_t	 facc[I8MM_NR / 2],
+									 const int8x16_t bvec[I8MM_NR / 2][4], const int8x16_t avec[4],
+									 float32x4_t srow, float32x4_t smin, const float xd[I8MM_NR],
+									 const float xs[I8MM_NR]) {
+	for (int cp = 0; cp < I8MM_NR / 2; cp++) {
+		const float32x4_t dcol = vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
+		const float32x4_t scol = vzip1q_f32(vdupq_n_f32(xs[2 * cp]), vdupq_n_f32(xs[2 * cp + 1]));
+		int32x4_t		  s	   = vdupq_n_s32(0);
+		s					   = vmmlaq_s32(s, avec[0], bvec[cp][0]);
+		s					   = vmmlaq_s32(s, avec[1], bvec[cp][1]);
+		s					   = vmmlaq_s32(s, avec[2], bvec[cp][2]);
+		s					   = vmmlaq_s32(s, avec[3], bvec[cp][3]);
+		facc[cp]			   = vfmaq_f32(facc[cp], scol, smin);
+		facc[cp]			   = vfmaq_f32(facc[cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
+	}
+}
+
+static inline void store_i8mm_acc_2x2(const float32x4_t facc[MR / 2][I8MM_NR / 2],
+									  float *restrict y, int y_row_stride, size_t i, size_t t) {
+	for (int p = 0; p < MR / 2; p++) {
+		for (int cp = 0; cp < I8MM_NR / 2; cp++) {
+			float tmp[4];
+			vst1q_f32(tmp, facc[p][cp]);
+			y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
+			y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
+			y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
+			y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
+		}
+	}
+}
+
 #endif
 
 #define Q4_0_CACHE_MAX_BLOCKS                                                                      \
@@ -609,22 +688,10 @@ static void matmul_q5_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
 				float	  xs[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xs[c]	 = f16_to_f32_fast(xrow[c][bi].s);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_1(xrow, bi, xq_lo, xq_hi, xd, xs);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const int8x16_t l0		= lo_cache[bi][2 * p];
@@ -643,33 +710,11 @@ static void matmul_q5_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 					const float32x4_t smin = vcombine_f32(vdup_n_f32(m_w_cache[bi][2 * p]),
 														  vdup_n_f32(m_w_cache[bi][2 * p + 1]));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						const float32x4_t scol =
-							vzip1q_f32(vdupq_n_f32(xs[2 * cp]), vdupq_n_f32(xs[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] = vfmaq_f32(facc[p][cp], scol, smin);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_affine(facc[p], bvec, avec, srow, smin, xd, xs);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -1631,21 +1676,10 @@ static void matmul_q4_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restric
 				int8x16_t xq_lo[I8MM_NR];
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const q4_0_block *b0 =
@@ -1676,30 +1710,11 @@ static void matmul_q4_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restric
 
 					const float32x4_t srow = vcombine_f32(vdup_n_f32(dwa), vdup_n_f32(dwb));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -1897,22 +1912,10 @@ static void matmul_q4_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
 				float	  xs[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xs[c]	 = f16_to_f32_fast(xrow[c][bi].s);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_1(xrow, bi, xq_lo, xq_hi, xd, xs);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const q4_1_block *b0 =
@@ -1938,33 +1941,11 @@ static void matmul_q4_1_q8_qonly_f32_i8mm(const void *w, const q8_1_block *restr
 					const float32x4_t smin = vcombine_f32(vdup_n_f32(f16_to_f32_fast(b0->m)),
 														  vdup_n_f32(f16_to_f32_fast(b1->m)));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						const float32x4_t scol =
-							vzip1q_f32(vdupq_n_f32(xs[2 * cp]), vdupq_n_f32(xs[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] = vfmaq_f32(facc[p][cp], scol, smin);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_affine(facc[p], bvec, avec, srow, smin, xd, xs);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -2156,21 +2137,10 @@ static void matmul_q5_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 				int8x16_t xq_lo[I8MM_NR];
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const int8x16_t l0		= lo_cache[bi][2 * p];
@@ -2187,30 +2157,11 @@ static void matmul_q5_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 					const float32x4_t srow = vcombine_f32(vdup_n_f32(d_w_cache[bi][2 * p]),
 														  vdup_n_f32(d_w_cache[bi][2 * p + 1]));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -2384,21 +2335,10 @@ static void matmul_q8_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 				int8x16_t xq_lo[I8MM_NR];
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const q8_0_block *b0 =
@@ -2421,30 +2361,11 @@ static void matmul_q8_0_q8_qonly_f32_i8mm(const void *w, const q8_0_block *restr
 
 					const float32x4_t srow = vcombine_f32(vdup_n_f32(dwa), vdup_n_f32(dwb));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -3267,16 +3188,7 @@ static void matmul_q6_k_q8_qonly_f32_i8mm(const void *w, const q8_k_block *restr
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -3835,21 +3747,10 @@ static void matmul_iq4_nl_q8_qonly_f32_i8mm(const void *w, const q8_0_block *res
 				int8x16_t xq_lo[I8MM_NR];
 				int8x16_t xq_hi[I8MM_NR];
 				float	  xd[I8MM_NR];
-				for (int c = 0; c < I8MM_NR; c++) {
-					xd[c]	 = f16_to_f32_fast(xrow[c][bi].d);
-					xq_lo[c] = vld1q_s8(xrow[c][bi].qs);
-					xq_hi[c] = vld1q_s8(xrow[c][bi].qs + 16);
-				}
+				i8mm_load_x_q8_0(xrow, bi, xq_lo, xq_hi, xd);
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				for (int p = 0; p < MR / 2; p++) {
 					const int8x16_t l0		= lo_cache[bi][2 * p];
@@ -3866,30 +3767,11 @@ static void matmul_iq4_nl_q8_qonly_f32_i8mm(const void *w, const q8_0_block *res
 					const float32x4_t srow = vcombine_f32(vdup_n_f32(d_w_cache[bi][2 * p]),
 														  vdup_n_f32(d_w_cache[bi][2 * p + 1]));
 
-					for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-						const float32x4_t dcol =
-							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						int32x4_t s = vdupq_n_s32(0);
-						s			= vmmlaq_s32(s, avec[0], bvec[cp][0]);
-						s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);
-						s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);
-						s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);
-						facc[p][cp] =
-							vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol));
-					}
+					i8mm_accum_plain(facc[p], bvec, avec, srow, xd);
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -4736,14 +4618,7 @@ static void matmul_q8_0_repacked_q8_qonly_f32_i8mm(const void *w, const q8_0_blo
 											 vcombine_f32(vget_high_f32(xd4), vget_high_f32(xd4))};
 
 				int8x16_t bvec[I8MM_NR / 2][4];
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					const int ca = 2 * cp;
-					const int cb = 2 * cp + 1;
-					bvec[cp][0]	 = vcombine_s8(vget_low_s8(xq_lo[ca]), vget_low_s8(xq_lo[cb]));
-					bvec[cp][1]	 = vcombine_s8(vget_high_s8(xq_lo[ca]), vget_high_s8(xq_lo[cb]));
-					bvec[cp][2]	 = vcombine_s8(vget_low_s8(xq_hi[ca]), vget_low_s8(xq_hi[cb]));
-					bvec[cp][3]	 = vcombine_s8(vget_high_s8(xq_hi[ca]), vget_high_s8(xq_hi[cb]));
-				}
+				i8mm_make_bvec(xq_lo, xq_hi, bvec);
 
 				const uint16x8_t  dw_u16 = vld1q_u16((const uint16_t *)blk);
 				const float32x4_t dw_lo	 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(dw_u16)));
@@ -4778,16 +4653,7 @@ static void matmul_q8_0_repacked_q8_qonly_f32_i8mm(const void *w, const q8_0_blo
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++) {
@@ -8139,16 +8005,7 @@ static void matmul_q6_k_repacked_q8_k_qonly_f32_vec_i8mm(const void *w,
 				}
 			}
 
-			for (int p = 0; p < MR / 2; p++) {
-				for (int cp = 0; cp < I8MM_NR / 2; cp++) {
-					float tmp[4];
-					vst1q_f32(tmp, facc[p][cp]);
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 0)] = tmp[0];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 0)] = tmp[1];
-					y[((size_t)(t + 2 * cp + 0) * y_row_stride) + (i + 2 * p + 1)] = tmp[2];
-					y[((size_t)(t + 2 * cp + 1) * y_row_stride) + (i + 2 * p + 1)] = tmp[3];
-				}
-			}
+			store_i8mm_acc_2x2(facc, y, y_row_stride, i, t);
 		}
 
 		for (; t < m; t++)

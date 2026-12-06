@@ -126,50 +126,14 @@ static inline float attn_softmax_step(float ss, float *M, float *S, float *restr
 	*S = fmaf(*S, alpha, vs);
 	return vs;
 }
+static void rope_rotate_neox_dim_neon(float *v, int n_heads, int head_dim, int half,
+									  const float *rope_cos, const float *rope_sin);
+
 void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, const float *rope_sin,
 				  int neox) {
 	int half = head_dim / 2;
 	if (neox) {
-		int j = 0;
-		for (; j + 8 <= half; j += 8) {
-			const float32x4_t c0 = vld1q_f32(rope_cos + j);
-			const float32x4_t c1 = vld1q_f32(rope_cos + j + 4);
-			const float32x4_t s0 = vld1q_f32(rope_sin + j);
-			const float32x4_t s1 = vld1q_f32(rope_sin + j + 4);
-			for (int h = 0; h < n_heads; h++) {
-				float	   *vh	= v + ((size_t)h * head_dim);
-				float32x4_t v0a = vld1q_f32(vh + j);
-				float32x4_t v0b = vld1q_f32(vh + j + 4);
-				float32x4_t v1a = vld1q_f32(vh + j + half);
-				float32x4_t v1b = vld1q_f32(vh + j + half + 4);
-				vst1q_f32(vh + j, vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0));
-				vst1q_f32(vh + j + 4, vfmsq_f32(vmulq_f32(v0b, c1), v1b, s1));
-				vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0));
-				vst1q_f32(vh + j + half + 4, vfmaq_f32(vmulq_f32(v0b, s1), v1b, c1));
-			}
-		}
-		for (; j + 4 <= half; j += 4) {
-			const float32x4_t c0 = vld1q_f32(rope_cos + j);
-			const float32x4_t s0 = vld1q_f32(rope_sin + j);
-			for (int h = 0; h < n_heads; h++) {
-				float	   *vh	= v + ((size_t)h * head_dim);
-				float32x4_t v0a = vld1q_f32(vh + j);
-				float32x4_t v1a = vld1q_f32(vh + j + half);
-				vst1q_f32(vh + j, vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0));
-				vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0));
-			}
-		}
-		for (; j < half; j++) {
-			const float c = rope_cos[j];
-			const float s = rope_sin[j];
-			for (int h = 0; h < n_heads; h++) {
-				float *vh	 = v + ((size_t)h * head_dim);
-				float  v0	 = vh[j];
-				float  v1	 = vh[j + half];
-				vh[j]		 = fmaf(-v1, s, v0 * c);
-				vh[j + half] = fmaf(v1, c, v0 * s);
-			}
-		}
+		rope_rotate_neox_dim_neon(v, n_heads, head_dim, half, rope_cos, rope_sin);
 	} else {
 		if (n_heads == 1) {
 			float *vh = v;

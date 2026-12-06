@@ -1623,6 +1623,21 @@ static status_code vk_wbatch_flush(vk_priv *p) {
 	return s;
 }
 
+#define VK_PIPE_OPT(field, shader, bindings, push)                                                 \
+	do {                                                                                           \
+		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
+		if (s == OK)                                                                               \
+			p->p_##field.name = #field;                                                            \
+	} while (0)
+
+#define VK_PIPE(field, shader, bindings, push)                                                     \
+	do {                                                                                           \
+		s = vk_create_pipeline(p, shader##_spv, shader##_spv_len, bindings, push, &p->p_##field);  \
+		if (s != OK)                                                                               \
+			return s;                                                                              \
+		p->p_##field.name = #field;                                                                \
+	} while (0)
+
 static status_code vk_create_pipeline_spec(vk_priv *p, const uint32_t *spv, size_t spv_len,
 										   int n_bindings, uint32_t push_size,
 										   const uint32_t *spec_data, uint32_t spec_size,
@@ -2799,168 +2814,41 @@ static status_code vk_init(backend *self, int device_index) {
 		kquant_tile_k,
 	};
 
-	s = vk_create_pipeline(p, shader_kv_put_spv, shader_kv_put_spv_len, 4, 44, &p->p_kv_put);
-	if (s != OK)
-		return s;
-	p->p_kv_put.name = "kv_put";
+	VK_PIPE(kv_put, shader_kv_put, 4, 44);
 
-	s = vk_create_pipeline(p, shader_hc_init_spv, shader_hc_init_spv_len, 2, 8, &p->p_hc_init);
-	if (s != OK)
-		return s;
-	p->p_hc_init.name = "hc_init";
-	s = vk_create_pipeline(p, shader_hc_final_spv, shader_hc_final_spv_len, 2, 8, &p->p_hc_final);
-	if (s != OK)
-		return s;
-	p->p_hc_final.name = "hc_final";
-	s = vk_create_pipeline(p, shader_hc_post_spv, shader_hc_post_spv_len, 3, 8, &p->p_hc_post);
-	if (s != OK)
-		return s;
-	p->p_hc_post.name = "hc_post";
-	s = vk_create_pipeline(p, shader_hc_pre_coef_spv, shader_hc_pre_coef_spv_len, 4, 12,
-						   &p->p_hc_pre_coef);
-	if (s != OK)
-		return s;
-	p->p_hc_pre_coef.name = "hc_pre_coef";
-	s = vk_create_pipeline(p, shader_hc_pre_mix_spv, shader_hc_pre_mix_spv_len, 5, 12,
-						   &p->p_hc_pre_mix);
-	if (s != OK)
-		return s;
-	p->p_hc_pre_mix.name = "hc_pre_mix";
-	s = vk_create_pipeline(p, shader_kda_conv_spv, shader_kda_conv_spv_len, 3, 16, &p->p_kda_conv);
-	if (s != OK)
-		return s;
-	p->p_kda_conv.name = "kda_conv";
-	s = vk_create_pipeline(p, shader_kda_l2norm_spv, shader_kda_l2norm_spv_len, 1, 8,
-						   &p->p_kda_l2norm);
-	if (s != OK)
-		return s;
-	p->p_kda_l2norm.name = "kda_l2norm";
-	s = vk_create_pipeline(p, shader_kda_gate_spv, shader_kda_gate_spv_len, 4, 20, &p->p_kda_gate);
-	if (s != OK)
-		return s;
-	p->p_kda_gate.name = "kda_gate";
-	s				   = vk_create_pipeline(p, shader_kda_delta_spv, shader_kda_delta_spv_len, 7, 8,
-											&p->p_kda_delta);
-	if (s != OK)
-		return s;
-	p->p_kda_delta.name = "kda_delta";
-	s = vk_create_pipeline(p, shader_kda_out_spv, shader_kda_out_spv_len, 3, 8, &p->p_kda_out);
-	if (s != OK)
-		return s;
-	p->p_kda_out.name = "kda_out";
-	s = vk_create_pipeline(p, shader_mla_absorb_q_spv, shader_mla_absorb_q_spv_len, 3, 12,
-						   &p->p_mla_absorb_q);
-	if (s != OK)
-		return s;
-	p->p_mla_absorb_q.name = "mla_absorb_q";
-	s = vk_create_pipeline(p, shader_mla_absorb_attn_spv, shader_mla_absorb_attn_spv_len, 4, 16,
-						   &p->p_mla_absorb_attn);
-	if (s != OK)
-		return s;
-	p->p_mla_absorb_attn.name = "mla_absorb_attn";
-	s = vk_create_pipeline(p, shader_mla_kv_put_spv, shader_mla_kv_put_spv_len, 3, 20,
-						   &p->p_mla_kv_put);
-	if (s != OK)
-		return s;
-	p->p_mla_kv_put.name = "mla_kv_put";
-	s = vk_create_pipeline(p, shader_mla_attention_spv, shader_mla_attention_spv_len, 7, 40,
-						   &p->p_mla_attention);
-	if (s != OK)
-		return s;
-	p->p_mla_attention.name = "mla_attention";
-	s = vk_create_pipeline(p, shader_gdn_conv_spv, shader_gdn_conv_spv_len, 4, 16, &p->p_gdn_conv);
-	if (s != OK)
-		return s;
-	p->p_gdn_conv.name = "gdn_conv";
-	s = vk_create_pipeline(p, shader_gdn_heads_spv, shader_gdn_heads_spv_len, 9, 40,
-						   &p->p_gdn_heads);
-	if (s != OK)
-		return s;
-	p->p_gdn_heads.name = "gdn_heads";
-	s = vk_create_pipeline(p, shader_shortconv_spv, shader_shortconv_spv_len, 4, 24,
-						   &p->p_shortconv);
-	if (s != OK)
-		return s;
-	p->p_shortconv.name = "shortconv";
-	s = vk_create_pipeline(p, shader_kv_shift_gather_spv, shader_kv_shift_gather_spv_len, 6, 44,
-						   &p->p_kv_shift_gather);
-	if (s != OK)
-		return s;
-	p->p_kv_shift_gather.name = "kv_shift_gather";
-	s = vk_create_pipeline(p, shader_embd_lookup_spv, shader_embd_lookup_spv_len, 4, 16,
-						   &p->p_embd_lookup);
-	if (s != OK)
-		return s;
-	p->p_embd_lookup.name = "embd_lookup";
-	s = vk_create_pipeline(p, shader_argmax_spv, shader_argmax_spv_len, 2, 8, &p->p_argmax);
-	if (s != OK)
-		return s;
-	p->p_argmax.name = "argmax";
-	s = vk_create_pipeline(p, shader_argmax_reduce_spv, shader_argmax_reduce_spv_len, 3, 8,
-						   &p->p_argmax_reduce);
-	if (s != OK)
-		return s;
-	p->p_argmax_reduce.name = "argmax_reduce";
-	s = vk_create_pipeline(p, shader_sample_topk_spv, shader_sample_topk_spv_len, 2, 12,
-						   &p->p_sample_topk);
-	if (s != OK)
-		return s;
-	p->p_sample_topk.name = "sample_topk";
-	s = vk_create_pipeline(p, shader_sample_final_spv, shader_sample_final_spv_len, 4, 32,
-						   &p->p_sample_final);
-	if (s != OK)
-		return s;
-	p->p_sample_final.name = "sample_final";
-	s = vk_create_pipeline(p, shader_sample_penalty_spv, shader_sample_penalty_spv_len, 2, 12,
-						   &p->p_sample_penalty);
-	if (s != OK)
-		return s;
-	p->p_sample_penalty.name = "sample_penalty";
-	s = vk_create_pipeline(p, shader_sample_radix_hist_spv, shader_sample_radix_hist_spv_len, 2, 12,
-						   &p->p_sample_radix_hist);
-	if (s != OK)
-		return s;
-	p->p_sample_radix_hist.name = "sample_radix_hist";
-	s = vk_create_pipeline(p, shader_sample_radix_select_spv, shader_sample_radix_select_spv_len, 1,
-						   8, &p->p_sample_radix_select);
-	if (s != OK)
-		return s;
-	p->p_sample_radix_select.name = "sample_radix_select";
-	s = vk_create_pipeline(p, shader_sample_gather_spv, shader_sample_gather_spv_len, 3, 8,
-						   &p->p_sample_gather);
-	if (s != OK)
-		return s;
-	p->p_sample_gather.name = "sample_gather";
-	s = vk_create_pipeline(p, shader_sample_large_final_spv, shader_sample_large_final_spv_len, 5,
-						   28, &p->p_sample_large_final);
-	if (s != OK)
-		return s;
-	p->p_sample_large_final.name = "sample_large_final";
-	s = vk_create_pipeline(p, shader_sample_full_sum_spv, shader_sample_full_sum_spv_len, 3, 16,
-						   &p->p_sample_full_sum);
-	if (s != OK)
-		return s;
-	p->p_sample_full_sum.name = "sample_full_sum";
-	s = vk_create_pipeline(p, shader_sample_full_draw_spv, shader_sample_full_draw_spv_len, 6, 28,
-						   &p->p_sample_full_draw);
-	if (s != OK)
-		return s;
-	p->p_sample_full_draw.name = "sample_full_draw";
-	s = vk_create_pipeline(p, shader_moe_gather_spv, shader_moe_gather_spv_len, 3, 8,
-						   &p->p_moe_gather);
-	if (s != OK)
-		return s;
-	p->p_moe_gather.name = "moe_gather";
-	s = vk_create_pipeline(p, shader_moe_router_spv, shader_moe_router_spv_len, 3, 36,
-						   &p->p_moe_router);
-	if (s != OK)
-		return s;
-	p->p_moe_router.name = "moe_router";
-	s = vk_create_pipeline(p, shader_moe_combine_spv, shader_moe_combine_spv_len, 4, 12,
-						   &p->p_moe_combine);
-	if (s != OK)
-		return s;
-	p->p_moe_combine.name = "moe_combine";
+	VK_PIPE(hc_init, shader_hc_init, 2, 8);
+	VK_PIPE(hc_final, shader_hc_final, 2, 8);
+	VK_PIPE(hc_post, shader_hc_post, 3, 8);
+	VK_PIPE(hc_pre_coef, shader_hc_pre_coef, 4, 12);
+	VK_PIPE(hc_pre_mix, shader_hc_pre_mix, 5, 12);
+	VK_PIPE(kda_conv, shader_kda_conv, 3, 16);
+	VK_PIPE(kda_l2norm, shader_kda_l2norm, 1, 8);
+	VK_PIPE(kda_gate, shader_kda_gate, 4, 20);
+	VK_PIPE(kda_delta, shader_kda_delta, 7, 8);
+	VK_PIPE(kda_out, shader_kda_out, 3, 8);
+	VK_PIPE(mla_absorb_q, shader_mla_absorb_q, 3, 12);
+	VK_PIPE(mla_absorb_attn, shader_mla_absorb_attn, 4, 16);
+	VK_PIPE(mla_kv_put, shader_mla_kv_put, 3, 20);
+	VK_PIPE(mla_attention, shader_mla_attention, 7, 40);
+	VK_PIPE(gdn_conv, shader_gdn_conv, 4, 16);
+	VK_PIPE(gdn_heads, shader_gdn_heads, 9, 40);
+	VK_PIPE(shortconv, shader_shortconv, 4, 24);
+	VK_PIPE(kv_shift_gather, shader_kv_shift_gather, 6, 44);
+	VK_PIPE(embd_lookup, shader_embd_lookup, 4, 16);
+	VK_PIPE(argmax, shader_argmax, 2, 8);
+	VK_PIPE(argmax_reduce, shader_argmax_reduce, 3, 8);
+	VK_PIPE(sample_topk, shader_sample_topk, 2, 12);
+	VK_PIPE(sample_final, shader_sample_final, 4, 32);
+	VK_PIPE(sample_penalty, shader_sample_penalty, 2, 12);
+	VK_PIPE(sample_radix_hist, shader_sample_radix_hist, 2, 12);
+	VK_PIPE(sample_radix_select, shader_sample_radix_select, 1, 8);
+	VK_PIPE(sample_gather, shader_sample_gather, 3, 8);
+	VK_PIPE(sample_large_final, shader_sample_large_final, 5, 28);
+	VK_PIPE(sample_full_sum, shader_sample_full_sum, 3, 16);
+	VK_PIPE(sample_full_draw, shader_sample_full_draw, 6, 28);
+	VK_PIPE(moe_gather, shader_moe_gather, 3, 8);
+	VK_PIPE(moe_router, shader_moe_router, 3, 36);
+	VK_PIPE(moe_combine, shader_moe_combine, 4, 12);
 	{
 		VkBufferUsageFlags grid_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 		s = vk_alloc_buffer(p, sizeof(ggml_iq3s_grid), grid_usage, vk_host_visible_flags(p),
@@ -3076,107 +2964,39 @@ static status_code vk_init(backend *self, int device_index) {
 
 	vk_qcore_init(p);
 
-	s = vk_create_pipeline(p, shader_rmsnorm_batch_spv, shader_rmsnorm_batch_spv_len, 3, 12,
-						   &p->p_rmsnorm_batch);
-	if (s == OK)
-		p->p_rmsnorm_batch.name = "rmsnorm_batch";
-	s = vk_create_pipeline(p, shader_rmsnorm_noweight_batch_spv,
-						   shader_rmsnorm_noweight_batch_spv_len, 2, 12,
-						   &p->p_rmsnorm_noweight_batch);
-	if (s == OK)
-		p->p_rmsnorm_noweight_batch.name = "rmsnorm_noweight_batch";
-	s = vk_create_pipeline(p, shader_rmsnorm_per_head_batch_spv,
-						   shader_rmsnorm_per_head_batch_spv_len, 3, 16,
-						   &p->p_rmsnorm_per_head_batch);
-	if (s == OK)
-		p->p_rmsnorm_per_head_batch.name = "rmsnorm_per_head_batch";
-	s = vk_create_pipeline(p, shader_rmsnorm_noweight_per_head_batch_spv,
-						   shader_rmsnorm_noweight_per_head_batch_spv_len, 2, 16,
-						   &p->p_rmsnorm_noweight_per_head_batch);
-	if (s == OK)
-		p->p_rmsnorm_noweight_per_head_batch.name = "rmsnorm_noweight_per_head_batch";
+	VK_PIPE_OPT(rmsnorm_batch, shader_rmsnorm_batch, 3, 12);
+	VK_PIPE_OPT(rmsnorm_noweight_batch, shader_rmsnorm_noweight_batch, 2, 12);
+	VK_PIPE_OPT(rmsnorm_per_head_batch, shader_rmsnorm_per_head_batch, 3, 16);
+	VK_PIPE_OPT(rmsnorm_noweight_per_head_batch, shader_rmsnorm_noweight_per_head_batch, 2, 16);
 
 	if (p->caps.supports_subgroup_basic && p->caps.supports_subgroup_arithmetic &&
 		p->caps.subgroup_size >= 16) {
-		s = vk_create_pipeline(p, shader_rmsnorm_batch_spv, shader_rmsnorm_batch_spv_len, 3, 12,
-							   &p->p_rmsnorm_sg_batch);
-		if (s == OK)
-			p->p_rmsnorm_sg_batch.name = "rmsnorm_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_noweight_batch_spv,
-							   shader_rmsnorm_noweight_batch_spv_len, 2, 12,
-							   &p->p_rmsnorm_noweight_sg_batch);
-		if (s == OK)
-			p->p_rmsnorm_noweight_sg_batch.name = "rmsnorm_noweight_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_per_head_batch_spv,
-							   shader_rmsnorm_per_head_batch_spv_len, 3, 16,
-							   &p->p_rmsnorm_per_head_sg_batch);
-		if (s == OK)
-			p->p_rmsnorm_per_head_sg_batch.name = "rmsnorm_per_head_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_noweight_per_head_batch_spv,
-							   shader_rmsnorm_noweight_per_head_batch_spv_len, 2, 16,
-							   &p->p_rmsnorm_noweight_per_head_sg_batch);
-		if (s == OK)
-			p->p_rmsnorm_noweight_per_head_sg_batch.name = "rmsnorm_noweight_per_head_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_add_batch_spv, shader_rmsnorm_add_batch_spv_len, 4,
-							   16, &p->p_rmsnorm_add_batch);
-		if (s == OK)
-			p->p_rmsnorm_add_batch.name = "rmsnorm_add_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_sg_quant_batch_spv,
-							   shader_rmsnorm_sg_quant_batch_spv_len, 4, 12,
-							   &p->p_rmsnorm_sg_quant);
-		if (s == OK)
-			p->p_rmsnorm_sg_quant.name = "rmsnorm_sg_quant";
-		s = vk_create_pipeline(p, shader_rmsnorm_add_norm_batch_spv,
-							   shader_rmsnorm_add_norm_batch_spv_len, 7, 16,
-							   &p->p_rmsnorm_add_norm);
-		if (s == OK)
-			p->p_rmsnorm_add_norm.name = "rmsnorm_add_norm";
+		VK_PIPE_OPT(rmsnorm_sg_batch, shader_rmsnorm_batch, 3, 12);
+		VK_PIPE_OPT(rmsnorm_noweight_sg_batch, shader_rmsnorm_noweight_batch, 2, 12);
+		VK_PIPE_OPT(rmsnorm_per_head_sg_batch, shader_rmsnorm_per_head_batch, 3, 16);
+		VK_PIPE_OPT(rmsnorm_noweight_per_head_sg_batch, shader_rmsnorm_noweight_per_head_batch, 2,
+					16);
+		VK_PIPE_OPT(rmsnorm_add_batch, shader_rmsnorm_add_batch, 4, 16);
+		VK_PIPE_OPT(rmsnorm_sg_quant, shader_rmsnorm_sg_quant_batch, 4, 12);
+		VK_PIPE_OPT(rmsnorm_add_norm, shader_rmsnorm_add_norm_batch, 7, 16);
 	}
 
 	memset(p->attn_cache, 0, sizeof(p->attn_cache));
 
-	s = vk_create_pipeline(p, shader_rope_batch_spv, shader_rope_batch_spv_len, 3, 20,
-						   &p->p_rope_batch);
-	if (s == OK)
-		p->p_rope_batch.name = "rope_batch";
-	s = vk_create_pipeline(p, shader_rope_ext_batch_spv, shader_rope_ext_batch_spv_len, 4, 28,
-						   &p->p_rope_ext_batch);
-	if (s == OK)
-		p->p_rope_ext_batch.name = "rope_ext_batch";
-	s = vk_create_pipeline(p, shader_qk_norm_rope_spv, shader_qk_norm_rope_spv_len, 6, 24,
-						   &p->p_qk_norm_rope);
-	if (s == OK)
-		p->p_qk_norm_rope.name = "qk_norm_rope";
-	s = vk_create_pipeline(p, shader_rope_qk_batch_spv, shader_rope_qk_batch_spv_len, 4, 28,
-						   &p->p_rope_qk_batch);
-	if (s == OK)
-		p->p_rope_qk_batch.name = "rope_qk_batch";
+	VK_PIPE_OPT(rope_batch, shader_rope_batch, 3, 20);
+	VK_PIPE_OPT(rope_ext_batch, shader_rope_ext_batch, 4, 28);
+	VK_PIPE_OPT(qk_norm_rope, shader_qk_norm_rope, 6, 24);
+	VK_PIPE_OPT(rope_qk_batch, shader_rope_qk_batch, 4, 28);
 
-	s = vk_create_pipeline(p, shader_dequant_spv, shader_dequant_spv_len, 3, 16, &p->p_dequant);
-	if (s == OK)
-		p->p_dequant.name = "dequant";
+	VK_PIPE_OPT(dequant, shader_dequant, 3, 16);
 
-	s = vk_create_pipeline(p, shader_mem_read_spv, shader_mem_read_spv_len, 2, 8, &p->p_mem_read);
-	if (s == OK) {
-		p->p_mem_read.name = "mem_read";
-		self->caps |= BCAP_MEM_BANDWIDTH;
-	}
+	VK_PIPE_OPT(mem_read, shader_mem_read, 2, 8);
 
-	s = vk_create_pipeline(p, shader_ffn_activate_batch_spv, shader_ffn_activate_batch_spv_len, 3,
-						   20, &p->p_ffn_activate_batch);
-	if (s == OK)
-		p->p_ffn_activate_batch.name = "ffn_activate_batch";
+	VK_PIPE_OPT(ffn_activate_batch, shader_ffn_activate_batch, 3, 20);
 
-	s = vk_create_pipeline(p, shader_ffn_activate_fused_batch_spv,
-						   shader_ffn_activate_fused_batch_spv_len, 2, 12,
-						   &p->p_ffn_activate_fused_batch);
-	if (s == OK)
-		p->p_ffn_activate_fused_batch.name = "ffn_activate_fused_batch";
+	VK_PIPE_OPT(ffn_activate_fused_batch, shader_ffn_activate_fused_batch, 2, 12);
 
-	s = vk_create_pipeline(p, shader_elementwise_batch_spv, shader_elementwise_batch_spv_len, 3, 20,
-						   &p->p_elementwise_batch);
-	if (s == OK)
-		p->p_elementwise_batch.name = "elementwise_batch";
+	VK_PIPE_OPT(elementwise_batch, shader_elementwise_batch, 3, 20);
 
 	static const struct {
 		const uint32_t *spv;

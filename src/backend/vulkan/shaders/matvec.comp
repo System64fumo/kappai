@@ -6,14 +6,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const uint COLS = 1;
-layout(constant_id = 2) const uint ROWS = 2;
+layout(constant_id = 1) const uint COLS					 = 1;
+layout(constant_id = 2) const uint ROWS					 = 2;
 layout(constant_id = 3) const bool SHARED_REDUCE_ENABLED = false;
-const uint WG = gl_WorkGroupSize.x;
+const uint WG											 = gl_WorkGroupSize.x;
 
 #if defined(MV_QCORE)
 #define MAX_SUBGROUPS 16
-
 
 layout(set = 0, binding = 0) readonly buffer W {
 	uint16_t w16[];
@@ -95,16 +94,16 @@ void main() {
 		}
 	}
 
-if (SHARED_REDUCE_ENABLED) {
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		s_part[i * 64 + tid] = acc[i];
-} else {
-	for (uint i = 0u; i < ROWS * COLS; i++) {
-		float v = subgroupAdd(acc[i]);
-		if (subgroupElect())
-			s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint i = 0u; i < ROWS * COLS; i++)
+			s_part[i * 64 + tid] = acc[i];
+	} else {
+		for (uint i = 0u; i < ROWS * COLS; i++) {
+			float v = subgroupAdd(acc[i]);
+			if (subgroupElect())
+				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+		}
 	}
-}
 	barrier();
 	if (tid >= ROWS * COLS)
 		return;
@@ -115,13 +114,13 @@ if (SHARED_REDUCE_ENABLED) {
 	if (row >= n || col >= m)
 		return;
 	float v = 0.0;
-if (SHARED_REDUCE_ENABLED) {
-	for (uint s = 0u; s < WG; s++)
-		v += s_part[tid * 64 + s];
-} else {
-	for (uint s = 0u; s < gl_NumSubgroups; s++)
-		v += s_red[tid * MAX_SUBGROUPS + s];
-}
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint s = 0u; s < WG; s++)
+			v += s_part[tid * 64 + s];
+	} else {
+		for (uint s = 0u; s < gl_NumSubgroups; s++)
+			v += s_red[tid * MAX_SUBGROUPS + s];
+	}
 	uint yi = col * n + row;
 	if (pc.res_mode == 1)
 		y[yi] = v + res[row];
@@ -141,7 +140,6 @@ if (SHARED_REDUCE_ENABLED) {
 #endif
 #define XQ_BLOCK_WORDS 76u
 #define XQ_BLOCK_UVEC4 19u
-
 
 #if defined(Q4_K) || defined(Q5_K)
 #ifdef REPACKED
@@ -540,16 +538,16 @@ void main() {
 
 #endif
 
-if (SHARED_REDUCE_ENABLED) {
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		s_part[i * 64 + tid] = acc[i];
-} else {
-	for (uint i = 0u; i < ROWS * COLS; i++) {
-		float v = subgroupAdd(acc[i]);
-		if (subgroupElect())
-			s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint i = 0u; i < ROWS * COLS; i++)
+			s_part[i * 64 + tid] = acc[i];
+	} else {
+		for (uint i = 0u; i < ROWS * COLS; i++) {
+			float v = subgroupAdd(acc[i]);
+			if (subgroupElect())
+				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+		}
 	}
-}
 	barrier();
 	if (tid >= ROWS * COLS)
 		return;
@@ -560,13 +558,13 @@ if (SHARED_REDUCE_ENABLED) {
 	if (row >= n || col >= m)
 		return;
 	float v = 0.0;
-if (SHARED_REDUCE_ENABLED) {
-	for (uint s = 0u; s < WG; s++)
-		v += s_part[tid * 64 + s];
-} else {
-	for (uint s = 0u; s < gl_NumSubgroups; s++)
-		v += s_red[tid * MAX_SUBGROUPS + s];
-}
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint s = 0u; s < WG; s++)
+			v += s_part[tid * 64 + s];
+	} else {
+		for (uint s = 0u; s < gl_NumSubgroups; s++)
+			v += s_red[tid * MAX_SUBGROUPS + s];
+	}
 	uint yi = col * n + row;
 	if (pc.res_mode == 1)
 		y[yi] = v + res[row];
@@ -579,7 +577,6 @@ if (SHARED_REDUCE_ENABLED) {
 
 #if defined(MV_DENSE)
 #define MAX_SUBGROUPS 16
-
 
 #ifdef F32
 layout(set = 0, binding = 0) readonly buffer W {
@@ -647,16 +644,16 @@ void main() {
 		}
 	}
 
-if (SHARED_REDUCE_ENABLED) {
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		s_part[i * 64 + tid] = acc[i];
-} else {
-	for (uint i = 0u; i < ROWS * COLS; i++) {
-		float v = subgroupAdd(acc[i]);
-		if (subgroupElect())
-			s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint i = 0u; i < ROWS * COLS; i++)
+			s_part[i * 64 + tid] = acc[i];
+	} else {
+		for (uint i = 0u; i < ROWS * COLS; i++) {
+			float v = subgroupAdd(acc[i]);
+			if (subgroupElect())
+				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+		}
 	}
-}
 	barrier();
 	if (tid >= ROWS * COLS)
 		return;
@@ -667,13 +664,13 @@ if (SHARED_REDUCE_ENABLED) {
 	if (row >= n || col >= m)
 		return;
 	float v = 0.0;
-if (SHARED_REDUCE_ENABLED) {
-	for (uint s = 0u; s < WG; s++)
-		v += s_part[tid * 64 + s];
-} else {
-	for (uint s = 0u; s < gl_NumSubgroups; s++)
-		v += s_red[tid * MAX_SUBGROUPS + s];
-}
+	if (SHARED_REDUCE_ENABLED) {
+		for (uint s = 0u; s < WG; s++)
+			v += s_part[tid * 64 + s];
+	} else {
+		for (uint s = 0u; s < gl_NumSubgroups; s++)
+			v += s_red[tid * MAX_SUBGROUPS + s];
+	}
 	uint yi = col * n + row;
 	if (pc.res_mode == 1)
 		y[yi] = v + res[row];
