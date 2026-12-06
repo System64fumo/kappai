@@ -14,12 +14,14 @@ layout(std430, binding = 5) readonly buffer TokBuf {
 	uint tok_reg[];
 };
 layout(location = 8) uniform int u_tok_slot;
+
 uint token_id(void) {
 	uint slot = uint(u_tok_slot) & 1u;
 	uint tok  = tok_reg[slot];
 	return u_tok_slot >= 0 ? tok : uint(u_token);
 }
-float f16_to_f32(uint h);
+
+#if !defined(F32) && !defined(BF16)
 float f16_to_f32(uint h) {
 	uint sgn  = (h >> 15u) & 1u;
 	uint ev	  = (h >> 10u) & 0x1Fu;
@@ -39,13 +41,23 @@ float f16_to_f32(uint h) {
 	uint bits = (sgn << 31u) | (e << 23u) | m;
 	return uintBitsToFloat(bits);
 }
+#endif
+
 void main(void) {
 	uint d = gl_GlobalInvocationID.x;
 	if (int(d) >= u_dim)
 		return;
+#if defined(F32)
+	uint off = token_id() * uint(u_row_stride) + d * 4u;
+	out_[d]	 = uintBitsToFloat(embd[off >> 2u]);
+#else
 	uint byte_off = token_id() * uint(u_row_stride) + d * 2u;
 	uint word	  = embd[byte_off >> 2u];
-	uint shift	  = (byte_off & 3u) * 8u;
-	uint h		  = (word >> shift) & 0xFFFFu;
-	out_[d]		  = f16_to_f32(h);
+	uint h		  = (word >> ((byte_off & 3u) * 8u)) & 0xFFFFu;
+#if defined(BF16)
+	out_[d] = uintBitsToFloat(h << 16u);
+#else
+	out_[d] = f16_to_f32(h);
+#endif
+#endif
 }

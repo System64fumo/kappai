@@ -506,8 +506,7 @@ static int		   vk_timeline_done(vk_priv *p, uint64_t value);
 
 #define VQ_MV(family, type, label)                                                                 \
 	{                                                                                              \
-		shader_##family##_##type##_spv, sizeof(shader_##family##_##type##_spv),                    \
-			shader_##family##_wg16_##type##_spv, sizeof(shader_##family##_wg16_##type##_spv), {    \
+		shader_##family##_##type##_spv, sizeof(shader_##family##_##type##_spv), {                  \
 			"q_matvec_" label, "q_matvec_m4_" label                                                \
 		}                                                                                          \
 	}
@@ -515,14 +514,15 @@ static int		   vk_timeline_done(vk_priv *p, uint64_t value);
 #define VQ_MV_RP(type, label)                                                                      \
 	{shader_q_matvec_##type##_repacked_spv,                                                        \
 	 sizeof(shader_q_matvec_##type##_repacked_spv),                                                \
-	 shader_q_matvec_wg16_##type##_repacked_spv,                                                   \
-	 sizeof(shader_q_matvec_wg16_##type##_repacked_spv),                                           \
 	 {"q_matvec_" label "_rp", "q_matvec_m4_" label "_rp"}}
 #define VQ_MM_RP(type, label)                                                                      \
 	{shader_q_matmul_##type##_repacked_spv, sizeof(shader_q_matmul_##type##_repacked_spv),         \
 	 "q_matmul_" label "_rp"}
 
-static const uint32_t VQ_MV_SPEC[2][2] = {{1, 4}, {VK_QMV_COLS, 2}};
+static const uint32_t VQ_MV_SPEC[2][4]		  = {{64, 1, 4, 0}, {64, VK_QMV_COLS, 2, 0}};
+static const uint32_t VQ_MV_SPEC_MALI[2][4]	  = {{16, 1, 4, 1}, {16, VK_QMV_COLS, 2, 1}};
+static const uint32_t VQ_MV_FAM0_SPEC[4]	  = {64, 1, 8, 0};
+static const uint32_t VQ_MV_FAM0_SPEC_MALI[4] = {16, 1, 8, 1};
 
 typedef struct {
 	uint32_t		type;
@@ -2147,8 +2147,6 @@ static void vk_qcore_init(vk_priv *p) {
 	static const struct {
 		const uint32_t *spv;
 		size_t			len;
-		const uint32_t *spv_wg16;
-		size_t			len_wg16;
 		const char	   *name[2];
 	} MV[VQ_COUNT] = {
 		[VQ_Q4_0] = VQ_MV(q_matvec, q4_0, "q4_0"),	[VQ_Q4_1] = VQ_MV(q_matvec, q4_1, "q4_1"),
@@ -2201,11 +2199,18 @@ static void vk_qcore_init(vk_priv *p) {
 		{shader_mvk_iq3_xxs_spv, sizeof(shader_mvk_iq3_xxs_spv), "mvk_iq3_xxs", 5},
 		{shader_mvk_iq3_s_spv, sizeof(shader_mvk_iq3_s_spv), "mvk_iq3_s", 5},
 	};
+	static const uint32_t VK_MVK_SPEC[4] = {64, 1, 2, 0};
 	for (int t = 0; t < VK_MMF_TYPES && p->caps.max_workgroup_invocations >= 256 &&
 					p->caps.max_shared_memory >= 16384;
-		 t++)
-		if (vk_create_pipeline(p, MMF[t].spv, MMF[t].len, MMF[t].nbufs, 16, &p->p_mmf[t]) == OK)
+		 t++) {
+		const uint32_t *spec = strncmp(MMF[t].name, "mvk_", 4) == 0 ? VK_MVK_SPEC : NULL;
+		status_code		s =
+			spec ? vk_create_pipeline_spec(p, MMF[t].spv, MMF[t].len, MMF[t].nbufs, 16, spec,
+										   sizeof(VK_MVK_SPEC), &p->p_mmf[t])
+				 : vk_create_pipeline(p, MMF[t].spv, MMF[t].len, MMF[t].nbufs, 16, &p->p_mmf[t]);
+		if (s == OK)
 			p->p_mmf[t].name = MMF[t].name;
+	}
 	if (p->caps.max_workgroup_invocations >= 256 && p->caps.max_shared_memory >= 16384) {
 		for (int i = 0; i < VK_RP_TYPES; i++) {
 			if (!VK_RP_DEFS[i].spv)
@@ -2233,15 +2238,15 @@ static void vk_qcore_init(vk_priv *p) {
 		vk_create_pipeline(p, shader_q8k_quant_spv, sizeof(shader_q8k_quant_spv), 3, 16,
 						   &p->p_q8_quant[1]) != OK)
 		return;
-	p->p_q8_quant[0].name					 = "q8_quant";
-	p->p_q8_quant[1].name					 = "q8k_quant";
-	static const uint32_t VQ_MV_FAM0_SPEC[2] = {1, 8};
+	p->p_q8_quant[0].name = "q8_quant";
+	p->p_q8_quant[1].name = "q8k_quant";
 	for (int t = 0; t < VQ_COUNT; t++) {
 		for (int c = 0; c < 2; c++) {
-			bool			wg16 = p->caps.is_mali;
-			const uint32_t *spec = (t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c];
-			if (vk_create_pipeline_spec(p, wg16 ? MV[t].spv_wg16 : MV[t].spv,
-										wg16 ? MV[t].len_wg16 : MV[t].len, 4, 16, spec, 8,
+			const uint32_t *spec =
+				p->caps.is_mali
+					? ((t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC_MALI : VQ_MV_SPEC_MALI[c])
+					: ((t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c]);
+			if (vk_create_pipeline_spec(p, MV[t].spv, MV[t].len, 4, 16, spec, sizeof(VQ_MV_SPEC[0]),
 										&p->p_qmv[t][c]) != OK)
 				return;
 			p->p_qmv[t][c].name = MV[t].name[c];
@@ -2255,14 +2260,10 @@ static void vk_qcore_init(vk_priv *p) {
 	static const struct {
 		const uint32_t *spv;
 		size_t			len;
-		const uint32_t *spv_wg16;
-		size_t			len_wg16;
 		const char	   *name[2];
 		int				nbufs;
 		const uint32_t *spv_c1;
 		size_t			len_c1;
-		const uint32_t *spv_wg16_c1;
-		size_t			len_wg16_c1;
 	} MVRP[VQ_COUNT] = {
 		[VQ_Q4_0]	= VQ_MV_RP(q4_0, "q4_0"),
 		[VQ_Q4_1]	= VQ_MV_RP(q4_1, "q4_1"),
@@ -2272,25 +2273,17 @@ static void vk_qcore_init(vk_priv *p) {
 		[VQ_IQ4_NL] = VQ_MV_RP(iq4_nl, "iq4_nl"),
 		[VQ_Q4_K]	= {shader_kq_matvec_q4_k_repacked_nocache_spv,
 					   sizeof(shader_kq_matvec_q4_k_repacked_nocache_spv),
-					   shader_kq_matvec_wg16_q4_k_repacked_nocache_spv,
-					   sizeof(shader_kq_matvec_wg16_q4_k_repacked_nocache_spv),
-					   {"kq_matvec_q4_k_repacked", "kq_matvec_wg16_q4_k_repacked"},
+					   {"kq_matvec_q4_k_repacked", "kq_matvec_m4_q4_k_repacked"},
 					   5,
 					   shader_kq_matvec_q4_k_repacked_spv,
-					   sizeof(shader_kq_matvec_q4_k_repacked_spv),
-					   shader_kq_matvec_wg16_q4_k_repacked_spv,
-					   sizeof(shader_kq_matvec_wg16_q4_k_repacked_spv)},
+					   sizeof(shader_kq_matvec_q4_k_repacked_spv)},
 		[VQ_Q5_K]	= {shader_kq_matvec_q5_k_repacked_spv,
 					   sizeof(shader_kq_matvec_q5_k_repacked_spv),
-					   shader_kq_matvec_wg16_q5_k_repacked_spv,
-					   sizeof(shader_kq_matvec_wg16_q5_k_repacked_spv),
-					   {"kq_matvec_q5_k_repacked", "kq_matvec_wg16_q5_k_repacked"},
+					   {"kq_matvec_q5_k_repacked", "kq_matvec_m4_q5_k_repacked"},
 					   5},
 		[VQ_Q6_K]	= {shader_kq_matvec_q6_k_repacked_spv,
 					   sizeof(shader_kq_matvec_q6_k_repacked_spv),
-					   shader_kq_matvec_wg16_q6_k_repacked_spv,
-					   sizeof(shader_kq_matvec_wg16_q6_k_repacked_spv),
-					   {"kq_matvec_q6_k_repacked", "kq_matvec_wg16_q6_k_repacked"}},
+					   {"kq_matvec_q6_k_repacked", "kq_matvec_m4_q6_k_repacked"}},
 	};
 	static const struct {
 		const uint32_t *spv;
@@ -2305,19 +2298,13 @@ static void vk_qcore_init(vk_priv *p) {
 		if (!MVRP[t].spv)
 			continue;
 		for (int c = 0; c < 2; c++) {
-			bool			wg16 = p->caps.is_mali;
-			const uint32_t *spec = c == 0 ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c];
+			const uint32_t *spec = p->caps.is_mali
+									   ? (c == 0 ? VQ_MV_FAM0_SPEC_MALI : VQ_MV_SPEC_MALI[c])
+									   : (c == 0 ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c]);
 			const uint32_t *spv	 = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].spv_c1 : MVRP[t].spv;
 			size_t			len	 = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].len_c1 : MVRP[t].len;
-			if (wg16 && c == 1 && MVRP[t].spv_wg16_c1) {
-				spv = MVRP[t].spv_wg16_c1;
-				len = MVRP[t].len_wg16_c1;
-			} else if (wg16) {
-				spv = MVRP[t].spv_wg16;
-				len = MVRP[t].len_wg16;
-			}
-			if (vk_create_pipeline_spec(p, spv, len, MVRP[t].nbufs ? MVRP[t].nbufs : 4, 16, spec, 8,
-										&p->p_qmv_rp[t][c]) != OK)
+			if (vk_create_pipeline_spec(p, spv, len, MVRP[t].nbufs ? MVRP[t].nbufs : 4, 16, spec,
+										sizeof(VQ_MV_SPEC[0]), &p->p_qmv_rp[t][c]) != OK)
 				return;
 			p->p_qmv_rp[t][c].name = MVRP[t].name[c];
 		}
@@ -3111,22 +3098,22 @@ static status_code vk_init(backend *self, int device_index) {
 
 	if (p->caps.supports_subgroup_basic && p->caps.supports_subgroup_arithmetic &&
 		p->caps.subgroup_size >= 16) {
-		s = vk_create_pipeline(p, shader_rmsnorm_sg_batch_spv, shader_rmsnorm_sg_batch_spv_len, 3,
-							   12, &p->p_rmsnorm_sg_batch);
+		s = vk_create_pipeline(p, shader_rmsnorm_batch_spv, shader_rmsnorm_batch_spv_len, 3, 12,
+							   &p->p_rmsnorm_sg_batch);
 		if (s == OK)
 			p->p_rmsnorm_sg_batch.name = "rmsnorm_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_noweight_sg_batch_spv,
-							   shader_rmsnorm_noweight_sg_batch_spv_len, 2, 12,
+		s = vk_create_pipeline(p, shader_rmsnorm_noweight_batch_spv,
+							   shader_rmsnorm_noweight_batch_spv_len, 2, 12,
 							   &p->p_rmsnorm_noweight_sg_batch);
 		if (s == OK)
 			p->p_rmsnorm_noweight_sg_batch.name = "rmsnorm_noweight_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_per_head_sg_batch_spv,
-							   shader_rmsnorm_per_head_sg_batch_spv_len, 3, 16,
+		s = vk_create_pipeline(p, shader_rmsnorm_per_head_batch_spv,
+							   shader_rmsnorm_per_head_batch_spv_len, 3, 16,
 							   &p->p_rmsnorm_per_head_sg_batch);
 		if (s == OK)
 			p->p_rmsnorm_per_head_sg_batch.name = "rmsnorm_per_head_sg_batch";
-		s = vk_create_pipeline(p, shader_rmsnorm_noweight_per_head_sg_batch_spv,
-							   shader_rmsnorm_noweight_per_head_sg_batch_spv_len, 2, 16,
+		s = vk_create_pipeline(p, shader_rmsnorm_noweight_per_head_batch_spv,
+							   shader_rmsnorm_noweight_per_head_batch_spv_len, 2, 16,
 							   &p->p_rmsnorm_noweight_per_head_sg_batch);
 		if (s == OK)
 			p->p_rmsnorm_noweight_per_head_sg_batch.name = "rmsnorm_noweight_per_head_sg_batch";
@@ -5331,9 +5318,9 @@ static status_code vk_qcore_matmul(vk_priv *p, int t, const buffer *w, const buf
 	} else {
 		int c	 = m == 1 ? 0 : 1;
 		ps		 = &p->p_qmv[t][c];
-		int rows = (t < VQ_DENSE && c == 0) ? 8 : (int)VQ_MV_SPEC[c][1];
+		int rows = (t < VQ_DENSE && c == 0) ? 8 : (int)VQ_MV_SPEC[c][2];
 		gx		 = (uint32_t)((n + rows - 1) / rows);
-		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][0] - 1) / (int)VQ_MV_SPEC[c][0]);
+		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][1] - 1) / (int)VQ_MV_SPEC[c][1]);
 	}
 	if (gx > p->caps.max_workgroup_count[0] || gy > p->caps.max_workgroup_count[1])
 		return ERR_UNSUPPORTED;
@@ -5388,10 +5375,10 @@ static status_code vk_repacked_qcore_run(backend *self, uint32_t w_type, const b
 		gy = (uint32_t)((n + 63) / 64);
 	} else {
 		int c	 = m == 1 ? 0 : 1;
-		int rows = c == 0 ? 8 : (int)VQ_MV_SPEC[c][1];
+		int rows = c == 0 ? 8 : (int)VQ_MV_SPEC[c][2];
 		ps		 = &p->p_qmv_rp[t][c];
 		gx		 = (uint32_t)((n + rows - 1) / rows);
-		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][0] - 1) / (int)VQ_MV_SPEC[c][0]);
+		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][1] - 1) / (int)VQ_MV_SPEC[c][1]);
 	}
 	return vk_dispatch_ex(p, ps, bufs, offs, NULL, ps->n_bindings, push, sizeof(push), gx, gy,
 						  1u << 2);

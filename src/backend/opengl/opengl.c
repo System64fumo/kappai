@@ -1408,9 +1408,9 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_ELEMENTWISE]	  = {"elementwise", gl_shader_elementwise_src, 0, UINT32_MAX, 1, 0},
 		[GL_PIPE_EMBD_LOOKUP_F16] = {"embd_lookup_f16", gl_shader_embd_lookup_f16_src, 0,
 									 UINT32_MAX, 1, 0},
-		[GL_PIPE_EMBD_LOOKUP_F32] = {"embd_lookup_f32", gl_shader_embd_lookup_f32_src, 0,
+		[GL_PIPE_EMBD_LOOKUP_F32] = {"embd_lookup_f32", gl_shader_embd_lookup_f16_src, 0,
 									 UINT32_MAX, 1, 0},
-		[GL_PIPE_EMBD_LOOKUP_BF16]	= {"embd_lookup_bf16", gl_shader_embd_lookup_bf16_src, 0,
+		[GL_PIPE_EMBD_LOOKUP_BF16]	= {"embd_lookup_bf16", gl_shader_embd_lookup_f16_src, 0,
 									   UINT32_MAX, 1, 0},
 		[GL_PIPE_EMBD_LOOKUP_QUANT] = {"embd_lookup_quant", gl_shader_embd_lookup_quant_src, 0,
 									   UINT32_MAX, 1, 0},
@@ -1593,6 +1593,8 @@ static status_code gl_init(backend *self, int device_index) {
 		int			pipe;
 		const char *define;
 	} variant_defs[] = {
+		{GL_PIPE_EMBD_LOOKUP_F32, "F32"},
+		{GL_PIPE_EMBD_LOOKUP_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16_TILED, "BF16"},
 		{GL_PIPE_MATMUL_Q5_K, "Q5K"},
