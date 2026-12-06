@@ -126,6 +126,7 @@ typedef struct gguf_ctx {
 const char *ggml_type_name(uint32_t t);
 bool		ggml_type_loadable(uint32_t t);
 size_t		ggml_row_size(uint32_t type, size_t n);
+int			ggml_type_block_info(uint32_t type, size_t *block_elems, size_t *block_bytes);
 
 extern const uint32_t ggml_iq3s_grid[512];
 extern const uint64_t ggml_iq2xxs_grid[256];

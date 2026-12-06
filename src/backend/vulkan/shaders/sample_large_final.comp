@@ -32,6 +32,9 @@ layout(push_constant) uniform Params {
 }
 params;
 
+#define SAMPLE_K_MAX 1024
+#include "sample_final_common.glsl"
+
 shared uint	 s_key[N];
 shared uint	 s_idx[N];
 shared float s_w[N];
@@ -93,46 +96,5 @@ void main() {
 		sum += s_w[i];
 	}
 
-	int kept = k;
-	if (params.top_p < 1.0) {
-		float cumulative = 0.0;
-		for (int i = 0; i < k; i++) {
-			cumulative += s_w[i] / sum;
-			if (cumulative > params.top_p) {
-				kept = i + 1;
-				break;
-			}
-		}
-	}
-	if (params.min_p > 0.0) {
-		float min_prob = params.min_p * (s_w[0] / sum);
-		int	  n_keep   = 0;
-		while (n_keep < kept && (s_w[n_keep] / sum) >= min_prob)
-			n_keep++;
-		kept = n_keep > 0 ? n_keep : 1;
-	}
-
-	float psum = 0.0;
-	for (int i = 0; i < kept; i++)
-		psum += s_w[i];
-	float target = params.uniform_sample * psum;
-	float acc	 = 0.0;
-	int	  picked = kept - 1;
-	for (int i = 0; i < kept; i++) {
-		acc += s_w[i];
-		if (target < acc) {
-			picked = i;
-			break;
-		}
-	}
-
-	uint tok				  = s_idx[picked];
-	reg_idx[params.slot]	  = tok;
-	readback_idx[params.slot] = tok;
-
-	uint base			   = uint(params.hist_base);
-	uint head			   = hist[base + 1u];
-	hist[base + 2u + head] = tok;
-	hist[base + 1u]		   = (head + 1u) % 1024u;
-	hist[base]			   = min(hist[base] + 1u, 1024u);
+	sample_final_pick(s_w, s_idx, k, params.slot, params.top_p, params.min_p, params.uniform_sample, params.hist_base);
 }

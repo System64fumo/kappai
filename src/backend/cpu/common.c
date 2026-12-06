@@ -816,88 +816,41 @@ static void dequant_zero_cells(const void *src, size_t n, float *dst) {
 }
 
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out) {
-	switch (type) {
-	case GGML_TYPE_F32:
-		*fn_out		 = dequant_f32_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_F16:
-		*fn_out		 = dequant_f16_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_BF16:
-		*fn_out		 = dequant_bf16_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_Q4_0:
-		*fn_out		 = dequant_q4_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q4_1:
-		*fn_out		 = dequant_q4_1_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q5_0:
-		*fn_out		 = dequant_q5_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q5_1:
-		*fn_out		 = dequant_q5_1_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q8_0:
-		*fn_out		 = dequant_q8_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q8_0_REPACKED:
-		*fn_out		 = dequant_q8_0_repacked_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q3_K:
-		*fn_out		 = dequant_q3_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q4_K:
-		*fn_out		 = dequant_q4_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q5_K:
-		*fn_out		 = dequant_q5_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q6_K:
-		*fn_out		 = dequant_q6_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ4_NL:
-		*fn_out		 = dequant_iq4_nl_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_IQ3_S:
-		*fn_out		 = dequant_iq3_s_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ2_XXS:
-		*fn_out		 = dequant_iq2_xxs_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ3_XXS:
-		*fn_out		 = dequant_iq3_xxs_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ2_S:
-		*fn_out		 = dequant_iq2_s_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ4_XS:
-		*fn_out		 = dequant_iq4_xs_row;
-		*divisor_out = 256;
-		return;
-	default:
-		*fn_out		 = dequant_zero_cells;
-		*divisor_out = 1;
-		return;
+	static const struct {
+		uint32_t		  type;
+		dequant_blocks_fn fn;
+	} plan[] = {
+		{GGML_TYPE_F32, dequant_f32_cells},
+		{GGML_TYPE_F16, dequant_f16_cells},
+		{GGML_TYPE_BF16, dequant_bf16_cells},
+		{GGML_TYPE_Q4_0, dequant_q4_0_row},
+		{GGML_TYPE_Q4_1, dequant_q4_1_row},
+		{GGML_TYPE_Q5_0, dequant_q5_0_row},
+		{GGML_TYPE_Q5_1, dequant_q5_1_row},
+		{GGML_TYPE_Q8_0, dequant_q8_0_row},
+		{GGML_TYPE_Q8_0_REPACKED, dequant_q8_0_repacked_row},
+		{GGML_TYPE_Q3_K, dequant_q3_k_row},
+		{GGML_TYPE_Q4_K, dequant_q4_k_row},
+		{GGML_TYPE_Q5_K, dequant_q5_k_row},
+		{GGML_TYPE_Q6_K, dequant_q6_k_row},
+		{GGML_TYPE_IQ4_NL, dequant_iq4_nl_row},
+		{GGML_TYPE_IQ3_S, dequant_iq3_s_row},
+		{GGML_TYPE_IQ2_XXS, dequant_iq2_xxs_row},
+		{GGML_TYPE_IQ3_XXS, dequant_iq3_xxs_row},
+		{GGML_TYPE_IQ2_S, dequant_iq2_s_row},
+		{GGML_TYPE_IQ4_XS, dequant_iq4_xs_row},
+	};
+
+	*fn_out = dequant_zero_cells;
+	for (size_t i = 0; i < ARRAY_LEN(plan); i++) {
+		if (plan[i].type == type) {
+			*fn_out = plan[i].fn;
+			break;
+		}
 	}
+
+	size_t elems = 0, bytes = 0;
+	*divisor_out = ggml_type_block_info(type, &elems, &bytes) && elems <= INT_MAX ? (int)elems : 1;
 }
 
 void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *dst) {

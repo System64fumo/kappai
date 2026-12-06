@@ -6,6 +6,7 @@
 #include "profile.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -782,77 +783,53 @@ static int vk_repacked_index(uint32_t type) {
 }
 
 static int vk_repacked_qcore_index(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q4_0_REPACKED:
-		return VQ_Q4_0;
-	case GGML_TYPE_Q4_1_REPACKED:
-		return VQ_Q4_1;
-	case GGML_TYPE_Q5_0_REPACKED:
-		return VQ_Q5_0;
-	case GGML_TYPE_Q5_1_REPACKED:
-		return VQ_Q5_1;
-	case GGML_TYPE_Q8_0_REPACKED:
-		return VQ_Q8_0;
-	case GGML_TYPE_IQ4_NL_REPACKED:
-		return VQ_IQ4_NL;
-	case GGML_TYPE_Q4_K_REPACKED:
-		return VQ_Q4_K;
-	case GGML_TYPE_Q6_K_REPACKED:
-		return VQ_Q6_K;
-	case GGML_TYPE_Q5_K_REPACKED:
-		return VQ_Q5_K;
-	default:
-		return -1;
-	}
+	static const struct {
+		uint32_t type;
+		int		 idx;
+	} map[] = {
+		{GGML_TYPE_Q4_0_REPACKED, VQ_Q4_0}, {GGML_TYPE_Q4_1_REPACKED, VQ_Q4_1},
+		{GGML_TYPE_Q5_0_REPACKED, VQ_Q5_0}, {GGML_TYPE_Q5_1_REPACKED, VQ_Q5_1},
+		{GGML_TYPE_Q8_0_REPACKED, VQ_Q8_0}, {GGML_TYPE_IQ4_NL_REPACKED, VQ_IQ4_NL},
+		{GGML_TYPE_Q4_K_REPACKED, VQ_Q4_K}, {GGML_TYPE_Q6_K_REPACKED, VQ_Q6_K},
+		{GGML_TYPE_Q5_K_REPACKED, VQ_Q5_K},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(map); i++)
+		if (map[i].type == type)
+			return map[i].idx;
+	return -1;
 }
 
 static const char *vk_result_str(int r) {
-	switch (r) {
-	case 0:
-		return "VK_SUCCESS";
-	case 1:
-		return "VK_NOT_READY";
-	case -1:
-		return "VK_TIMEOUT";
-	case -2:
-		return "VK_EVENT_SET";
-	case -3:
-		return "VK_EVENT_RESET";
-	case -4:
-		return "VK_ERROR_DEVICE_LOST";
-	case -5:
-		return "VK_ERROR_MEMORY_MAP_FAILED";
-	case -6:
-		return "VK_ERROR_LAYER_NOT_PRESENT";
-	case -7:
-		return "VK_ERROR_EXTENSION_NOT_PRESENT";
-	case -8:
-		return "VK_ERROR_FEATURE_NOT_PRESENT";
-	case -9:
-		return "VK_ERROR_INCOMPATIBLE_DRIVER";
-	case -10:
-		return "VK_ERROR_TOO_MANY_OBJECTS";
-	case -11:
-		return "VK_ERROR_FORMAT_NOT_SUPPORTED";
-	case -12:
-		return "VK_ERROR_FRAGMENTED_POOL";
-	case -13:
-		return "VK_ERROR_UNKNOWN";
-	case -1000069000:
-		return "VK_ERROR_OUT_OF_HOST_MEMORY";
-	case -1000069001:
-		return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
-	case -1000069002:
-		return "VK_ERROR_INITIALIZATION_FAILED";
-	case -1000069003:
-		return "VK_ERROR_DEVICE_REMOVED";
-	case -1000001004:
-		return "VK_ERROR_VALIDATION_FAILED_EXT";
-	case -1000002002:
-		return "VK_ERROR_INVALID_SHADER_NV";
-	default:
-		return "VK_ERROR_UNKNOWN_RESULT";
-	}
+	static const struct {
+		int			code;
+		const char *name;
+	} results[] = {
+		{0, "VK_SUCCESS"},
+		{1, "VK_NOT_READY"},
+		{-1, "VK_TIMEOUT"},
+		{-2, "VK_EVENT_SET"},
+		{-3, "VK_EVENT_RESET"},
+		{-4, "VK_ERROR_DEVICE_LOST"},
+		{-5, "VK_ERROR_MEMORY_MAP_FAILED"},
+		{-6, "VK_ERROR_LAYER_NOT_PRESENT"},
+		{-7, "VK_ERROR_EXTENSION_NOT_PRESENT"},
+		{-8, "VK_ERROR_FEATURE_NOT_PRESENT"},
+		{-9, "VK_ERROR_INCOMPATIBLE_DRIVER"},
+		{-10, "VK_ERROR_TOO_MANY_OBJECTS"},
+		{-11, "VK_ERROR_FORMAT_NOT_SUPPORTED"},
+		{-12, "VK_ERROR_FRAGMENTED_POOL"},
+		{-13, "VK_ERROR_UNKNOWN"},
+		{-1000069000, "VK_ERROR_OUT_OF_HOST_MEMORY"},
+		{-1000069001, "VK_ERROR_OUT_OF_DEVICE_MEMORY"},
+		{-1000069002, "VK_ERROR_INITIALIZATION_FAILED"},
+		{-1000069003, "VK_ERROR_DEVICE_REMOVED"},
+		{-1000001004, "VK_ERROR_VALIDATION_FAILED_EXT"},
+		{-1000002002, "VK_ERROR_INVALID_SHADER_NV"},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(results); i++)
+		if (results[i].code == r)
+			return results[i].name;
+	return "VK_ERROR_UNKNOWN_RESULT";
 }
 
 static status_code vk_device_identity_query(VkPhysicalDevice phys, char *out, size_t cap) {
@@ -5201,34 +5178,15 @@ static vk_buf *vk_iq_grid_buf(vk_priv *p, uint32_t w_type) {
 }
 
 static int vk_mmf_index(uint32_t w_type) {
-	switch (w_type) {
-	case GGML_TYPE_Q4_0:
-		return 0;
-	case GGML_TYPE_Q8_0:
-		return 1;
-	case GGML_TYPE_IQ4_NL:
-		return 2;
-	case GGML_TYPE_Q4_K:
-		return 3;
-	case GGML_TYPE_BF16:
-		return 4;
-	case GGML_TYPE_F16:
-		return 5;
-	case GGML_TYPE_F32:
-		return 6;
-	case GGML_TYPE_Q6_K:
-		return 7;
-	case GGML_TYPE_IQ2_XXS:
-		return 8;
-	case GGML_TYPE_IQ2_S:
-		return 9;
-	case GGML_TYPE_IQ3_XXS:
-		return 10;
-	case GGML_TYPE_IQ3_S:
-		return 11;
-	default:
-		return -1;
-	}
+	static const uint32_t types[] = {
+		GGML_TYPE_Q4_0,	  GGML_TYPE_Q8_0,	 GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K,
+		GGML_TYPE_BF16,	  GGML_TYPE_F16,	 GGML_TYPE_F32,	   GGML_TYPE_Q6_K,
+		GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+	};
+	for (size_t i = 0; i < ARRAY_LEN(types); i++)
+		if (types[i] == w_type)
+			return (int)i;
+	return -1;
 }
 
 static int vk_mmf_usable(vk_priv *p, uint32_t w_type, int k, int m) {
@@ -7449,57 +7407,12 @@ static status_code vk_add_batch(backend *self, buffer *x, const buffer *y, int n
 }
 
 static int vk_dequant_block_elems(uint32_t type, int *out_elems, int *out_block_bytes) {
-	switch (type) {
-	case GGML_TYPE_F32:
-		*out_elems = 1, *out_block_bytes = 4;
-		return 1;
-	case GGML_TYPE_F16:
-	case GGML_TYPE_BF16:
-		*out_elems = 1, *out_block_bytes = 2;
-		return 1;
-	case GGML_TYPE_Q4_0:
-	case GGML_TYPE_IQ4_NL:
-		*out_elems = 32, *out_block_bytes = 18;
-		return 1;
-	case GGML_TYPE_Q4_1:
-		*out_elems = 32, *out_block_bytes = 20;
-		return 1;
-	case GGML_TYPE_Q5_0:
-		*out_elems = 32, *out_block_bytes = 22;
-		return 1;
-	case GGML_TYPE_Q5_1:
-		*out_elems = 32, *out_block_bytes = 24;
-		return 1;
-	case GGML_TYPE_Q8_0:
-		*out_elems = 32, *out_block_bytes = 34;
-		return 1;
-	case GGML_TYPE_Q4_K:
-		*out_elems = 256, *out_block_bytes = 144;
-		return 1;
-	case GGML_TYPE_Q5_K:
-		*out_elems = 256, *out_block_bytes = 176;
-		return 1;
-	case GGML_TYPE_Q6_K:
-		*out_elems = 256, *out_block_bytes = 210;
-		return 1;
-	case GGML_TYPE_IQ3_S:
-		*out_elems = 256, *out_block_bytes = 110;
-		return 1;
-	case GGML_TYPE_IQ2_XXS:
-		*out_elems = 256, *out_block_bytes = 66;
-		return 1;
-	case GGML_TYPE_IQ3_XXS:
-		*out_elems = 256, *out_block_bytes = 98;
-		return 1;
-	case GGML_TYPE_IQ2_S:
-		*out_elems = 256, *out_block_bytes = 82;
-		return 1;
-	case GGML_TYPE_IQ4_XS:
-		*out_elems = 256, *out_block_bytes = 136;
-		return 1;
-	default:
+	size_t elems = 0, bytes = 0;
+	if (!ggml_type_block_info(type, &elems, &bytes) || elems > INT_MAX || bytes > INT_MAX)
 		return 0;
-	}
+	*out_elems		 = (int)elems;
+	*out_block_bytes = (int)bytes;
+	return 1;
 }
 
 static int vk_dequant_type_native(backend *self, uint32_t type, int k) {

@@ -88,6 +88,7 @@ static const struct {
 } gl_shader_includes[] = {
 	{"numeric.glsl", gl_shader_numeric_src},
 	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
+	{"sample_final_common.glsl", gl_shader_sample_final_common_src},
 };
 
 static pthread_mutex_t gl_warn_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -1442,7 +1443,7 @@ static status_code gl_init(backend *self, int device_index) {
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q4_0, 4, 32},
 		[GL_PIPE_MATMUL_Q4_1]	= {"matmul_q4_1", gl_shader_matmul_q5_1_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q4_1, 4, 32},
-		[GL_PIPE_MATMUL_Q5_0]	= {"matmul_q5_0", gl_shader_matmul_q5_0_src,
+		[GL_PIPE_MATMUL_Q5_0]	= {"matmul_q5_0", gl_shader_matmul_q5_1_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q5_0, 4, 32},
 		[GL_PIPE_MATMUL_Q5_1]	= {"matmul_q5_1", gl_shader_matmul_q5_1_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q5_1, 4, 32},
@@ -1486,7 +1487,7 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_MATMUL_Q4_1_TILED]	   = {"matmul_q4_1_tiled", gl_shader_matmul_q5_1_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
-		[GL_PIPE_MATMUL_Q5_0_TILED]	   = {"matmul_q5_0_tiled", gl_shader_matmul_q5_0_src,
+		[GL_PIPE_MATMUL_Q5_0_TILED]	   = {"matmul_q5_0_tiled", gl_shader_matmul_q5_1_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
 		[GL_PIPE_MATMUL_Q5_1_TILED]	   = {"matmul_q5_1_tiled", gl_shader_matmul_q5_1_src,
@@ -1517,7 +1518,7 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_MATMUL_Q4_1_REPACKED]	 = {"matmul_q4_1_repacked", gl_shader_matmul_q5_1_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 											GGML_TYPE_Q4_1_REPACKED, 32, 32},
-		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_q5_0_src,
+		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_q5_1_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 											GGML_TYPE_Q5_0_REPACKED, 16, 32},
 		[GL_PIPE_MATMUL_Q5_1_REPACKED]	 = {"matmul_q5_1_repacked", gl_shader_matmul_q5_1_src,
@@ -1624,6 +1625,9 @@ static status_code gl_init(backend *self, int device_index) {
 		{GL_PIPE_MATMUL_Q4_1, "Q4_1"},
 		{GL_PIPE_MATMUL_Q4_1_TILED, "Q4_1"},
 		{GL_PIPE_MATMUL_Q4_1_REPACKED, "Q4_1"},
+		{GL_PIPE_MATMUL_Q5_0, "Q5_0"},
+		{GL_PIPE_MATMUL_Q5_0_TILED, "Q5_0"},
+		{GL_PIPE_MATMUL_Q5_0_REPACKED, "Q5_0"},
 		{GL_PIPE_MATMUL_IQ3_S, "IQ3_S"},
 		{GL_PIPE_MATMUL_IQ3_S_REPACKED, "IQ3_S"},
 		{GL_PIPE_MATMUL_IQ4_NL, "IQ4_NL"},
