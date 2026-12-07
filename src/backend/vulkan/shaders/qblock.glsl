@@ -117,10 +117,12 @@ void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out flo
 
 #ifndef REPACKED
 void load_wpart(uint b, uint p, out uint wa, out uint wb, out float d, out float mn) {
-	d = unpackHalf2x16(wq16(b)).x;
 #ifdef HAS_MIN
-	mn = unpackHalf2x16(wq16(b + 1u)).x;
+	vec2 dm = unpackHalf2x16(wq32(b));
+	d		= dm.x;
+	mn		= dm.y;
 #else
+	d  = unpackHalf2x16(wq16(b)).x;
 	mn = 0.0;
 #endif
 #ifdef Q8_0

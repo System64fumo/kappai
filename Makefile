@@ -287,7 +287,6 @@ $(foreach t,$(VK_QCORE),$(call vk,q_matvec_$(t),matvec,-DMV_QCORE $(call def,$(t
 $(foreach t,$(VK_QCORE),$(call vk,q_matmul_$(t),q_matmul,$(call def,$(t))))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matvec_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DREPACKED))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matmul_$(t)_repacked,q_matmul,$(call def,$(t)) -DREPACKED))
-$(call vk,q_matmul_m16_iq4_nl,q_matmul,$(call def,iq4_nl) -DM_TILE=16)
 $(foreach t,q4_0 q8_0 iq4_nl q4_k bf16 f16 f32 q6_k,$(call vk,mmf_$(t),matmul_tiled,$(call def,$(t))))
 $(foreach t,$(VK_IQ),$(call vk,mmf_$(t),matmul_tiled,$(call upper_def,$(t))))
 $(call vk,matmul_iq2s_tile,matmul_iq2s_tile,-DIQ2_S)

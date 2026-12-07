@@ -32,20 +32,6 @@ params;
 
 #include "common.glsl"
 
-void store_byte(uint byte_off, uint val, bool is_v) {
-	uint word_idx = byte_off >> 2u;
-	uint shift	  = (byte_off & 3u) << 3u;
-	uint mask	  = 0xFFu << shift;
-	uint shifted  = (val & 0xFFu) << shift;
-	if (is_v) {
-		atomicAnd(vcache[word_idx], ~mask);
-		atomicOr(vcache[word_idx], shifted);
-	} else {
-		atomicAnd(kcache[word_idx], ~mask);
-		atomicOr(kcache[word_idx], shifted);
-	}
-}
-
 void main() {
 	int head_dim = params.head_dim;
 	int n_blocks = (head_dim + 31) / 32;
@@ -104,31 +90,53 @@ void main() {
 
 	int in_base = (params.in_row0 + row) * params.in_row_stride + kvh * head_dim;
 
+	float vals[32];
 	float amax = 0.0;
 	for (int j = 0; j < 32; j++) {
-		int e = elem_base + j;
-		if (e < head_dim) {
-			float v = is_v ? vin[in_base + e] : kin[in_base + e];
-			amax	= max(amax, abs(v));
-		}
+		int	  e = elem_base + j;
+		float v = e < head_dim ? (is_v ? vin[in_base + e] : kin[in_base + e]) : 0.0;
+		vals[j] = v;
+		amax	= max(amax, abs(v));
 	}
 	float d	 = amax / 127.0;
 	float id = d > 0.0 ? 1.0 / d : 0.0;
 
 	uint d16 = float_to_half(d) & 0xFFFFu;
-
-	uint blk_off = row_base + uint(b) * 34u;
-
-	store_byte(blk_off + 0u, (d16 >> 0u) & 0xFFu, is_v);
-	store_byte(blk_off + 1u, (d16 >> 8u) & 0xFFu, is_v);
-
+	uint qb[34];
+	qb[0] = d16 & 0xFFu;
+	qb[1] = d16 >> 8u;
 	for (int j = 0; j < 32; j++) {
-		int	  e = elem_base + j;
-		float v = 0.0;
-		if (e < head_dim)
-			v = is_v ? vin[in_base + e] : kin[in_base + e];
-		float qf = clamp(v * id, -127.0, 127.0);
-		int	  q	 = int(round(qf));
-		store_byte(blk_off + 2u + uint(j), uint(q) & 0xFFu, is_v);
+		float qf		 = clamp(vals[j] * id, -127.0, 127.0);
+		qb[2u + uint(j)] = uint(int(round(qf))) & 0xFFu;
+	}
+
+	uint blk_off	= row_base + uint(b) * 34u;
+	uint start_word = blk_off >> 2u;
+	uint shift		= blk_off & 3u;
+	for (uint k = 0u; k < 9u; k++) {
+		uint val  = 0u;
+		uint mask = 0u;
+		for (uint m = 0u; m < 4u; m++) {
+			int idx = int(k * 4u + m) - int(shift);
+			if (idx >= 0 && idx < 34) {
+				val |= qb[idx] << (m * 8u);
+				mask |= 0xFFu << (m * 8u);
+			}
+		}
+		uint wi = start_word + k;
+		if (mask == 0xFFFFFFFFu) {
+			if (is_v)
+				vcache[wi] = val;
+			else
+				kcache[wi] = val;
+		} else {
+			if (is_v) {
+				atomicAnd(vcache[wi], ~mask);
+				atomicOr(vcache[wi], val);
+			} else {
+				atomicAnd(kcache[wi], ~mask);
+				atomicOr(kcache[wi], val);
+			}
+		}
 	}
 }

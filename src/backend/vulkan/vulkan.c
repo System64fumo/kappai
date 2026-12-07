@@ -177,11 +177,12 @@ typedef struct {
 } vk_kv_handle;
 
 typedef struct {
-	VkCommandBuffer cmd;
-	int				recording;
-	int				has_work;
-	uint64_t		signal_value;
-	int				submitted;
+	VkCommandBuffer		 cmd;
+	int					 recording;
+	int					 has_work;
+	uint64_t			 signal_value;
+	int					 submitted;
+	VkPipelineStageFlags stages;
 } vk_ring_slot;
 
 typedef struct {
@@ -290,6 +291,8 @@ typedef struct {
 	VkBuffer						 read_set[VK_READ_SET_CAP];
 	VkPhysicalDeviceMemoryProperties mem_props;
 	VkBuffer						 dirty_table[VK_DIRTY_TABLE_SIZE];
+	VkDeviceSize					 dirty_off[VK_DIRTY_TABLE_SIZE];
+	VkDeviceSize					 dirty_size[VK_DIRTY_TABLE_SIZE];
 	struct {
 		int			 enabled;
 		VkQueryPool	 pool;
@@ -1417,6 +1420,7 @@ static status_code vk_ring_begin(vk_priv *p, int idx) {
 	r->recording				= 1;
 	r->has_work					= 0;
 	r->submitted				= 0;
+	r->stages					= 0;
 	p->cmd						= r->cmd;
 	p->cmd_recording			= 1;
 	p->pending_dispatches		= 0;
@@ -1465,6 +1469,7 @@ static void vk_ring_invalidate(vk_priv *p, int idx) {
 	r->recording			= 0;
 	r->has_work				= 0;
 	r->submitted			= 0;
+	r->stages				= 0;
 	p->prof.n_rec[idx]		= 0;
 	p->prof.reset_done[idx] = 0;
 	if (p->cmd == r->cmd) {
@@ -1525,10 +1530,19 @@ static status_code vk_ring_submit(vk_priv *p, int idx, int wait_now) {
 		p->timeline_value++;
 		r->signal_value = p->timeline_value;
 
-		uint64_t					  wait_value = p->last_signal_value;
-		uint32_t					  wait_count = wait_value > 0 ? 1u : 0u;
-		VkPipelineStageFlags		  wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-		VkTimelineSemaphoreSubmitInfo tsi		 = {
+		uint64_t			 wait_value = p->last_signal_value;
+		uint32_t			 wait_count = wait_value > 0 ? 1u : 0u;
+		VkPipelineStageFlags wait_stage;
+		if ((r->stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+			(r->stages & VK_PIPELINE_STAGE_TRANSFER_BIT))
+			wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		else if (r->stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+			wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		else if (r->stages & VK_PIPELINE_STAGE_TRANSFER_BIT)
+			wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		else
+			wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		VkTimelineSemaphoreSubmitInfo tsi = {
 			.sType					   = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
 			.signalSemaphoreValueCount = 1,
 			.pSignalSemaphoreValues	   = &r->signal_value,
@@ -1850,56 +1864,47 @@ static inline uint32_t vk_dirty_index(VkBuffer buf) {
 
 static void vk_dirty_clear(vk_priv *p) {
 	memset(p->dirty_table, 0, sizeof(p->dirty_table));
+	memset(p->dirty_off, 0, sizeof(p->dirty_off));
+	memset(p->dirty_size, 0, sizeof(p->dirty_size));
 	p->dirty_count = 0;
 	vk_reads_clear(p);
 }
 
-static int vk_dirty_lookup(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	= vk_dirty_index(buf) & mask;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer s = p->dirty_table[(idx + i) & mask];
-		if (s == VK_NULL_HANDLE)
-			return 0;
-		if (s == buf)
-			return 1;
-	}
-	return 0;
+static void vk_dirty_global_barrier(vk_priv *p) {
+	VkMemoryBarrier barrier = {
+		.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+	};
+	p->stats.barriers++;
+	vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	vk_dirty_clear(p);
 }
 
-static void vk_dirty_insert(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask	 = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	 = vk_dirty_index(buf) & mask;
-	uint32_t	   reuse = VK_DIRTY_TABLE_SIZE;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer *s = &p->dirty_table[(idx + i) & mask];
-		if (*s == buf)
-			return;
-		if (*s == VK_NULL_HANDLE) {
-			if (reuse < VK_DIRTY_TABLE_SIZE)
-				s = &p->dirty_table[reuse];
-			*s = buf;
-			p->dirty_count++;
-			return;
-		}
-		if (*s == (VkBuffer)0x1 && reuse == VK_DIRTY_TABLE_SIZE)
-			reuse = (idx + i) & mask;
+static int vk_dirty_find(vk_priv *p, VkBuffer buf) {
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	return p->dirty_table[at] == buf ? (int)at : -1;
+}
+
+static void vk_dirty_insert(vk_priv *p, VkBuffer buf, VkDeviceSize off, VkDeviceSize size) {
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	if (p->dirty_table[at] != VK_NULL_HANDLE && p->dirty_table[at] != buf)
+		vk_dirty_global_barrier(p);
+	if (p->dirty_table[at] != buf) {
+		p->dirty_table[at] = buf;
+		p->dirty_count++;
 	}
+	p->dirty_off[at]  = off;
+	p->dirty_size[at] = size;
 }
 
 static void vk_dirty_remove(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	= vk_dirty_index(buf) & mask;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer *s = &p->dirty_table[(idx + i) & mask];
-		if (*s == VK_NULL_HANDLE)
-			return;
-		if (*s == buf) {
-			*s = (VkBuffer)0x1;
-			p->dirty_count--;
-			return;
-		}
-	}
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	if (p->dirty_table[at] != buf)
+		return;
+	p->dirty_table[at] = VK_NULL_HANDLE;
+	p->dirty_count--;
 }
 
 static inline uint64_t vk_desc_hash(const VkBuffer *bufs, const VkDeviceSize *offs, int n_bufs) {
@@ -1911,24 +1916,28 @@ static inline uint64_t vk_desc_hash(const VkBuffer *bufs, const VkDeviceSize *of
 	return h;
 }
 
-static void vk_dirty_add(vk_priv *p, const VkBuffer *bufs, int n_bufs, uint32_t write_mask) {
+static void vk_dirty_add(vk_priv *p, const VkBuffer *bufs, const VkDeviceSize *offs,
+						 const VkDeviceSize *ranges, int n_bufs, uint32_t write_mask) {
 	for (int i = 0; i < n_bufs; i++) {
 		if (!(write_mask & (1u << i)))
 			continue;
-		if (p->dirty_count >= VK_DIRTY_MAX) {
-			VkMemoryBarrier barrier = {
-				.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-			};
-			p->stats.barriers++;
-			vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-								 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0,
-								 NULL);
-			vk_dirty_clear(p);
+		if (p->dirty_count >= VK_DIRTY_MAX)
+			vk_dirty_global_barrier(p);
+		VkDeviceSize off  = offs ? offs[i] : 0;
+		VkDeviceSize size = ranges ? ranges[i] : VK_WHOLE_SIZE;
+		int			 at	  = vk_dirty_find(p, bufs[i]);
+		if (at < 0) {
+			vk_dirty_insert(p, bufs[i], off, size);
+			continue;
 		}
-		if (!vk_dirty_lookup(p, bufs[i]))
-			vk_dirty_insert(p, bufs[i]);
+		if (p->dirty_size[at] == VK_WHOLE_SIZE || size == VK_WHOLE_SIZE) {
+			p->dirty_off[at]  = 0;
+			p->dirty_size[at] = VK_WHOLE_SIZE;
+			continue;
+		}
+		VkDeviceSize end  = MAX(p->dirty_off[at] + p->dirty_size[at], off + size);
+		p->dirty_off[at]  = MIN(p->dirty_off[at], off);
+		p->dirty_size[at] = end - p->dirty_off[at];
 	}
 }
 
@@ -2016,7 +2025,8 @@ static status_code vk_dispatch_ex(vk_priv *p, vk_pipeline_set *ps, vk_buf **bufs
 		VkBufferMemoryBarrier bars[VK_MAX_BINDINGS];
 		int					  nbar = 0;
 		for (int i = 0; i < n_bufs; i++) {
-			if (!vk_dirty_lookup(p, key[i]))
+			int at = vk_dirty_find(p, key[i]);
+			if (at < 0)
 				continue;
 			bars[nbar++] = (VkBufferMemoryBarrier){
 				.sType				 = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -2025,8 +2035,8 @@ static status_code vk_dispatch_ex(vk_priv *p, vk_pipeline_set *ps, vk_buf **bufs
 				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.buffer				 = key[i],
-				.offset				 = 0,
-				.size				 = VK_WHOLE_SIZE,
+				.offset				 = p->dirty_off[at],
+				.size				 = p->dirty_size[at],
 			};
 			vk_dirty_remove(p, key[i]);
 		}
@@ -2189,10 +2199,11 @@ have_set:;
 
 	int pq = vk_prof_begin(p, ps->name);
 	vkCmdDispatch(p->cmd, groups_x, groups_y, 1);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	vk_prof_end(p, pq);
 	p->stats.dispatches++;
 
-	vk_dirty_add(p, key, n_bufs, write_mask);
+	vk_dirty_add(p, key, key_offs, ranges, n_bufs, write_mask);
 	for (int i = 0; i < n_bufs; i++)
 		if (!((write_mask >> i) & 1u))
 			vk_reads_add(p, key[i]);
@@ -2398,8 +2409,9 @@ static void vk_qcore_init(vk_priv *p) {
 			return;
 		p->p_qmm_rp[t].name = MMRP[t].name;
 	}
-	if (vk_create_pipeline(p, shader_q_matmul_m16_iq4_nl_spv, shader_q_matmul_m16_iq4_nl_spv_len, 4,
-						   16, &p->p_qmm_iq4_m16) == OK)
+	uint32_t m16_tile = 16u;
+	if (vk_create_pipeline_spec(p, shader_q_matmul_iq4_nl_spv, shader_q_matmul_iq4_nl_spv_len, 4,
+								16, &m16_tile, sizeof(m16_tile), &p->p_qmm_iq4_m16) == OK)
 		p->p_qmm_iq4_m16.name = "q_matmul_m16_iq4_nl";
 	if (vk_create_pipeline(p, shader_matmul_iq2s_tile_spv, shader_matmul_iq2s_tile_spv_len, 5, 16,
 						   &p->p_iq2s_tile) == OK)
@@ -3336,6 +3348,12 @@ static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *d
 			return rs;
 		VkBufferCopy copy = {.srcOffset = p->wbatch_off, .dstOffset = off, .size = len};
 		vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, dst->buf, 1, &copy);
+		p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+		p->wbatch_off += len;
+		p->wbatch_count++;
+		p->ring[p->ring_cur].has_work = 1;
+	}
+	if (p->wbatch_count) {
 		VkMemoryBarrier wbar = {
 			.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3343,9 +3361,6 @@ static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *d
 		};
 		vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 							 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wbar, 0, NULL, 0, NULL);
-		p->wbatch_off += len;
-		p->wbatch_count++;
-		p->ring[p->ring_cur].has_work = 1;
 	}
 	return OK;
 }
@@ -3602,6 +3617,7 @@ static status_code vk_buffer_alloc_from_host(backend *self, const void *host_dat
 		memcpy(p->staging_buf.mapped + p->wbatch_off, host_data, size);
 		VkBufferCopy copy = {.srcOffset = p->wbatch_off, .dstOffset = 0, .size = size};
 		vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, b->buf, 1, &copy);
+		p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 		VkMemoryBarrier wbar = {
 			.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3924,9 +3940,16 @@ static status_code vk_buffer_upload(backend *self, buffer *buf, const void *host
 	if (p->device_lost)
 		return ERR_INTERNAL;
 
-	status_code fs = vk_flush(p);
+	status_code fs = vk_wbatch_flush(p);
 	if (fs != OK)
 		return fs;
+
+	vk_ring_slot *r = &p->ring[p->ring_cur];
+	if (!r->recording) {
+		status_code bs = vk_ring_begin(p, p->ring_cur);
+		if (bs != OK)
+			return bs;
+	}
 
 	status_code s = vk_ensure_staging_cap(p, size);
 	if (s != OK)
@@ -3937,6 +3960,8 @@ static status_code vk_buffer_upload(backend *self, buffer *buf, const void *host
 
 	VkBufferCopy copy = {.dstOffset = off, .size = size};
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, vb->buf, 1, &copy);
+	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	r->has_work				 = 1;
 	p->staging_read_recorded = 1;
 	return vk_run_cmd(p);
 }
@@ -3980,6 +4005,7 @@ static status_code vk_buf_download_raw(backend *self, vk_buf *vb, size_t off, vo
 
 	VkBufferCopy copy = {.srcOffset = off, .size = size};
 	vkCmdCopyBuffer(p->cmd, vb->buf, p->staging_buf.buf, 1, &copy);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 	status_code rs = vk_run_cmd_sync(p);
 	if (rs != OK)
@@ -4015,6 +4041,7 @@ static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
 	}
 	p->stream_seq++;
 	vkCmdFillBuffer(p->cmd, b->buf, 0, VK_WHOLE_SIZE, value);
+	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	r->has_work = 1;
 	return vk_run_cmd_sync(p);
 }
@@ -4590,6 +4617,7 @@ static status_code vk_kv_export(backend *self, const buffer *k, const buffer *v,
 	vkCmdCopyBuffer(p->cmd, r.kb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 0);
 	vkCmdCopyBuffer(p->cmd, r.vb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	xfree(regions);
 
 	s = vk_run_cmd_sync(p);
@@ -4646,6 +4674,7 @@ static status_code vk_kv_import(backend *self, buffer *k, buffer *v, int layer, 
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.kb->buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 1);
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.vb->buf, (uint32_t)n_active, regions);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	xfree(regions);
 	p->staging_read_recorded = 1;
 	return vk_run_cmd(p);

@@ -11,6 +11,9 @@
 #include <arm_sve.h>
 #endif
 
+static inline float dot_f32_impl(const float *restrict a, const float *restrict b, int n,
+								 int prefetch);
+
 #define MR 8
 _Static_assert(MR % 4 == 0, "matmul_iq4_nl_q8_qonly_f32 assumes MR is a multiple of 4");
 
@@ -1567,7 +1570,7 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	for (int i = 0; i < n; i++) {
 		const uint8_t *row = (const uint8_t *)w + ((size_t)i * row_stride);
 		dq_fn(row, dq_blocks, row_buf);
-		y[i] = dot_f32(row_buf, x, k);
+		y[i] = dot_f32_impl(row_buf, x, k, 0);
 	}
 }
 
@@ -6123,21 +6126,28 @@ void matmul_f32_f32_batch(const float *restrict w, const float *restrict x, floa
 		matmul_f32_f32(w, x + (size_t)mb * x_row_stride, y + (size_t)mb * y_row_stride, n, k);
 }
 
-float dot_f32(const float *restrict a, const float *restrict b, int n) {
+static inline __attribute__((always_inline)) float
+dot_f32_impl(const float *restrict a, const float *restrict b, int n, int prefetch) {
 	float32x4_t acc0 = vdupq_n_f32(0.0f);
 	float32x4_t acc1 = vdupq_n_f32(0.0f);
 	float32x4_t acc2 = vdupq_n_f32(0.0f);
 	float32x4_t acc3 = vdupq_n_f32(0.0f);
 	int			i	 = 0;
 	for (; i + 16 <= n; i += 16) {
-		PREFETCH(a + i + 64);
-		PREFETCH(b + i + 64);
+		if (prefetch) {
+			PREFETCH(a + i + 64);
+			PREFETCH(b + i + 64);
+		}
 		acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
 		acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
 		acc2 = vfmaq_f32(acc2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
 		acc3 = vfmaq_f32(acc3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
 	}
 	return neon_dot16_finish(acc0, acc1, acc2, acc3, a, b, i, n);
+}
+
+float dot_f32(const float *restrict a, const float *restrict b, int n) {
+	return dot_f32_impl(a, b, n, 1);
 }
 
 void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
@@ -8639,7 +8649,8 @@ void dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
 }
 
 void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq2_s_block *b = blocks;
+	const iq2_s_block *b  = blocks;
+	const uint8x8_t	   km = vld1_u8(kmask_iq2xs);
 	for (size_t bi = 0; bi < n_blocks; bi++) {
 		const float	   d	 = f16_to_f32_fast(b[bi].d);
 		const uint8_t *qs	 = b[bi].qs;
@@ -8652,13 +8663,13 @@ void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
 			for (int l = 0; l < 2; l++) {
 				const uint8_t *grid =
 					(const uint8_t *)&ggml_iq2s_grid[qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
-				neon_store_scaled8_s8(iq_apply_signs8(vld1_u8(grid), signs[l]), y, s0);
+				neon_store_scaled8_s8(iq_apply_signs8_mask(vld1_u8(grid), signs[l], km), y, s0);
 				y += 8;
 			}
 			for (int l = 2; l < 4; l++) {
 				const uint8_t *grid =
 					(const uint8_t *)&ggml_iq2s_grid[qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
-				neon_store_scaled8_s8(iq_apply_signs8(vld1_u8(grid), signs[l]), y, s1);
+				neon_store_scaled8_s8(iq_apply_signs8_mask(vld1_u8(grid), signs[l], km), y, s1);
 				y += 8;
 			}
 			qs += 4;
@@ -8668,9 +8679,10 @@ void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
 }
 
 void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq2_xxs_block *b = blocks;
+	const iq2_xxs_block *b	= blocks;
 	uint32_t			 aux[2];
 	const uint8_t		*a8 = (const uint8_t *)aux;
+	const uint8x8_t		 km = vld1_u8(kmask_iq2xs);
 	for (size_t bi = 0; bi < n_blocks; bi++) {
 		float  d = f16_to_f32_fast(b[bi].d);
 		float *y = dst + bi * 256;
@@ -8680,7 +8692,7 @@ void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
 			for (int l = 0; l < 4; l++) {
 				const uint8_t *grid	 = (const uint8_t *)&ggml_iq2xxs_grid[a8[l]];
 				uint8_t		   signs = ggml_ksigns_iq2xs[(aux[1] >> (7 * l)) & 127];
-				neon_store_scaled8_s8(iq_apply_signs8(vld1_u8(grid), signs), y, db);
+				neon_store_scaled8_s8(iq_apply_signs8_mask(vld1_u8(grid), signs, km), y, db);
 				y += 8;
 			}
 		}
@@ -8688,8 +8700,9 @@ void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
 }
 
 void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq3_xxs_block *b = blocks;
+	const iq3_xxs_block *b	= blocks;
 	uint32_t			 aux;
+	const uint8x8_t		 km = vld1_u8(kmask_iq2xs);
 	for (size_t bi = 0; bi < n_blocks; bi++) {
 		float		   d  = f16_to_f32_fast(b[bi].d);
 		const uint8_t *qs = b[bi].qs;
@@ -8701,7 +8714,8 @@ void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
 			for (int l = 0; l < 4; l++) {
 				uint8_t	   signs = ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127];
 				uint32x2_t grid	 = {ggml_iq3xxs_grid[qs[2 * l]], ggml_iq3xxs_grid[qs[2 * l + 1]]};
-				neon_store_scaled8_s8(iq_apply_signs8(vreinterpret_u8_u32(grid), signs), y, db);
+				neon_store_scaled8_s8(iq_apply_signs8_mask(vreinterpret_u8_u32(grid), signs, km),
+									 y, db);
 				y += 8;
 			}
 			qs += 8;

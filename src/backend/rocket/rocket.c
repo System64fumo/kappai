@@ -1277,15 +1277,16 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 		double theta_scale = 0.0;
 		if (freq_factors)
 			theta_scale = pow((double)theta, -2.0 / (double)head_dim);
-		float cs_stack[512];
+		float  cs_stack[512];
+		float *cs = freq_factors && half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : NULL;
 		for (int r = 0; r < m; r++) {
 			int			 pos = pos_start + r;
 			const float *c;
 			const float *sn;
-			float		*cs = NULL;
+			float		*cs_row = NULL;
 			if (freq_factors) {
-				cs = half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : cs_stack;
-				rope_cs_fill(cs, half, pos, theta_scale, freq_factors);
+				cs_row = cs ? cs : cs_stack;
+				rope_cs_fill(cs_row, half, pos, theta_scale, freq_factors);
 				c  = NULL;
 				sn = NULL;
 			} else {
@@ -1300,8 +1301,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 				float		*sv	 = p->rope_sin + row;
 				if (neox) {
 					for (int j = 0; j < half; j++) {
-						float cc	  = cs ? cs[2 * j] : c[j];
-						float ss	  = cs ? cs[2 * j + 1] : sn[j];
+						float cc	  = cs_row ? cs_row[2 * j] : c[j];
+						float ss	  = cs_row ? cs_row[2 * j + 1] : sn[j];
 						prt[j]		  = src[j + half];
 						prt[j + half] = src[j];
 						cv[j]		  = cc;
@@ -1311,8 +1312,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 					}
 				} else {
 					for (int j = 0; j < half; j++) {
-						float cc	   = cs ? cs[2 * j] : c[j];
-						float ss	   = cs ? cs[2 * j + 1] : sn[j];
+						float cc	   = cs_row ? cs_row[2 * j] : c[j];
+						float ss	   = cs_row ? cs_row[2 * j + 1] : sn[j];
 						prt[2 * j]	   = src[2 * j + 1];
 						prt[2 * j + 1] = src[2 * j];
 						cv[2 * j]	   = cc;
@@ -1322,9 +1323,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 					}
 				}
 			}
-			if (cs && cs != cs_stack)
-				xfree(cs);
 		}
+		xfree(cs);
 		size_t rows = (size_t)m * (size_t)n_heads;
 		return rkt_lut_rope_rows(p, &p->lut, base, p->rope_partner, p->rope_cos, p->rope_sin,
 								 p->rope_cos, p->rope_partner, base, head_dim, (int)rows);
@@ -1572,17 +1572,16 @@ static void rmsnorm_store_rows(float *y, const float *prod, int n, int m, const 
 		int			 j	 = 0;
 		for (; j + 16 <= n; j += 16) {
 			for (int q = 0; q < 16; q += 4) {
-				float32x4_t v = vaddq_f32(
-					vaddq_f32(vld1q_f32(g0 + j + q), vld1q_f32(g1 + j + q)),
-					vld1q_f32(g2 + j + q));
+				float32x4_t v = vaddq_f32(vaddq_f32(vld1q_f32(g0 + j + q), vld1q_f32(g1 + j + q)),
+										  vld1q_f32(g2 + j + q));
 				if (rr)
 					v = vaddq_f32(v, vld1q_f32(rr + j + q));
 				vst1q_f32(dst + j + q, vmulq_f32(v, scale_v));
 			}
 		}
 		for (; j + 4 <= n; j += 4) {
-			float32x4_t v = vaddq_f32(vaddq_f32(vld1q_f32(g0 + j), vld1q_f32(g1 + j)),
-									  vld1q_f32(g2 + j));
+			float32x4_t v =
+				vaddq_f32(vaddq_f32(vld1q_f32(g0 + j), vld1q_f32(g1 + j)), vld1q_f32(g2 + j));
 			if (rr)
 				v = vaddq_f32(v, vld1q_f32(rr + j));
 			vst1q_f32(dst + j, vmulq_f32(v, scale_v));

@@ -37,14 +37,32 @@ const cpu_matmul_packing *cpu_q8_x4_packing_get(void);
 
 #define prefetch_ahead(cur, consumed) prefetch_ahead_level((cur), (consumed), PREFETCH_LOCALITY)
 
-static inline void prefetch_ahead_level(const void *cur, size_t consumed, int level) {
-	const char *p = (const char *)cur +
-					(consumed > PREFETCH_MIN_AHEAD_BYTES ? consumed : PREFETCH_MIN_AHEAD_BYTES);
-	for (size_t off = 0; off < consumed; off += CACHE_LINE_BYTES) {
+static inline __attribute__((always_inline)) void prefetch_range(const char *p, size_t consumed,
+																 int level, size_t step) {
+	for (size_t off = 0; off < consumed; off += step) {
 		if (level >= 3)
 			__builtin_prefetch(p + off, 0, 3);
 		else
 			__builtin_prefetch(p + off, 0, 2);
+	}
+}
+
+static inline void prefetch_ahead_level(const void *cur, size_t consumed, int level) {
+	const char *p = (const char *)cur +
+					(consumed > PREFETCH_MIN_AHEAD_BYTES ? consumed : PREFETCH_MIN_AHEAD_BYTES);
+	switch (CACHE_LINE_BYTES) {
+	case 32:
+		prefetch_range(p, consumed, level, 32);
+		break;
+	case 128:
+		prefetch_range(p, consumed, level, 128);
+		break;
+	case 256:
+		prefetch_range(p, consumed, level, 256);
+		break;
+	default:
+		prefetch_range(p, consumed, level, 64);
+		break;
 	}
 }
 

@@ -30,16 +30,24 @@ uint word_at(uint bo);
 #error "REPACKED matmul shader has no layout for this type"
 #endif
 
-uint rp_byte(uint bo) {
+uint rp_bpr;
+uint rp_row_stride;
+uint rp_group_stride;
+
+void rp_init() {
 	uint k			= uint(pc.kb) * 32u;
-	uint bpr		= k / RP_BLOCK_ELEMS;
-	uint row_stride = bpr * RP_BLOCK_BYTES;
-	uint row		= bo / row_stride;
-	uint rem		= bo - row * row_stride;
-	uint bi			= rem / RP_BLOCK_BYTES;
-	uint f			= rem - bi * RP_BLOCK_BYTES;
-	uint r			= row & 7u;
-	uint g			= (row >> 3u) * bpr * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
+	rp_bpr			= k / RP_BLOCK_ELEMS;
+	rp_row_stride	= rp_bpr * RP_BLOCK_BYTES;
+	rp_group_stride = rp_bpr * RP_GROUP_BYTES;
+}
+
+uint rp_addr(uint bo) {
+	uint row = bo / rp_row_stride;
+	uint rem = bo - row * rp_row_stride;
+	uint bi	 = rem / RP_BLOCK_BYTES;
+	uint f	 = rem - bi * RP_BLOCK_BYTES;
+	uint r	 = row & 7u;
+	uint g	 = (row >> 3u) * rp_group_stride + bi * RP_GROUP_BYTES;
 	uint off;
 #if defined(Q8_0)
 	off = f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
@@ -87,17 +95,34 @@ uint rp_byte(uint bo) {
 	else
 		off = 1664u + r * 2u + f - 208u;
 #endif
-	uint a = g + off;
+	return g + off;
+}
+
+uint rp_byte(uint bo) {
+	uint a = rp_addr(bo);
 	return (w[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu;
 }
 
 uint rp_u16(uint bo) {
-	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u);
+	uint a	= rp_addr(bo);
+	uint wi = a >> 2u;
+	uint sh = (a & 3u) * 8u;
+	uint v	= w[wi];
+	if (sh == 0u)
+		return v & 0xFFFFu;
+	if (sh == 16u)
+		return v >> 16u;
+	return ((v >> sh) | (w[wi + 1u] << (32u - sh))) & 0xFFFFu;
 }
 
 uint rp_u32(uint bo) {
-	return rp_byte(bo) | (rp_byte(bo + 1u) << 8u) | (rp_byte(bo + 2u) << 16u) |
-		   (rp_byte(bo + 3u) << 24u);
+	uint a	= rp_addr(bo);
+	uint wi = a >> 2u;
+	uint sh = (a & 3u) * 8u;
+	uint v	= w[wi];
+	if (sh == 0u)
+		return v;
+	return (v >> sh) | (w[wi + 1u] << (32u - sh));
 }
 #else
 uint rp_u16(uint bo) {

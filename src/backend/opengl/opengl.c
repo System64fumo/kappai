@@ -264,9 +264,22 @@ enum {
 	GL_PIPE_F_MM			= 1u << 10,
 };
 
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT 0x0080
+#endif
+#ifndef GL_DYNAMIC_STORAGE_BIT
+#define GL_DYNAMIC_STORAGE_BIT 0x0100
+#endif
+
+typedef void (*gl_buf_storage_fn)(GLenum, GLsizeiptr, const void *, GLbitfield);
+
 typedef struct gl_buf {
 	gl_priv *owner;
 	void	*host_mirror;
+	void	*map;
 	GLuint	 name;
 	size_t	 size_bytes;
 	size_t	 store_bytes;
@@ -274,6 +287,7 @@ typedef struct gl_buf {
 	int		 device_dirty;
 	int		 host_dirty;
 	int		 scratch;
+	int		 persistent;
 } gl_buf;
 
 typedef struct {
@@ -436,10 +450,12 @@ struct gl_priv {
 	size_t device_local_allocated;
 	size_t device_local_total_estimate;
 
-	int device_lost;
-	int matmul_wg;
-	int repack_wg;
-	int has_dot;
+	int				  device_lost;
+	int				  matmul_wg;
+	int				  repack_wg;
+	int				  has_dot;
+	int				  has_buffer_storage;
+	gl_buf_storage_fn buffer_storage;
 
 	char *attention_src;
 	int	  attention_batch_tile_t;
@@ -932,14 +948,14 @@ static void gl_prof_drain(gl_priv *p) {
 	g->n = 0;
 }
 
+static void gl_finish(gl_priv *p);
+
 static void gl_prof_begin(gl_priv *p) {
 	gl_gpuprof *g = &p->gpuprof;
 	if (!g->enabled)
 		return;
-	if (g->n == GL_PROF_RING) {
-		glFinish();
-		gl_prof_drain(p);
-	}
+	if (g->n == GL_PROF_RING)
+		gl_finish(p);
 	g->begin(GL_TIME_ELAPSED_EXT, g->q[g->n]);
 }
 
@@ -959,10 +975,25 @@ static void gl_barrier(gl_priv *p) {
 	p->n_pending = 0;
 }
 
+static GLenum gl_wait_fence(GLsync fence) {
+	GLenum wr = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)500000000);
+	while (wr == GL_TIMEOUT_EXPIRED)
+		wr = glClientWaitSync(fence, 0, (GLuint64)1000000000);
+	return wr;
+}
+
 static void gl_finish(gl_priv *p) {
 	uint64_t t0 = time_us();
 	p->stats.finishes++;
-	glFinish();
+	GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (fence) {
+		GLenum wr = gl_wait_fence(fence);
+		glDeleteSync(fence);
+		if (wr != GL_ALREADY_SIGNALED && wr != GL_CONDITION_SATISFIED)
+			glFinish();
+	} else {
+		glFinish();
+	}
 	p->stats.wait_us += time_us() - t0;
 	if (p->gpuprof.enabled)
 		gl_prof_drain(p);
@@ -1087,7 +1118,10 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 			if (off + len < size)
 				weight_source_prefetch(chunk + len, MIN(size - off - len, WEIGHT_COPY_CHUNK_BYTES));
 		}
-		glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len, chunk);
+		if (b->map)
+			memcpy((char *)b->map + off, chunk, len);
+		else
+			glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len, chunk);
 		if (b->host_mirror)
 			memcpy(b->host_mirror + off, chunk, len);
 		if (!staging)
@@ -1095,14 +1129,6 @@ static bool gl_buf_fill_from_desc(gl_buf *b, const tensor_desc *desc, size_t siz
 	}
 	xfree(staging);
 	return true;
-}
-
-static void gl_buf_fill_from_host(const void *data, size_t size) {
-	for (size_t off = 0; off < size; off += WEIGHT_COPY_CHUNK_BYTES) {
-		size_t len = MIN(size - off, WEIGHT_COPY_CHUNK_BYTES);
-		glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)off, (GLsizeiptr)len,
-						(const char *)data + off);
-	}
 }
 
 static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void *initial_data,
@@ -1135,7 +1161,35 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->name);
 	size_t alloc_size = (size + 3u) & ~(size_t)3u;
 	bool chunked = initial_data && src_desc && (src_desc->release_host_source || src_desc->read_fn);
-	if (chunked) {
+	bool immutable = false;
+	if (p->ctx.unified_memory && p->has_buffer_storage && usage == GL_STATIC_DRAW && initial_data &&
+		!keep_host_mirror) {
+		GLbitfield flags =
+			GL_DYNAMIC_STORAGE_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+		p->buffer_storage(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_size, NULL, flags);
+		if (glGetError() == GL_NO_ERROR) {
+			immutable = true;
+			b->map =
+				glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)alloc_size,
+								 GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+			if (glGetError() != GL_NO_ERROR)
+				b->map = NULL;
+		}
+	}
+	if (immutable) {
+		if (chunked) {
+			if (!gl_buf_fill_from_desc(b, src_desc, size)) {
+				glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+				glDeleteBuffers(1, &b->name);
+				xfree(b);
+				return NULL;
+			}
+		} else if (b->map) {
+			memcpy(b->map, initial_data, size);
+		} else {
+			glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)size, initial_data);
+		}
+	} else if (chunked) {
 		glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_size, NULL, usage);
 		if (!gl_buf_fill_from_desc(b, src_desc, size)) {
 			glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
@@ -1143,21 +1197,23 @@ static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void
 			xfree(b);
 			return NULL;
 		}
-	} else if (initial_data && (alloc_size != size || size > WEIGHT_COPY_CHUNK_BYTES)) {
+	} else if (initial_data && alloc_size != size) {
 		glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_size, NULL, usage);
-		gl_buf_fill_from_host(initial_data, size);
+		glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)size, initial_data);
 	} else {
 		glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_size, initial_data, usage);
 	}
 	GLenum err = glGetError();
 	if (err != GL_NO_ERROR) {
-		ERROR("gl: glBufferData(%zu bytes) failed (glErr=0x%04x)", size, (unsigned)err);
+		ERROR("gl: buffer storage/upload(%zu bytes) failed (glErr=0x%04x)", size, (unsigned)err);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 		glDeleteBuffers(1, &b->name);
 		xfree(b);
 		return NULL;
 	}
 	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
 	b->store_bytes = alloc_size;
+	b->persistent  = b->map != NULL;
 
 	if (initial_data && keep_host_mirror && !chunked)
 		memcpy(b->host_mirror, initial_data, size);
@@ -1272,6 +1328,12 @@ static void gl_buf_free(gl_priv *p, gl_buf *b) {
 	gl_buf_unregister(p, b);
 	if (b->name) {
 		gl_forget_buffer_name(p, b->name);
+		if (b->map) {
+			glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->name);
+			glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+			glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+			b->map = NULL;
+		}
 		glDeleteBuffers(1, &b->name);
 		b->name = 0;
 	}
@@ -1391,6 +1453,15 @@ static status_code gl_init(backend *self, int device_index) {
 	const char *gl_ext = (const char *)glGetString(GL_EXTENSIONS);
 	p->has_dot		   = gl_ext && (strstr(gl_ext, "GL_EXT_shader_integer_dot_product") != NULL ||
 									strstr(gl_ext, "GL_EXT_integer_dot_product") != NULL);
+	p->has_buffer_storage = gl_ext && (strstr(gl_ext, "GL_ARB_buffer_storage") != NULL ||
+									   strstr(gl_ext, "GL_EXT_buffer_storage") != NULL);
+	if (p->has_buffer_storage) {
+		p->buffer_storage = (gl_buf_storage_fn)eglGetProcAddress("glBufferStorage");
+		if (!p->buffer_storage)
+			p->buffer_storage = (gl_buf_storage_fn)eglGetProcAddress("glBufferStorageEXT");
+		if (!p->buffer_storage)
+			p->has_buffer_storage = 0;
+	}
 
 	GLint max_invocations = 0, max_shared = 0;
 	glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &max_invocations);
@@ -1684,7 +1755,10 @@ static status_code gl_init(backend *self, int device_index) {
 			xfree(tuned_src);
 			tuned_src = with_repacked;
 		}
-		if (p->has_dot && strncmp(defs[i].name, "matmul_q8_0", 11) == 0) {
+		if (p->has_dot && (strncmp(defs[i].name, "matmul_q8_0", 11) == 0 ||
+						   strncmp(defs[i].name, "matmul_q4_0", 11) == 0 ||
+						   strncmp(defs[i].name, "matmul_q4_k", 11) == 0 ||
+						   strncmp(defs[i].name, "matmul_q6_k", 11) == 0)) {
 			char *with_dot =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "HAS_DOT", 1);
 			if (!with_dot) {
@@ -1858,7 +1932,7 @@ static void gl_free(backend *self) {
 		  (unsigned long long)p->stats.dispatches, (unsigned long long)p->stats.barriers,
 		  (unsigned long long)p->stats.flushes, (unsigned long long)p->stats.finishes,
 		  (unsigned long long)p->stats.readbacks);
-	DEBUG("gl: host time: %.1f ms in dispatch/barrier calls, %.1f ms waiting in glFinish",
+	DEBUG("gl: host time: %.1f ms in dispatch/barrier calls, %.1f ms waiting in sync",
 		  (double)p->stats.launch_us / 1000.0, (double)p->stats.wait_us / 1000.0);
 
 	gl_gpuprof_report(p);
@@ -1906,8 +1980,6 @@ static int gl_matmul_pipe_for_type(gl_priv *p, uint32_t w_type, gl_pipeline **ou
 								   int *out_block_size);
 
 static int gl_weight_needs_mirror(gl_priv *p, const tensor_desc *desc) {
-	if (desc->type == GGML_TYPE_F32)
-		return 1;
 	gl_pipeline *pipe		= NULL;
 	int			 block_size = 0;
 	if (!gl_matmul_pipe_for_type(p, desc->type, &pipe, &block_size))
@@ -2405,7 +2477,7 @@ static void gl_gpuprof_report(gl_priv *p) {
 		}
 		order[j] = k;
 	}
-	INFO("gl: GPU kernel time %.1f ms total (host waited %.1f ms in glFinish)", (double)total / 1e6,
+	INFO("gl: GPU kernel time %.1f ms total (host waited %.1f ms in sync)", (double)total / 1e6,
 		 (double)p->stats.wait_us / 1000.0);
 	for (int i = 0; i < GL_PIPE_COUNT && i < 16 && g->ns[order[i]]; i++) {
 		int k = order[i];

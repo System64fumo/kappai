@@ -295,12 +295,15 @@ static inline float mk_a64_iq3_s_acc(const void *wb, const void *xb, float acc) 
 
 extern uint8_t iq3s_sign_pattern[256][8];
 
-static inline int8x8_t iq_apply_signs8(uint8x8_t grid, uint8_t signs) {
+static inline int8x8_t iq_apply_signs8_mask(uint8x8_t grid, uint8_t signs, uint8x8_t km) {
 	uint8x8_t m	  = vdup_n_u8(signs);
-	uint8x8_t km  = vld1_u8(kmask_iq2xs);
 	uint8x8_t hit = vtst_u8(m, km);
 	int8x8_t  g	  = vreinterpret_s8_u8(grid);
 	return vbsl_s8(hit, vneg_s8(g), g);
+}
+
+static inline int8x8_t iq_apply_signs8(uint8x8_t grid, uint8_t signs) {
+	return iq_apply_signs8_mask(grid, signs, vld1_u8(kmask_iq2xs));
 }
 static inline int32_t neon_dot16(const int8_t *a, const int8_t *b) {
 	int8x16_t av = vld1q_s8(a);

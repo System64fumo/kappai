@@ -687,6 +687,9 @@ void main() {
 shared float red[256];
 
 void main() {
+#ifdef REPACKED
+	rp_init();
+#endif
 	uint tid   = gl_LocalInvocationID.x;
 	uint t	   = tid & 31u;
 	uint row   = gl_WorkGroupID.x * 8u + (tid >> 5u);

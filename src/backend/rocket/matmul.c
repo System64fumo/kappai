@@ -34,11 +34,6 @@ typedef struct {
 } quant_io;
 
 typedef struct {
-	const quant_io *io;
-	int				task;
-} quant_job_task;
-
-typedef struct {
 	const float	   *f32;
 	const uint16_t *f16;
 } quant_src;
@@ -84,11 +79,6 @@ typedef struct {
 	int			submitted;
 	status_code status;
 } quant_core_submit;
-
-typedef struct {
-	int i;
-	int t;
-} quant_wave_task;
 
 typedef struct {
 	float	*s_act;
@@ -1119,74 +1109,61 @@ static status_code quant_stage_core_input(const quant_core_submit *job) {
 	return OK;
 }
 
+static status_code quant_submit_batch(quant_core_submit *job, uint32_t *dma, uint32_t *ops,
+									  const rkt_bo **in, int n_in, const rkt_bo **out, int n_out,
+									  int n_tasks) {
+	if (n_tasks == 0)
+		return OK;
+	if (rkt_submit_bos(&job->p->dev, job->core, dma, ops, n_tasks, in, n_in, out, n_out))
+		return ERR_COMPUTE_FAIL;
+	job->submitted = 1;
+	return OK;
+}
+
 static status_code quant_submit_core_wave(quant_core_submit *job, int kt_lo, int kt_hi,
 										  int second) {
-	int c	   = job->core;
-	int n_list = 0;
-	for (int i = 0; i < job->count; i++) {
+	int			  c = job->core;
+	uint32_t	  dma[RKT_MAX_TASKS], ops[RKT_MAX_TASKS];
+	const rkt_bo *in[RKT_MAX_HANDLES], *out[RKT_MAX_HANDLES];
+	int			  n_tasks = 0, n_in = 0, n_out = 0, last_i = -1;
+	status_code	  s = OK;
+	for (int i = 0; i < job->count && s == OK; i++) {
 		const rkt_quant_core *wc = &job->ws[i]->quant->core[c];
 		if (wc->n == 0)
 			continue;
 		for (int t = 0; t < wc->n_tasks; t++) {
 			int kt = t % job->ws[i]->quant->n_ktiles;
-			if (kt >= kt_lo && kt < kt_hi && wc->n_ops[t])
-				n_list++;
-		}
-	}
-	if (n_list == 0)
-		return OK;
-	quant_wave_task *list = xmalloc((size_t)n_list * sizeof(*list));
-	int				 at	  = 0;
-	for (int i = 0; i < job->count; i++) {
-		const rkt_quant_core *wc = &job->ws[i]->quant->core[c];
-		if (wc->n == 0)
-			continue;
-		for (int t = 0; t < wc->n_tasks; t++) {
-			int kt = t % job->ws[i]->quant->n_ktiles;
-			if (kt >= kt_lo && kt < kt_hi && wc->n_ops[t])
-				list[at++] = (quant_wave_task){i, t};
-		}
-	}
-	status_code s = OK;
-	for (int start = 0; start < n_list && s == OK; start += RKT_MAX_TASKS) {
-		int			  n_tasks = n_list - start < RKT_MAX_TASKS ? n_list - start : RKT_MAX_TASKS;
-		uint32_t	  dma[RKT_MAX_TASKS], ops[RKT_MAX_TASKS];
-		const rkt_bo *in[RKT_MAX_HANDLES], *out[RKT_MAX_HANDLES];
-		int			  n_in = 0, n_out = 0, last_i = -1;
-		for (int j = 0; j < n_tasks; j++) {
-			int					  i	 = list[start + j].i;
-			int					  t	 = list[start + j].t;
-			const rkt_quant_core *wc = &job->ws[i]->quant->core[c];
-			dma[j]					 = (uint32_t)((second ? wc->reg2.dma_addr : wc->reg.dma_addr) +
-												  (size_t)t * RKT_REGCMD_BYTES);
-			ops[j]					 = wc->n_ops[t];
+			if (kt < kt_lo || kt >= kt_hi || !wc->n_ops[t])
+				continue;
+			dma[n_tasks] = (uint32_t)((second ? wc->reg2.dma_addr : wc->reg.dma_addr) +
+									  (size_t)t * RKT_REGCMD_BYTES);
+			ops[n_tasks] = wc->n_ops[t];
 			if (i != last_i) {
 				last_i		 = i;
 				in[n_in++]	 = &wc->in;
 				in[n_in++]	 = second ? &wc->reg2 : &wc->reg;
 				out[n_out++] = second ? &wc->out2 : &wc->out;
 			}
+			n_tasks++;
+			if (n_tasks == RKT_MAX_TASKS) {
+				s		= quant_submit_batch(job, dma, ops, in, n_in, out, n_out, n_tasks);
+				n_tasks = n_in = n_out = 0;
+				last_i				   = -1;
+			}
 		}
-		if (rkt_submit_bos(&job->p->dev, c, dma, ops, n_tasks, in, n_in, out, n_out))
-			s = ERR_COMPUTE_FAIL;
-		job->submitted = 1;
 	}
-	xfree(list);
-	return s;
+	return s == OK ? quant_submit_batch(job, dma, ops, in, n_in, out, n_out, n_tasks) : s;
 }
 
 static status_code quant_submit_core_tasks(quant_core_submit *job) {
-	int c	   = job->core;
-	int n_list = 0;
-	for (int i = 0; i < job->count; i++) {
-		const rkt_quant_core *wc = &job->ws[i]->quant->core[c];
-		for (int t = 0; wc->n > 0 && t < wc->n_tasks; t++)
-			n_list += wc->n_ops[t] ? 1 : 0;
-	}
-	quant_job_task *list  = xmalloc((size_t)n_list * sizeof(*list));
-	int				at	  = 0;
+	int				c	  = job->core;
 	int				cores = job->p->dev.n_cores > 0 ? job->p->dev.n_cores : 1;
-	for (int i = 0; i < job->count; i++) {
+	uint32_t		dma[RKT_MAX_TASKS], ops[RKT_MAX_TASKS];
+	const rkt_bo   *in[RKT_MAX_HANDLES], *out[RKT_MAX_HANDLES];
+	int				n_tasks = 0, n_in = 0, n_out = 0;
+	const quant_io *last = NULL;
+	status_code		s	 = OK;
+	for (int i = 0; i < job->count && s == OK; i++) {
 		const rkt_quant_core *wc	 = &job->ws[i]->quant->core[c];
 		int					  nk	 = job->ws[i]->quant->n_ktiles;
 		int					  ntiles = wc->n > 0 && nk > 0 ? (wc->n_tasks + nk - 1) / nk : 0;
@@ -1196,35 +1173,26 @@ static status_code quant_submit_core_tasks(quant_core_submit *job) {
 		for (int nt = 0; nt < ntiles; nt++)
 			for (int kk = 0; kk < nk; kk++) {
 				int t = nt * nk + (kk + rot) % nk;
-				if (wc->n_ops[t])
-					list[at++] = (quant_job_task){.io = &job->io[i][c], .task = t};
+				if (!wc->n_ops[t])
+					continue;
+				const quant_io *tio = &job->io[i][c];
+				dma[n_tasks]		= (uint32_t)(tio->reg->dma_addr + (size_t)t * RKT_REGCMD_BYTES);
+				ops[n_tasks]		= tio->n_ops[t];
+				if (tio != last) {
+					last		 = tio;
+					in[n_in++]	 = tio->in;
+					in[n_in++]	 = tio->reg;
+					out[n_out++] = tio->out;
+				}
+				n_tasks++;
+				if (n_tasks == RKT_MAX_TASKS) {
+					s		= quant_submit_batch(job, dma, ops, in, n_in, out, n_out, n_tasks);
+					n_tasks = n_in = n_out = 0;
+					last				   = NULL;
+				}
 			}
 	}
-	status_code s = OK;
-	for (int start = 0; start < n_list && s == OK; start += RKT_MAX_TASKS) {
-		int				n_tasks = n_list - start < RKT_MAX_TASKS ? n_list - start : RKT_MAX_TASKS;
-		uint32_t		dma[RKT_MAX_TASKS], ops[RKT_MAX_TASKS];
-		const rkt_bo   *in[RKT_MAX_HANDLES], *out[RKT_MAX_HANDLES];
-		int				n_in = 0, n_out = 0;
-		const quant_io *last = NULL;
-		for (int j = 0; j < n_tasks; j++) {
-			const quant_io *tio = list[start + j].io;
-			int				t	= list[start + j].task;
-			dma[j]				= (uint32_t)(tio->reg->dma_addr + (size_t)t * RKT_REGCMD_BYTES);
-			ops[j]				= tio->n_ops[t];
-			if (tio != last) {
-				last		 = tio;
-				in[n_in++]	 = tio->in;
-				in[n_in++]	 = tio->reg;
-				out[n_out++] = tio->out;
-			}
-		}
-		if (rkt_submit_bos(&job->p->dev, c, dma, ops, n_tasks, in, n_in, out, n_out))
-			s = ERR_COMPUTE_FAIL;
-		job->submitted = 1;
-	}
-	xfree(list);
-	return s;
+	return s == OK ? quant_submit_batch(job, dma, ops, in, n_in, out, n_out, n_tasks) : s;
 }
 
 static void quant_core_run(void *arg) {

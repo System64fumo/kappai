@@ -5,9 +5,7 @@
 
 #define BM 64u
 #define BN 64u
-#ifndef M_TILE
-#define M_TILE BN
-#endif
+layout(constant_id = 0) const uint M_TILE = BN;
 
 layout(local_size_x = 256) in;
 
@@ -35,10 +33,10 @@ pc;
 
 #include "qblock.glsl"
 
-shared uint	 s_w[8u * BM];
+shared uvec4 s_w[2u * BM];
 shared float s_dw[BM];
 shared float s_mw[BM];
-shared uint	 s_x[8u * M_TILE];
+shared uvec4 s_x[2u * M_TILE];
 shared float s_dx[M_TILE];
 shared float s_sx[M_TILE];
 
@@ -76,11 +74,15 @@ void main() {
 
 	for (uint bi = 0u; bi < kb; bi++) {
 		barrier();
-		s_w[XW_A(pp) * BM + lr] = wa;
-		s_w[XW_B(pp) * BM + lr] = wb;
+		uint swa				 = XW_A(pp) * BM + lr;
+		uint swb				 = XW_B(pp) * BM + lr;
+		s_w[swa >> 2u][swa & 3u] = wa;
+		s_w[swb >> 2u][swb & 3u] = wb;
 		if (mx) {
-			s_x[XW_A(pp) * M_TILE + lr] = xa;
-			s_x[XW_B(pp) * M_TILE + lr] = xb;
+			uint sxa				 = XW_A(pp) * M_TILE + lr;
+			uint sxb				 = XW_B(pp) * M_TILE + lr;
+			s_x[sxa >> 2u][sxa & 3u] = xa;
+			s_x[sxb >> 2u][sxb & 3u] = xb;
 			if (pp == 0u) {
 				s_dx[lr] = xd;
 				s_sx[lr] = xs;
@@ -106,10 +108,8 @@ void main() {
 			for (uint i = 0u; i < 16u; i++)
 				sumi[i] = 0;
 			for (uint wd8 = 0u; wd8 < 8u; wd8++) {
-				uint  ab = wd8 * BM + tr * 4u;
-				uint  bb = wd8 * M_TILE + tc * 4u;
-				uvec4 a	 = uvec4(s_w[ab], s_w[ab + 1u], s_w[ab + 2u], s_w[ab + 3u]);
-				uvec4 b	 = uvec4(s_x[bb], s_x[bb + 1u], s_x[bb + 2u], s_x[bb + 3u]);
+				uvec4 a = s_w[wd8 * (BM / 4u) + tr];
+				uvec4 b = s_x[wd8 * (M_TILE / 4u) + tc];
 				for (uint i = 0u; i < 4u; i++)
 					for (uint j = 0u; j < 4u; j++)
 						sumi[i * 4u + j] += dotPacked4x8EXT(int(a[i]), int(b[j]));

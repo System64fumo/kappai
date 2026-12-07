@@ -7,7 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline int kvcache_kv_heads_stride(const kvcache *c) {
+static int kvcache_layer_kv_heads(const model *m, int layer);
+
+static inline int kvcache_kv_heads_stride(const kvcache *c, const model *m, int layer,
+										  const backend *be) {
+	if (be && (m->arch_info->has_variable_layer_dims || m->arch_info->is_hybrid_recurrent) &&
+		(backend_has_cap((backend *)be, BCAP_IS_HOST) || be == m->backend))
+		return kvcache_layer_kv_heads(m, layer);
 	return c->n_kv_heads_max;
 }
 
@@ -609,7 +615,6 @@ static status_code kvcache_put_device(kvcache *c, const model *m, int dev, int l
 									  const buffer *k_in, const buffer *v_in,
 									  kv_staged_pair *staged) {
 	int hd		   = model_layer_head_dim(m, layer);
-	int kvh_stride = kvcache_kv_heads_stride(c);
 	int kvh_active = model_layer_kv_heads(m, layer);
 
 	buffer *kb, *vb;
@@ -617,6 +622,7 @@ static status_code kvcache_put_device(kvcache *c, const model *m, int dev, int l
 	kvcache_device_view(c, dev, layer, &kb, &vb, &slot);
 	backend *dev_backend = dev > 0 ? c->mirror[dev - 1].be : c->backend;
 	backend *kv_backend	 = kb->owner ? kb->owner : dev_backend;
+	int		 kvh_stride	 = kvcache_kv_heads_stride(c, m, layer, kv_backend);
 	backend *k_in_owner	 = k_in->owner ? k_in->owner : kv_backend;
 	backend *v_in_owner	 = v_in->owner ? v_in->owner : kv_backend;
 
@@ -664,8 +670,9 @@ static status_code kvcache_put_device_range(kvcache *c, const model *m, int dev,
 		if (kv_backend != c->backend)
 			ensure_sync(kv_backend);
 		return kv_backend->kv_put_batch(kv_backend, kb, vb, slot, pos_start, k_in, v_in, row_stride,
-										kvcache_kv_heads_stride(c), model_layer_head_dim(m, layer),
-										c->n_ctx, model_layer_kv_heads(m, layer), n_rows);
+										kvcache_kv_heads_stride(c, m, layer, kv_backend),
+										model_layer_head_dim(m, layer), c->n_ctx,
+										model_layer_kv_heads(m, layer), n_rows);
 	}
 	for (int row = 0; row < n_rows; row++) {
 		buffer		krow = kvcache_row_view(k_in, row, row_stride);
@@ -708,11 +715,11 @@ static status_code kvcache_put_range(kvcache *c, const model *m, int layer, int 
 
 	int		hd		   = model_layer_head_dim(m, layer);
 	int		kvh_active = model_layer_kv_heads(m, layer);
-	int		kvh_stride = kvcache_kv_heads_stride(c);
 	buffer *okb, *ovb;
 	int		oslot;
 	kvcache_device_view(c, owner, layer, &okb, &ovb, &oslot);
 	backend *src		  = okb->owner ? okb->owner : kvcache_device_backend(c, owner);
+	int		 kvh_stride	  = kvcache_kv_heads_stride(c, m, layer, src);
 	bool	 native_ready = false;
 	bool	 native_off	  = false;
 	size_t	 side		  = 0;
@@ -828,7 +835,7 @@ status_code kvcache_shift(kvcache *c, const model *m, const kv_shift_chunk *chun
 			if (be != c->backend)
 				ensure_sync(be);
 			st = be->kv_shift(be, kb, vb, slot, chunks, n_chunks, tables, tables + tbl_floats,
-							  kvcache_kv_heads_stride(c), head_dim, c->n_ctx,
+							  kvcache_kv_heads_stride(c, m, li, be), head_dim, c->n_ctx,
 							  model_layer_kv_heads(m, li));
 			if (st == OK && be != c->backend)
 				ensure_sync(be);
@@ -886,8 +893,9 @@ status_code kvcache_export_range(kvcache *c, const model *m, int layer, int pos_
 		return ERR_UNSUPPORTED;
 	size_t side = (size_t)kvh * (size_t)n_rows * kv_row_bytes(c->kv_quant, hd);
 	ensure_sync(be);
-	return be->kv_export(be, kb, vb, slot, pos_start, n_rows, kvcache_kv_heads_stride(c), hd,
-						 c->n_ctx, kvh, dst, (uint8_t *)dst + side);
+	return be->kv_export(be, kb, vb, slot, pos_start, n_rows,
+						 kvcache_kv_heads_stride(c, m, layer, be), hd, c->n_ctx, kvh, dst,
+						 (uint8_t *)dst + side);
 }
 
 status_code kvcache_import_range(kvcache *c, const model *m, int layer, int pos_start, int n_rows,
@@ -901,8 +909,9 @@ status_code kvcache_import_range(kvcache *c, const model *m, int layer, int pos_
 		return ERR_UNSUPPORTED;
 	size_t side = (size_t)kvh * (size_t)n_rows * kv_row_bytes(c->kv_quant, hd);
 	ensure_sync(be);
-	return be->kv_import(be, kb, vb, slot, pos_start, n_rows, kvcache_kv_heads_stride(c), hd,
-						 c->n_ctx, kvh, src, (const uint8_t *)src + side);
+	return be->kv_import(be, kb, vb, slot, pos_start, n_rows,
+						 kvcache_kv_heads_stride(c, m, layer, be), hd, c->n_ctx, kvh, src,
+						 (const uint8_t *)src + side);
 }
 
 size_t kvcache_state_bytes(const kvcache *c, const model *m, int layer) {
