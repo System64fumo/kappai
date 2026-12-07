@@ -86,6 +86,7 @@ int		   part_plan_check_carry(const part_plan *p, const cg_set *graphs);
 #define CG_NO_OFFSET ((size_t)-1)
 #define CG_ARENA_ALIGN_FLOATS 64
 #define CG_PLAN_CACHE_SIZE 3
+#define CG_PLAN_CACHE_BUCKETS 8
 
 typedef struct cg_exec cg_exec;
 typedef status_code (*cg_node_handler)(const cg_exec *x, const cg_node *n);
@@ -120,6 +121,8 @@ void		cg_plan_report(cg_plan *p, FILE *fp);
 typedef struct {
 	cg_plan *plans[CG_PLAN_CACHE_SIZE];
 	uint64_t keys[CG_PLAN_CACHE_SIZE];
+	int		 next_entry[CG_PLAN_CACHE_SIZE];
+	int		 buckets[CG_PLAN_CACHE_BUCKETS];
 	int		 count, next;
 } cg_plan_cache;
 

@@ -48,6 +48,60 @@ static void graph_compact(cg_graph *g) {
 	xfree(remap);
 }
 
+static int graph_remove_dead_nodes(cg_graph *g) {
+	uint8_t *live  = xcalloc((size_t)g->n_nodes, 1);
+	int		*stack = xmalloc((size_t)g->n_nodes * sizeof(int));
+	int		 top   = 0;
+
+	for (int c = 0; c < g->n_carry; c++) {
+		int producer = g->values[g->carry[c].out].producer;
+		if (producer != CG_NONE && g->nodes[producer].kind != OP_NONE && !live[producer]) {
+			live[producer] = 1;
+			stack[top++]   = producer;
+		}
+	}
+	for (int i = 0; i < g->n_nodes; i++) {
+		if (g->nodes[i].kind == OP_NONE || !g->nodes[i].state_writes || live[i])
+			continue;
+		live[i]		 = 1;
+		stack[top++] = i;
+	}
+
+	while (top > 0) {
+		int i = stack[--top];
+		for (int j = 0; j < g->nodes[i].n_in; j++) {
+			int producer = g->values[g->nodes[i].in[j]].producer;
+			if (producer == CG_NONE || g->nodes[producer].kind == OP_NONE || live[producer])
+				continue;
+			live[producer] = 1;
+			stack[top++]   = producer;
+		}
+	}
+
+	int removed = 0;
+	for (int i = 0; i < g->n_nodes; i++) {
+		cg_node *n = &g->nodes[i];
+		if (n->kind == OP_NONE || live[i] || n->coalesce_run_len > 1)
+			continue;
+		n->kind = OP_NONE;
+		removed++;
+	}
+
+	for (int v = 0; v < g->n_values; v++)
+		g->values[v].n_uses = 0;
+	for (int i = 0; i < g->n_nodes; i++) {
+		cg_node *n = &g->nodes[i];
+		if (n->kind == OP_NONE)
+			continue;
+		for (int j = 0; j < n->n_in; j++)
+			g->values[n->in[j]].n_uses++;
+	}
+
+	xfree(stack);
+	xfree(live);
+	return removed;
+}
+
 int graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const cg_pass_ctx *ctx,
 					 int *per_pass) {
 	if (g->frozen) {
@@ -59,13 +113,14 @@ int graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const 
 		int changed = passes[i].run(g, ctx);
 		if (changed == 0)
 			continue;
+		int removed = graph_remove_dead_nodes(g);
 		graph_compact(g);
 		if (per_pass)
-			per_pass[i] += changed;
+			per_pass[i] += changed + removed;
 #ifdef KAPPAI_DEBUG
 		graph_validate(g);
 #endif
-		total += changed;
+		total += changed + removed;
 	}
 	return total;
 }

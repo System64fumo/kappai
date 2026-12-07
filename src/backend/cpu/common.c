@@ -1019,7 +1019,9 @@ status_code cpu_init(backend *self, int device_index) {
 		p->n_threads = tpool_n_threads(p->pool);
 		tpool_set_worker_cleanup(p->pool, moe_stream_thread_cleanup);
 
-		p->thread_scratch = xcalloc((size_t)p->n_threads, sizeof(cpu_thread_scratch));
+		size_t scratch_bytes = (size_t)p->n_threads * sizeof(cpu_thread_scratch);
+		p->thread_scratch	 = xmalloc_aligned(scratch_bytes, 64);
+		memset(p->thread_scratch, 0, scratch_bytes);
 	}
 
 	char cpu_desc[128] = "";

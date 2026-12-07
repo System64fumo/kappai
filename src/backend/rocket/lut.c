@@ -593,13 +593,7 @@ status_code rkt_lut_mul_rows(rkt_priv *p, rkt_lut_state *a, const float *x, int 
 
 status_code rkt_lut_add_inplace(rkt_priv *p, rkt_lut_state *a, float *x, const float *y, int n,
 								int m, float out_scale) {
-	size_t total = (size_t)n * (size_t)m;
-	if (!rkt_ensure_capacity((void **)&p->scale_tmp, &p->scale_tmp_cap, total, sizeof(float)))
-		return ERR_OUT_OF_MEMORY;
-	status_code s = lut_add_rows(p, a, x, y, p->scale_tmp, n, m, out_scale);
-	if (s == OK)
-		memcpy(x, p->scale_tmp, total * sizeof(float));
-	return s;
+	return lut_add_rows(p, a, x, y, x, n, m, out_scale);
 }
 
 status_code rkt_lut_add_to(rkt_priv *p, rkt_lut_state *a, const float *x, const float *y,
@@ -745,12 +739,7 @@ status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, con
 }
 
 status_code rkt_lut_scale_inplace(rkt_priv *p, rkt_lut_state *a, float *x, int n, float scale) {
-	if (!rkt_ensure_capacity((void **)&p->scale_tmp, &p->scale_tmp_cap, (size_t)n, sizeof(float)))
-		return ERR_OUT_OF_MEMORY;
-	status_code s = lut_scale_rows(p, a, x, p->scale_tmp, n, scale);
-	if (s == OK)
-		memcpy(x, p->scale_tmp, (size_t)n * sizeof(float));
-	return s;
+	return lut_scale_rows(p, a, x, x, n, scale);
 }
 
 status_code rkt_lut_activate_rows_f16(rkt_priv *p, rkt_lut_state *a, rkt_lut_kind kind,

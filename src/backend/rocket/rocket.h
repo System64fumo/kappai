@@ -298,8 +298,6 @@ typedef struct {
 	size_t				 quant_sum_cap;
 	float				*ref_act;
 	size_t				 ref_act_cap;
-	float				*scale_tmp;
-	size_t				 scale_tmp_cap;
 	size_t				 quant_s_act_cap;
 	uint16_t			*x_chunk;
 	size_t				 x_chunk_cap;

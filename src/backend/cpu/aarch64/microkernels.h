@@ -317,14 +317,17 @@ static inline int32_t neon_dot32(const int8_t *a, const int8_t *b) {
 static inline int32_t neon_dot8v(int8x8_t a, int8x8_t b) {
 	return vaddvq_s32(vpaddlq_s16(vmull_s8(a, b)));
 }
-static inline void neon_store_scaled8(const int8_t *v, float *dst, float scale) {
-	int8x8_t	s  = vld1_s8(v);
+static inline void neon_store_scaled8_s8(int8x8_t s, float *dst, float scale) {
 	int16x8_t	e  = vmovl_s8(s);
 	float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(e)));
 	float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(e)));
 	float32x4_t sc = vdupq_n_f32(scale);
 	vst1q_f32(dst, vmulq_f32(f0, sc));
 	vst1q_f32(dst + 4, vmulq_f32(f1, sc));
+}
+
+static inline void neon_store_scaled8(const int8_t *v, float *dst, float scale) {
+	neon_store_scaled8_s8(vld1_s8(v), dst, scale);
 }
 static inline void iq2_s_unpack(const iq2_s_block *b, int8_t *vals, float *scales) {
 	const uint8_t *qs	 = b->qs;

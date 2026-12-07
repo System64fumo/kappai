@@ -250,10 +250,21 @@ buffer bs_cached_view(float_buf *fb, backend *owner, size_t n_elems) {
 }
 
 static void batch_scratch_bind(model *m, batch_scratch *bs, backend *a, int n_rows) {
-	bs->layout		= mem_layout_get(&bs->layouts, m->recipe->mem, n_rows);
+	int bucket		= mem_rows_bucket(n_rows);
 	bs->logits_slot = m->recipe->logits_slot;
+	if (bs->layout && bs->bound_bucket == bucket && bs->bound_owner == a &&
+		bs->bound_plan == m->recipe->mem)
+		return;
+	bs->layout = mem_layout_get(&bs->layouts, m->recipe->mem, n_rows);
 	bs_arena_ensure(bs, a, bs->layout->total);
+	if (bs->arena_bytes < bs->layout->total) {
+		bs->bound_bucket = 0;
+		return;
+	}
 	bs_bind_views(bs, a);
+	bs->bound_plan	 = m->recipe->mem;
+	bs->bound_owner	 = a;
+	bs->bound_bucket = bucket;
 }
 
 batch_scratch *batch_scratch_prepare(model *m, compute_scratch *s, int n_rows) {

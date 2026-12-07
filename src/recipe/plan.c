@@ -638,24 +638,49 @@ void cg_plan_free(cg_plan *p) {
 	xfree(p);
 }
 
+static uint32_t cg_plan_cache_bucket(uint64_t key) {
+	key ^= key >> 33;
+	key *= 0xff51afd7ed558ccdull;
+	key ^= key >> 33;
+	return (uint32_t)(key >> 32) % CG_PLAN_CACHE_BUCKETS;
+}
+
+static void cg_plan_cache_unlink(cg_plan_cache *c, int slot) {
+	int *link = &c->buckets[cg_plan_cache_bucket(c->keys[slot])];
+	while (*link) {
+		int idx = *link - 1;
+		if (idx == slot) {
+			*link = c->next_entry[idx];
+			return;
+		}
+		link = &c->next_entry[idx];
+	}
+}
+
 cg_plan *cg_plan_cache_get(const cg_plan_cache *c, uint64_t key) {
-	for (int i = 0; i < c->count; i++)
+	for (int link = c->buckets[cg_plan_cache_bucket(key)]; link; link = c->next_entry[link - 1]) {
+		int i = link - 1;
 		if (c->keys[i] == key)
 			return c->plans[i];
+	}
 	return NULL;
 }
 
 void cg_plan_cache_put(cg_plan_cache *c, uint64_t key, cg_plan *plan) {
 	int slot;
-	if (c->count < CG_PLAN_CACHE_SIZE)
+	if (c->count < CG_PLAN_CACHE_SIZE) {
 		slot = c->count++;
-	else {
+	} else {
 		slot	= c->next;
 		c->next = (c->next + 1) % CG_PLAN_CACHE_SIZE;
+		cg_plan_cache_unlink(c, slot);
 		cg_plan_free(c->plans[slot]);
 	}
-	c->plans[slot] = plan;
-	c->keys[slot]  = key;
+	c->plans[slot]		= plan;
+	c->keys[slot]		= key;
+	uint32_t bucket		= cg_plan_cache_bucket(key);
+	c->next_entry[slot] = c->buckets[bucket];
+	c->buckets[bucket]	= slot + 1;
 }
 
 void cg_plan_cache_free(cg_plan_cache *c) {

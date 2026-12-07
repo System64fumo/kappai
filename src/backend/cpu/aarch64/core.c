@@ -2325,41 +2325,73 @@ static inline float attn_dec_score_neon(const float *restrict qh, const uint16_t
 
 static void attn_dec_merge(const float *o_s, const float *l_s, const float *m_s, int n_splits,
 						   int pairs, float *out_h, float *red) {
+	(void)red;
 	if (n_splits == 1) {
-		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
-		for (int p = 0; p < pairs; p++) {
+		float		inv	  = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
+		float32x4_t inv_v = vdupq_n_f32(inv);
+		int			p	  = 0;
+		for (; p + 4 <= pairs; p += 4) {
+			vst1q_f32(out_h + 2 * p, vmulq_f32(vld1q_f32(o_s + 2 * p), inv_v));
+			vst1q_f32(out_h + 2 * p + 4, vmulq_f32(vld1q_f32(o_s + 2 * p + 4), inv_v));
+		}
+		for (; p < pairs; p++) {
 			out_h[2 * p]	 = o_s[p * 2] * inv;
 			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
 		}
-	} else {
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? m_s[i] : -INFINITY;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] = fmaxf(red[i], red[i + r]);
-		float m_max = red[0];
-		float w[64];
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
-					   ? num_expf(m_s[i] - m_max)
-					   : 0.0f;
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] += red[i + r];
-		float l		= red[0];
-		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			float o0 = 0.0f;
-			float o1 = 0.0f;
-			for (int s = 0; s < n_splits; s++) {
-				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
-				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
-			}
-			out_h[2 * p]	 = o0 * inv_l;
-			out_h[2 * p + 1] = o1 * inv_l;
+		return;
+	}
+
+	float32x4_t mx0 = vdupq_n_f32(-INFINITY);
+	float32x4_t mx1 = vdupq_n_f32(-INFINITY);
+	float32x4_t mx2 = vdupq_n_f32(-INFINITY);
+	float32x4_t mx3 = vdupq_n_f32(-INFINITY);
+	int			i	= 0;
+	for (; i + 16 <= n_splits; i += 16) {
+		mx0 = vmaxq_f32(mx0, vld1q_f32(m_s + i));
+		mx1 = vmaxq_f32(mx1, vld1q_f32(m_s + i + 4));
+		mx2 = vmaxq_f32(mx2, vld1q_f32(m_s + i + 8));
+		mx3 = vmaxq_f32(mx3, vld1q_f32(m_s + i + 12));
+	}
+	for (; i + 4 <= n_splits; i += 4)
+		mx0 = vmaxq_f32(mx0, vld1q_f32(m_s + i));
+	float m_max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(mx0, mx1), vmaxq_f32(mx2, mx3)));
+	for (; i < n_splits; i++)
+		m_max = fmaxf(m_max, m_s[i]);
+
+	float w[ATTN_DEC_WG];
+	for (i = 0; i < ATTN_DEC_WG; i++)
+		w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
+				   ? num_expf(m_s[i] - m_max)
+				   : 0.0f;
+
+	float l = 0.0f;
+	for (i = 0; i < n_splits; i++)
+		l = fmaf(w[i], l_s[i], l);
+
+	float		inv_l	= l > 0.0f ? 1.0f / l : 0.0f;
+	float32x4_t inv_l_v = vdupq_n_f32(inv_l);
+	int			p		= 0;
+	for (; p + 4 <= pairs; p += 4) {
+		float32x4_t acc0 = vdupq_n_f32(0.0f);
+		float32x4_t acc1 = vdupq_n_f32(0.0f);
+		for (int s = 0; s < n_splits; s++) {
+			const float *src = o_s + ((size_t)s * pairs + p) * 2;
+			float32x4_t	 wv	 = vdupq_n_f32(w[s]);
+			acc0			 = vfmaq_f32(acc0, vld1q_f32(src), wv);
+			acc1			 = vfmaq_f32(acc1, vld1q_f32(src + 4), wv);
 		}
+		vst1q_f32(out_h + 2 * p, vmulq_f32(acc0, inv_l_v));
+		vst1q_f32(out_h + 2 * p + 4, vmulq_f32(acc1, inv_l_v));
+	}
+	for (; p < pairs; p++) {
+		float o0 = 0.0f;
+		float o1 = 0.0f;
+		for (int s = 0; s < n_splits; s++) {
+			o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
+			o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
+		}
+		out_h[2 * p]	 = o0 * inv_l;
+		out_h[2 * p + 1] = o1 * inv_l;
 	}
 }
 

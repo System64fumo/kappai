@@ -40,7 +40,7 @@ const cpu_matmul_packing *cpu_q8_x4_packing_get(void);
 static inline void prefetch_ahead_level(const void *cur, size_t consumed, int level) {
 	const char *p = (const char *)cur +
 					(consumed > PREFETCH_MIN_AHEAD_BYTES ? consumed : PREFETCH_MIN_AHEAD_BYTES);
-	for (size_t off = 0; off < consumed; off += 64) {
+	for (size_t off = 0; off < consumed; off += CACHE_LINE_BYTES) {
 		if (level >= 3)
 			__builtin_prefetch(p + off, 0, 3);
 		else
