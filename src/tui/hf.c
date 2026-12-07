@@ -273,8 +273,6 @@ static const char *model_label(const hf_page *pg, int i) {
 	return pg->models[i].label;
 }
 
-
-
 static void url_encode(const char *in, char *out, size_t cap) {
 	size_t n = 0;
 	for (const unsigned char *p = (const unsigned char *)in; *p && n + 4 < cap; p++) {

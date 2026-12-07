@@ -200,8 +200,8 @@ static inline int graph_slot_valid(uint8_t slot) {
 	return slot < RECIPE_SLOT_MAX && ((CG_BATCH_SLOTS >> slot) & 1u);
 }
 
-int graph_slot_size_kind(uint8_t slot);
-int graph_dump_mode(void);
+int				  graph_slot_size_kind(uint8_t slot);
+int				  graph_dump_mode(void);
 cg_graph		 *graph_build(const model_recipe *r);
 cg_graph		 *graph_build_variant(const model_recipe *r, int variant);
 cg_set			 *graph_set_build(const model_recipe *r, const struct model *m, int n_layers);

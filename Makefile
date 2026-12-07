@@ -140,7 +140,7 @@ ENGINE_LDFLAGS  := -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)' $(LDFLAGS)
 BACKEND_LDFLAGS := $(SHLIB_LDFLAGS) -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)/..' $(LDFLAGS) $(LTO_FLAGS)
 
 backend_objs = $(addprefix $(BACKEND_OBJ_DIR)/backend/,$(1))
-cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(1)/core.o cpu/$(1)/quants.o)
+cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/iq_dequant.o cpu/$(1)/core.o cpu/$(1)/quants.o)
 
 A64_QUANT_VARIANTS := base dotprod i8mm sve
 A64_QUANT_OBJS     := $(foreach v,$(A64_QUANT_VARIANTS),$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(v).o)
@@ -210,7 +210,7 @@ ifneq ($(HAS_VULKAN),)
 
 VK_SRC      := $(SRC_DIR)/backend/vulkan/shaders
 VK_OUT      := $(OBJ_DIR)/backend/vulkan
-VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl $(VK_SRC)/*.inc) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
+VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
 VK_SPVS     :=
 
 define vk_rule
@@ -521,7 +521,7 @@ clean:
 
 NPROC       = $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
 ALL_SRCS    = $(shell find $(SRC_DIR) -type f \( -name "*.c" -o -name "*.cpp" \))
-ALL_FILES   = $(ALL_SRCS) $(shell find $(SRC_DIR) -type f \( -name "*.h" -o -name "*.hpp" -o -name "*.comp" -o -name "*.glsl" -o -name "*.inc" \))
+ALL_FILES   = $(ALL_SRCS) $(shell find $(SRC_DIR) -type f \( -name "*.h" -o -name "*.hpp" -o -name "*.comp" -o -name "*.glsl" \))
 TIDY_LOG    := $(OUT_DIR)/tidy.log
 TIDY_SRCS    = $(filter-out $(foreach a,$(filter-out $(CPU_ARCH),aarch64 x86_64),$(SRC_DIR)/backend/cpu/$(a)/%),$(ALL_SRCS))
 

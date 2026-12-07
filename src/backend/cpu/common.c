@@ -166,7 +166,7 @@ typedef struct {
 	_Atomic uint64_t sum;
 } cpu_bw_job;
 
-#define REPACK_IDENTITY_ROWS(name, type) \
+#define REPACK_IDENTITY_ROWS(name, type)                                                           \
 	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
 											 int row_end, int k) {                                 \
 		size_t row = ggml_row_size(type, (size_t)k);                                               \

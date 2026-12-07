@@ -19,17 +19,17 @@ struct coop;
 struct mtp_state;
 
 typedef struct {
-	backend				 *backend;
-	mem_store			 *mem_store;
-	struct coop			 *coop;
-	struct mtp_state	 *mtp;
-	char				 *sync_render;
+	backend			 *backend;
+	mem_store		 *mem_store;
+	struct coop		 *coop;
+	struct mtp_state *mtp;
+	char			 *sync_render;
 	void (*yield)(void *ud);
-	void				 *yield_ud;
+	void *yield_ud;
 	status_code (*decode_step)(void *ud, int32_t token, int pos, float *logits_out);
-	void				 *decode_step_ud;
-	uint64_t			  device_hist_obs;
-	uint64_t			  device_hist_appends;
+	void	*decode_step_ud;
+	uint64_t device_hist_obs;
+	uint64_t device_hist_appends;
 	struct {
 		pthread_t thread;
 		bool	  active;

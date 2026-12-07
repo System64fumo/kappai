@@ -164,11 +164,11 @@ static int utf8_to_cp(const char *s, int len, int *cp) {
 	return 1;
 }
 
-static char		   g_byte_utf8[256][4];
-static uint8_t	   g_byte_utf8_len[256];
-static uint8_t	   g_byte_encode_passthrough[256];
-static uint8_t	   g_byte_decode_passthrough[256];
-static void gpt2_byte_table_ensure_impl(void) {
+static char	   g_byte_utf8[256][4];
+static uint8_t g_byte_utf8_len[256];
+static uint8_t g_byte_encode_passthrough[256];
+static uint8_t g_byte_decode_passthrough[256];
+static void	   gpt2_byte_table_ensure_impl(void) {
 	if (atomic_load(&g_byte_utf8_ready))
 		return;
 	for (int i = 0; i < 256; i++) {

@@ -27,7 +27,7 @@ typedef struct {
 
 static const float mtp_conf_edge[MTP_CONF_BUCKETS - 1] = {0.5f, 0.7f, 0.85f, 0.95f};
 
-static const float mtp_conf_prior[MTP_CONF_BUCKETS]	   = {0.35f, 0.6f, 0.78f, 0.9f, 0.975f};
+static const float mtp_conf_prior[MTP_CONF_BUCKETS] = {0.35f, 0.6f, 0.78f, 0.9f, 0.975f};
 
 static void mtp_ema(double *v, double sample) {
 	*v = *v < 0.0 ? sample : *v + MTP_EMA * (sample - *v);

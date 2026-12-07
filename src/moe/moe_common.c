@@ -10,7 +10,6 @@
 
 #include <math.h>
 
-
 static status_code moe_matmul_maybe_qonly(moe_expert_ctx *cx, const float *w, uint32_t wt,
 										  const float *xb, float *out, int n_out, int tid) {
 	if (cx->q8_gate_ok && wtype_to_q8type(wt) == cx->q8_gate_type) {

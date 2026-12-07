@@ -233,7 +233,7 @@ void main(void) {
 			total += sc0 * sum0 + sc1 * sum1;
 		}
 #elif defined(IQ3_S)
-for (int step = 0; step < 4; step++) {
+		for (int step = 0; step < 4; step++) {
 			uint qs_step	= bo + 2u + uint(step) * 16u + rw;
 			uint qh_step	= bo + 66u + uint(step) * 2u + rw;
 			uint signs_step = bo + 74u + uint(step) * 8u + rw;

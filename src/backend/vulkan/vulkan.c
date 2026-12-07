@@ -507,13 +507,11 @@ static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
 	 "matmul_q6_k_repacked", NULL, 0, NULL, 0, GGML_TYPE_Q6_K_REPACKED, 256},
 	{shader_matmul_q5_k_repacked_iq_spv, sizeof(shader_matmul_q5_k_repacked_iq_spv),
 	 "matmul_q5_k_repacked_iq", shader_matmul_q5_k_repacked_iq_tile_spv,
-	 sizeof(shader_matmul_q5_k_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_Q5_K_REPACKED, 256, 1,
-	 32},
+	 sizeof(shader_matmul_q5_k_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_Q5_K_REPACKED, 256, 1, 32},
 	{shader_matmul_iq4_xs_repacked_iq_spv, sizeof(shader_matmul_iq4_xs_repacked_iq_spv),
 	 "matmul_iq4_xs_repacked_iq", shader_matmul_iq4_xs_repacked_iq_tile_spv,
-	 sizeof(shader_matmul_iq4_xs_repacked_iq_tile_spv),
-	 shader_matvec_iq4_xs_repacked_iq_spv, sizeof(shader_matvec_iq4_xs_repacked_iq_spv),
-	 GGML_TYPE_IQ4_XS_REPACKED, 256, 1, 32},
+	 sizeof(shader_matmul_iq4_xs_repacked_iq_tile_spv), shader_matvec_iq4_xs_repacked_iq_spv,
+	 sizeof(shader_matvec_iq4_xs_repacked_iq_spv), GGML_TYPE_IQ4_XS_REPACKED, 256, 1, 32},
 	{shader_matmul_iq2_xxs_repacked_iq_spv, sizeof(shader_matmul_iq2_xxs_repacked_iq_spv),
 	 "matmul_iq2_xxs_repacked_iq", shader_matmul_iq2_xxs_repacked_iq_tile_spv,
 	 sizeof(shader_matmul_iq2_xxs_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ2_XXS_REPACKED, 256,
@@ -4781,11 +4779,12 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		uint32_t type;
 		int		 shader;
 	} embd_types[] = {
-		{GGML_TYPE_F32, 0},	  {GGML_TYPE_F16, 1},	{GGML_TYPE_Q4_0, 2},  {GGML_TYPE_Q4_1, 3},
-		{GGML_TYPE_Q5_0, 6},  {GGML_TYPE_Q5_1, 7},	{GGML_TYPE_Q8_0, 8},  {GGML_TYPE_Q4_K, 12},
-		{GGML_TYPE_Q5_K, 13}, {GGML_TYPE_Q6_K, 14}, {GGML_TYPE_IQ4_NL, 20},
-		{GGML_TYPE_IQ3_S, 21}, {GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18},
-		{GGML_TYPE_IQ2_S, 22}, {GGML_TYPE_IQ4_XS, 23}, {GGML_TYPE_BF16, 30},
+		{GGML_TYPE_F32, 0},		 {GGML_TYPE_F16, 1},	  {GGML_TYPE_Q4_0, 2},
+		{GGML_TYPE_Q4_1, 3},	 {GGML_TYPE_Q5_0, 6},	  {GGML_TYPE_Q5_1, 7},
+		{GGML_TYPE_Q8_0, 8},	 {GGML_TYPE_Q4_K, 12},	  {GGML_TYPE_Q5_K, 13},
+		{GGML_TYPE_Q6_K, 14},	 {GGML_TYPE_IQ4_NL, 20},  {GGML_TYPE_IQ3_S, 21},
+		{GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18}, {GGML_TYPE_IQ2_S, 22},
+		{GGML_TYPE_IQ4_XS, 23},	 {GGML_TYPE_BF16, 30},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(embd_types); i++)
 		if (embd_types[i].type == tok_embd_type) {
@@ -5141,8 +5140,8 @@ static vk_buf *vk_iq_grid_buf(vk_priv *p, uint32_t w_type) {
 
 static int vk_mmf_index(uint32_t w_type) {
 	static const uint32_t types[] = {
-		GGML_TYPE_Q4_0,	  GGML_TYPE_Q8_0,	 GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K,
-		GGML_TYPE_BF16,	  GGML_TYPE_F16,	 GGML_TYPE_F32,	   GGML_TYPE_Q6_K,
+		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL,  GGML_TYPE_Q4_K,
+		GGML_TYPE_BF16,	   GGML_TYPE_F16,	GGML_TYPE_F32,	   GGML_TYPE_Q6_K,
 		GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
 	};
 	for (size_t i = 0; i < ARRAY_LEN(types); i++)

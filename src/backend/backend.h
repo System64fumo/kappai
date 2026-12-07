@@ -674,9 +674,9 @@ void host_kernels_register(int priority, host_matmul_generic_fn mm);
 void host_matmul_generic(const void *w, uint32_t w_type, const float *x, float *y, int n, int k);
 
 backend *backend_host_at(const char *file, int line, const char *func);
-void backend_host_use(backend *b);
-void backend_bind_phase(unsigned phase);
-void backend_host_request(void);
+void	 backend_host_use(backend *b);
+void	 backend_bind_phase(unsigned phase);
+void	 backend_host_request(void);
 
 void backend_report_host_fallback(const backend *device, const char *op,
 								  host_fallback_reason reason, const char *detail_fmt, ...)

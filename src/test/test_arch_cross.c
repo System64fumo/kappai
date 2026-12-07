@@ -14,8 +14,8 @@ typedef struct {
 	const char *name;
 	const char *(*fixture_path)(void);
 	void (*build)(const char *path, const tsg_arch_spec *spec);
-	model_arch	arch;
-	int			n_layers;
+	model_arch arch;
+	int		   n_layers;
 } cross_arch;
 
 static const char *fixture_llama(void) {

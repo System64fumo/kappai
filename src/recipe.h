@@ -575,19 +575,19 @@ void	  recipe_emit_moe_ffn(op_emitter *e, const struct model *m, uint8_t router_
 							  uint8_t experts_in_slot, uint8_t out_slot);
 
 const recipe_op *recipe_layer_ops(const model_recipe *r, int li);
-const char *recipe_op_name(op_kind k);
-uint8_t		recipe_op_state_reads(op_kind k);
-uint8_t		recipe_op_state_writes(op_kind k);
-weight_ref *recipe_resolve_weight_ref(const struct model *m, int li, uint8_t w_idx);
-void		recipe_exec_profile_report(const model_recipe *r, const char *label, FILE *fp);
-uint32_t	recipe_op_batch_extra_mask(op_kind k);
-int			recipe_op_has_layer_geom(op_kind k);
-const char *recipe_op_missing_fn(const backend *a, op_kind kind);
-int			recipe_op_touch(const recipe_op *op, uint8_t *reads, int *n_reads, uint8_t *writes,
-							int *n_writes);
-void		recipe_refine_matmul_stages(recipe_op *ops, int n_ops);
-stage		recipe_matmul_substage(uint8_t w_idx);
-int			recipe_op_has_matmul_substage(op_kind k);
+const char		*recipe_op_name(op_kind k);
+uint8_t			 recipe_op_state_reads(op_kind k);
+uint8_t			 recipe_op_state_writes(op_kind k);
+weight_ref		*recipe_resolve_weight_ref(const struct model *m, int li, uint8_t w_idx);
+void			 recipe_exec_profile_report(const model_recipe *r, const char *label, FILE *fp);
+uint32_t		 recipe_op_batch_extra_mask(op_kind k);
+int				 recipe_op_has_layer_geom(op_kind k);
+const char		*recipe_op_missing_fn(const backend *a, op_kind kind);
+int				 recipe_op_touch(const recipe_op *op, uint8_t *reads, int *n_reads, uint8_t *writes,
+								 int *n_writes);
+void			 recipe_refine_matmul_stages(recipe_op *ops, int n_ops);
+stage			 recipe_matmul_substage(uint8_t w_idx);
+int				 recipe_op_has_matmul_substage(op_kind k);
 
 void recipe_build_post_ops(model_recipe *r, const struct model *m);
 void recipe_build_pre_ops(model_recipe *r, const struct model *m);

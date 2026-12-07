@@ -97,5 +97,6 @@ void main() {
 		sum += weights[i];
 	}
 
-	sample_final_pick(weights, s_sel_tok, k, u_slot, u_top_p, u_min_p, u_uniform_sample, u_hist_base);
+	sample_final_pick(weights, s_sel_tok, k, u_slot, u_top_p, u_min_p, u_uniform_sample,
+					  u_hist_base);
 }

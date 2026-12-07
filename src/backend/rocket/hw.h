@@ -152,7 +152,6 @@ enum {
 #define DPU_BS_CFG_MUL_BYPASS(x) (((uint32_t)(x) & 0x1u) << 4)
 #define DPU_BS_CFG_ALU_BYPASS(x) (((uint32_t)(x) & 0x1u) << 1)
 
-
 #define DPU_EW_CFG_ADD_F16 0x108202C0u
 #define DPU_EW_CFG_MUL_F16 0x108003C4u
 #define DPU_RDMA_ERDMA_CFG_F16 0x40000008u

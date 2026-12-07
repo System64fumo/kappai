@@ -39,24 +39,7 @@ pc;
 
 shared float red[WG];
 
-const int IQ4_XS_DEC[16] =
-	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
-
-uint rd8(uint off) {
-	return (w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
-}
-
-uint rd16(uint off) {
-	return rd8(off) | (rd8(off + 1u) << 8u);
-}
-
-uint pack_code(int c0, int c1, int c2, int c3) {
-	return uint(pack32(i8vec4(int8_t(c0), int8_t(c1), int8_t(c2), int8_t(c3))));
-}
-
-int dec_code(uint c) {
-	return IQ4_XS_DEC[c];
-}
+#include "iq_decode.glsl"
 
 void main() {
 	uint  tid  = gl_LocalInvocationID.x;
@@ -85,11 +68,11 @@ void main() {
 
 			uint  scales = base + 16u + r * 8u;
 			int	  sc	 = int(int8_t(rd8(scales + gsub)));
-			uint  xoff = bi * XQ_WORDS + gsub * 8u + qd * 2u;
-			int	  sum  = dotPacked4x8EXT(int(wp0), int(xq[xoff])) +
-						 dotPacked4x8EXT(int(wp1), int(xq[xoff + 1u]));
-			float d	 = half_to_float(rd16(base + r * 2u));
-			float dx = uintBitsToFloat(xq[bi * XQ_WORDS + 64u]);
+			uint  xoff	 = bi * XQ_WORDS + gsub * 8u + qd * 2u;
+			int	  sum	 = dotPacked4x8EXT(int(wp0), int(xq[xoff])) +
+						   dotPacked4x8EXT(int(wp1), int(xq[xoff + 1u]));
+			float d		 = half_to_float(rd16(base + r * 2u));
+			float dx	 = uintBitsToFloat(xq[bi * XQ_WORDS + 64u]);
 			acc += d * float(sc * sum) * dx;
 		}
 	}

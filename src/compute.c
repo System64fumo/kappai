@@ -76,7 +76,7 @@ typedef struct rope_entry {
 	int				   refs;
 } rope_entry;
 
-static rope_entry	  *rope_cache;
+static rope_entry *rope_cache;
 
 static void rope_table_acquire(int head_dim, float theta, int n_ctx, float **cos_out,
 							   float **sin_out) {

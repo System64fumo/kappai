@@ -801,7 +801,7 @@ static char *gl_shader_splice_includes_depth(const char *src, int depth) {
 		}
 		if (body) {
 			char	   *nested = gl_shader_splice_includes_depth(body, depth + 1);
-			const char *use	  = nested ? nested : body;
+			const char *use	   = nested ? nested : body;
 			sb_puts(&b, use);
 			size_t blen = strlen(use);
 			if (blen == 0 || use[blen - 1] != '\n')
@@ -1446,7 +1446,7 @@ static status_code gl_init(backend *self, int device_index) {
 									   UINT32_MAX, 1, 0},
 		[GL_PIPE_EMBD_LOOKUP_QUANT] = {"embd_lookup_quant", gl_shader_embd_lookup_quant_src, 0,
 									   UINT32_MAX, 1, 0},
-		[GL_PIPE_MATMUL_F32]	= {"matmul_f32", gl_shader_matmul_dense_src, 0, GGML_TYPE_F32, 4, 0},
+		[GL_PIPE_MATMUL_F32] = {"matmul_f32", gl_shader_matmul_dense_src, 0, GGML_TYPE_F32, 4, 0},
 		[GL_PIPE_MATMUL_IQ4_NL] = {"matmul_iq4_nl", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ | GL_PIPE_F_IQ4NL_LUT,
 								   GGML_TYPE_IQ4_NL, 4, 32},
@@ -1465,10 +1465,10 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_MATMUL_F16]  = {"matmul_f16", gl_shader_matmul_dense_src, 0, GGML_TYPE_F16, 4, 0},
 		[GL_PIPE_MATMUL_BF16] = {"matmul_bf16", gl_shader_matmul_dense_src, GL_PIPE_F_BF16,
 								 GGML_TYPE_BF16, 4, 0},
-		[GL_PIPE_MATMUL_F32_TILED] = {"matmul_f32_tiled", gl_shader_matmul_dense_src, GL_PIPE_F_TILED,
-									  UINT32_MAX, 4, 0},
-		[GL_PIPE_MATMUL_F16_TILED] = {"matmul_f16_tiled", gl_shader_matmul_dense_src, GL_PIPE_F_TILED,
-									  UINT32_MAX, 4, 0},
+		[GL_PIPE_MATMUL_F32_TILED]	= {"matmul_f32_tiled", gl_shader_matmul_dense_src,
+									   GL_PIPE_F_TILED, UINT32_MAX, 4, 0},
+		[GL_PIPE_MATMUL_F16_TILED]	= {"matmul_f16_tiled", gl_shader_matmul_dense_src,
+									   GL_PIPE_F_TILED, UINT32_MAX, 4, 0},
 		[GL_PIPE_MATMUL_BF16_TILED] = {"matmul_bf16_tiled", gl_shader_matmul_dense_src,
 									   GL_PIPE_F_TILED | GL_PIPE_F_BF16, UINT32_MAX, 4, 0},
 		[GL_PIPE_MATMUL_Q5_K]  = {"matmul_q5_k", gl_shader_matmul_k_src,
@@ -1603,8 +1603,8 @@ static status_code gl_init(backend *self, int device_index) {
 									  GL_PIPE_F_MM | GL_PIPE_F_USES_XQ, UINT32_MAX, GL_MM_TILE, 32},
 		[GL_PIPE_MATMUL_MM_Q8_0]   = {"matmul_mm_q8_0", gl_shader_matmul_mm_src,
 									  GL_PIPE_F_MM | GL_PIPE_F_USES_XQ, UINT32_MAX, GL_MM_TILE, 32},
-		[GL_PIPE_MATMUL_F32_ACT] = {"matmul_f32_act", gl_shader_matmul_dense_src, GL_PIPE_F_FUSED_ACT,
-									UINT32_MAX, 4, 0},
+		[GL_PIPE_MATMUL_F32_ACT]   = {"matmul_f32_act", gl_shader_matmul_dense_src,
+									  GL_PIPE_F_FUSED_ACT, UINT32_MAX, 4, 0},
 		[GL_PIPE_QUANTIZE_X_NORM] = {"rmsnorm_quantize", gl_shader_quantize_x_src, 0, UINT32_MAX, 1,
 									 0},
 		[GL_PIPE_LAYERNORM_MODULATE] = {"layernorm_modulate", gl_shader_layernorm_modulate_src, 0,
@@ -4809,8 +4809,8 @@ static status_code gl_kv_export(backend *self, const buffer *k, const buffer *v,
 	int		n_active  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
 	gl_buf *kb		  = gl_kv_layer_buf(k, layer);
 	gl_buf *vb		  = gl_kv_layer_buf(v, layer);
-	size_t dev_row	 = p->kv_row_bytes;
-	size_t head_span = (size_t)n_ctx * dev_row;
+	size_t	dev_row	  = p->kv_row_bytes;
+	size_t	head_span = (size_t)n_ctx * dev_row;
 	if (gl_kv_batched(p, kb, vb, pos_start, n_rows, head_dim, n_ctx, n_active))
 		return gl_kv_read_batched(p, kb, vb, (size_t)pos_start * dev_row, head_span,
 								  (size_t)n_rows * dev_row, n_active, k_dst, v_dst);
@@ -4872,8 +4872,8 @@ static status_code gl_kv_import(backend *self, buffer *k, buffer *v, int layer, 
 	int		n_active  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
 	gl_buf *kb		  = gl_kv_layer_buf(k, layer);
 	gl_buf *vb		  = gl_kv_layer_buf(v, layer);
-	size_t dev_row	 = p->kv_row_bytes;
-	size_t head_span = (size_t)n_ctx * dev_row;
+	size_t	dev_row	  = p->kv_row_bytes;
+	size_t	head_span = (size_t)n_ctx * dev_row;
 	if (gl_kv_batched(p, kb, vb, pos_start, n_rows, head_dim, n_ctx, n_active))
 		return gl_kv_write_batched(p, kb, vb, (size_t)pos_start * dev_row, head_span,
 								   (size_t)n_rows * dev_row, n_active, k_src, v_src);

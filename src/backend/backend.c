@@ -72,7 +72,6 @@ static int				  g_host_first_line = 0;
 static const char		 *g_host_first_func = "?";
 static _Atomic bool		  g_host_requested	= false;
 
-
 static void lib_note_search_dir(const char *dir) {
 	if (!dir || !*dir || g_n_lib_search_dirs >= HFB_LIB_MAX)
 		return;

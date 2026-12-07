@@ -96,5 +96,6 @@ void main() {
 		sum += s_w[i];
 	}
 
-	sample_final_pick(s_w, s_idx, k, params.slot, params.top_p, params.min_p, params.uniform_sample, params.hist_base);
+	sample_final_pick(s_w, s_idx, k, params.slot, params.top_p, params.min_p, params.uniform_sample,
+					  params.hist_base);
 }

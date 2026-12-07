@@ -209,7 +209,7 @@ typedef struct {
 	size_t q8_buf_elems;
 } quant_scratch;
 
-float				   f16_to_f32(uint16_t h);
+float f16_to_f32(uint16_t h);
 typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 
 static const int8_t kvalues_iq4nl[16] = {

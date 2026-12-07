@@ -1,6 +1,6 @@
 #version 310 es
-#include "numeric.glsl"
 #include "matmul_micro.glsl"
+#include "numeric.glsl"
 precision highp float;
 precision highp int;
 
