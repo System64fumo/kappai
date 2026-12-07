@@ -595,14 +595,17 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 			DEBUG("  Other allocations: %s", format_size(other, sz, sizeof(sz)));
 	}
 }
+#define MEM_SHARE_BITS (BACKEND_MEM_HOST_PTR | BACKEND_MEM_DMA_BUF | BACKEND_MEM_OPAQUE)
+
 static mem_role mem_role_for(const backend *provider, const backend *be) {
 	if (!provider || !be)
 		return MEM_ROLE_NONE;
 	if (be == provider)
 		return MEM_ROLE_SHARED;
-	if (be->buffer_view_shared && (be->mem.access & provider->mem.alloc))
+	uint32_t share = provider->mem.alloc & MEM_SHARE_BITS;
+	if (be->buffer_view_shared && (be->mem.access & share))
 		return MEM_ROLE_SHARED;
-	if (be->buffer_view_shared && (be->mem.stage & provider->mem.alloc))
+	if (be->buffer_view_shared && (be->mem.stage & share))
 		return MEM_ROLE_STAGED;
 	return MEM_ROLE_PRIVATE;
 }

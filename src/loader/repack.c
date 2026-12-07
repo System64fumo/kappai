@@ -2,6 +2,8 @@
 #include "backend/cpu/quants.h"
 #include "threadpool.h"
 
+#include <math.h>
+
 typedef struct {
 	uint32_t rep;
 	uint32_t base;
@@ -33,6 +35,14 @@ static const repack_info *repack_info_for(uint32_t type) {
 		 Q6_K_REPACKED_GROUP_BYTES},
 		{GGML_TYPE_IQ4_XS_REPACKED, GGML_TYPE_IQ4_XS, IQ4_XS_REPACKED_ROWS, 256, 136,
 		 IQ4_XS_REPACKED_GROUP_BYTES},
+		{GGML_TYPE_IQ2_XXS_REPACKED, GGML_TYPE_IQ2_XXS, IQ2_XXS_REPACKED_ROWS, 256,
+		 sizeof(iq2_xxs_block), IQ2_XXS_REPACKED_GROUP_BYTES},
+		{GGML_TYPE_IQ2_S_REPACKED, GGML_TYPE_IQ2_S, IQ2_S_REPACKED_ROWS, 256, sizeof(iq2_s_block),
+		 IQ2_S_REPACKED_GROUP_BYTES},
+		{GGML_TYPE_IQ3_XXS_REPACKED, GGML_TYPE_IQ3_XXS, IQ3_XXS_REPACKED_ROWS, 256,
+		 sizeof(iq3_xxs_block), IQ3_XXS_REPACKED_GROUP_BYTES},
+		{GGML_TYPE_IQ3_S_REPACKED, GGML_TYPE_IQ3_S, IQ3_S_REPACKED_ROWS, 256, sizeof(iq3_s_block),
+		 IQ3_S_REPACKED_GROUP_BYTES},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(info); i++)
 		if (info[i].rep == type)
@@ -105,6 +115,103 @@ int repack_block32(const void *data, uint32_t type, int row, int bi, int k, void
 	}
 }
 
+static float repack_f16_to_f32(uint16_t h) {
+	int	  sign = h & 0x8000;
+	int	  exp  = (h >> 10) & 0x1F;
+	int	  mant = h & 0x3FF;
+	float v;
+	if (exp == 0)
+		v = ldexpf((float)mant, -24);
+	else if (exp == 31)
+		v = mant ? NAN : INFINITY;
+	else
+		v = ldexpf(1.0f + (float)mant / 1024.0f, exp - 15);
+	return sign ? -v : v;
+}
+
+#define REPACK_IQ3S_OFF_D 0
+#define REPACK_IQ3S_OFF_SCALES (IQ3_S_REPACKED_ROWS * sizeof(uint16_t))
+#define REPACK_IQ3S_OFF_IDX (REPACK_IQ3S_OFF_SCALES + IQ3_S_REPACKED_ROWS * 4)
+
+static status_code repack_iq_row_f32(uint32_t type, const uint8_t *group, int r, int bpr,
+									 size_t group_bytes, float *dst) {
+	for (int bi = 0; bi < bpr; bi++) {
+		const uint8_t *g = group + (size_t)bi * group_bytes;
+		float		  *y = dst + ((size_t)bi * 256);
+		uint16_t	   d16;
+		memcpy(&d16, g + (size_t)r * sizeof(d16), sizeof(d16));
+		float d = repack_f16_to_f32(d16);
+		switch (type) {
+		case GGML_TYPE_IQ2_XXS_REPACKED: {
+			const int8_t  *scales = (const int8_t *)(g + IQ2_XXS_REPACKED_OFF_SCALES) + r * 8;
+			const uint8_t *qs	  = g + IQ2_XXS_REPACKED_OFF_QS + (size_t)r * 128;
+			for (int ib = 0; ib < 8; ib++) {
+				float scale = d * (float)scales[ib] * 0.125f;
+				for (int j = 0; j < 16; j++) {
+					uint8_t b			= qs[ib * 16 + j];
+					y[ib * 32 + j]		= scale * (float)iq2_repacked_decode[b & 0xF];
+					y[ib * 32 + 16 + j] = scale * (float)iq2_repacked_decode[b >> 4];
+				}
+			}
+			break;
+		}
+		case GGML_TYPE_IQ2_S_REPACKED: {
+			const int8_t  *scales = (const int8_t *)(g + IQ2_S_REPACKED_OFF_SCALES) + r * 16;
+			const uint8_t *qs	  = g + IQ2_S_REPACKED_OFF_QS + (size_t)r * 128;
+			for (int ib = 0; ib < 8; ib++) {
+				float slo = d * (float)scales[2 * ib + 0] * 0.125f;
+				float shi = d * (float)scales[2 * ib + 1] * 0.125f;
+				for (int j = 0; j < 16; j++) {
+					uint8_t b			= qs[ib * 16 + j];
+					y[ib * 32 + j]		= slo * (float)iq2_repacked_decode[b & 0xF];
+					y[ib * 32 + 16 + j] = shi * (float)iq2_repacked_decode[b >> 4];
+				}
+			}
+			break;
+		}
+		case GGML_TYPE_IQ3_XXS_REPACKED: {
+			const int8_t  *scales = (const int8_t *)(g + IQ3_XXS_REPACKED_OFF_SCALES) + r * 8;
+			const uint8_t *qs	  = g + IQ3_XXS_REPACKED_OFF_QS + (size_t)r * 128;
+			for (int ib = 0; ib < 8; ib++) {
+				float scale = d * (float)scales[ib] * 0.25f;
+				for (int j = 0; j < 16; j++) {
+					uint8_t b			= qs[ib * 16 + j];
+					y[ib * 32 + j]		= scale * (float)iq3_xxs_repacked_decode[b & 0xF];
+					y[ib * 32 + 16 + j] = scale * (float)iq3_xxs_repacked_decode[b >> 4];
+				}
+			}
+			break;
+		}
+		case GGML_TYPE_IQ3_S_REPACKED: {
+			const uint8_t *scales = g + REPACK_IQ3S_OFF_SCALES + (size_t)r * 4;
+			const uint8_t *idx	  = g + REPACK_IQ3S_OFF_IDX + (size_t)r * 128;
+			for (int ib = 0; ib < 8; ib++) {
+				uint8_t		   sbyte = scales[ib / 2];
+				int			   sn	 = (ib & 1) != 0 ? (sbyte >> 4) : (sbyte & 0xF);
+				float		   scale = d * (float)(1 + 2 * sn);
+				const uint8_t *q	 = idx + ib * 16;
+				for (int l = 0; l < 4; l++) {
+					int byte_off = (l & 1) * 8;
+					int shift	 = (l >> 1) * 4;
+					for (int gq = 0; gq < 2; gq++) {
+						for (int j = 0; j < 4; j++) {
+							uint8_t code = (q[byte_off + gq * 4 + j] >> shift) & 0xF;
+							int		mag	 = 1 + 2 * (code & 7);
+							y[ib * 32 + l * 8 + gq * 4 + j] =
+								scale * (float)((code & 8) != 0 ? -mag : mag);
+						}
+					}
+				}
+			}
+			break;
+		}
+		default:
+			return ERR_UNSUPPORTED;
+		}
+	}
+	return OK;
+}
+
 status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t type,
 						   const void *data, int row, int k, float *dst) {
 	const repack_info *info = repack_info_for(type);
@@ -114,8 +221,11 @@ status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t
 	int			   r		 = row % info->rows;
 	size_t		   group_off = (size_t)(row / info->rows) * (size_t)bpr * info->group_bytes;
 	const uint8_t *group	 = (const uint8_t *)data + group_off;
-	size_t		   row_bytes = (size_t)bpr * info->block_bytes;
-	uint8_t		  *rowbuf	 = xmalloc(row_bytes);
+	if (type == GGML_TYPE_IQ2_XXS_REPACKED || type == GGML_TYPE_IQ2_S_REPACKED ||
+		type == GGML_TYPE_IQ3_XXS_REPACKED || type == GGML_TYPE_IQ3_S_REPACKED)
+		return repack_iq_row_f32(type, group, r, bpr, info->group_bytes, dst);
+	size_t	 row_bytes = (size_t)bpr * info->block_bytes;
+	uint8_t *rowbuf	   = xmalloc(row_bytes);
 	for (int bi = 0; bi < bpr; bi++) {
 		const uint8_t *g = group + (size_t)bi * info->group_bytes;
 		uint8_t		  *b = rowbuf + (size_t)bi * info->block_bytes;

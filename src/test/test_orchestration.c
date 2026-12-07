@@ -991,9 +991,23 @@ static void t_shared_memory_roundtrip(void) {
 			backend_destroy(dev);
 		return;
 	}
-	members[0] = host;
-	members[1] = dev;
-	ok		   = mem_store_open(&store, members, 2) == OK && store != NULL;
+	members[0]	   = host;
+	members[1]	   = dev;
+	status_code ms = mem_store_open(&store, members, 2);
+	if (ms != OK) {
+		record_result(OPFAM_ORCHESTRATION, "shared_memory_roundtrip", V_FAIL,
+					  "shared store open failed");
+		backend_destroy(dev);
+		backend_destroy(host);
+		return;
+	}
+	if (!store) {
+		record_result(OPFAM_ORCHESTRATION, "shared_memory_roundtrip", V_SKIP,
+					  "no shared memory provider");
+		backend_destroy(dev);
+		backend_destroy(host);
+		return;
+	}
 
 	int	  n = 32, k = 64;
 	float diff = 9e9f;
@@ -1030,17 +1044,19 @@ static void t_shared_memory_roundtrip(void) {
 
 		float *yh = xmalloc((size_t)n * sizeof(float));
 		float *yd = xmalloc((size_t)n * sizeof(float));
-		ok	 = ok && host->matmul(host, &w_host, GGML_TYPE_F32, &x_host, &y_host, n, k) == OK &&
-			   dev->matmul(dev, &w_dev, GGML_TYPE_F32, &x_dev, &y_dev, n, k) == OK &&
-			   host->buffer_read_f32(host, &y_host, yh, n) == OK &&
-			   dev->buffer_read_f32(dev, &y_dev, yd, n) == OK;
-		diff = 0;
-		for (int i = 0; i < n; i++) {
-			float d = fabsf(yh[i] - yd[i]);
-			if (d > diff)
-				diff = d;
+		ok = ok && host->matmul(host, &w_host, GGML_TYPE_F32, &x_host, &y_host, n, k) == OK &&
+			 dev->matmul(dev, &w_dev, GGML_TYPE_F32, &x_dev, &y_dev, n, k) == OK &&
+			 host->buffer_read_f32(host, &y_host, yh, n) == OK &&
+			 dev->buffer_read_f32(dev, &y_dev, yd, n) == OK;
+		if (ok) {
+			diff = 0;
+			for (int i = 0; i < n; i++) {
+				float d = fabsf(yh[i] - yd[i]);
+				if (d > diff)
+					diff = d;
+			}
+			ok = diff <= 2e-4f;
 		}
-		ok = ok && diff <= 2e-4f;
 		xfree(x);
 		xfree(yh);
 		xfree(yd);

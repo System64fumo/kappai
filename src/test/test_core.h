@@ -161,8 +161,9 @@ status_code test_repack(backend *b, uint32_t src_type, const void *src, void *ds
 						int k);
 int			test_repack_base_type(uint32_t type, uint32_t *base_type_out);
 int			test_repack_n_align(uint32_t type);
-int			test_type_per_row(uint32_t type);
 void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes);
+void *test_make_weight_base(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes,
+							void **base_out);
 
 void test_parity_compare(op_family fam, const char *label, const float *y_ref, const float *y_got,
 						 int n, const char *tol_kind);

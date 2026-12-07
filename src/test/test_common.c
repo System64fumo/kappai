@@ -692,14 +692,13 @@ int test_repack_n_align(uint32_t type) {
 	return test_repack_type_for(type) ? 8 : 1;
 }
 
-int test_type_per_row(uint32_t type) {
-	return test_repack_type_for(type) ? 0 : 1;
-}
-
-void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes) {
+static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows, int k,
+								   size_t *out_bytes, void **base_out) {
 	int bpr = k / qt->block;
 
 	uint32_t base_type;
+	if (base_out)
+		*base_out = NULL;
 	if (test_repack_base_type(qt->type, &base_type)) {
 		int	   n_pad	  = (n_rows + 7) & ~7;
 		size_t base_bytes = ggml_row_size(base_type, (size_t)k) / (size_t)bpr;
@@ -716,7 +715,10 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 				*out_bytes = 0;
 			return NULL;
 		}
-		xfree(base);
+		if (base_out)
+			*base_out = base;
+		else
+			xfree(base);
 		if (out_bytes)
 			*out_bytes = bytes;
 		return buf;
@@ -754,6 +756,15 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 	if (out_bytes)
 		*out_bytes = bytes;
 	return buf;
+}
+
+void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes) {
+	return test_make_weight_impl(b, qt, n_rows, k, out_bytes, NULL);
+}
+
+void *test_make_weight_base(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes,
+							void **base_out) {
+	return test_make_weight_impl(b, qt, n_rows, k, out_bytes, base_out);
 }
 
 const qtype_info QTYPES[] = {
