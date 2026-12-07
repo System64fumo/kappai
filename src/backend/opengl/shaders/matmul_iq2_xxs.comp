@@ -3,32 +3,13 @@ precision highp float;
 precision highp int;
 
 layout(local_size_x = 32) in;
-
-layout(std430, binding = 0) readonly buffer WBuf {
-	uint w[];
-};
-layout(std430, binding = 1) readonly buffer XQBuf {
-	uint xq[];
-};
-layout(std430, binding = 2) buffer YBuf {
-	float y[];
-};
-layout(std430, binding = 3) readonly buffer ResBuf {
-	float res[];
-};
-#if !defined(REPACKED)
-layout(std430, binding = 4) readonly buffer GridBuf {
-	uint grid[];
-};
+#define MATMUL_XQ_TYPE uint
+#define MATMUL_XQ_NAME xq
+#ifndef REPACKED
+#define MATMUL_GRID
 #endif
-layout(location = 0) uniform int u_n;
-layout(location = 1) uniform int u_k_blocks;
-layout(location = 2) uniform int u_add_residual;
-layout(location = 9) uniform int u_m;
-layout(location = 10) uniform int u_x_stride;
-layout(location = 11) uniform int u_wg_base;
-
-uint g_mi;
+#include "matmul_buffers.glsl"
+#include "matmul_micro.glsl"
 
 #define ROWS 32
 #if defined(IQ3_XXS)
@@ -43,12 +24,20 @@ uint g_mi;
 #define IQX_BASE 0u
 #define IQX_BLOCK_BYTES 110u
 #define IQX_SCALE 1.0
+#elif defined(IQ4_XS)
+#define IQX_BASE 0u
+#define IQX_BLOCK_BYTES 136u
+#define IQX_SCALE 1.0
 #else
 #define IQX_BASE 2048u
 #define IQX_BLOCK_BYTES 66u
 #define IQX_SCALE 0.125
 #endif
 #define KSIGNS_BASE 2816u
+#if defined(IQ4_XS)
+const int KVALUES[16] =
+	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+#endif
 #if defined(IQ3_S) && defined(REPACKED)
 #define GROUP_ROWS 8u
 #define BLOCK_GROUP_BYTES 1072u
@@ -56,10 +45,6 @@ int decode_code(uint c) {
 	return c < 8u ? int(2u * c + 1u) : -int(2u * (c - 8u) + 1u);
 }
 #endif
-
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
 
 uint rb(uint off) {
 	uint wd = w[off >> 2u];
@@ -70,10 +55,12 @@ int xq8(uint bb, int e) {
 	return bitfieldExtract(int(xq[bb + uint(e >> 2)]), (e & 3) * 8, 8);
 }
 
+#if !defined(REPACKED)
 uint ksign(uint idx) {
 	uint wd = grid[KSIGNS_BASE + (idx >> 2u)];
 	return (wd >> ((idx & 3u) * 8u)) & 0xFFu;
 }
+#endif
 
 int dot_signed8(uint gw0, uint gw1, uint sb, uint xbq, int xb) {
 	int sum = 0;
@@ -105,7 +92,47 @@ void store_row(uint idx, float acc) {
 		y[g_mi * uint(u_n) + idx] = acc;
 }
 
-#if defined(IQ3_S) && defined(REPACKED)
+#if defined(IQ4_XS)
+void main(void) {
+	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
+	uint mb	  = uint(max(u_m, 1));
+	g_mi	  = wgid % mb;
+	wgid	  = wgid / mb;
+	uint row  = wgid * uint(ROWS) + gl_LocalInvocationID.x;
+	if (int(row) >= u_n)
+		return;
+	uint row_bytes = uint(u_k_blocks) * IQX_BLOCK_BYTES;
+	uint rw		   = row * row_bytes;
+
+	float acc = 0.0;
+	for (int bi = 0; bi < u_k_blocks; bi++) {
+		uint  xbq	 = g_mi * uint(u_x_stride) + uint(bi) * 212u;
+		float xd	 = uintBitsToFloat(xq[xbq + 80u]);
+		uint  bo	 = uint(bi) * IQX_BLOCK_BYTES;
+		float dw	 = h2f(rb(bo + rw) | (rb(bo + 1u + rw) << 8u));
+		float scaled = dw * xd;
+		int	  total	 = 0;
+		uint  shw	 = rb(bo + 2u + rw) | (rb(bo + 3u + rw) << 8u);
+		for (int ib = 0; ib < 8; ib++) {
+			uint slw   = rb(bo + 4u + uint(ib >> 1) + rw);
+			int	 sl	   = int((slw >> uint(4u * uint(ib & 1))) & 0xFu);
+			int	 sh	   = int((shw >> uint(2u * uint(ib))) & 3u);
+			int	 dl	   = (sl | (sh << 4)) - 32;
+			uint qs_ib = bo + 8u + uint(ib) * 16u + rw;
+			int	 xb	   = ib * 32;
+			int	 sum   = 0;
+			for (int j = 0; j < 16; j++) {
+				uint qb = rb(qs_ib + uint(j));
+				sum += KVALUES[qb & 0xFu] * xq8(xbq, xb + j);
+				sum += KVALUES[qb >> 4u] * xq8(xbq, xb + 16 + j);
+			}
+			total += dl * sum;
+		}
+		acc += scaled * float(total);
+	}
+	store_row(row, acc);
+}
+#elif defined(IQ3_S) && defined(REPACKED)
 void main(void) {
 	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	  = uint(max(u_m, 1));

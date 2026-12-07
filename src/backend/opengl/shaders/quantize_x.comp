@@ -1,5 +1,6 @@
 #version 310 es
 #include "numeric.glsl"
+#include "matmul_micro.glsl"
 precision highp float;
 precision highp int;
 
@@ -59,26 +60,6 @@ layout(std430, binding = 4) writeonly buffer NormYBuf {
 layout(location = 8) uniform float u_eps;
 shared float s_ss[64];
 #endif
-
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
-
-float round_f16(float f) {
-	float base = abs(f) * 4.0;
-	uint  w	   = floatBitsToUint(f);
-	uint  shl1 = w + w;
-	uint  sign = w & 0x80000000u;
-	uint  bias = shl1 & 0xFF000000u;
-	if (bias < 0x71000000u)
-		bias = 0x71000000u;
-	base		   = uintBitsToFloat((bias >> 1u) + 0x07800000u) + base;
-	uint bits	   = floatBitsToUint(base);
-	uint exp_bits  = (bits >> 13u) & 0x7C00u;
-	uint mant_bits = bits & 0x0FFFu;
-	uint hbits	   = (sign >> 16u) | (shl1 > 0xFF000000u ? 0x7E00u : exp_bits + mant_bits);
-	return h2f(hbits);
-}
 
 void main(void) {
 	int	  bi  = int(gl_GlobalInvocationID.x);

@@ -325,16 +325,105 @@ endif
 
 ifneq ($(HAS_OPENGL),)
 
-GL_SRC    := $(SRC_DIR)/backend/opengl/shaders
-GL_HEADER := $(OBJ_DIR)/backend/opengl/shaders_embedded.h
+GL_SRC          := $(SRC_DIR)/backend/opengl/shaders
+GL_COMP_SHADERS := $(sort $(wildcard $(GL_SRC)/*.comp))
+GL_SHADERS      := $(sort $(GL_COMP_SHADERS) $(wildcard $(GL_SRC)/*.glsl))
+GL_HEADER       := $(OBJ_DIR)/backend/opengl/shaders_embedded.h
+GL_SHADER_STAMP := $(OBJ_DIR)/backend/opengl/shader_check.stamp
 
 $(GL_OBJS): $(GL_HEADER)
 
-$(GL_HEADER): $(sort $(wildcard $(GL_SRC)/*.comp $(GL_SRC)/*.glsl))
+$(GL_SHADER_STAMP): $(GL_SHADERS) $(firstword $(MAKEFILE_LIST))
+	@mkdir -p $(@D)
+	@echo "  CHECK   OpenGL shaders"
+	@set -e; \
+	check() { $(GLSLC) -I$(GL_SRC) -fshader-stage=comp --target-env=opengl $$2 "$$1" -o /dev/null; }; \
+	for comp in $(GL_COMP_SHADERS); do \
+		base=$$(basename $$comp .comp); \
+		case $$base in \
+		matmul_legacy) \
+			check "$$comp" ""; \
+			check "$$comp" "-DQ4_0"; \
+			check "$$comp" "-DIQ4_NL"; \
+			check "$$comp" "-DQ4_1"; \
+			check "$$comp" "-DQ5_0"; \
+			check "$$comp" "-DQ5_1"; \
+			check "$$comp" "-DQ4_0 -DREPACKED"; \
+			check "$$comp" "-DIQ4_NL -DREPACKED"; \
+			check "$$comp" "-DQ4_1 -DREPACKED"; \
+			check "$$comp" "-DQ5_0 -DREPACKED"; \
+			check "$$comp" "-DQ5_1 -DREPACKED"; \
+			check "$$comp" "-DQ4_0 -DMT=4"; \
+			check "$$comp" "-DQ4_0 -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DIQ4_NL -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DQ4_1 -DMT=4"; \
+			check "$$comp" "-DQ5_0 -DMT=4"; \
+			check "$$comp" "-DQ5_1 -DMT=4"; \
+			check "$$comp" "-DQ8_0"; \
+			check "$$comp" "-DQ8_0 -DHAS_DOT"; \
+			check "$$comp" "-DQ8_0 -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DHAS_DOT -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DMT=4 -DREPACKED -DHAS_DOT"; \
+			;; \
+		matmul_k) \
+			check "$$comp" ""; \
+			check "$$comp" "-DQ5K"; \
+			check "$$comp" "-DQ6_K"; \
+			check "$$comp" "-DREPACKED"; \
+			check "$$comp" "-DQ5K -DREPACKED"; \
+			check "$$comp" "-DQ6_K -DREPACKED"; \
+			;; \
+		matmul_iq2_xxs) \
+			check "$$comp" ""; \
+			check "$$comp" "-DIQ2_S"; \
+			check "$$comp" "-DIQ3_XXS"; \
+			check "$$comp" "-DIQ3_S"; \
+			check "$$comp" "-DIQ3_S -DREPACKED"; \
+			check "$$comp" "-DIQ4_XS"; \
+			;; \
+		matmul_mm) \
+			check "$$comp" ""; \
+			check "$$comp" "-DIQ4_NL"; \
+			check "$$comp" "-DQ4_0"; \
+			check "$$comp" "-DQ8_0"; \
+			;; \
+		matmul_dense) \
+			check "$$comp" ""; \
+			check "$$comp" "-DBF16"; \
+			check "$$comp" "-DMT=4"; \
+			check "$$comp" "-DBF16 -DMT=4"; \
+			check "$$comp" "-DF32"; \
+			check "$$comp" "-DF32 -DMT=4"; \
+			check "$$comp" "-DF32 -DFUSED_ACT"; \
+			check "$$comp" "-DF32 -DFUSED_ACT -DMT=4"; \
+			;; \
+		embd_lookup_f16) \
+			check "$$comp" ""; \
+			check "$$comp" "-DF32"; \
+			check "$$comp" "-DBF16"; \
+			;; \
+		quantize_x) \
+			check "$$comp" ""; \
+			check "$$comp" "-DFUSED_ACT"; \
+			check "$$comp" "-DFUSED_NORM"; \
+			;; \
+		quantize_q8_k) \
+			check "$$comp" ""; \
+			check "$$comp" "-DFUSED_ACT"; \
+			;; \
+		*) \
+			check "$$comp" ""; \
+			;; \
+		esac; \
+	done
+	@touch $@
+
+$(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 	@mkdir -p $(@D)
 	@echo "  GEN     $@"
 	@printf '#ifndef SHADERS_H\n#define SHADERS_H\n\n' > $@
-	@for comp in $^; do \
+	@for comp in $(GL_SHADERS); do \
 	        name=$$(basename $$comp); \
 	        name=$${name%.*}; \
 	        varname="gl_shader_$${name}_src"; \
@@ -347,7 +436,9 @@ $(GL_HEADER): $(sort $(wildcard $(GL_SRC)/*.comp $(GL_SRC)/*.glsl))
 endif
 
 .PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server kappai-test kappai-monitor
-.PHONY: config help clean format tidy
+.PHONY: config help clean format tidy shader-check
+
+shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
 
 all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server
 backends: $(BACKEND_LIBS)

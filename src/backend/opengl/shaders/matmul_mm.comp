@@ -6,25 +6,9 @@ precision highp int;
 #define BN 64
 #define NT 256
 layout(local_size_x = NT) in;
-
-layout(std430, binding = 0) readonly buffer WBuf {
-	uint w[];
-};
-layout(std430, binding = 1) readonly buffer XQBuf {
-	uint xq[];
-};
-layout(std430, binding = 2) buffer YBuf {
-	float y[];
-};
-layout(std430, binding = 3) readonly buffer ResBuf {
-	float res[];
-};
-layout(location = 0) uniform int u_n;
-layout(location = 1) uniform int u_k_blocks;
-layout(location = 2) uniform int u_add_residual;
-layout(location = 9) uniform int u_m;
-layout(location = 10) uniform int u_x_stride;
-layout(location = 11) uniform int u_wg_base;
+#define MATMUL_XQ_TYPE uint
+#define MATMUL_XQ_NAME xq
+#include "matmul_buffers.glsl"
 
 #ifdef Q8_0
 #define BLOCK_BYTES 34u

@@ -1,21 +1,45 @@
 #version 310 es
+#ifdef F32
+#include "numeric.glsl"
+#endif
 precision highp float;
 precision highp int;
 
-#ifndef WG
-#define WG 32
-#endif
 #ifndef MT
 #define MT 1
 #endif
+
+#ifdef F32
+#if MT == 1
+#define KB 2
+#define WG 64
+#else
+#define KB 1
+#define WG 32
+#endif
+#else
+#ifndef WG
+#define WG 32
+#endif
+#endif
+
 layout(local_size_x = WG) in;
 
+#ifdef F32
+layout(std430, binding = 0) readonly buffer WBuf {
+	vec4 w[];
+};
+layout(std430, binding = 1) readonly buffer XBuf {
+	vec4 x[];
+};
+#else
 layout(std430, binding = 0) readonly buffer WBuf {
 	uint w[];
 };
 layout(std430, binding = 1) readonly buffer XBuf {
 	float x[];
 };
+#endif
 layout(std430, binding = 2) buffer YBuf {
 	float y[];
 };
@@ -30,14 +54,35 @@ layout(location = 9) uniform int u_m;
 layout(location = 10) uniform int u_x_stride;
 layout(location = 11) uniform int u_wg_base;
 
+#ifdef F32
+#ifdef FUSED_ACT
+layout(std430, binding = 4) readonly buffer UpBuf {
+	vec4 up[];
+};
+layout(location = 12) uniform int u_act;
+
+float act1(float g) {
+	return u_act == 1 ? gelu_tanh(g) : silu(g);
+}
+
+vec4 xin(uint i) {
+	vec4 g = x[i];
+	return vec4(act1(g.x), act1(g.y), act1(g.z), act1(g.w)) * up[i];
+}
+#else
+vec4 xin(uint i) {
+	return x[i];
+}
+#endif
+#endif
+
 #define ROWS 4
 
-shared float s_acc[ROWS * MT][WG + 1];
+#include "matmul_reduce.glsl"
+#include "matmul_store.glsl"
 
-#ifndef BF16
-float h2f(uint h) {
-	return unpackHalf2x16(h & 0xFFFFu).x;
-}
+#ifndef F32
+#include "matmul_micro.glsl"
 #endif
 
 void main(void) {
@@ -50,6 +95,40 @@ void main(void) {
 	uint tid   = gl_LocalInvocationID.x;
 	uint last  = uint(max(u_n - 1, 0));
 
+#ifdef F32
+	uint k4 = uint(u_k >> 2);
+
+	uint wrow[ROWS];
+	uint xrow[MT];
+	vec4 acc[ROWS * MT];
+	for (int r = 0; r < ROWS; r++)
+		wrow[r] = min(row0 + uint(r), last) * k4;
+	for (int c = 0; c < MT; c++)
+		xrow[c] = min(col0 + uint(c), mb - 1u) * k4;
+	for (int i = 0; i < ROWS * MT; i++)
+		acc[i] = vec4(0.0);
+
+	for (uint k0 = tid; k0 < k4; k0 += uint(WG * KB)) {
+		vec4 xv[KB * MT];
+		vec4 wv[KB * ROWS];
+		for (int b = 0; b < KB; b++) {
+			uint k	 = k0 + uint(b * WG);
+			bool act = k < k4;
+			for (int c = 0; c < MT; c++)
+				xv[b * MT + c] = act ? xin(xrow[c] + k) : vec4(0.0);
+			for (int r = 0; r < ROWS; r++)
+				wv[b * ROWS + r] = act ? w[wrow[r] + k] : vec4(0.0);
+		}
+		for (int b = 0; b < KB; b++)
+			for (int r = 0; r < ROWS; r++)
+				for (int c = 0; c < MT; c++)
+					acc[r * MT + c] += wv[b * ROWS + r] * xv[b * MT + c];
+	}
+	float facc[ROWS * MT];
+	for (int i = 0; i < ROWS * MT; i++)
+		facc[i] = acc[i].x + acc[i].y + acc[i].z + acc[i].w;
+	matmul_store(facc, row0, col0, ncols);
+#else
 	uint  rows[ROWS];
 	uint  xrow[MT];
 	float acc[ROWS * MT];
@@ -92,24 +171,6 @@ void main(void) {
 			}
 		}
 	}
-	for (int i = 0; i < ROWS * MT; i++)
-		s_acc[i][tid] = acc[i];
-	barrier();
-	for (uint i = tid; i < uint(ROWS * MT); i += uint(WG)) {
-		uint r	 = i / uint(MT);
-		uint c	 = i % uint(MT);
-		uint row = row0 + r;
-		if (int(row) >= u_n || c >= ncols)
-			continue;
-		float v = 0.0;
-		for (int j = 0; j < WG; j++)
-			v += s_acc[i][j];
-		uint yi = (col0 + c) * uint(u_n) + row;
-		if (u_add_residual == 1)
-			y[yi] = v + res[row];
-		else if (u_add_residual == 2)
-			y[yi] += v;
-		else
-			y[yi] = v;
-	}
+	matmul_store(acc, row0, col0, ncols);
+#endif
 }

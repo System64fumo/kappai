@@ -1,4 +1,7 @@
 #version 310 es
+#ifdef HAS_DOT
+#extension GL_EXT_integer_dot_product : require
+#endif
 precision highp float;
 precision highp int;
 
@@ -19,28 +22,104 @@ precision highp int;
 
 #include "matmul_repack.glsl"
 
-#ifdef Q4_1
-#define QX_GROUPS 4u
+#ifdef IQ4_NL
+layout(std430, binding = 4) readonly buffer LutBuf {
+	uint lut[];
+};
+shared uint s_lut[256];
+
+void load_lut(void) {
+	for (uint i = gl_LocalInvocationID.x; i < 256u; i += gl_WorkGroupSize.x)
+		s_lut[i] = lut[i];
+	barrier();
+}
+
+int dot_word(uint qw, uvec4 yv) {
+	return pair_field_sum(s_lut[qw & 0xFFu] * yv.x) +
+		   pair_field_sum(s_lut[(qw >> 8u) & 0xFFu] * yv.y) +
+		   pair_field_sum(s_lut[(qw >> 16u) & 0xFFu] * yv.z) +
+		   pair_field_sum(s_lut[qw >> 24u] * yv.w);
+}
+#else
+void load_lut(void) {}
+#endif
+
+#ifdef Q8_0
+int dot4_s8(uint qw, uint xw) {
+#ifdef HAS_DOT
+	return dotPacked4x8EXT(int(qw), int(xw));
+#else
+	int s = 0;
+	for (int t = 0; t < 4; t++)
+		s += bitfieldExtract(int(qw), t * 8, 8) * bitfieldExtract(int(xw), t * 8, 8);
+	return s;
+#endif
+}
+
+#ifndef REPACKED
+void load_block(uint rowg, int bi, out float wd, out uint q[8]) {
+	uint bo	 = rowg * uint(u_k_blocks) * 34u + uint(bi) * 34u;
+	uint wi	 = bo >> 2u;
+	uint odd = (bo >> 1u) & 1u;
+	uint w0	 = w[wi];
+	uint w1	 = w[wi + 1u];
+	uint w2	 = w[wi + 2u];
+	uint w3	 = w[wi + 3u];
+	uint w4	 = w[wi + 4u];
+	uint w5	 = w[wi + 5u];
+	uint w6	 = w[wi + 6u];
+	uint w7	 = w[wi + 7u];
+	uint w8	 = w[wi + 8u];
+	wd		 = h2f(odd != 0u ? w0 >> 16u : w0);
+	q[0]	 = sh2(w0, w1, odd);
+	q[1]	 = sh2(w1, w2, odd);
+	q[2]	 = sh2(w2, w3, odd);
+	q[3]	 = sh2(w3, w4, odd);
+	q[4]	 = sh2(w4, w5, odd);
+	q[5]	 = sh2(w5, w6, odd);
+	q[6]	 = sh2(w6, w7, odd);
+	q[7]	 = sh2(w7, w8, odd);
+}
+#endif
+#endif
+
+#if defined(Q8_0)
+#define QX_GROUPS 4
+#define QX_RP_WORDS 17u
+#define QX_BLOCK_BYTES 34u
+#define QX_QV_OFF 1u
+#define QX_HAS_MIN 0
+#define QX_HAS_HIGH 0
+#elif defined(Q4_0) || defined(IQ4_NL)
+#define QX_GROUPS 1
+#define QX_RP_WORDS 9u
+#define QX_BLOCK_BYTES 18u
+#define QX_QV_OFF 1u
+#define QX_HAS_MIN 0
+#define QX_HAS_HIGH 0
+#elif defined(Q4_1)
+#define QX_GROUPS 4
 #define QX_RP_WORDS 10u
 #define QX_BLOCK_BYTES 20u
 #define QX_QV_OFF 2u
 #define QX_HAS_MIN 1
 #define QX_HAS_HIGH 0
 #elif defined(Q5_0)
-#define QX_GROUPS 2u
+#define QX_GROUPS 2
 #define QX_RP_WORDS 11u
 #define QX_BLOCK_BYTES 22u
 #define QX_QV_OFF 3u
 #define QX_HAS_MIN 0
 #define QX_HAS_HIGH 1
 #else
-#define QX_GROUPS 2u
+#define QX_GROUPS 2
 #define QX_RP_WORDS 12u
 #define QX_BLOCK_BYTES 24u
 #define QX_QV_OFF 4u
 #define QX_HAS_MIN 1
 #define QX_HAS_HIGH 1
 #endif
+#define QX_HIGH_OFF (1u + uint(QX_HAS_MIN))
 
 #ifdef REPACKED
 #define RP_BLOCK_U128 QX_RP_WORDS
@@ -49,6 +128,7 @@ precision highp int;
 
 #if RP_SPLITS > 1
 void main(void) {
+	load_lut();
 	rp_split_ctx ctx = rp_split_begin(RP_BLOCK_U128);
 	float		 acc[MT];
 	for (int i = 0; i < MT; i++)
@@ -62,17 +142,36 @@ void main(void) {
 		float m	 = h2f((ctx.lrow & 1u) != 0u ? mw >> 16u : mw);
 #endif
 #if QX_HAS_HIGH
-		uint  qh = w[base + (QX_HAS_MIN ? 2u : 1u) + (ctx.lrow >> 2u)][ctx.lrow & 3u];
+		uint  qh = w[base + QX_HIGH_OFF + (ctx.lrow >> 2u)][ctx.lrow & 3u];
 #endif
+#ifdef Q8_0
+		uvec4 qa = w[base + 1u + ctx.lrow * 2u];
+		uvec4 qb = w[base + 2u + ctx.lrow * 2u];
+#else
 		uvec4 qv = w[base + QX_QV_OFF + ctx.lrow];
+#endif
 		for (int c = 0; c < MT; c++) {
 			uint  xi  = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
 			uvec4 xs  = xq4[xi + 2u];
 			float dxq = uintBitsToFloat(xs.x);
 			float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+#ifdef Q8_0
+			uvec4 xlo = xq4[xi];
+			uvec4 xhi = xq4[xi + 1u];
+			int	  sum = dot4_s8(qa.x, xlo.x) + dot4_s8(qa.y, xlo.y) + dot4_s8(qa.z, xlo.z) +
+						dot4_s8(qa.w, xlo.w) + dot4_s8(qb.x, xhi.x) + dot4_s8(qb.y, xhi.y) +
+						dot4_s8(qb.z, xhi.z) + dot4_s8(qb.w, xhi.w);
+#elif defined(IQ4_NL)
+			int sum = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
+					  dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
+#else
 			int sum =
 				pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
 				pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
+#if defined(Q4_0)
+			sum -= 8 * int(xs.z);
+#endif
+#endif
 #if QX_HAS_HIGH
 			int hs =
 				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
@@ -81,6 +180,8 @@ void main(void) {
 #endif
 #if QX_HAS_MIN
 			acc[c] += d * dxq * float(sum) + m * sxq;
+#elif defined(Q5_0)
+			acc[c] += d * dxq * float(sum - 16 * int(xs.z));
 #else
 			acc[c] += d * dxq * float(sum);
 #endif
@@ -90,12 +191,13 @@ void main(void) {
 }
 #else
 void main(void) {
+	load_lut();
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	   = uint(max(u_m, 1));
 	uint mt	   = (mb + uint(MT) - 1u) / uint(MT);
 	uint col0  = (wgid % mt) * uint(MT);
 	uint ncols = min(uint(MT), mb - col0);
-	uint grp0  = (wgid / mt) * RP_GROUPS;
+	uint grp0  = (wgid / mt) * uint(RP_GROUPS);
 	uint lane  = gl_LocalInvocationID.x;
 	uint ngrp  = (uint(u_n) + 7u) / 8u;
 
@@ -120,7 +222,12 @@ void main(void) {
 #if QX_HAS_HIGH
 		uint qh[QX_GROUPS];
 #endif
+#ifdef Q8_0
+		uvec4 qa[QX_GROUPS];
+		uvec4 qb[QX_GROUPS];
+#else
 		uvec4 qv[QX_GROUPS];
+#endif
 		for (int g = 0; g < QX_GROUPS; g++) {
 			uint base = gb[g] + uint(bi) * RP_BLOCK_U128;
 			uint dw	  = w[base][lane >> 1u];
@@ -130,9 +237,14 @@ void main(void) {
 			m[g]	= h2f((lane & 1u) != 0u ? mw >> 16u : mw);
 #endif
 #if QX_HAS_HIGH
-			qh[g] = w[base + (QX_HAS_MIN ? 2u : 1u) + (lane >> 2u)][lane & 3u];
+			qh[g] = w[base + QX_HIGH_OFF + (lane >> 2u)][lane & 3u];
 #endif
+#ifdef Q8_0
+			qa[g] = w[base + 1u + lane * 2u];
+			qb[g] = w[base + 2u + lane * 2u];
+#else
 			qv[g] = w[base + QX_QV_OFF + lane];
+#endif
 		}
 		for (int c = 0; c < MT; c++) {
 			uint  xi   = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
@@ -140,19 +252,37 @@ void main(void) {
 			float dxq  = uintBitsToFloat(xs.x);
 			float xsum = float(int(xs.z));
 			float sxq  = round_f16(uintBitsToFloat(xs.y) * xsum);
-			uvec4 x0   = xq4[xi + 3u];
-			uvec4 x1   = xq4[xi + 4u];
-			uvec4 x2   = xq4[xi + 5u];
-			uvec4 x3   = xq4[xi + 6u];
-#if QX_HAS_HIGH
+#ifdef Q8_0
+			uvec4 xlo = xq4[xi];
+			uvec4 xhi = xq4[xi + 1u];
+#else
+			uvec4 x0 = xq4[xi + 3u];
+			uvec4 x1 = xq4[xi + 4u];
+			uvec4 x2 = xq4[xi + 5u];
+			uvec4 x3 = xq4[xi + 6u];
+#endif
+#if QX_HAS_HIGH || defined(IQ4_NL)
 			uvec4 h0 = xq4[xi + 7u];
 			uvec4 h1 = xq4[xi + 8u];
 			uvec4 h2 = xq4[xi + 9u];
 			uvec4 h3 = xq4[xi + 10u];
 #endif
 			for (int g = 0; g < QX_GROUPS; g++) {
+#ifdef Q8_0
+				int sum = dot4_s8(qa[g].x, xlo.x) + dot4_s8(qa[g].y, xlo.y) +
+						  dot4_s8(qa[g].z, xlo.z) + dot4_s8(qa[g].w, xlo.w) +
+						  dot4_s8(qb[g].x, xhi.x) + dot4_s8(qb[g].y, xhi.y) +
+						  dot4_s8(qb[g].z, xhi.z) + dot4_s8(qb[g].w, xhi.w);
+#elif defined(IQ4_NL)
+				int sum = dot_word(qv[g].x, h0) + dot_word(qv[g].y, h1) +
+						  dot_word(qv[g].z, h2) + dot_word(qv[g].w, h3);
+#else
 				int sum = pair_field_sum(dot_pairs(qv[g].x, x0) + dot_pairs(qv[g].y, x1)) +
 						  pair_field_sum(dot_pairs(qv[g].z, x2) + dot_pairs(qv[g].w, x3));
+#if defined(Q4_0)
+				sum -= 8 * int(xs.z);
+#endif
+#endif
 #if QX_HAS_HIGH
 				int hs = pair_field_sum(hbit_dot(qh[g], h0, 0u) + hbit_dot(qh[g], h1, 4u) +
 										hbit_dot(qh[g], h2, 8u) + hbit_dot(qh[g], h3, 12u));
@@ -160,6 +290,8 @@ void main(void) {
 #endif
 #if QX_HAS_MIN
 				acc[g * MT + c] += d[g] * dxq * float(sum) + m[g] * sxq;
+#elif defined(Q5_0)
+				acc[g * MT + c] += d[g] * dxq * float(sum - 16 * int(xs.z));
 #else
 				acc[g * MT + c] += d[g] * dxq * float(sum);
 #endif
@@ -207,6 +339,7 @@ void load_block(uint rowg, int bi, out float wd, out uint qh, out uint q0, out u
 
 #if MT > 1
 void main(void) {
+	load_lut();
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	   = uint(max(u_m, 1));
 	uint mt	   = (mb + uint(MT) - 1u) / uint(MT);
@@ -223,7 +356,35 @@ void main(void) {
 	for (int i = 0; i < ROWS * MT; i++)
 		acc[i] = 0.0;
 	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
-#ifdef Q5_0
+#if defined(Q4_0) || defined(IQ4_NL)
+		for (int r = 0; r < ROWS; r++) {
+			float wd;
+			uint  r0, r1, r2, r3;
+			load_block(min(row0 + uint(r), last), bi, wd, r0, r1, r2, r3);
+#ifdef IQ4_NL
+			for (int c = 0; c < MT; c++) {
+				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs  = xq4[xi + 2u];
+				int	  sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
+							dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
+				acc[r * MT + c] += wd * uintBitsToFloat(xs.x) * float(sum);
+			}
+#else
+			uvec4 q0 = unpack_w(r0);
+			uvec4 q1 = unpack_w(r1);
+			uvec4 q2 = unpack_w(r2);
+			uvec4 q3 = unpack_w(r3);
+			for (int c = 0; c < MT; c++) {
+				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs  = xq4[xi + 2u];
+				int	  sum = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
+							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u])) -
+							8 * int(xs.z);
+				acc[r * MT + c] += wd * uintBitsToFloat(xs.x) * float(sum);
+			}
+#endif
+		}
+#elif defined(Q5_0)
 		for (int r = 0; r < ROWS; r++) {
 			float wd;
 			uint  qh, r0, r1, r2, r3;
@@ -280,27 +441,11 @@ void main(void) {
 		}
 #endif
 	}
-	for (int i = 0; i < ROWS * MT; i++)
-		s_acc[i][tid] = acc[i];
-	barrier();
-	for (uint i = tid; i < uint(ROWS * MT); i += uint(WG)) {
-		uint r	 = i / uint(MT);
-		uint c	 = i % uint(MT);
-		uint row = row0 + r;
-		if (int(row) < u_n && c < ncols) {
-			uint  yi = (col0 + c) * uint(u_n) + row;
-			float v	 = reduce_row(i);
-			if (u_add_residual == 1)
-				y[yi] = v + res[row];
-			else if (u_add_residual == 2)
-				y[yi] += v;
-			else
-				y[yi] = v;
-		}
-	}
+	matmul_store(acc, row0, col0, ncols);
 }
 #else
 void main(void) {
+	load_lut();
 	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	  = uint(max(u_m, 1));
 	g_mi	  = wgid % mb;
@@ -321,7 +466,34 @@ void main(void) {
 		float dxq	   = uintBitsToFloat(xs.x);
 		float xsum	   = float(int(xs.z));
 		float sxq_base = uintBitsToFloat(xs.y);
-#ifdef Q5_0
+#ifdef Q8_0
+		uvec4 xlo = xq4[xi];
+		uvec4 xhi = xq4[xi + 1u];
+		for (int r = 0; r < ROWS; r++) {
+			float wd;
+			uint  q[8];
+			load_block(min(row0 + uint(r), last), bi, wd, q);
+			int sumi = dot4_s8(q[0], xlo.x) + dot4_s8(q[1], xlo.y) + dot4_s8(q[2], xlo.z) +
+					   dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
+					   dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
+			acc[r] += wd * dxq * float(sumi);
+		}
+#elif defined(Q4_0) || defined(IQ4_NL)
+		for (int r = 0; r < ROWS; r++) {
+			float wd;
+			uint  r0, r1, r2, r3;
+			load_block(min(row0 + uint(r), last), bi, wd, r0, r1, r2, r3);
+#ifdef IQ4_NL
+			int sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
+					  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
+#else
+			int sum = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
+					  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u])) -
+					  8 * int(xs.z);
+#endif
+			acc[r] += wd * dxq * float(sum);
+		}
+#elif defined(Q5_0)
 		for (int r = 0; r < ROWS; r++) {
 			float wd;
 			uint  qh, r0, r1, r2, r3;
@@ -363,21 +535,7 @@ void main(void) {
 		}
 #endif
 	}
-	for (int r = 0; r < ROWS; r++)
-		s_acc[r][tid] = acc[r];
-	barrier();
-	if (tid < uint(ROWS)) {
-		uint row = row0 + tid;
-		if (int(row) < u_n) {
-			float v = reduce_row(tid);
-			if (u_add_residual == 1)
-				y[g_mi * uint(u_n) + row] = v + res[row];
-			else if (u_add_residual == 2)
-				y[g_mi * uint(u_n) + row] += v;
-			else
-				y[g_mi * uint(u_n) + row] = v;
-		}
-	}
+	matmul_store(acc, row0, g_mi, 1u);
 }
 #endif
 #endif

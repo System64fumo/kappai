@@ -87,6 +87,10 @@ static const struct {
 	const char *src;
 } gl_shader_includes[] = {
 	{"numeric.glsl", gl_shader_numeric_src},
+	{"matmul_buffers.glsl", gl_shader_matmul_buffers_src},
+	{"matmul_micro.glsl", gl_shader_matmul_micro_src},
+	{"matmul_reduce.glsl", gl_shader_matmul_reduce_src},
+	{"matmul_store.glsl", gl_shader_matmul_store_src},
 	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
 	{"sample_final_common.glsl", gl_shader_sample_final_common_src},
 };
@@ -767,8 +771,8 @@ static void gl_pui(gl_pipeline *p, const char *const *names, const int *vals, in
 		gl_pu(p, names[i], vals[i]);
 }
 
-static char *gl_shader_splice_includes(const char *src) {
-	if (!strstr(src, "#include "))
+static char *gl_shader_splice_includes_depth(const char *src, int depth) {
+	if (depth >= 8 || !strstr(src, "#include "))
 		return NULL;
 	str_builder b;
 	sb_init(&b);
@@ -796,16 +800,23 @@ static char *gl_shader_splice_includes(const char *src) {
 			}
 		}
 		if (body) {
-			sb_puts(&b, body);
-			size_t blen = strlen(body);
-			if (blen == 0 || body[blen - 1] != '\n')
+			char	   *nested = gl_shader_splice_includes_depth(body, depth + 1);
+			const char *use	  = nested ? nested : body;
+			sb_puts(&b, use);
+			size_t blen = strlen(use);
+			if (blen == 0 || use[blen - 1] != '\n')
 				sb_putc(&b, '\n');
+			xfree(nested);
 		} else {
 			sb_putb(&b, p, len);
 		}
 		p += len;
 	}
 	return sb_finish(&b);
+}
+
+static char *gl_shader_splice_includes(const char *src) {
+	return gl_shader_splice_includes_depth(src, 0);
 }
 
 static status_code gl_build_pipeline(const char *src, const char *name, gl_pipeline *out) {
@@ -1435,34 +1446,34 @@ static status_code gl_init(backend *self, int device_index) {
 									   UINT32_MAX, 1, 0},
 		[GL_PIPE_EMBD_LOOKUP_QUANT] = {"embd_lookup_quant", gl_shader_embd_lookup_quant_src, 0,
 									   UINT32_MAX, 1, 0},
-		[GL_PIPE_MATMUL_F32]	= {"matmul_f32", gl_shader_matmul_f32_src, 0, GGML_TYPE_F32, 4, 0},
-		[GL_PIPE_MATMUL_IQ4_NL] = {"matmul_iq4_nl", gl_shader_matmul_q4_0_src,
+		[GL_PIPE_MATMUL_F32]	= {"matmul_f32", gl_shader_matmul_dense_src, 0, GGML_TYPE_F32, 4, 0},
+		[GL_PIPE_MATMUL_IQ4_NL] = {"matmul_iq4_nl", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ | GL_PIPE_F_IQ4NL_LUT,
 								   GGML_TYPE_IQ4_NL, 4, 32},
-		[GL_PIPE_MATMUL_Q4_0]	= {"matmul_q4_0", gl_shader_matmul_q4_0_src,
+		[GL_PIPE_MATMUL_Q4_0]	= {"matmul_q4_0", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q4_0, 4, 32},
-		[GL_PIPE_MATMUL_Q4_1]	= {"matmul_q4_1", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q4_1]	= {"matmul_q4_1", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q4_1, 4, 32},
-		[GL_PIPE_MATMUL_Q5_0]	= {"matmul_q5_0", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_0]	= {"matmul_q5_0", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q5_0, 4, 32},
-		[GL_PIPE_MATMUL_Q5_1]	= {"matmul_q5_1", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_1]	= {"matmul_q5_1", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q5_1, 4, 32},
-		[GL_PIPE_MATMUL_Q8_0]	= {"matmul_q8_0", gl_shader_matmul_q8_0_src,
+		[GL_PIPE_MATMUL_Q8_0]	= {"matmul_q8_0", gl_shader_matmul_legacy_src,
 								   GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQ, GGML_TYPE_Q8_0, 4, 32},
-		[GL_PIPE_MATMUL_Q4_K] = {"matmul_q4_k", gl_shader_matmul_q4_k_src,
+		[GL_PIPE_MATMUL_Q4_K] = {"matmul_q4_k", gl_shader_matmul_k_src,
 								 GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQK, GGML_TYPE_Q4_K, 4, 256},
-		[GL_PIPE_MATMUL_F16]  = {"matmul_f16", gl_shader_matmul_f16_src, 0, GGML_TYPE_F16, 4, 0},
-		[GL_PIPE_MATMUL_BF16] = {"matmul_bf16", gl_shader_matmul_f16_src, GL_PIPE_F_BF16,
+		[GL_PIPE_MATMUL_F16]  = {"matmul_f16", gl_shader_matmul_dense_src, 0, GGML_TYPE_F16, 4, 0},
+		[GL_PIPE_MATMUL_BF16] = {"matmul_bf16", gl_shader_matmul_dense_src, GL_PIPE_F_BF16,
 								 GGML_TYPE_BF16, 4, 0},
-		[GL_PIPE_MATMUL_F32_TILED] = {"matmul_f32_tiled", gl_shader_matmul_f32_src, GL_PIPE_F_TILED,
+		[GL_PIPE_MATMUL_F32_TILED] = {"matmul_f32_tiled", gl_shader_matmul_dense_src, GL_PIPE_F_TILED,
 									  UINT32_MAX, 4, 0},
-		[GL_PIPE_MATMUL_F16_TILED] = {"matmul_f16_tiled", gl_shader_matmul_f16_src, GL_PIPE_F_TILED,
+		[GL_PIPE_MATMUL_F16_TILED] = {"matmul_f16_tiled", gl_shader_matmul_dense_src, GL_PIPE_F_TILED,
 									  UINT32_MAX, 4, 0},
-		[GL_PIPE_MATMUL_BF16_TILED] = {"matmul_bf16_tiled", gl_shader_matmul_f16_src,
+		[GL_PIPE_MATMUL_BF16_TILED] = {"matmul_bf16_tiled", gl_shader_matmul_dense_src,
 									   GL_PIPE_F_TILED | GL_PIPE_F_BF16, UINT32_MAX, 4, 0},
-		[GL_PIPE_MATMUL_Q5_K]  = {"matmul_q5_k", gl_shader_matmul_q4_k_src,
+		[GL_PIPE_MATMUL_Q5_K]  = {"matmul_q5_k", gl_shader_matmul_k_src,
 								  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQK, GGML_TYPE_Q5_K, 4, 256},
-		[GL_PIPE_MATMUL_Q6_K]  = {"matmul_q6_k", gl_shader_matmul_q6_k_src,
+		[GL_PIPE_MATMUL_Q6_K]  = {"matmul_q6_k", gl_shader_matmul_k_src,
 								  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQK, GGML_TYPE_Q6_K, 4, 256},
 		[GL_PIPE_MATMUL_IQ3_S] = {"matmul_iq3_s", gl_shader_matmul_iq2_xxs_src, GL_PIPE_F_USES_XQK,
 								  GGML_TYPE_IQ3_S, 32, 256},
@@ -1478,66 +1489,66 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_MATMUL_IQ3_XXS] = {"matmul_iq3_xxs", gl_shader_matmul_iq2_xxs_src,
 									GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID, GGML_TYPE_IQ3_XXS, 32,
 									256},
-		[GL_PIPE_MATMUL_IQ4_XS]	 = {"matmul_iq4_xs", gl_shader_matmul_iq4_xs_src,
+		[GL_PIPE_MATMUL_IQ4_XS]	 = {"matmul_iq4_xs", gl_shader_matmul_iq2_xxs_src,
 									GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID, GGML_TYPE_IQ4_XS, 32,
 									256},
-		[GL_PIPE_MATMUL_Q4_0_TILED]	   = {"matmul_q4_0_tiled", gl_shader_matmul_q4_0_src,
+		[GL_PIPE_MATMUL_Q4_0_TILED]	   = {"matmul_q4_0_tiled", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
-		[GL_PIPE_MATMUL_Q4_1_TILED]	   = {"matmul_q4_1_tiled", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q4_1_TILED]	   = {"matmul_q4_1_tiled", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
-		[GL_PIPE_MATMUL_Q5_0_TILED]	   = {"matmul_q5_0_tiled", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_0_TILED]	   = {"matmul_q5_0_tiled", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
-		[GL_PIPE_MATMUL_Q5_1_TILED]	   = {"matmul_q5_1_tiled", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_1_TILED]	   = {"matmul_q5_1_tiled", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
 										  UINT32_MAX, 4, 32},
-		[GL_PIPE_MATMUL_Q4_0_REPACKED] = {"matmul_q4_0_repacked", gl_shader_matmul_q4_0_src,
+		[GL_PIPE_MATMUL_Q4_0_REPACKED] = {"matmul_q4_0_repacked", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 										  GGML_TYPE_Q4_0_REPACKED, 8, 32},
-		[GL_PIPE_MATMUL_Q8_0_REPACKED] = {"matmul_q8_0_repacked", gl_shader_matmul_q8_0_src,
+		[GL_PIPE_MATMUL_Q8_0_REPACKED] = {"matmul_q8_0_repacked", gl_shader_matmul_legacy_src,
 										  GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 										  GGML_TYPE_Q8_0_REPACKED, 32, 32},
-		[GL_PIPE_MATMUL_IQ4_NL_REPACKED] = {"matmul_iq4_nl_repacked", gl_shader_matmul_q4_0_src,
+		[GL_PIPE_MATMUL_IQ4_NL_REPACKED] = {"matmul_iq4_nl_repacked", gl_shader_matmul_legacy_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ |
 												GL_PIPE_F_IQ4NL_LUT,
 											GGML_TYPE_IQ4_NL_REPACKED, 8, 32},
-		[GL_PIPE_MATMUL_Q4_K_REPACKED]	 = {"matmul_q4_k_repacked", gl_shader_matmul_q4_k_src,
+		[GL_PIPE_MATMUL_Q4_K_REPACKED]	 = {"matmul_q4_k_repacked", gl_shader_matmul_k_src,
 											GL_PIPE_F_MATMUL_WG | GL_PIPE_F_REPACKED |
 												GL_PIPE_F_USES_XQK,
 											GGML_TYPE_Q4_K_REPACKED, 4, 256},
-		[GL_PIPE_MATMUL_Q5_K_REPACKED]	 = {"matmul_q5_k_repacked", gl_shader_matmul_q4_k_src,
+		[GL_PIPE_MATMUL_Q5_K_REPACKED]	 = {"matmul_q5_k_repacked", gl_shader_matmul_k_src,
 											GL_PIPE_F_MATMUL_WG | GL_PIPE_F_REPACKED |
 												GL_PIPE_F_USES_XQK,
 											GGML_TYPE_Q5_K_REPACKED, 4, 256},
-		[GL_PIPE_MATMUL_Q6_K_REPACKED]	 = {"matmul_q6_k_repacked", gl_shader_matmul_q6_k_src,
+		[GL_PIPE_MATMUL_Q6_K_REPACKED]	 = {"matmul_q6_k_repacked", gl_shader_matmul_k_src,
 											GL_PIPE_F_MATMUL_WG | GL_PIPE_F_REPACKED |
 												GL_PIPE_F_USES_XQK,
 											GGML_TYPE_Q6_K_REPACKED, 4, 256},
-		[GL_PIPE_MATMUL_Q4_1_REPACKED]	 = {"matmul_q4_1_repacked", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q4_1_REPACKED]	 = {"matmul_q4_1_repacked", gl_shader_matmul_legacy_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 											GGML_TYPE_Q4_1_REPACKED, 32, 32},
-		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_0_REPACKED]	 = {"matmul_q5_0_repacked", gl_shader_matmul_legacy_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 											GGML_TYPE_Q5_0_REPACKED, 16, 32},
-		[GL_PIPE_MATMUL_Q5_1_REPACKED]	 = {"matmul_q5_1_repacked", gl_shader_matmul_q5_1_src,
+		[GL_PIPE_MATMUL_Q5_1_REPACKED]	 = {"matmul_q5_1_repacked", gl_shader_matmul_legacy_src,
 											GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ,
 											GGML_TYPE_Q5_1_REPACKED, 16, 32},
 		[GL_PIPE_MATMUL_Q4_0_REPACKED_TILED]   = {"matmul_q4_0_repacked_tiled",
-												  gl_shader_matmul_q4_0_src,
+												  gl_shader_matmul_legacy_src,
 												  GL_PIPE_F_MATMUL_WG |
 													  GL_PIPE_F_TILED | GL_PIPE_F_REPACKED_LANE |
 													  GL_PIPE_F_USES_XQ,
 												  UINT32_MAX, 8, 32},
 		[GL_PIPE_MATMUL_Q8_0_REPACKED_TILED]   = {"matmul_q8_0_repacked_tiled",
-												  gl_shader_matmul_q8_0_src,
+												  gl_shader_matmul_legacy_src,
 												  GL_PIPE_F_MATMUL_WG |
 													  GL_PIPE_F_TILED | GL_PIPE_F_REPACKED_LANE |
 													  GL_PIPE_F_USES_XQ,
 												  UINT32_MAX, 32, 32},
 		[GL_PIPE_MATMUL_IQ4_NL_REPACKED_TILED] = {"matmul_iq4_nl_repacked_tiled",
-												  gl_shader_matmul_q4_0_src,
+												  gl_shader_matmul_legacy_src,
 												  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_TILED |
 													  GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_USES_XQ |
 													  GL_PIPE_F_IQ4NL_LUT,
@@ -1592,7 +1603,7 @@ static status_code gl_init(backend *self, int device_index) {
 									  GL_PIPE_F_MM | GL_PIPE_F_USES_XQ, UINT32_MAX, GL_MM_TILE, 32},
 		[GL_PIPE_MATMUL_MM_Q8_0]   = {"matmul_mm_q8_0", gl_shader_matmul_mm_src,
 									  GL_PIPE_F_MM | GL_PIPE_F_USES_XQ, UINT32_MAX, GL_MM_TILE, 32},
-		[GL_PIPE_MATMUL_F32_ACT] = {"matmul_f32_act", gl_shader_matmul_f32_src, GL_PIPE_F_FUSED_ACT,
+		[GL_PIPE_MATMUL_F32_ACT] = {"matmul_f32_act", gl_shader_matmul_dense_src, GL_PIPE_F_FUSED_ACT,
 									UINT32_MAX, 4, 0},
 		[GL_PIPE_QUANTIZE_X_NORM] = {"rmsnorm_quantize", gl_shader_quantize_x_src, 0, UINT32_MAX, 1,
 									 0},
@@ -1618,10 +1629,23 @@ static status_code gl_init(backend *self, int device_index) {
 		{GL_PIPE_EMBD_LOOKUP_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16_TILED, "BF16"},
+		{GL_PIPE_MATMUL_F32, "F32"},
+		{GL_PIPE_MATMUL_F32_TILED, "F32"},
+		{GL_PIPE_MATMUL_F32_ACT, "F32"},
 		{GL_PIPE_MATMUL_IQ2_S, "IQ2_S"},
 		{GL_PIPE_MATMUL_IQ3_XXS, "IQ3_XXS"},
+		{GL_PIPE_MATMUL_IQ4_XS, "IQ4_XS"},
 		{GL_PIPE_MATMUL_Q5_K, "Q5K"},
 		{GL_PIPE_MATMUL_Q5_K_REPACKED, "Q5K"},
+		{GL_PIPE_MATMUL_Q6_K, "Q6_K"},
+		{GL_PIPE_MATMUL_Q6_K_REPACKED, "Q6_K"},
+		{GL_PIPE_MATMUL_Q4_0, "Q4_0"},
+		{GL_PIPE_MATMUL_Q4_0_TILED, "Q4_0"},
+		{GL_PIPE_MATMUL_Q4_0_REPACKED, "Q4_0"},
+		{GL_PIPE_MATMUL_Q4_0_REPACKED_TILED, "Q4_0"},
+		{GL_PIPE_MATMUL_Q8_0, "Q8_0"},
+		{GL_PIPE_MATMUL_Q8_0_REPACKED, "Q8_0"},
+		{GL_PIPE_MATMUL_Q8_0_REPACKED_TILED, "Q8_0"},
 		{GL_PIPE_MATMUL_Q4_1, "Q4_1"},
 		{GL_PIPE_MATMUL_Q4_1_TILED, "Q4_1"},
 		{GL_PIPE_MATMUL_Q4_1_REPACKED, "Q4_1"},
@@ -1660,7 +1684,7 @@ static status_code gl_init(backend *self, int device_index) {
 			xfree(tuned_src);
 			tuned_src = with_repacked;
 		}
-		if (p->has_dot && defs[i].src == gl_shader_matmul_q8_0_src) {
+		if (p->has_dot && strncmp(defs[i].name, "matmul_q8_0", 11) == 0) {
 			char *with_dot =
 				gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "HAS_DOT", 1);
 			if (!with_dot) {
@@ -4007,8 +4031,12 @@ static gl_pipeline *gl_matmul_batch_pipe(gl_priv *p, gl_pipeline *pipe, int m) {
 	for (size_t i = 0; m >= GL_MM_MIN_M && !gl_is_mali(&p->ctx) && i < ARRAY_LEN(mm_pipes); i++)
 		if (pipe == &p->pipes[mm_pipes[i][0]] && p->pipes[mm_pipes[i][1]].program)
 			return &p->pipes[mm_pipes[i][1]];
+	size_t name_len = strlen(pipe->name);
 	for (int i = 0; i < GL_PIPE_COUNT; i++) {
 		if (!(p->pipes[i].flags & GL_PIPE_F_TILED) || p->pipes[i].src != pipe->src)
+			continue;
+		if (strncmp(p->pipes[i].name, pipe->name, name_len) != 0 ||
+			strcmp(p->pipes[i].name + name_len, "_tiled") != 0)
 			continue;
 		const uint32_t variant_mask = GL_PIPE_F_REPACKED | GL_PIPE_F_REPACKED_LANE | GL_PIPE_F_BF16;
 		if ((p->pipes[i].flags & variant_mask) != (pipe->flags & variant_mask))

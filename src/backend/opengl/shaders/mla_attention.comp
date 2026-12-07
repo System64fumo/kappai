@@ -47,7 +47,7 @@ shared float s_lat[TILE_T * MAX_KV_LORA];
 shared float s_sc[TILE_T];
 shared float s_e[TILE_T];
 
-float unpack16(uint bits, int wtype) {
+float unpack16_w(uint bits, int wtype) {
 	if (wtype == 1)
 		return unpackHalf2x16(bits).x;
 	return uintBitsToFloat(bits << 16u);
@@ -57,14 +57,14 @@ float wq(uint e) {
 	if (u_kwtype == 0)
 		return k_b[e];
 	uint word = floatBitsToUint(k_b[e >> 1u]);
-	return unpack16((word >> ((e & 1u) * 16u)) & 0xFFFFu, u_kwtype);
+	return unpack16_w((word >> ((e & 1u) * 16u)) & 0xFFFFu, u_kwtype);
 }
 
 float wv(uint e) {
 	if (u_vwtype == 0)
 		return v_b[e];
 	uint word = floatBitsToUint(v_b[e >> 1u]);
-	return unpack16((word >> ((e & 1u) * 16u)) & 0xFFFFu, u_vwtype);
+	return unpack16_w((word >> ((e & 1u) * 16u)) & 0xFFFFu, u_vwtype);
 }
 
 void main() {
