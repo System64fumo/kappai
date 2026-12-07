@@ -1,5 +1,5 @@
 #include "backend/cpu/common.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "test_core.h"
 #include "threadpool.h"
 

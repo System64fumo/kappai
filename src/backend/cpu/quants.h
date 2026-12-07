@@ -2,8 +2,8 @@
 #define QUANTS_H
 
 #include "../../common.h"
+#include "backend/cpu/scalar/numeric.h"
 #include "loader/gguf.h"
-#include "numeric.h"
 #include <math.h>
 
 #define Q8_0_REPACKED_ROWS 8
@@ -68,7 +68,6 @@
 #define Q5_K_REPACKED_ROWS 8
 #define Q5_K_REPACKED_OFF_D 0
 #define Q5_K_REPACKED_OFF_DMIN 16
-#define Q5_K_REPACKED_OFF_SCALES 32
 #define Q5_K_REPACKED_OFF_SE 32
 #define Q5_K_REPACKED_OFF_QH 160
 #define Q5_K_REPACKED_OFF_QS 416
@@ -210,7 +209,69 @@ typedef struct {
 	size_t q8_buf_elems;
 } quant_scratch;
 
-float				   f16_to_f32(uint16_t h);
+float cpu_generic_f16_to_f32(uint16_t h);
+float cpu_generic_bf16_to_f32(uint16_t h);
+void  cpu_generic_f32_to_f16_row(const float *src, uint16_t *dst, int n);
+void  cpu_generic_scale_f32(float *x, float s, int n);
+void  cpu_generic_add_scale_f32(float *x, const float *y, float s, int n);
+void  cpu_generic_gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay,
+									  float ks, int n);
+void  cpu_generic_gdn_update_accum_f32(float *restrict row, float *restrict y,
+									   const float *restrict delta, float ks, float qs, int n);
+void  cpu_generic_gdn_out_norm_f32(float *restrict y, const float *restrict norm_w,
+								   const float *restrict z, float inv_rms, int n);
+void  cpu_generic_dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst);
+
+float f16_to_f32(uint16_t h);
+typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
+
+static const int8_t kvalues_iq4nl[16] = {
+	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+static const int8_t iq3_xxs_repacked_decode[16] = {
+	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
+};
+
+static const int8_t iq2_repacked_decode[16] = {
+	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+typedef iq3_s_block iq3s_block;
+
+static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+static const int8_t iq3_s_repacked_decode[16] = {
+	1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15,
+};
+
+#define MATMUL_Q8_F32(name, xq_t, qk, quantize_fn, qonly_fn)                                       \
+	void matmul_##name##_f32(const void *w, const float *restrict x, float *restrict y, int n,     \
+							 int k, quant_scratch *qs) {                                           \
+		int blocks_per_row = k / (qk);                                                             \
+		quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(xq_t));                           \
+		xq_t *xq = qs->q8_buf;                                                                     \
+		quantize_fn(x, xq, k);                                                                     \
+		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
+	}
+
+#define MATMUL_REPACKED_QX_BATCH(name, xq_t, rows_fn)                                              \
+	void matmul_##name##_qonly_f32(const void *w, const xq_t *restrict xq,                         \
+								   size_t	   xq_row_stride_blocks, float *restrict y,            \
+								   int y_row_stride, int n, int k, int m) {                        \
+		for (int t = 0; t < m; t++)                                                                \
+			rows_fn(w, xq + (size_t)t * xq_row_stride_blocks, y + (size_t)t * y_row_stride, 0, n,  \
+					k);                                                                            \
+	}
+
+#define Q4_K_REPACKED_ROW_BYTES (Q4_K_REPACKED_GROUP_BYTES / Q4_K_REPACKED_ROWS)
+
+#define Q5_K_REPACKED_ROW_BYTES (Q5_K_REPACKED_GROUP_BYTES / Q5_K_REPACKED_ROWS)
+
 static inline uint16_t f32_to_f16(float f) {
 	return num_f32_to_f16(f);
 }
@@ -243,7 +304,6 @@ void dequant_bf16_row(const void *src, int n, float *dst);
 
 void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *dst);
 
-typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
 float rmsnorm_sum_sq(const float *x, int n);
@@ -569,46 +629,13 @@ static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t
 	}
 }
 
-static const int8_t kvalues_iq4nl[16] = {
-	-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-};
-
-static const int8_t iq3_xxs_repacked_decode[16] = {
-	4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
-};
-
 static inline uint8_t iq3_xxs_repacked_code(int v) {
 	return (uint8_t)(((((v < 0) ? -v : v) - 4) >> 3) | ((v < 0) ? 8 : 0));
 }
-
-static const int8_t iq2_repacked_decode[16] = {
-	8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-};
 
 static inline uint8_t iq2_repacked_code(int v) {
 	const int a = (v < 0) ? -v : v;
 	return (uint8_t)(((a == 8) ? 0 : (a == 25) ? 1 : 2) | ((v < 0) ? 4 : 0));
 }
-
-typedef iq3_s_block iq3s_block;
-
-static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-
-static const int8_t iq3_s_repacked_decode[16] = {
-	1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15,
-};
-
-#define MATMUL_Q8_F32(name, xq_t, qk, quantize_fn, qonly_fn)                                       \
-	void matmul_##name##_f32(const void *w, const float *restrict x, float *restrict y, int n,     \
-							 int k, quant_scratch *qs) {                                           \
-		int blocks_per_row = k / (qk);                                                             \
-		quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(xq_t));                           \
-		xq_t *xq = qs->q8_buf;                                                                     \
-		quantize_fn(x, xq, k);                                                                     \
-		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
-	}
-
-#define Q4_K_REPACKED_ROW_BYTES (Q4_K_REPACKED_GROUP_BYTES / Q4_K_REPACKED_ROWS)
-#define Q5_K_REPACKED_ROW_BYTES (Q5_K_REPACKED_GROUP_BYTES / Q5_K_REPACKED_ROWS)
 
 #endif

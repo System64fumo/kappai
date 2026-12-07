@@ -5,12 +5,10 @@
 #include "kvcache.h"
 #include "model.h"
 #include "moe/moe_stream.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "threadpool.h"
 
 #include <math.h>
-
-#define MOE_MAX_DIM_STACK 8192
 
 static status_code moe_matmul_maybe_qonly(moe_expert_ctx *cx, const float *w, uint32_t wt,
 										  const float *xb, float *out, int n_out, int tid) {

@@ -19,10 +19,33 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #if HAVE_MALLOC
 #include <malloc.h>
 #endif
+
+typedef struct {
+	void   *ptr;
+	size_t	size;
+	uint8_t cls;
+	uint8_t state;
+	bool	mapped;
+} mem_entry;
+
+enum {
+	MEM_ENTRY_EMPTY = 0,
+	MEM_ENTRY_USED,
+	MEM_ENTRY_TOMB,
+};
+
+static mem_entry	  *g_mem_entries;
+static size_t		   g_mem_cap;
+static size_t		   g_mem_used;
+static size_t		   g_mem_tombs;
+static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t  g_mem_class_bytes[3];
+static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
 
 int mkdir_p(const char *path, char *err, size_t errlen) {
 	char tmp[PATH_MAX];
@@ -87,28 +110,6 @@ void oom_abort(size_t bytes) {
 #endif
 	abort();
 }
-
-typedef struct {
-	void   *ptr;
-	size_t	size;
-	uint8_t cls;
-	uint8_t state;
-	bool	mapped;
-} mem_entry;
-
-enum {
-	MEM_ENTRY_EMPTY = 0,
-	MEM_ENTRY_USED,
-	MEM_ENTRY_TOMB,
-};
-
-static mem_entry	  *g_mem_entries;
-static size_t		   g_mem_cap;
-static size_t		   g_mem_used;
-static size_t		   g_mem_tombs;
-static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic size_t  g_mem_class_bytes[3];
-static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
 
 static size_t mem_alloc_size(void *p, size_t requested) {
 #if HAVE_MALLOC
@@ -449,6 +450,22 @@ const char *path_basename(const char *path) {
 	return slash ? slash + 1 : path;
 }
 
+bool str_has_suffix(const char *s, const char *suffix) {
+	if (!s || !suffix)
+		return false;
+	size_t ls = strlen(s);
+	size_t lx = strlen(suffix);
+	return ls >= lx && memcmp(s + ls - lx, suffix, lx) == 0;
+}
+
+bool str_has_suffix_ci(const char *s, const char *suffix) {
+	if (!s || !suffix)
+		return false;
+	size_t ls = strlen(s);
+	size_t lx = strlen(suffix);
+	return ls >= lx && strcasecmp(s + ls - lx, suffix) == 0;
+}
+
 str_span span_trim(const char *s, size_t len) {
 	while (len > 0 && isspace((unsigned char)*s)) {
 		s++;
@@ -458,6 +475,18 @@ str_span span_trim(const char *s, size_t len) {
 		len--;
 	str_span sp = {s, len};
 	return sp;
+}
+
+bool kv_line_parse(const char *line, str_span *key, str_span *val) {
+	str_span sp = span_trim(line, strlen(line));
+	if (sp.len == 0 || sp.p[0] == '#' || sp.p[0] == ';' || sp.p[0] == '[')
+		return false;
+	const char *eq = memchr(sp.p, '=', sp.len);
+	if (!eq)
+		return false;
+	*key = span_trim(sp.p, (size_t)(eq - sp.p));
+	*val = span_trim(eq + 1, sp.len - (size_t)(eq - sp.p) - 1);
+	return true;
 }
 
 size_t marker_tail_len(const char *s, size_t len, const char *marker) {

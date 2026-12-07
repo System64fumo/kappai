@@ -196,14 +196,6 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 	}
 	if (dim % qt->block != 0)
 		return;
-	if (!test_type_per_row(qt->type)) {
-		char label[128];
-		snprintf(label, sizeof(label), "%s embd_lookup dim=%d (skip)", qt->name, dim);
-		record_result(OPFAM_EMBD_LOOKUP, label, V_SKIP,
-					  "group-repacked type has no per-row lookup");
-		return;
-	}
-
 	seed_test_rng((0xC0FFEEULL * (qt->type + 1)) + ((uint64_t)dim * 17));
 	void *blocks = test_make_weight(ref, qt, vocab, dim, NULL);
 	if (!blocks) {
@@ -236,6 +228,19 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 	tgt->buffer_alloc_scratch(tgt, (size_t)dim * sizeof(float), &out_tgt);
 	float *y_ref = xmalloc((size_t)dim * sizeof(float));
 	float *y_got = xmalloc((size_t)dim * sizeof(float));
+	if (n_tok > 0 &&
+		tgt->embd_lookup(tgt, &w_tgt, qt->type, tokens[0], dim, &out_tgt) == ERR_UNSUPPORTED) {
+		char label[128];
+		snprintf(label, sizeof(label), "%s embd_lookup dim=%d (skip)", qt->name, dim);
+		record_result(OPFAM_EMBD_LOOKUP, label, V_SKIP, "missing native implementation");
+		xfree(y_ref);
+		xfree(y_got);
+		ref->buffer_free(ref, &w_ref);
+		ref->buffer_free(ref, &out_ref);
+		tgt->buffer_free(tgt, &w_tgt);
+		tgt->buffer_free(tgt, &out_tgt);
+		return;
+	}
 	for (int ti = 0; ti < n_tok; ti++) {
 		int token = tokens[ti];
 		ref->embd_lookup(ref, &w_ref, qt->type, token, dim, &out_ref);

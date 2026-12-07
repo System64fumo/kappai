@@ -660,101 +660,45 @@ status_code test_repack(backend *b, uint32_t src_type, const void *src, void *ds
 	return b->repack_weight(b, src_type, src, dst, n_rows, k);
 }
 
+typedef struct {
+	uint32_t repacked;
+	uint32_t base;
+} test_repack_type;
+
+static const test_repack_type TEST_REPACK_TYPES[] = {
+	{GGML_TYPE_Q4_0_REPACKED, GGML_TYPE_Q4_0},		 {GGML_TYPE_Q8_0_REPACKED, GGML_TYPE_Q8_0},
+	{GGML_TYPE_IQ4_NL_REPACKED, GGML_TYPE_IQ4_NL},	 {GGML_TYPE_IQ3_S_REPACKED, GGML_TYPE_IQ3_S},
+	{GGML_TYPE_Q4_K_REPACKED, GGML_TYPE_Q4_K},		 {GGML_TYPE_Q5_K_REPACKED, GGML_TYPE_Q5_K},
+	{GGML_TYPE_Q6_K_REPACKED, GGML_TYPE_Q6_K},		 {GGML_TYPE_Q4_1_REPACKED, GGML_TYPE_Q4_1},
+	{GGML_TYPE_Q5_0_REPACKED, GGML_TYPE_Q5_0},		 {GGML_TYPE_Q5_1_REPACKED, GGML_TYPE_Q5_1},
+	{GGML_TYPE_IQ2_XXS_REPACKED, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_S_REPACKED, GGML_TYPE_IQ2_S},
+	{GGML_TYPE_IQ3_XXS_REPACKED, GGML_TYPE_IQ3_XXS}, {GGML_TYPE_IQ4_XS_REPACKED, GGML_TYPE_IQ4_XS},
+};
+
+static const test_repack_type *test_repack_type_for(uint32_t type) {
+	for (size_t i = 0; i < ARRAY_LEN(TEST_REPACK_TYPES); i++)
+		if (TEST_REPACK_TYPES[i].repacked == type)
+			return &TEST_REPACK_TYPES[i];
+	return NULL;
+}
+
 int test_repack_base_type(uint32_t type, uint32_t *base_type_out) {
-	switch (type) {
-	case GGML_TYPE_Q4_0_REPACKED:
-		*base_type_out = GGML_TYPE_Q4_0;
-		return 1;
-	case GGML_TYPE_Q8_0_REPACKED:
-		*base_type_out = GGML_TYPE_Q8_0;
-		return 1;
-	case GGML_TYPE_IQ4_NL_REPACKED:
-		*base_type_out = GGML_TYPE_IQ4_NL;
-		return 1;
-	case GGML_TYPE_IQ3_S_REPACKED:
-		*base_type_out = GGML_TYPE_IQ3_S;
-		return 1;
-	case GGML_TYPE_Q4_K_REPACKED:
-		*base_type_out = GGML_TYPE_Q4_K;
-		return 1;
-	case GGML_TYPE_Q5_K_REPACKED:
-		*base_type_out = GGML_TYPE_Q5_K;
-		return 1;
-	case GGML_TYPE_Q6_K_REPACKED:
-		*base_type_out = GGML_TYPE_Q6_K;
-		return 1;
-	case GGML_TYPE_Q4_1_REPACKED:
-		*base_type_out = GGML_TYPE_Q4_1;
-		return 1;
-	case GGML_TYPE_Q5_0_REPACKED:
-		*base_type_out = GGML_TYPE_Q5_0;
-		return 1;
-	case GGML_TYPE_Q5_1_REPACKED:
-		*base_type_out = GGML_TYPE_Q5_1;
-		return 1;
-	case GGML_TYPE_IQ2_XXS_REPACKED:
-		*base_type_out = GGML_TYPE_IQ2_XXS;
-		return 1;
-	case GGML_TYPE_IQ2_S_REPACKED:
-		*base_type_out = GGML_TYPE_IQ2_S;
-		return 1;
-	case GGML_TYPE_IQ3_XXS_REPACKED:
-		*base_type_out = GGML_TYPE_IQ3_XXS;
-		return 1;
-	case GGML_TYPE_IQ4_XS_REPACKED:
-		*base_type_out = GGML_TYPE_IQ4_XS;
-		return 1;
-	default:
-		*base_type_out = type;
-		return 0;
-	}
+	const test_repack_type *info = test_repack_type_for(type);
+	*base_type_out				 = info ? info->base : type;
+	return info != NULL;
 }
 
 int test_repack_n_align(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q4_0_REPACKED:
-	case GGML_TYPE_Q8_0_REPACKED:
-	case GGML_TYPE_IQ4_NL_REPACKED:
-	case GGML_TYPE_IQ3_S_REPACKED:
-	case GGML_TYPE_Q4_K_REPACKED:
-	case GGML_TYPE_Q5_K_REPACKED:
-	case GGML_TYPE_Q6_K_REPACKED:
-	case GGML_TYPE_Q4_1_REPACKED:
-	case GGML_TYPE_Q5_0_REPACKED:
-	case GGML_TYPE_Q5_1_REPACKED:
-	case GGML_TYPE_IQ2_XXS_REPACKED:
-	case GGML_TYPE_IQ2_S_REPACKED:
-	case GGML_TYPE_IQ3_XXS_REPACKED:
-	case GGML_TYPE_IQ4_XS_REPACKED:
-		return 8;
-	default:
-		return 1;
-	}
+	return test_repack_type_for(type) ? 8 : 1;
 }
 
-int test_type_per_row(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q4_0_REPACKED:
-	case GGML_TYPE_Q8_0_REPACKED:
-	case GGML_TYPE_IQ4_NL_REPACKED:
-	case GGML_TYPE_IQ3_S_REPACKED:
-	case GGML_TYPE_Q4_1_REPACKED:
-	case GGML_TYPE_Q5_0_REPACKED:
-	case GGML_TYPE_Q5_1_REPACKED:
-	case GGML_TYPE_IQ2_XXS_REPACKED:
-	case GGML_TYPE_IQ2_S_REPACKED:
-	case GGML_TYPE_IQ3_XXS_REPACKED:
-	case GGML_TYPE_IQ4_XS_REPACKED:
-		return 0;
-	default:
-		return 1;
-	}
-}
-
-void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes) {
+static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows, int k,
+								   size_t *out_bytes, void **base_out) {
 	int bpr = k / qt->block;
 
 	uint32_t base_type;
+	if (base_out)
+		*base_out = NULL;
 	if (test_repack_base_type(qt->type, &base_type)) {
 		int	   n_pad	  = (n_rows + 7) & ~7;
 		size_t base_bytes = ggml_row_size(base_type, (size_t)k) / (size_t)bpr;
@@ -771,7 +715,10 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 				*out_bytes = 0;
 			return NULL;
 		}
-		xfree(base);
+		if (base_out)
+			*base_out = base;
+		else
+			xfree(base);
 		if (out_bytes)
 			*out_bytes = bytes;
 		return buf;
@@ -809,6 +756,15 @@ void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size
 	if (out_bytes)
 		*out_bytes = bytes;
 	return buf;
+}
+
+void *test_make_weight(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes) {
+	return test_make_weight_impl(b, qt, n_rows, k, out_bytes, NULL);
+}
+
+void *test_make_weight_base(backend *b, const qtype_info *qt, int n_rows, int k, size_t *out_bytes,
+							void **base_out) {
+	return test_make_weight_impl(b, qt, n_rows, k, out_bytes, base_out);
 }
 
 const qtype_info QTYPES[] = {

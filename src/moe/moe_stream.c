@@ -8,7 +8,7 @@
 #include "model.h"
 #include "moe/moe_common.h"
 #include "moe/moe_tier.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "profile.h"
 #include "threadpool.h"
 

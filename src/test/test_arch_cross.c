@@ -12,10 +12,10 @@
 
 typedef struct {
 	const char *name;
-	model_arch	arch;
 	const char *(*fixture_path)(void);
 	void (*build)(const char *path, const tsg_arch_spec *spec);
-	int n_layers;
+	model_arch arch;
+	int		   n_layers;
 } cross_arch;
 
 static const char *fixture_llama(void) {
@@ -31,15 +31,15 @@ static const char *fixture_glm_dsa(void) {
 }
 
 static const cross_arch CROSS_ARCHS[] = {
-	{"llama", ARCH_LLAMA, fixture_llama, NULL, 0},
-	{"lfm2", ARCH_LFM2, fixture_lfm2, NULL, 0},
-	{"glm-dsa", ARCH_GLM_DSA, fixture_glm_dsa, NULL, 0},
-	{"gemma4", ARCH_GEMMA4, NULL, tsg_build_gemma4, 6},
-	{"gemma4-moe", ARCH_GEMMA4_MOE, NULL, tsg_build_gemma4_moe, 6},
-	{"qwen35", ARCH_QWEN35, NULL, tsg_build_qwen35, 4},
-	{"lfm3", ARCH_LFM3, NULL, tsg_build_lfm3, 6},
-	{"glm5-next", ARCH_GLM5_NEXT, NULL, tsg_build_glm5_next, 4},
-	{"qwen3vl", ARCH_QWEN3VL, NULL, tsg_build_qwen3vl, 3},
+	{"llama", fixture_llama, NULL, ARCH_LLAMA, 0},
+	{"lfm2", fixture_lfm2, NULL, ARCH_LFM2, 0},
+	{"glm-dsa", fixture_glm_dsa, NULL, ARCH_GLM_DSA, 0},
+	{"gemma4", NULL, tsg_build_gemma4, ARCH_GEMMA4, 6},
+	{"gemma4-moe", NULL, tsg_build_gemma4_moe, ARCH_GEMMA4_MOE, 6},
+	{"qwen35", NULL, tsg_build_qwen35, ARCH_QWEN35, 4},
+	{"lfm3", NULL, tsg_build_lfm3, ARCH_LFM3, 6},
+	{"glm5-next", NULL, tsg_build_glm5_next, ARCH_GLM5_NEXT, 4},
+	{"qwen3vl", NULL, tsg_build_qwen3vl, ARCH_QWEN3VL, 3},
 };
 
 static int		   cross_wide_dims;

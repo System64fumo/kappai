@@ -120,6 +120,8 @@ void copy_weight_chunked(void *dst, const void *src, size_t bytes, int release_s
 size_t		str_lcp_len(const char *a, const char *b);
 const char *str_find_n(const char *s, size_t len, const char *needle, size_t needle_len);
 const char *path_basename(const char *path);
+bool		str_has_suffix(const char *s, const char *suffix);
+bool		str_has_suffix_ci(const char *s, const char *suffix);
 
 typedef struct {
 	uintptr_t start;
@@ -161,6 +163,7 @@ typedef struct {
 } str_span;
 
 str_span span_trim(const char *s, size_t len);
+bool	 kv_line_parse(const char *line, str_span *key, str_span *val);
 size_t	 marker_tail_len(const char *s, size_t len, const char *marker);
 
 typedef struct {

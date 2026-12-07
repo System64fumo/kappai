@@ -9,7 +9,7 @@
 #include "moe/moe_common.h"
 #include "moe/moe_exec.h"
 #include "moe/moe_stream.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "recipe.h"
 #include "recipe/capability.h"
 #include "recipe/graph.h"

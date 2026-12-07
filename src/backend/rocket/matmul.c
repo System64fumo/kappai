@@ -2,6 +2,125 @@
 #include "loader/repack.h"
 #include "rocket.h"
 
+typedef struct {
+	const rkt_weight  *w;
+	rkt_quant		  *q;
+	const tensor_desc *desc;
+	backend			  *host;
+	int				   only_core;
+	int				   kt_lo;
+	int				   kt_hi;
+} quant_job;
+
+typedef enum {
+	QUANT_ACT_NONE = 0,
+	QUANT_ACT_Q8_0 = 1,
+	QUANT_ACT_Q8_1 = 2,
+	QUANT_ACT_Q8_K = 3,
+} quant_act_class;
+
+typedef struct {
+	int group;
+	int bits;
+	int act_class;
+	int has_bias;
+} quant_spec;
+
+typedef struct {
+	const rkt_bo   *in;
+	const rkt_bo   *out;
+	const rkt_bo   *reg;
+	const uint32_t *n_ops;
+} quant_io;
+
+typedef struct {
+	const quant_io *io;
+	int				task;
+} quant_job_task;
+
+typedef struct {
+	const float	   *f32;
+	const uint16_t *f16;
+} quant_src;
+
+typedef struct {
+	const rkt_weight *w;
+	const quant_src	 *x;
+	const float		 *s_act;
+	float			 *sums;
+	const float		 *gamma;
+	const float		 *row_scale;
+	uint8_t			 *packed;
+	int				  tokens;
+	int				  bits;
+} quant_pack_job;
+
+typedef struct {
+	const rkt_quant *q;
+	const uint8_t	*tile;
+	const float		*s_act;
+	const float		*sum_a;
+	float			*y;
+	size_t			 tile_stride;
+	int				 n;
+	int				 m;
+	int				 r0;
+	int				 col_blocks;
+	int				 kt_lo;
+	int				 kt_count;
+	int				 accumulate;
+	int				 chain;
+	const float		*residual;
+} quant_reduce_job;
+
+typedef struct {
+	rkt_priv	*p;
+	rkt_weight **ws;
+	quant_io (*io)[RKT_MAX_CORES];
+	uint8_t	   *packed[2];
+	size_t		input_bytes;
+	int			count;
+	int			core;
+	int			submitted;
+	status_code status;
+} quant_core_submit;
+
+typedef struct {
+	int i;
+	int t;
+} quant_wave_task;
+
+typedef struct {
+	float	*s_act;
+	float	*sum;
+	uint8_t *packed[2];
+} quant_act_buf;
+
+typedef struct {
+	const rkt_weight *w;
+	const float		 *x;
+	float			 *y;
+	int				  row0;
+	int				  n;
+	int				  m;
+} quant_cpu_job;
+
+#define RKT_NPU_MAX_CONSECUTIVE_FAILURES 3
+
+typedef struct {
+	const rkt_priv	  *p;
+	const rkt_pending *pd;
+	int				   bank;
+	int				   status;
+} collect_drain;
+
+typedef struct {
+	rkt_priv *p;
+	int		  bank;
+	int		  core;
+	int		  err;
+} core_submit;
+
 static int quant_ncols(const rkt_quant_core *wc, int nt) {
 	int rest = wc->n - nt * RKT_QUANT_NTILE;
 	return rest < RKT_QUANT_NTILE ? rest : RKT_QUANT_NTILE;
@@ -171,16 +290,6 @@ static int quant_token_rows(const rkt_quant *q, int tokens) {
 	return (q->bits == 4 ? 2 : 1) * tokens;
 }
 
-typedef struct {
-	const rkt_weight  *w;
-	rkt_quant		  *q;
-	const tensor_desc *desc;
-	backend			  *host;
-	int				   only_core;
-	int				   kt_lo;
-	int				   kt_hi;
-} quant_job;
-
 static float quant_refine_scale_i4(const float *x, int n, float scale) {
 	const float32x4_t lo = vdupq_n_f32(-8.0f), hi = vdupq_n_f32(7.0f);
 	const float32x4_t vinv = vdupq_n_f32(1.0f / scale);
@@ -253,20 +362,6 @@ static int source_min_codes(const uint8_t *blk, uint32_t type, float *d_out, flo
 	*m_out = m;
 	return 1;
 }
-
-typedef enum {
-	QUANT_ACT_NONE = 0,
-	QUANT_ACT_Q8_0 = 1,
-	QUANT_ACT_Q8_1 = 2,
-	QUANT_ACT_Q8_K = 3,
-} quant_act_class;
-
-typedef struct {
-	int group;
-	int bits;
-	int act_class;
-	int has_bias;
-} quant_spec;
 
 static quant_act_class ref_activation_class(uint32_t type) {
 	switch (type) {
@@ -621,18 +716,6 @@ status_code rkt_quant_build_best(rkt_priv *p, rkt_weight *w, const tensor_desc *
 	return quant_build(p, w, desc, &spec);
 }
 
-typedef struct {
-	const rkt_bo   *in;
-	const rkt_bo   *out;
-	const rkt_bo   *reg;
-	const uint32_t *n_ops;
-} quant_io;
-
-typedef struct {
-	const quant_io *io;
-	int				task;
-} quant_job_task;
-
 static int quant_pf_valid(const rkt_quant_core *wc, int tokens, const rkt_quant_scratch *sc) {
 	return wc->pf_tokens == tokens && wc->pf_in_dma == (uint32_t)sc->in.dma_addr &&
 		   wc->pf_out_dma == (uint32_t)sc->out.dma_addr;
@@ -766,11 +849,6 @@ static float quant_absmax(const float *x, int n) {
 	return m;
 }
 
-typedef struct {
-	const float	   *f32;
-	const uint16_t *f16;
-} quant_src;
-
 static const float *quant_src_tile(const quant_src *src, size_t offset, int n, float *tmp) {
 	if (src->f32)
 		return src->f32 + offset;
@@ -878,18 +956,6 @@ static void quant_pack_token(const rkt_weight *w, const quant_src *x, int tk, in
 	}
 }
 
-typedef struct {
-	const rkt_weight *w;
-	const quant_src	 *x;
-	const float		 *s_act;
-	float			 *sums;
-	const float		 *gamma;
-	const float		 *row_scale;
-	uint8_t			 *packed;
-	int				  tokens;
-	int				  bits;
-} quant_pack_job;
-
 static void quant_pack_chunk(int begin, int end, int tid, void *arg) {
 	(void)tid;
 	const quant_pack_job *j = arg;
@@ -961,24 +1027,6 @@ static void quant_reduce_i8(const rkt_quant *q, const uint8_t *tile, size_t tile
 	vst1q_f32(dst, y0);
 	vst1q_f32(dst + 4, y1);
 }
-
-typedef struct {
-	const rkt_quant *q;
-	const uint8_t	*tile;
-	const float		*s_act;
-	const float		*sum_a;
-	float			*y;
-	size_t			 tile_stride;
-	int				 n;
-	int				 m;
-	int				 r0;
-	int				 col_blocks;
-	int				 kt_lo;
-	int				 kt_count;
-	int				 accumulate;
-	int				 chain;
-	const float		*residual;
-} quant_reduce_job;
 
 static void quant_reduce_chunk(int begin, int end, int tid, void *arg) {
 	(void)tid;
@@ -1052,18 +1100,6 @@ static void quant_accumulate_core(const rkt_weight *w, const rkt_bo *out_bo, int
 	}
 }
 
-typedef struct {
-	rkt_priv	*p;
-	rkt_weight **ws;
-	quant_io (*io)[RKT_MAX_CORES];
-	uint8_t	   *packed[2];
-	size_t		input_bytes;
-	int			count;
-	int			core;
-	int			submitted;
-	status_code status;
-} quant_core_submit;
-
 static int quant_core_task_count(rkt_weight **ws, int count, int core) {
 	int n_list = 0;
 	for (int i = 0; i < count; i++)
@@ -1082,11 +1118,6 @@ static status_code quant_stage_core_input(const quant_core_submit *job) {
 	}
 	return OK;
 }
-
-typedef struct {
-	int i;
-	int t;
-} quant_wave_task;
 
 static status_code quant_submit_core_wave(quant_core_submit *job, int kt_lo, int kt_hi,
 										  int second) {
@@ -1202,12 +1233,6 @@ static void quant_core_run(void *arg) {
 	if (job->status == OK)
 		job->status = quant_submit_core_tasks(job);
 }
-
-typedef struct {
-	float	*s_act;
-	float	*sum;
-	uint8_t *packed[2];
-} quant_act_buf;
 
 static status_code quant_prepare_activation(rkt_priv *p, rkt_weight **ws, int count, const float *x,
 											int tokens, const float *gamma, const float *row_scale,
@@ -1554,15 +1579,6 @@ static void quant_dequant_row(const rkt_weight *w, int row, float *dst) {
 	}
 }
 
-typedef struct {
-	const rkt_weight *w;
-	const float		 *x;
-	float			 *y;
-	int				  row0;
-	int				  n;
-	int				  m;
-} quant_cpu_job;
-
 static status_code quant_cpu_rows(void *arg, int lo, int hi) {
 	const quant_cpu_job *j	 = arg;
 	const rkt_weight	*w	 = j->w;
@@ -1802,21 +1818,12 @@ static status_code collect_task(const rkt_task *t, const float *om) {
 	return OK;
 }
 
-#define RKT_NPU_MAX_CONSECUTIVE_FAILURES 3
-
 void rkt_npu_record_failure(rkt_priv *p) {
 	if (++p->npu_consecutive_failures < RKT_NPU_MAX_CONSECUTIVE_FAILURES)
 		return;
 	p->npu_failed = 1;
 	WARN("rocket: %d consecutive npu failures, npu disabled", p->npu_consecutive_failures);
 }
-
-typedef struct {
-	const rkt_priv	  *p;
-	const rkt_pending *pd;
-	int				   bank;
-	int				   status;
-} collect_drain;
 
 static status_code collect_core(const collect_drain *d, int core) {
 	const rkt_core_queue *q	 = &d->pd->queue[core];
@@ -1883,13 +1890,6 @@ void rkt_queue_abort(rkt_priv *p) {
 	drain_all_pending(p);
 	reset_queue(p);
 }
-
-typedef struct {
-	rkt_priv *p;
-	int		  bank;
-	int		  core;
-	int		  err;
-} core_submit;
 
 static void submit_core_queue(void *arg) {
 	core_submit			 *job = arg;

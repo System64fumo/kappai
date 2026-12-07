@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <sys/socket.h>
 
-#define RPC_FRAME_HEADER 8
 #define RPC_PROBE_TIMEOUT_MS 2000
 #define RPC_CONF_FILE "rpc.conf"
 #define RPC_CONF_KEY "worker"
@@ -794,13 +793,10 @@ int rpc_endpoints_load(rpc_endpoint *out, int max) {
 	int	 n = 0;
 	char line[RPC_HOST_MAX + 64];
 	while (n < max && fgets(line, sizeof(line), fp)) {
-		str_span	sp = span_trim(line, strlen(line));
-		const char *eq = sp.len ? memchr(sp.p, '=', sp.len) : NULL;
-		if (!eq || sp.p[0] == '#' || sp.p[0] == ';')
+		str_span key, val;
+		if (!kv_line_parse(line, &key, &val))
 			continue;
-		str_span key = span_trim(sp.p, (size_t)(eq - sp.p));
-		str_span val = span_trim(eq + 1, sp.len - (size_t)(eq - sp.p) - 1);
-		char	 value[RPC_HOST_MAX + 16], err[64];
+		char value[RPC_HOST_MAX + 16], err[64];
 		if (key.len != strlen(RPC_CONF_KEY) || strncmp(key.p, RPC_CONF_KEY, key.len) != 0 ||
 			val.len >= sizeof(value))
 			continue;

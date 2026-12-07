@@ -15,6 +15,8 @@ typedef struct {
 	double theta_scale;
 } rope_table_job;
 
+static pthread_mutex_t rope_cache_mtx = PTHREAD_MUTEX_INITIALIZER;
+
 void compute_scratch_init(compute_scratch *s) {
 	memset(s, 0, sizeof(*s));
 }
@@ -74,8 +76,7 @@ typedef struct rope_entry {
 	int				   refs;
 } rope_entry;
 
-static pthread_mutex_t rope_cache_mtx = PTHREAD_MUTEX_INITIALIZER;
-static rope_entry	  *rope_cache;
+static rope_entry *rope_cache;
 
 static void rope_table_acquire(int head_dim, float theta, int n_ctx, float **cos_out,
 							   float **sin_out) {

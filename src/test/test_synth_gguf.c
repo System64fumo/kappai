@@ -1,7 +1,7 @@
 #include "test_synth_gguf.h"
 
+#include "backend/cpu/scalar/numeric.h"
 #include "loader/gguf.h"
-#include "numeric.h"
 
 #include <math.h>
 

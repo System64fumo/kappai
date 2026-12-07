@@ -1,7 +1,7 @@
 #ifndef NUMERIC_NEON_H
 #define NUMERIC_NEON_H
 
-#include "numeric.h"
+#include "backend/cpu/scalar/numeric.h"
 
 #include <arm_neon.h>
 

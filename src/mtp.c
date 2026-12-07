@@ -16,16 +16,22 @@
 #define MTP_QUEUE_MAX 1024
 #define MTP_EMA 0.2
 
-static void mtp_ema(double *v, double sample) {
-	*v = *v < 0.0 ? sample : *v + MTP_EMA * (sample - *v);
-}
-
 typedef struct {
 	int	 block;
 	bool nextn_norm;
 	bool nextn_head;
 	bool nextn_embd;
 } mtp_view;
+
+#define MTP_DEPTH_DECAY 0.97
+
+static const float mtp_conf_edge[MTP_CONF_BUCKETS - 1] = {0.5f, 0.7f, 0.85f, 0.95f};
+
+static const float mtp_conf_prior[MTP_CONF_BUCKETS] = {0.35f, 0.6f, 0.78f, 0.9f, 0.975f};
+
+static void mtp_ema(double *v, double sample) {
+	*v = *v < 0.0 ? sample : *v + MTP_EMA * (sample - *v);
+}
 
 static bool mtp_find_prefix(const gguf_ctx *g, const char **prefix) {
 	return gguf_get_str(g, "general.architecture", prefix) == OK && *prefix;
@@ -393,11 +399,6 @@ static float mtp_pick(const float *logits, int vocab, bool need_prob, int32_t *a
 		sum += expf(logits[i] - logits[best]);
 	return 1.0f / sum;
 }
-
-#define MTP_DEPTH_DECAY 0.97
-
-static const float mtp_conf_edge[MTP_CONF_BUCKETS - 1] = {0.5f, 0.7f, 0.85f, 0.95f};
-static const float mtp_conf_prior[MTP_CONF_BUCKETS]	   = {0.35f, 0.6f, 0.78f, 0.9f, 0.975f};
 
 static int mtp_conf_bucket(float prob) {
 	int b = 0;

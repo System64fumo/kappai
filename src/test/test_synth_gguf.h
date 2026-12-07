@@ -9,7 +9,6 @@
 
 #define TSG_MAGIC 0x46554747u
 #define TSG_VERSION 3u
-#define TSG_T_U32 4u
 #define TSG_T_I32 5u
 #define TSG_T_F32 6u
 #define TSG_T_BOOL 7u

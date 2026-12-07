@@ -7,7 +7,6 @@
 #define WG 256u
 #define XQ_WORDS 76u
 #define ROWS 8u
-#define THREADS_PER_ROW 32u
 
 layout(local_size_x = WG) in;
 
@@ -40,43 +39,7 @@ pc;
 
 shared float red[WG];
 
-const int IQ2_DEC[16] = int[16](8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-const int IQ3_XXS_DEC[16] =
-	int[16](4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62);
-const int IQ3_S_DEC[16] = int[16](1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15);
-const int IQ4_XS_DEC[16] =
-	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
-
-uint rd8(uint off) {
-	return (w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
-}
-
-uint rd16(uint off) {
-	return rd8(off) | (rd8(off + 1u) << 8u);
-}
-
-uint pack_code(int c0, int c1, int c2, int c3) {
-	return uint(pack32(i8vec4(int8_t(c0), int8_t(c1), int8_t(c2), int8_t(c3))));
-}
-
-int dec_code(uint c) {
-#if defined(IQ2_XXS) || defined(IQ2_S)
-	if ((c & 8u) != 0u)
-		return 0;
-	uint a = c & 3u;
-	int	 v = a == 0u ? 8 : (a == 1u ? 25 : (a == 2u ? 43 : 0));
-	return (c & 4u) != 0u ? -v : v;
-#elif defined(IQ3_XXS)
-	uint m = c & 7u;
-	int	 v = m == 7u ? 62 : int(4u + 8u * m);
-	return (c & 8u) != 0u ? -v : v;
-#elif defined(IQ3_S)
-	int v = int(1u + 2u * (c & 7u));
-	return (c & 8u) != 0u ? -v : v;
-#else
-	return IQ4_XS_DEC[c];
-#endif
-}
+#include "iq_decode.glsl"
 
 void main() {
 	uint  tid  = gl_LocalInvocationID.x;
@@ -94,33 +57,6 @@ void main() {
 			uint bi	  = sub >> 3u;
 			uint gsub = sub & 7u;
 			uint base = (row >> 3u) * (kb / 8u) * REPACKED_GROUP_BYTES + bi * REPACKED_GROUP_BYTES;
-#if defined(Q5_K)
-			uint g4 = gsub >> 1u;
-			uint hs = gsub & 1u;
-			uint qb = base + 416u + r * 128u + g4 * 32u + qd * 8u;
-			uint qh = base + 160u + r * 32u + qd * 8u;
-			int	 c[8];
-			for (uint i = 0u; i < 8u; i++) {
-				uint nib = (rd8(qb + i) >> (4u * hs)) & 0xFu;
-				uint hb	 = (rd8(qh + i) >> (2u * g4 + hs)) & 1u;
-				c[i]	 = int(nib + hb * 16u);
-			}
-			uint  wp0  = pack_code(c[0], c[1], c[2], c[3]);
-			uint  wp1  = pack_code(c[4], c[5], c[6], c[7]);
-			uint  se   = base + 32u + r * 16u + g4 * 4u + hs * 2u;
-			int	  sc   = int(rd8(se));
-			int	  mn   = int(rd8(se + 1u));
-			uint  xoff = bi * XQ_WORDS + gsub * 8u + qd * 2u;
-			int	  sum  = dotPacked4x8EXT(int(wp0), int(xq[xoff])) +
-						 dotPacked4x8EXT(int(wp1), int(xq[xoff + 1u]));
-			int	  bsum = int(xq[bi * XQ_WORDS + 65u + gsub]);
-			float d	   = half_to_float(rd16(base + r * 2u));
-			float dm   = half_to_float(rd16(base + 16u + r * 2u));
-			float dx   = uintBitsToFloat(xq[bi * XQ_WORDS + 64u]);
-			acc += dx * (d * float(sc * sum) - dm * float(mn * bsum));
-			continue;
-#endif
-#if !defined(Q5_K)
 			uint qrow = base + REPACKED_QS_OFFSET + r * 128u + gsub * 16u;
 			uint byte = qrow + (qd & 1u) * 8u;
 			int	 sh	  = int(qd >> 1u) * 4;
@@ -130,34 +66,14 @@ void main() {
 			uint wp0 = pack_code(c[0], c[1], c[2], c[3]);
 			uint wp1 = pack_code(c[4], c[5], c[6], c[7]);
 
-			uint scales = base + 16u + r * 8u;
-#if defined(IQ2_S)
-			scales = base + 16u + r * 16u + gsub * 2u + (qd >> 1u);
-#elif defined(IQ3_S)
-			scales = base + 16u + r * 4u;
-#endif
-			int sc;
-#if defined(IQ3_S)
-			uint sb = rd8(scales + (gsub >> 1u));
-			sc		= int((gsub & 1u) != 0u ? (1u + 2u * (sb >> 4u)) : (1u + 2u * (sb & 0xFu)));
-#elif defined(IQ2_S)
-			sc = int(int8_t(rd8(scales)));
-#else
-			sc = int(int8_t(rd8(scales + gsub)));
-#endif
-			uint  xoff = bi * XQ_WORDS + gsub * 8u + qd * 2u;
-			int	  sum  = dotPacked4x8EXT(int(wp0), int(xq[xoff])) +
-						 dotPacked4x8EXT(int(wp1), int(xq[xoff + 1u]));
-			float d	   = half_to_float(rd16(base + r * 2u));
-			float dx   = uintBitsToFloat(xq[bi * XQ_WORDS + 64u]);
-#if defined(IQ2_XXS) || defined(IQ2_S)
-			acc += d * 0.125 * float(sc * sum) * dx;
-#elif defined(IQ3_XXS)
-			acc += d * 0.25 * float(sc * sum) * dx;
-#else
+			uint  scales = base + 16u + r * 8u;
+			int	  sc	 = int(int8_t(rd8(scales + gsub)));
+			uint  xoff	 = bi * XQ_WORDS + gsub * 8u + qd * 2u;
+			int	  sum	 = dotPacked4x8EXT(int(wp0), int(xq[xoff])) +
+						   dotPacked4x8EXT(int(wp1), int(xq[xoff + 1u]));
+			float d		 = half_to_float(rd16(base + r * 2u));
+			float dx	 = uintBitsToFloat(xq[bi * XQ_WORDS + 64u]);
 			acc += d * float(sc * sum) * dx;
-#endif
-#endif
 		}
 	}
 

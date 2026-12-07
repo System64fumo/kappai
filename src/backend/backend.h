@@ -75,20 +75,10 @@ typedef struct {
 	int	  history_slot;
 } device_sample_params;
 
-static inline int device_sample_plan(int top_k, float top_p, float min_p, int vocab, int *k_eff) {
-	bool k_active = top_k > 0 && top_k < vocab;
-	bool filtered = top_p < 1.0f || min_p > 0.0f;
-	if (k_active) {
-		*k_eff = top_k;
-		if (top_k <= DEVICE_SAMPLE_SMALL_K)
-			return DEVICE_SAMPLE_SMALL;
-		return top_k <= DEVICE_SAMPLE_LARGE_K ? DEVICE_SAMPLE_LARGE : DEVICE_SAMPLE_NONE;
-	}
-	*k_eff = vocab < DEVICE_SAMPLE_LARGE_K ? vocab : DEVICE_SAMPLE_LARGE_K;
-	return filtered ? DEVICE_SAMPLE_LARGE : DEVICE_SAMPLE_FULL;
-}
 #define TOKEN_FROM_REG(reg) (-1 - (reg))
+
 #define TOKEN_IS_REG(token) ((token) < 0)
+
 #define TOKEN_REG_INDEX(token) (-1 - (token))
 
 typedef struct {
@@ -114,26 +104,6 @@ typedef struct {
 	float		  down_scale;
 	float		  weight;
 } moe_resident_expert;
-static inline buffer buffer_slice(const buffer *parent, size_t byte_off, size_t byte_len) {
-	buffer s   = *parent;
-	s.host_ptr = parent->host_ptr ? (const char *)parent->host_ptr + byte_off : NULL;
-	s.offset   = parent->offset + byte_off;
-	s.size	   = byte_len;
-	return s;
-}
-
-static inline buffer buffer_rows(const buffer *parent, int first, int count, size_t row_bytes) {
-	return buffer_slice(parent, (size_t)first * row_bytes, (size_t)count * row_bytes);
-}
-
-static inline buffer buffer_host_view(backend *owner, void *ptr, size_t bytes) {
-	buffer b   = {0};
-	b.handle   = ptr;
-	b.host_ptr = ptr;
-	b.size	   = bytes;
-	b.owner	   = owner;
-	return b;
-}
 
 typedef enum {
 	WCLASS_MATMUL,
@@ -155,14 +125,13 @@ typedef struct {
 	void *read_ctx;
 } tensor_desc;
 
-status_code tensor_desc_read(const tensor_desc *desc, size_t off, void *dst, size_t len);
-
 typedef enum {
 	KV_QUANT_F16 = 0,
 	KV_QUANT_Q8_0,
 } kv_quant_type;
 
 #define KV_Q8_0_BLOCK 32
+
 #define KV_Q8_0_BLOCK_BYTES 34
 
 typedef struct {
@@ -187,12 +156,6 @@ typedef struct {
 	int dst_pos;
 	int n_rows;
 } kv_shift_chunk;
-
-static inline size_t kv_row_bytes(kv_quant_type quant, int head_dim) {
-	if (quant == KV_QUANT_Q8_0)
-		return ((size_t)head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK * KV_Q8_0_BLOCK_BYTES;
-	return (size_t)head_dim * sizeof(uint16_t);
-}
 
 typedef struct {
 	char	 name[32];
@@ -301,28 +264,23 @@ typedef struct {
 	int			  height, width, in_channels, out_channels, repeats, frames_up, factor;
 } upsample_shortcut_desc;
 
-static inline float *buffer_f32(const buffer *b) {
-	return (float *)(b->handle ? (char *)b->handle + b->offset : (char *)b->host_ptr);
-}
+#define backend_host() backend_host_at(__FILE__, __LINE__, __func__)
 
-static inline int hc_mix_dim(int n_hc) {
-	return (2 + n_hc) * n_hc;
-}
+typedef enum {
+	HFB_OP_NOT_NATIVE	  = 0,
+	HFB_WEIGHT_TYPE		  = 2,
+	HFB_BUF_HOST_RESIDENT = 3,
+	HFB_CAPABILITY		  = 4,
+	HFB_ERROR			  = 5,
+} host_fallback_reason;
 
-static inline size_t hc_pre_ws_floats(const hc_pre_desc *d) {
-	return (size_t)d->n_hc * d->dim + hc_mix_dim(d->n_hc);
-}
+#define BACKEND_REGISTER(name_str, ctor_fn)                                                        \
+	static void __attribute__((constructor)) backend_autoreg_##ctor_fn(void) {                     \
+		backend_register(name_str, ctor_fn);                                                       \
+	}
 
-static inline size_t kda_ws_floats(const kda_desc *d) {
-	size_t inner = (size_t)d->n_heads * d->head_dim;
-	return 6 * inner + 2 * (size_t)d->head_dim + d->n_heads;
-}
-
-static inline size_t mla_absorbed_ws_floats(const mla_absorbed_desc *d) {
-	size_t stride = (size_t)d->pos + 1 + d->kv_lora;
-	return (size_t)d->q_lora + (size_t)d->n_heads * d->qk_head + (size_t)d->n_heads * d->kv_lora +
-		   d->kv_lora + (size_t)d->n_heads * d->v_head + (size_t)(d->n_threads + 1) * stride;
-}
+typedef void (*host_matmul_generic_fn)(const void *w, uint32_t w_type, const float *x, float *y,
+									   int n, int k);
 
 struct backend {
 	const char		*name;
@@ -584,6 +542,70 @@ struct backend {
 	const char *desc;
 };
 
+static inline int device_sample_plan(int top_k, float top_p, float min_p, int vocab, int *k_eff) {
+	bool k_active = top_k > 0 && top_k < vocab;
+	bool filtered = top_p < 1.0f || min_p > 0.0f;
+	if (k_active) {
+		*k_eff = top_k;
+		if (top_k <= DEVICE_SAMPLE_SMALL_K)
+			return DEVICE_SAMPLE_SMALL;
+		return top_k <= DEVICE_SAMPLE_LARGE_K ? DEVICE_SAMPLE_LARGE : DEVICE_SAMPLE_NONE;
+	}
+	*k_eff = vocab < DEVICE_SAMPLE_LARGE_K ? vocab : DEVICE_SAMPLE_LARGE_K;
+	return filtered ? DEVICE_SAMPLE_LARGE : DEVICE_SAMPLE_FULL;
+}
+static inline buffer buffer_slice(const buffer *parent, size_t byte_off, size_t byte_len) {
+	buffer s   = *parent;
+	s.host_ptr = parent->host_ptr ? (const char *)parent->host_ptr + byte_off : NULL;
+	s.offset   = parent->offset + byte_off;
+	s.size	   = byte_len;
+	return s;
+}
+
+static inline buffer buffer_rows(const buffer *parent, int first, int count, size_t row_bytes) {
+	return buffer_slice(parent, (size_t)first * row_bytes, (size_t)count * row_bytes);
+}
+
+static inline buffer buffer_host_view(backend *owner, void *ptr, size_t bytes) {
+	buffer b   = {0};
+	b.handle   = ptr;
+	b.host_ptr = ptr;
+	b.size	   = bytes;
+	b.owner	   = owner;
+	return b;
+}
+
+status_code tensor_desc_read(const tensor_desc *desc, size_t off, void *dst, size_t len);
+
+static inline size_t kv_row_bytes(kv_quant_type quant, int head_dim) {
+	if (quant == KV_QUANT_Q8_0)
+		return ((size_t)head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK * KV_Q8_0_BLOCK_BYTES;
+	return (size_t)head_dim * sizeof(uint16_t);
+}
+
+static inline float *buffer_f32(const buffer *b) {
+	return (float *)(b->handle ? (char *)b->handle + b->offset : (char *)b->host_ptr);
+}
+
+static inline int hc_mix_dim(int n_hc) {
+	return (2 + n_hc) * n_hc;
+}
+
+static inline size_t hc_pre_ws_floats(const hc_pre_desc *d) {
+	return (size_t)d->n_hc * d->dim + hc_mix_dim(d->n_hc);
+}
+
+static inline size_t kda_ws_floats(const kda_desc *d) {
+	size_t inner = (size_t)d->n_heads * d->head_dim;
+	return 6 * inner + 2 * (size_t)d->head_dim + d->n_heads;
+}
+
+static inline size_t mla_absorbed_ws_floats(const mla_absorbed_desc *d) {
+	size_t stride = (size_t)d->pos + 1 + d->kv_lora;
+	return (size_t)d->q_lora + (size_t)d->n_heads * d->qk_head + (size_t)d->n_heads * d->kv_lora +
+		   d->kv_lora + (size_t)d->n_heads * d->v_head + (size_t)(d->n_threads + 1) * stride;
+}
+
 static inline int backend_can_device_sample(const backend *b, int vocab, int top_k, float top_p,
 											float min_p) {
 	int k_eff;
@@ -647,27 +669,14 @@ status_code buffer_alloc_f32(backend *a, size_t floats, buffer *out);
 status_code buffer_upload_f32(backend *a, const float *host, size_t floats, buffer *out);
 void		buffer_release(buffer *b);
 
-typedef void (*host_matmul_generic_fn)(const void *w, uint32_t w_type, const float *x, float *y,
-									   int n, int k);
-
 void host_kernels_register(int priority, host_matmul_generic_fn mm);
 
 void host_matmul_generic(const void *w, uint32_t w_type, const float *x, float *y, int n, int k);
 
 backend *backend_host_at(const char *file, int line, const char *func);
-#define backend_host() backend_host_at(__FILE__, __LINE__, __func__)
-
-void backend_host_use(backend *b);
-void backend_bind_phase(unsigned phase);
-void backend_host_request(void);
-
-typedef enum {
-	HFB_OP_NOT_NATIVE	  = 0,
-	HFB_WEIGHT_TYPE		  = 2,
-	HFB_BUF_HOST_RESIDENT = 3,
-	HFB_CAPABILITY		  = 4,
-	HFB_ERROR			  = 5,
-} host_fallback_reason;
+void	 backend_host_use(backend *b);
+void	 backend_bind_phase(unsigned phase);
+void	 backend_host_request(void);
 
 void backend_report_host_fallback(const backend *device, const char *op,
 								  host_fallback_reason reason, const char *detail_fmt, ...)
@@ -682,10 +691,5 @@ backend *backend_weight_home(backend *b, weight_class wc);
 size_t		   backend_mem_available(const backend *b);
 size_t		   backend_mem_total(const backend *b);
 cpu_cache_info backend_host_cpu_info(void);
-
-#define BACKEND_REGISTER(name_str, ctor_fn)                                                        \
-	static void __attribute__((constructor)) backend_autoreg_##ctor_fn(void) {                     \
-		backend_register(name_str, ctor_fn);                                                       \
-	}
 
 #endif

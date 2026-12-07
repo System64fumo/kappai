@@ -802,6 +802,17 @@ const uint32_t ggml_iq3xxs_grid[256] = {
 	0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
 	0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04};
 
+int ggml_type_block_info(uint32_t type, size_t *block_elems, size_t *block_bytes) {
+	const ggml_type_info *info = ggml_type_lookup(type);
+	if (!info)
+		return 0;
+	if (block_elems)
+		*block_elems = info->block_elems;
+	if (block_bytes)
+		*block_bytes = info->block_size;
+	return 1;
+}
+
 size_t ggml_row_size(uint32_t t, size_t n) {
 	const ggml_type_info *info = ggml_type_lookup(t);
 	if (!info)

@@ -1,7 +1,6 @@
 #ifndef NUMERIC_GLSL
 #define NUMERIC_GLSL
 
-#extension GL_EXT_gpu_shader5 : enable
 #ifdef GL_EXT_gpu_shader5
 #define num_fma(a, b, c) fma(a, b, c)
 #else
@@ -198,6 +197,62 @@ uint float_to_half(float f) {
 
 float f32_to_f16_to_f32(float f) {
 	return half_to_float(float_to_half(f));
+}
+
+uint f32_bits(float f) {
+	return floatBitsToUint(f);
+}
+float bits_f32(uint b) {
+	return uintBitsToFloat(b);
+}
+
+uint exact_div(uint nb, uint db) {
+	uint Nn	 = (nb & 0x7FFFFFu) | 0x800000u;
+	uint Dd	 = (db & 0x7FFFFFu) | 0x800000u;
+	int	 eq	 = int((nb >> 23u) & 0xFFu) - int((db >> 23u) & 0xFFu);
+	uint M24 = 0u;
+	uint rem;
+	int	 me;
+	if (Nn >= Dd) {
+		me	= eq;
+		rem = Nn - Dd;
+	} else {
+		me	= eq - 1;
+		rem = (Nn << 1u) - Dd;
+	}
+	for (int i = 0; i < 23; i++) {
+		rem <<= 1u;
+		M24 <<= 1u;
+		if (rem >= Dd) {
+			rem -= Dd;
+			M24 |= 1u;
+		}
+	}
+	uint r2 = rem << 1u;
+	if (r2 > Dd || (r2 == Dd && (M24 & 1u) == 1u))
+		M24++;
+	if (M24 >= (1u << 23)) {
+		M24 = 0u;
+		me++;
+	}
+	int fe = me + 127;
+	if (fe >= 255)
+		return 0x7F800000u;
+	if (fe <= 0)
+		return 0u;
+	return (uint(fe) << 23u) | M24;
+}
+
+float div_r(float a, float b) {
+	return bits_f32(exact_div(f32_bits(a), f32_bits(b)));
+}
+
+int round_away(float f) {
+	float af = abs(f);
+	float tr = trunc(af);
+	float fr = af - tr;
+	float r	 = (fr >= 0.5) ? (tr + 1.0) : tr;
+	return (f < 0.0) ? -int(r) : int(r);
 }
 
 #endif

@@ -63,12 +63,34 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
-void dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
-	const q8_0_block *b = blocks;
-	for (size_t bi = 0; bi < n_blocks; bi++) {
-		float d = f16_to_f32(b[bi].d);
-		for (int j = 0; j < 32; j++)
-			dst[(bi * 32) + j] = (float)b[bi].qs[j] * d;
+static void dequant_iq3s_quad(float *y, const uint8_t *qs, const uint8_t *signs, uint8_t qh,
+							  float db) {
+	for (int l = 0; l < 4; l++) {
+		const uint8_t *grid1 =
+			(const uint8_t *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh << (8 - (2 * l))) & 256)]);
+		const uint8_t *grid2 =
+			(const uint8_t *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh << (7 - (2 * l))) & 256)]);
+
+		const uint8_t sign_byte = signs[l];
+		const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db : db;
+		const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db : db;
+		const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db : db;
+		const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db : db;
+		const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db : db;
+		const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db : db;
+		const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db : db;
+		const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db : db;
+
+		y[0] = s0 * grid1[0];
+		y[1] = s1 * grid1[1];
+		y[2] = s2 * grid1[2];
+		y[3] = s3 * grid1[3];
+		y[4] = s4 * grid2[0];
+		y[5] = s5 * grid2[1];
+		y[6] = s6 * grid2[2];
+		y[7] = s7 * grid2[3];
+
+		y += 8;
 	}
 }
 
@@ -87,173 +109,16 @@ void dequant_iq3_s_row(const void *blocks, size_t n_blocks, float *dst) {
 			const float	  db1		  = d * (1.0f + (2.0f * (scales_byte & 0xf)));
 			const float	  db2		  = d * (1.0f + (2.0f * (scales_byte >> 4)));
 
-			for (int l = 0; l < 4; l++) {
-				const uint8_t *grid1 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh[0] << (8 - (2 * l))) & 256)]);
-				const uint8_t *grid2 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh[0] << (7 - (2 * l))) & 256)]);
-
-				const uint8_t sign_byte = signs[l];
-				const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db1 : db1;
-				const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db1 : db1;
-				const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db1 : db1;
-				const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db1 : db1;
-				const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db1 : db1;
-				const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db1 : db1;
-				const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db1 : db1;
-				const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db1 : db1;
-
-				y[0] = s0 * grid1[0];
-				y[1] = s1 * grid1[1];
-				y[2] = s2 * grid1[2];
-				y[3] = s3 * grid1[3];
-				y[4] = s4 * grid2[0];
-				y[5] = s5 * grid2[1];
-				y[6] = s6 * grid2[2];
-				y[7] = s7 * grid2[3];
-
-				y += 8;
-			}
+			dequant_iq3s_quad(y, qs, signs, qh[0], db1);
+			y += 32;
 			qs += 8;
 			signs += 4;
 
-			for (int l = 0; l < 4; l++) {
-				const uint8_t *grid1 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 0] | ((qh[1] << (8 - (2 * l))) & 256)]);
-				const uint8_t *grid2 =
-					(const uint8_t
-						 *)(&ggml_iq3s_grid[qs[(2 * l) + 1] | ((qh[1] << (7 - (2 * l))) & 256)]);
-
-				const uint8_t sign_byte = signs[l];
-				const float	  s0		= (sign_byte & kmask_iq2xs[0]) ? -db2 : db2;
-				const float	  s1		= (sign_byte & kmask_iq2xs[1]) ? -db2 : db2;
-				const float	  s2		= (sign_byte & kmask_iq2xs[2]) ? -db2 : db2;
-				const float	  s3		= (sign_byte & kmask_iq2xs[3]) ? -db2 : db2;
-				const float	  s4		= (sign_byte & kmask_iq2xs[4]) ? -db2 : db2;
-				const float	  s5		= (sign_byte & kmask_iq2xs[5]) ? -db2 : db2;
-				const float	  s6		= (sign_byte & kmask_iq2xs[6]) ? -db2 : db2;
-				const float	  s7		= (sign_byte & kmask_iq2xs[7]) ? -db2 : db2;
-
-				y[0] = s0 * grid1[0];
-				y[1] = s1 * grid1[1];
-				y[2] = s2 * grid1[2];
-				y[3] = s3 * grid1[3];
-				y[4] = s4 * grid2[0];
-				y[5] = s5 * grid2[1];
-				y[6] = s6 * grid2[2];
-				y[7] = s7 * grid2[3];
-
-				y += 8;
-			}
+			dequant_iq3s_quad(y, qs, signs, qh[1], db2);
+			y += 32;
 			qh += 2;
 			qs += 8;
 			signs += 4;
-		}
-	}
-}
-
-void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq2_xxs_block *b = blocks;
-
-	uint32_t	   aux32[2];
-	const uint8_t *aux8 = (const uint8_t *)aux32;
-
-	for (size_t bi = 0; bi < n_blocks; bi++) {
-		const float d = f16_to_f32(b[bi].d);
-		float	   *y = dst + (bi * 256);
-
-		for (int ib32 = 0; ib32 < 8; ++ib32) {
-			memcpy(aux32, b[bi].qs + 4 * ib32, 8);
-			const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
-			for (int l = 0; l < 4; ++l) {
-				const uint8_t *grid	 = (const uint8_t *)&ggml_iq2xxs_grid[aux8[l]];
-				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
-				for (int j = 0; j < 8; ++j)
-					y[j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
-				y += 8;
-			}
-		}
-	}
-}
-
-void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq3_xxs_block *b = blocks;
-
-	uint32_t aux32;
-
-	for (size_t bi = 0; bi < n_blocks; bi++) {
-		const float	   d				= f16_to_f32(b[bi].d);
-		const uint8_t *qs				= b[bi].qs;
-		const uint8_t *scales_and_signs = qs + 64;
-		float		  *y				= dst + (bi * 256);
-
-		for (int ib32 = 0; ib32 < 8; ++ib32) {
-			memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
-			const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
-			for (int l = 0; l < 4; ++l) {
-				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
-				const uint8_t *grid1 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 0]];
-				const uint8_t *grid2 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 1]];
-				for (int j = 0; j < 4; ++j) {
-					y[j + 0] = db * (float)grid1[j] * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
-					y[j + 4] = db * (float)grid2[j] * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
-				}
-				y += 8;
-			}
-			qs += 8;
-		}
-	}
-}
-
-void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq2_s_block *b = blocks;
-
-	for (size_t bi = 0; bi < n_blocks; bi++) {
-		const float	   d	 = f16_to_f32(b[bi].d);
-		const uint8_t *qs	 = b[bi].qs;
-		const uint8_t *qh	 = b[bi].qh;
-		const uint8_t *signs = qs + 32;
-		float		  *y	 = dst + (bi * 256);
-
-		float db[2];
-		for (int ib32 = 0; ib32 < 8; ++ib32) {
-			db[0] = d * (0.5f + (float)(b[bi].scales[ib32] & 0xf)) * 0.25f;
-			db[1] = d * (0.5f + (float)(b[bi].scales[ib32] >> 4)) * 0.25f;
-			for (int l = 0; l < 4; ++l) {
-				const float	   dl = db[l / 2];
-				const uint8_t *grid =
-					(const uint8_t *)&ggml_iq2s_grid[qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
-				for (int j = 0; j < 8; ++j)
-					y[j] = dl * (float)grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
-				y += 8;
-			}
-			qs += 4;
-			signs += 4;
-		}
-	}
-}
-
-void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
-	const iq4_xs_block *b = blocks;
-
-	for (size_t bi = 0; bi < n_blocks; bi++) {
-		const float	   d  = f16_to_f32(b[bi].d);
-		const uint8_t *qs = b[bi].qs;
-		float		  *y  = dst + (bi * 256);
-
-		for (int ib = 0; ib < 8; ++ib) {
-			const int	sl = (b[bi].scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf;
-			const int	sh = (b[bi].scales_h >> 2 * ib) & 3;
-			const float dl = d * ((sl | (sh << 4)) - 32);
-			for (int j = 0; j < 16; ++j) {
-				y[j]	  = dl * kvalues_iq4nl[qs[j] & 0xf];
-				y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
-			}
-			y += 32;
-			qs += 16;
 		}
 	}
 }
@@ -325,18 +190,39 @@ static void matmul_qonly_dispatch(const void *w, const void *xq, size_t xq_elem,
 	}
 }
 
-void matmul_iq3_s_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-								 size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-								 int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * sizeof(iq3s_block)), (1),
-						  (matmul_qonly_row_fn)matmul_iq3_s_q8_k_qonly_f32_row);
-}
+#define MATMUL_QONLY_F32(name, xq_type, block_type, row_fn, elems)                                 \
+	void matmul_##name##_qonly_f32(const void *w, const xq_type *restrict xq,                      \
+								   size_t	   xq_row_stride_blocks, float *restrict y,            \
+								   int y_row_stride, int n, int k, int m) {                        \
+		matmul_qonly_dispatch(w, xq, sizeof(xq_type), xq_row_stride_blocks, y, y_row_stride, n, k, \
+							  m, (((size_t)k / (elems)) * sizeof(block_type)), (1),                \
+							  (matmul_qonly_row_fn)(row_fn));                                      \
+	}
 
-static void matmul_iq3_s_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													 float *restrict y, int n, int k) {
-	matmul_iq3_s_repacked_q8_k_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+#define MATMUL_QONLY_PANEL(name, xq_type, w_row_bytes, row_align, row_fn)                          \
+	void matmul_##name##_qonly_f32(const void *w, const xq_type *restrict xq,                      \
+								   size_t	   xq_row_stride_blocks, float *restrict y,            \
+								   int y_row_stride, int n, int k, int m) {                        \
+		matmul_qonly_dispatch(w, xq, sizeof(xq_type), xq_row_stride_blocks, y, y_row_stride, n, k, \
+							  m, (w_row_bytes), (row_align), (matmul_qonly_row_fn)(row_fn));       \
+	}
+
+MATMUL_QONLY_F32(iq3_s_q8_k, q8_k_block, iq3s_block, matmul_iq3_s_q8_k_qonly_f32_row, 256)
+
+#define MATMUL_ROWS_ROW(name, xq_t, rows_fn)                                                       \
+	static void matmul_##name##_qonly_f32_row(const void *w, const xq_t *restrict xq,              \
+											  float *restrict y, int n, int k) {                   \
+		rows_fn(w, xq, y, 0, n, k);                                                                \
+	}
+
+#define MATMUL_IQ_REPACKED_ROW(name, decode, factor, row_bytes, off_scales, off_qs, nscales)       \
+	static void matmul_##name##_repacked_q8_k_qonly_f32_row(                                       \
+		const void *w, const q8_k_block *restrict xq, float *restrict y, int n, int k) {           \
+		iq4b_rp_rows_range(w, xq, y, 0, n, k, decode, factor, row_bytes, off_scales, off_qs,       \
+						   nscales);                                                               \
+	}
+
+MATMUL_ROWS_ROW(iq3_s_repacked_q8_k, q8_k_block, matmul_iq3_s_repacked_q8_k_qonly_f32_rows_range)
 
 void matmul_iq3_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										  size_t	  xq_row_stride_blocks, float *restrict y,
@@ -403,283 +289,187 @@ static void iq4b_rp_rows_range(const void *w, const q8_k_block *restrict xq, flo
 	}
 }
 
-static void matmul_iq4_xs_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													  float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, kvalues_iq4nl, 1.0f, IQ4_XS_REPACKED_ROW_BYTES,
-					   IQ4_XS_REPACKED_OFF_SCALES, IQ4_XS_REPACKED_OFF_QS, 8);
-}
+MATMUL_IQ_REPACKED_ROW(iq4_xs, kvalues_iq4nl, 1.0f, IQ4_XS_REPACKED_ROW_BYTES,
+					   IQ4_XS_REPACKED_OFF_SCALES, IQ4_XS_REPACKED_OFF_QS, 8)
 
-void matmul_iq4_xs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										   size_t	   xq_row_stride_blocks, float *restrict y,
-										   int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * IQ4_XS_REPACKED_ROW_BYTES), (IQ4_XS_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_iq4_xs_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(iq4_xs_repacked_q8_k, q8_k_block,
+				   (((size_t)k / 256) * IQ4_XS_REPACKED_ROW_BYTES), IQ4_XS_REPACKED_ROWS,
+				   matmul_iq4_xs_repacked_q8_k_qonly_f32_row)
 
-static void matmul_iq3_xxs_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													   float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq3_xxs_repacked_decode, 0.25f,
-					   IQ3_XXS_REPACKED_ROW_BYTES, IQ3_XXS_REPACKED_OFF_SCALES,
-					   IQ3_XXS_REPACKED_OFF_QS, 8);
-}
+MATMUL_IQ_REPACKED_ROW(iq3_xxs, iq3_xxs_repacked_decode, 0.25f, IQ3_XXS_REPACKED_ROW_BYTES,
+					   IQ3_XXS_REPACKED_OFF_SCALES, IQ3_XXS_REPACKED_OFF_QS, 8)
 
-void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-											size_t		xq_row_stride_blocks, float *restrict y,
-											int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * IQ3_XXS_REPACKED_ROW_BYTES), (IQ3_XXS_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_iq3_xxs_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(iq3_xxs_repacked_q8_k, q8_k_block,
+				   (((size_t)k / 256) * IQ3_XXS_REPACKED_ROW_BYTES), IQ3_XXS_REPACKED_ROWS,
+				   matmul_iq3_xxs_repacked_q8_k_qonly_f32_row)
 
-static void matmul_iq2_xxs_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													   float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq2_repacked_decode, 0.125f, IQ2_XXS_REPACKED_ROW_BYTES,
-					   IQ2_XXS_REPACKED_OFF_SCALES, IQ2_XXS_REPACKED_OFF_QS, 8);
-}
+MATMUL_IQ_REPACKED_ROW(iq2_xxs, iq2_repacked_decode, 0.125f, IQ2_XXS_REPACKED_ROW_BYTES,
+					   IQ2_XXS_REPACKED_OFF_SCALES, IQ2_XXS_REPACKED_OFF_QS, 8)
 
-void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-											size_t		xq_row_stride_blocks, float *restrict y,
-											int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * IQ2_XXS_REPACKED_ROW_BYTES), (IQ2_XXS_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_iq2_xxs_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(iq2_xxs_repacked_q8_k, q8_k_block,
+				   (((size_t)k / 256) * IQ2_XXS_REPACKED_ROW_BYTES), IQ2_XXS_REPACKED_ROWS,
+				   matmul_iq2_xxs_repacked_q8_k_qonly_f32_row)
 
-static void matmul_iq2_s_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													 float *restrict y, int n, int k) {
-	iq4b_rp_rows_range(w, xq, y, 0, n, k, iq2_repacked_decode, 0.125f, IQ2_S_REPACKED_ROW_BYTES,
-					   IQ2_S_REPACKED_OFF_SCALES, IQ2_S_REPACKED_OFF_QS, 16);
-}
+MATMUL_IQ_REPACKED_ROW(iq2_s, iq2_repacked_decode, 0.125f, IQ2_S_REPACKED_ROW_BYTES,
+					   IQ2_S_REPACKED_OFF_SCALES, IQ2_S_REPACKED_OFF_QS, 16)
 
-void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										  size_t	  xq_row_stride_blocks, float *restrict y,
-										  int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * IQ2_S_REPACKED_ROW_BYTES), (IQ2_S_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_iq2_s_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(iq2_s_repacked_q8_k, q8_k_block, (((size_t)k / 256) * IQ2_S_REPACKED_ROW_BYTES),
+				   IQ2_S_REPACKED_ROWS, matmul_iq2_s_repacked_q8_k_qonly_f32_row)
 
-static void matmul_iq4_nl_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
-													float *restrict y, int n, int k) {
-	matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(iq4_nl_repacked_q8, q8_0_block, matmul_iq4_nl_repacked_q8_qonly_f32_rows_range)
 
-void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-										 size_t		 xq_row_stride_blocks, float *restrict y,
-										 int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(iq4_nl_block)), (IQ4_NL_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_iq4_nl_repacked_q8_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(iq4_nl_repacked_q8, q8_0_block, (((size_t)k / 32) * sizeof(iq4_nl_block)),
+				   IQ4_NL_REPACKED_ROWS, matmul_iq4_nl_repacked_q8_qonly_f32_row)
 
-static void matmul_q8_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
-												  float *restrict y, int n, int k) {
-	matmul_q8_0_repacked_q8_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(q8_0_repacked_q8, q8_0_block, matmul_q8_0_repacked_q8_qonly_f32_rows_range)
 
-void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q8_0_block)), (Q8_0_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_q8_0_repacked_q8_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(q8_0_repacked_q8, q8_0_block, (((size_t)k / 32) * sizeof(q8_0_block)),
+				   Q8_0_REPACKED_ROWS, matmul_q8_0_repacked_q8_qonly_f32_row)
 
-static void matmul_q4_k_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													float *restrict y, int n, int k) {
-	matmul_q4_k_repacked_q8_k_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(q4_k_repacked_q8_k, q8_k_block, matmul_q4_k_repacked_q8_k_qonly_f32_rows_range)
 
-void matmul_q4_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										 size_t		 xq_row_stride_blocks, float *restrict y,
-										 int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * Q4_K_REPACKED_ROW_BYTES), (Q4_K_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_q4_k_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(q4_k_repacked_q8_k, q8_k_block, (((size_t)k / 256) * Q4_K_REPACKED_ROW_BYTES),
+				   Q4_K_REPACKED_ROWS, matmul_q4_k_repacked_q8_k_qonly_f32_row)
 
-static void matmul_q5_k_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													float *restrict y, int n, int k) {
-	matmul_q5_k_repacked_q8_k_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(q5_k_repacked_q8_k, q8_k_block, matmul_q5_k_repacked_q8_k_qonly_f32_rows_range)
 
-void matmul_q5_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										 size_t		 xq_row_stride_blocks, float *restrict y,
-										 int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * Q5_K_REPACKED_ROW_BYTES), (Q5_K_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_q5_k_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(q5_k_repacked_q8_k, q8_k_block, (((size_t)k / 256) * Q5_K_REPACKED_ROW_BYTES),
+				   Q5_K_REPACKED_ROWS, matmul_q5_k_repacked_q8_k_qonly_f32_row)
 
-static void matmul_q6_k_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													float *restrict y, int n, int k) {
-	matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(q6_k_repacked_q8_k, q8_k_block, matmul_q6_k_repacked_q8_k_qonly_f32_rows_range)
 
-void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										 size_t		 xq_row_stride_blocks, float *restrict y,
-										 int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * (Q6_K_REPACKED_GROUP_BYTES / Q6_K_REPACKED_ROWS)),
-						  (Q6_K_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_q6_k_repacked_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_PANEL(q6_k_repacked_q8_k, q8_k_block,
+				   (((size_t)k / 256) * (Q6_K_REPACKED_GROUP_BYTES / Q6_K_REPACKED_ROWS)),
+				   Q6_K_REPACKED_ROWS, matmul_q6_k_repacked_q8_k_qonly_f32_row)
 
-static void matmul_q4_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
-												  float *restrict y, int n, int k) {
-	matmul_q4_0_repacked_q8_qonly_f32_rows_range(w, xq, y, 0, n, k);
-}
+MATMUL_ROWS_ROW(q4_0_repacked_q8, q8_0_block, matmul_q4_0_repacked_q8_qonly_f32_rows_range)
 
-void matmul_q4_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q4_0_block)), (Q4_0_REPACKED_ROWS),
-						  (matmul_qonly_row_fn)matmul_q4_0_repacked_q8_qonly_f32_row);
+MATMUL_QONLY_PANEL(q4_0_repacked_q8, q8_0_block, (((size_t)k / 32) * sizeof(q4_0_block)),
+				   Q4_0_REPACKED_ROWS, matmul_q4_0_repacked_q8_qonly_f32_row)
+
+typedef struct {
+	size_t group_bytes;
+	size_t off_d;
+	size_t off_m;
+	size_t off_qh;
+	size_t off_qs;
+	int	   rows;
+	bool   has_qh;
+	bool   has_min;
+	bool   sub16;
+	bool   xq_has_scale;
+	size_t xq_block_bytes;
+} scalar_repack_qx_layout;
+
+static void scalar_repack_qx_rows_range(const void *w, const void *xq,
+										const scalar_repack_qx_layout *l, float *restrict y,
+										int row_begin, int row_end, int k) {
+	const int	   bpr	= k / 32;
+	const int	   rows = l->rows;
+	const uint8_t *wb	= w;
+	for (int g = row_begin - (row_begin % rows); g < row_end; g += rows) {
+		const uint8_t *dgroup  = wb + (size_t)(g / rows) * (size_t)bpr * l->group_bytes;
+		float		   sumf[8] = {0};
+		for (int bi = 0; bi < bpr; bi++) {
+			const uint8_t  *dblk = dgroup + (size_t)bi * l->group_bytes;
+			const uint16_t *dd	 = (const uint16_t *)(dblk + l->off_d);
+			const uint16_t *dm	 = l->has_min ? (const uint16_t *)(dblk + l->off_m) : NULL;
+			const uint8_t  *dqh	 = l->has_qh ? dblk + l->off_qh : NULL;
+			const uint8_t  *dq	 = dblk + l->off_qs;
+			const uint8_t  *xb	 = (const uint8_t *)xq + (size_t)bi * l->xq_block_bytes;
+			const int8_t   *xq8	 = (const int8_t *)(xb + (l->xq_has_scale ? 4u : 2u));
+			const float		dx	 = f16_to_f32(*(const uint16_t *)xb);
+			const float		sx = l->xq_has_scale ? f16_to_f32(*(const uint16_t *)(xb + 2u)) : 0.0f;
+			for (int r = 0; r < rows; r++) {
+				uint32_t qh = 0;
+				if (l->has_qh)
+					memcpy(&qh, dqh + (size_t)r * 4u, 4u);
+				const uint8_t *qs	 = dq + (size_t)r * 16u;
+				int32_t		   sumi0 = 0, sumi1 = 0;
+				for (int j = 0; j < 16; j++) {
+					int lo = qs[j] & 0xF;
+					int hi = qs[j] >> 4;
+					if (l->has_qh) {
+						lo |= (int)((qh >> j) & 1u) << 4;
+						hi |= (int)((qh >> (j + 16)) & 1u) << 4;
+					}
+					if (l->sub16) {
+						lo -= 16;
+						hi -= 16;
+					}
+					sumi0 += lo * (int32_t)xq8[j];
+					sumi1 += hi * (int32_t)xq8[j + 16];
+				}
+				float acc = sumf[r];
+				if (l->has_min)
+					acc = fmaf(f16_to_f32(dm[r]), sx, acc);
+				sumf[r] = fmaf(f16_to_f32(dd[r]) * dx, (float)(sumi0 + sumi1), acc);
+			}
+		}
+		for (int r = 0; r < rows; r++) {
+			int row = g + r;
+			if (row >= row_begin && row < row_end)
+				y[row] = sumf[r];
+		}
+	}
 }
 
 void matmul_q4_1_repacked_q8_qonly_f32_rows_range(const void *w, const q8_1_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	const int	   bpr	 = k / 32;
-	const size_t   group = Q4_1_REPACKED_GROUP_BYTES;
-	const uint8_t *wb	 = w;
-	for (int g = row_begin - (row_begin % Q4_1_REPACKED_ROWS); g < row_end;
-		 g += Q4_1_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)(g / Q4_1_REPACKED_ROWS) * bpr * group;
-		float		   sumf[Q4_1_REPACKED_ROWS] = {0};
-		for (int bi = 0; bi < bpr; bi++) {
-			const uint8_t  *dblk = dgroup + (size_t)bi * group;
-			const uint16_t *dd	 = (const uint16_t *)(dblk + Q4_1_REPACKED_OFF_D);
-			const uint16_t *dm	 = (const uint16_t *)(dblk + Q4_1_REPACKED_OFF_M);
-			const uint8_t  *dq	 = dblk + Q4_1_REPACKED_OFF_QS;
-			const int8_t   *xq8	 = xq[bi].qs;
-			const float		dx	 = f16_to_f32(xq[bi].d);
-			const float		sx	 = f16_to_f32(xq[bi].s);
-			for (int r = 0; r < Q4_1_REPACKED_ROWS; r++) {
-				const uint8_t *qs	 = dq + (size_t)r * 16;
-				int32_t		   sumi0 = 0, sumi1 = 0;
-				for (int j = 0; j < 16; j++) {
-					sumi0 += (int32_t)(qs[j] & 0xF) * (int32_t)xq8[j];
-					sumi1 += (int32_t)(qs[j] >> 4) * (int32_t)xq8[j + 16];
-				}
-				sumf[r] = fmaf(f16_to_f32(dd[r]) * dx, (float)(sumi0 + sumi1),
-							   fmaf(f16_to_f32(dm[r]), sx, sumf[r]));
-			}
-		}
-		for (int r = 0; r < Q4_1_REPACKED_ROWS; r++) {
-			int row = g + r;
-			if (row >= row_begin && row < row_end)
-				y[row] = sumf[r];
-		}
-	}
+	static const scalar_repack_qx_layout l = {Q4_1_REPACKED_GROUP_BYTES,
+											  Q4_1_REPACKED_OFF_D,
+											  Q4_1_REPACKED_OFF_M,
+											  0,
+											  Q4_1_REPACKED_OFF_QS,
+											  Q4_1_REPACKED_ROWS,
+											  false,
+											  true,
+											  false,
+											  true,
+											  sizeof(q8_1_block)};
+	scalar_repack_qx_rows_range(w, xq, &l, y, row_begin, row_end, k);
 }
 
 void matmul_q5_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	const int	   bpr	 = k / 32;
-	const size_t   group = Q5_0_REPACKED_GROUP_BYTES;
-	const uint8_t *wb	 = w;
-	for (int g = row_begin - (row_begin % Q5_0_REPACKED_ROWS); g < row_end;
-		 g += Q5_0_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)(g / Q5_0_REPACKED_ROWS) * bpr * group;
-		float		   sumf[Q5_0_REPACKED_ROWS] = {0};
-		for (int bi = 0; bi < bpr; bi++) {
-			const uint8_t  *dblk = dgroup + (size_t)bi * group;
-			const uint16_t *dd	 = (const uint16_t *)(dblk + Q5_0_REPACKED_OFF_D);
-			const uint8_t  *dqh	 = dblk + Q5_0_REPACKED_OFF_QH;
-			const uint8_t  *dq	 = dblk + Q5_0_REPACKED_OFF_QS;
-			const int8_t   *xq8	 = xq[bi].qs;
-			const float		dx	 = f16_to_f32(xq[bi].d);
-			for (int r = 0; r < Q5_0_REPACKED_ROWS; r++) {
-				uint32_t qh;
-				memcpy(&qh, dqh + (size_t)r * 4, 4);
-				const uint8_t *qs	 = dq + (size_t)r * 16;
-				int32_t		   sumi0 = 0, sumi1 = 0;
-				for (int j = 0; j < 16; j++) {
-					int lo = (qs[j] & 0xF) | ((int)((qh >> j) & 1) << 4);
-					int hi = (qs[j] >> 4) | ((int)((qh >> (j + 16)) & 1) << 4);
-					sumi0 += (lo - 16) * (int32_t)xq8[j];
-					sumi1 += (hi - 16) * (int32_t)xq8[j + 16];
-				}
-				sumf[r] = fmaf(f16_to_f32(dd[r]) * dx, (float)(sumi0 + sumi1), sumf[r]);
-			}
-		}
-		for (int r = 0; r < Q5_0_REPACKED_ROWS; r++) {
-			int row = g + r;
-			if (row >= row_begin && row < row_end)
-				y[row] = sumf[r];
-		}
-	}
+	static const scalar_repack_qx_layout l = {Q5_0_REPACKED_GROUP_BYTES,
+											  Q5_0_REPACKED_OFF_D,
+											  0,
+											  Q5_0_REPACKED_OFF_QH,
+											  Q5_0_REPACKED_OFF_QS,
+											  Q5_0_REPACKED_ROWS,
+											  true,
+											  false,
+											  true,
+											  false,
+											  sizeof(q8_0_block)};
+	scalar_repack_qx_rows_range(w, xq, &l, y, row_begin, row_end, k);
 }
 
 void matmul_q5_1_repacked_q8_qonly_f32_rows_range(const void *w, const q8_1_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	const int	   bpr	 = k / 32;
-	const size_t   group = Q5_1_REPACKED_GROUP_BYTES;
-	const uint8_t *wb	 = w;
-	for (int g = row_begin - (row_begin % Q5_1_REPACKED_ROWS); g < row_end;
-		 g += Q5_1_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)(g / Q5_1_REPACKED_ROWS) * bpr * group;
-		float		   sumf[Q5_1_REPACKED_ROWS] = {0};
-		for (int bi = 0; bi < bpr; bi++) {
-			const uint8_t  *dblk = dgroup + (size_t)bi * group;
-			const uint16_t *dd	 = (const uint16_t *)(dblk + Q5_1_REPACKED_OFF_D);
-			const uint16_t *dm	 = (const uint16_t *)(dblk + Q5_1_REPACKED_OFF_M);
-			const uint8_t  *dqh	 = dblk + Q5_1_REPACKED_OFF_QH;
-			const uint8_t  *dq	 = dblk + Q5_1_REPACKED_OFF_QS;
-			const int8_t   *xq8	 = xq[bi].qs;
-			const float		dx	 = f16_to_f32(xq[bi].d);
-			const float		sx	 = f16_to_f32(xq[bi].s);
-			for (int r = 0; r < Q5_1_REPACKED_ROWS; r++) {
-				uint32_t qh;
-				memcpy(&qh, dqh + (size_t)r * 4, 4);
-				const uint8_t *qs	 = dq + (size_t)r * 16;
-				int32_t		   sumi0 = 0, sumi1 = 0;
-				for (int j = 0; j < 16; j++) {
-					int lo = (qs[j] & 0xF) | ((int)((qh >> j) & 1) << 4);
-					int hi = (qs[j] >> 4) | ((int)((qh >> (j + 16)) & 1) << 4);
-					sumi0 += lo * (int32_t)xq8[j];
-					sumi1 += hi * (int32_t)xq8[j + 16];
-				}
-				sumf[r] = fmaf(f16_to_f32(dd[r]) * dx, (float)(sumi0 + sumi1),
-							   fmaf(f16_to_f32(dm[r]), sx, sumf[r]));
-			}
-		}
-		for (int r = 0; r < Q5_1_REPACKED_ROWS; r++) {
-			int row = g + r;
-			if (row >= row_begin && row < row_end)
-				y[row] = sumf[r];
-		}
-	}
+	static const scalar_repack_qx_layout l = {Q5_1_REPACKED_GROUP_BYTES,
+											  Q5_1_REPACKED_OFF_D,
+											  Q5_1_REPACKED_OFF_M,
+											  Q5_1_REPACKED_OFF_QH,
+											  Q5_1_REPACKED_OFF_QS,
+											  Q5_1_REPACKED_ROWS,
+											  true,
+											  true,
+											  false,
+											  true,
+											  sizeof(q8_1_block)};
+	scalar_repack_qx_rows_range(w, xq, &l, y, row_begin, row_end, k);
 }
 
-void matmul_q4_1_repacked_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	for (int t = 0; t < m; t++)
-		matmul_q4_1_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													 y + (size_t)t * y_row_stride, 0, n, k);
-}
+MATMUL_REPACKED_QX_BATCH(q4_1_repacked_q8, q8_1_block, matmul_q4_1_repacked_q8_qonly_f32_rows_range)
 
-void matmul_q5_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	for (int t = 0; t < m; t++)
-		matmul_q5_0_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													 y + (size_t)t * y_row_stride, 0, n, k);
-}
+MATMUL_REPACKED_QX_BATCH(q5_0_repacked_q8, q8_0_block, matmul_q5_0_repacked_q8_qonly_f32_rows_range)
 
-void matmul_q5_1_repacked_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	for (int t = 0; t < m; t++)
-		matmul_q5_1_repacked_q8_qonly_f32_rows_range(w, xq + (size_t)t * xq_row_stride_blocks,
-													 y + (size_t)t * y_row_stride, 0, n, k);
-}
+MATMUL_REPACKED_QX_BATCH(q5_1_repacked_q8, q8_1_block, matmul_q5_1_repacked_q8_qonly_f32_rows_range)
 
 MATMUL_Q8_F32(q4_1_repacked_q8, q8_1_block, 32, quantize_q8_1, matmul_q4_1_repacked_q8_qonly_f32)
 MATMUL_Q8_F32(q5_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q5_0_repacked_q8_qonly_f32)
@@ -886,96 +676,42 @@ MK_SCALAR_ROW_DRIVER(matmul_q4_q8_qonly_f32_row, q4_0_block, q8_0_block, 32, sca
 
 MK_SCALAR_ROW_DRIVER(matmul_q8_0_q8_qonly_f32_row, q8_0_block, q8_0_block, 32, scalar_q8_0_dot)
 
-void matmul_q4_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-							size_t xq_row_stride_blocks, float *restrict y, int y_row_stride, int n,
-							int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q4_0_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q4_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q4_q8, q8_0_block, q4_0_block, matmul_q4_q8_qonly_f32_row, 32)
 
-void matmul_q8_0_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q8_0_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q8_0_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q8_0_q8, q8_0_block, q8_0_block, matmul_q8_0_q8_qonly_f32_row, 32)
 
 MK_SCALAR_ROW_DRIVER(matmul_iq4_nl_q8_qonly_f32_row, iq4_nl_block, q8_0_block, 32,
 					 scalar_iq4_nl_dot)
 
-void matmul_iq4_nl_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-								int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(iq4_nl_block)), (1),
-						  (matmul_qonly_row_fn)matmul_iq4_nl_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(iq4_nl_q8, q8_0_block, iq4_nl_block, matmul_iq4_nl_q8_qonly_f32_row, 32)
 
 MK_SCALAR_ROW_DRIVER(matmul_q4_1_q8_qonly_f32_row, q4_1_block, q8_1_block, 32, scalar_q4_1_dot)
 
-void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_1_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q4_1_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q4_1_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q4_1_q8, q8_1_block, q4_1_block, matmul_q4_1_q8_qonly_f32_row, 32)
 
 MK_SCALAR_ROW_DRIVER(matmul_q5_0_q8_qonly_f32_row, q5_0_block, q8_0_block, 32, scalar_q5_0_dot)
 
 MATMUL_Q8_F32(q5_0_q8, q8_0_block, 32, quantize_q8_0, matmul_q5_0_q8_qonly_f32)
 
-void matmul_q5_0_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_0_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q5_0_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q5_0_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q5_0_q8, q8_0_block, q5_0_block, matmul_q5_0_q8_qonly_f32_row, 32)
 
 MK_SCALAR_ROW_DRIVER(matmul_q5_1_q8_qonly_f32_row, q5_1_block, q8_1_block, 32, scalar_q5_1_dot)
 
 MATMUL_Q8_F32(q5_1_q8, q8_1_block, 32, quantize_q8_1, matmul_q5_1_q8_qonly_f32)
 
-void matmul_q5_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_1_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 32) * sizeof(q5_1_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q5_1_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q5_1_q8, q8_1_block, q5_1_block, matmul_q5_1_q8_qonly_f32_row, 32)
 
 MK_SCALAR_ROW_DRIVER(matmul_q6_k_q8_qonly_f32_row, q6_k_block, q8_k_block, 256, scalar_q6_k_dot)
 
-void matmul_q6_k_q8_qonly_f32(const void *w, const q8_k_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * sizeof(q6_k_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q6_k_q8_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q6_k_q8, q8_k_block, q6_k_block, matmul_q6_k_q8_qonly_f32_row, 256)
 
 MK_SCALAR_ROW_DRIVER(matmul_q4_k_q8_k_qonly_f32_row, q4_k_block, q8_k_block, 256, scalar_q4_k_dot)
 
-void matmul_q4_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-								int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * sizeof(q4_k_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q4_k_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q4_k_q8_k, q8_k_block, q4_k_block, matmul_q4_k_q8_k_qonly_f32_row, 256)
 
 MK_SCALAR_ROW_DRIVER(matmul_q5_k_q8_k_qonly_f32_row, q5_k_block, q8_k_block, 256, scalar_q5_k_dot)
 
-void matmul_q5_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-								int n, int k, int m) {
-	matmul_qonly_dispatch(w, xq, sizeof(q8_k_block), xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  (((size_t)k / 256) * sizeof(q5_k_block)), (1),
-						  (matmul_qonly_row_fn)matmul_q5_k_q8_k_qonly_f32_row);
-}
+MATMUL_QONLY_F32(q5_k_q8_k, q8_k_block, q5_k_block, matmul_q5_k_q8_k_qonly_f32_row, 256)
 
 void matmul_f32_f32(const float *restrict w, const float *restrict x, float *restrict y, int n,
 					int k) {
@@ -1096,109 +832,14 @@ void moe_activate_gelu(float *restrict act, const float *restrict gate, const fl
 		act[i] = gelu_tanh(gate[i] * gs) * (up[i] * us);
 }
 
-void matmul_iq2_s_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y, int ys,
-								 int n, int k, int m) {
-	iq_qonly_scalar(w, sizeof(iq2_s_block), iq2_s_block_tot, 0.125f, x, xs ? xs : (size_t)(k / 256),
-					y, ys, n, k, m);
-}
-void matmul_iq2_xxs_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y, int ys,
-								   int n, int k, int m) {
-	iq_qonly_scalar(w, sizeof(iq2_xxs_block), iq2_xxs_block_tot, 0.125f, x,
-					xs ? xs : (size_t)(k / 256), y, ys, n, k, m);
-}
-void matmul_iq3_xxs_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y, int ys,
-								   int n, int k, int m) {
-	iq_qonly_scalar(w, sizeof(iq3_xxs_block), iq3_xxs_block_tot, 0.25f, x,
-					xs ? xs : (size_t)(k / 256), y, ys, n, k, m);
-}
-void matmul_iq4_xs_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y, int ys,
-								  int n, int k, int m) {
-	iq_qonly_scalar(w, sizeof(iq4_xs_block), iq4_xs_block_tot, 1.0f, x, xs ? xs : (size_t)(k / 256),
-					y, ys, n, k, m);
-}
-
-static float f16_to_f32_table[65536];
-
-static inline uint32_t f32_to_bits(float f) {
-	union {
-		float	 v;
-		uint32_t b;
-	} u = {.v = f};
-	return u.b;
-}
-
-static inline float f32_from_bits(uint32_t b) {
-	union {
-		uint32_t b;
-		float	 v;
-	} u = {.b = b};
-	return u.v;
-}
-
-static float f16_to_f32_compute(uint16_t h) {
-	uint32_t w			  = (uint32_t)h << 16;
-	uint32_t sign		  = w & 0x80000000u;
-	uint32_t two_w		  = w + w;
-	uint32_t exp_offset	  = 0xE0u << 23;
-	float	 exp_scale	  = 0x1.0p-112f;
-	float	 normalized	  = f32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
-	uint32_t magic_mask	  = 126u << 23;
-	float	 denormalized = f32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
-	uint32_t cutoff		  = 1u << 27;
-	uint32_t bits		  = two_w < cutoff ? f32_to_bits(denormalized) : f32_to_bits(normalized);
-	return f32_from_bits(sign | bits);
-}
-
-__attribute__((constructor)) static void f16_to_f32_table_init(void) {
-	for (uint32_t h = 0; h < 65536; h++)
-		f16_to_f32_table[h] = f16_to_f32_compute((uint16_t)h);
-}
-
-float f16_to_f32(uint16_t h) {
-	return f16_to_f32_table[h];
-}
-
-float bf16_to_f32(uint16_t h) {
-	union {
-		uint32_t u;
-		float	 f;
-	} v;
-	v.u = ((uint32_t)h) << 16;
-	return v.f;
-}
-
-void f32_to_f16_row(const float *src, uint16_t *dst, int n) {
-	for (int i = 0; i < n; i++)
-		dst[i] = f32_to_f16(src[i]);
-}
-
-void scale_f32(float *x, float s, int n) {
-	for (int i = 0; i < n; i++)
-		x[i] *= s;
-}
-
-void add_scale_f32(float *x, const float *y, float s, int n) {
-	for (int i = 0; i < n; i++)
-		x[i] = (x[i] + y[i]) * s;
-}
-
-void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n) {
-	for (int i = 0; i < n; i++) {
-		row[i] *= decay;
-		mem[i] = fmaf(row[i], ks, mem[i]);
+#define MATMUL_IQ_QONLY_SCALAR(name, block_t, tot_fn, factor)                                      \
+	void matmul_##name##_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y,   \
+										int ys, int n, int k, int m) {                             \
+		iq_qonly_scalar(w, sizeof(block_t), tot_fn, factor, x, xs ? xs : (size_t)(k / 256), y, ys, \
+						n, k, m);                                                                  \
 	}
-}
-
-void gdn_update_accum_f32(float *restrict row, float *restrict y, const float *restrict delta,
-						  float ks, float qs, int n) {
-	for (int i = 0; i < n; i++) {
-		row[i] = fmaf(ks, delta[i], row[i]);
-		y[i]   = fmaf(row[i], qs, y[i]);
-	}
-}
-
-void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
-					  float inv_rms, int n) {
-	for (int i = 0; i < n; i++)
-		y[i] = y[i] * inv_rms * norm_w[i] * silu(z[i]);
-}
+MATMUL_IQ_QONLY_SCALAR(iq2_s, iq2_s_block, iq2_s_block_tot, 0.125f)
+MATMUL_IQ_QONLY_SCALAR(iq2_xxs, iq2_xxs_block, iq2_xxs_block_tot, 0.125f)
+MATMUL_IQ_QONLY_SCALAR(iq3_xxs, iq3_xxs_block, iq3_xxs_block_tot, 0.25f)
+MATMUL_IQ_QONLY_SCALAR(iq4_xs, iq4_xs_block, iq4_xs_block_tot, 1.0f)
+#undef MATMUL_IQ_QONLY_SCALAR

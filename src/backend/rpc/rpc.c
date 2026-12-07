@@ -194,7 +194,16 @@ static uint32_t tbl(backend *self, const float *ptr, int half, int lo, int n_row
 	return id;
 }
 
-#include "backend/rpc/stubs.inc"
+#define RPC_UNPAREN(...) __VA_ARGS__
+#define RPC_STUB(name, params, vals, dispatch)                                                     \
+	static status_code stub_##name(backend *self, RPC_UNPAREN params) {                            \
+		return SEND_VALS(self, RPC_OP_##name, RPC_UNPAREN vals);                                   \
+	}
+
+RPC_FIELD_OPS_DETAIL(RPC_STUB)
+
+#undef RPC_STUB
+#undef RPC_UNPAREN
 
 static status_code stub_rope(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
 							 const float *cos_base, const float *sin_base) {
@@ -943,7 +952,9 @@ static status_code hello(backend *self, rpc_priv *p, bool *present) {
 }
 
 static void install_ops(backend *self, const bool *present) {
-	RPC_ALL_OPS(INSTALL_OP)
+#define RPC_INSTALL_FIELD(name, params, vals, dispatch) INSTALL_OP(name)
+	RPC_ALL_OPS(RPC_INSTALL_FIELD, INSTALL_OP)
+#undef RPC_INSTALL_FIELD
 	if (present[RPC_OP_buffer_read_f32]) {
 		self->buffer_read_f32_post = stub_buffer_read_f32_post;
 		self->buffer_read_f32_wait = stub_buffer_read_f32_wait;

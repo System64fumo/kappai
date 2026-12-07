@@ -13,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "json_helpers.h"
+#include "json.h"
 
 #include <curses.h>
 #include <json-c/json.h>

@@ -1,4 +1,4 @@
-#include "numeric.h"
+#include "backend/cpu/scalar/numeric.h"
 #include "recipe/internal.h"
 
 typedef struct {

@@ -219,7 +219,7 @@ static void test_validate(void) {
 
 	h = single_device("vulkan0", HCS_TASK_DECODE, HCS_COUNT_ALL, HCS_COUNT_UNSET);
 	record_hcs("validate.accelerator_runs_both_tasks",
-			   validate_has(&h, "only cpu devices can run a single task"), "");
+			   validate_has(&h, "this device must run both prefill and decode"), "");
 
 	h = single_device("cpu0", HCS_TASKS_ALL, HCS_COUNT_ALL, 4);
 	record_hcs("validate.experts_on_dense", validate_has(&h, "not a MoE"), "experts=%d", n_experts);

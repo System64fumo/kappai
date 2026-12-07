@@ -5,7 +5,6 @@
 
 #define BM 64u
 #define BN 64u
-#define SB 4u
 #ifndef M_TILE
 #define M_TILE BN
 #endif

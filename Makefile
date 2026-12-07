@@ -79,7 +79,7 @@ ifeq ($(origin ARCH_FLAGS),undefined)
   ARCH_FLAGS :=
 endif
 
-BASE_FLAGS := -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
+BASE_FLAGS := -I$(SRC_DIR) -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
               $(PKG_CFLAGS)
 MATH_FLAGS := -fno-math-errno -fno-trapping-math -fno-signed-zeros
 
@@ -120,15 +120,17 @@ objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
                        $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
-                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c
-SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o
+                       $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) $(SRC_DIR)/backend/backend.c \
+                       $(SRC_DIR)/backend/cpu/cpu_topology.c
+SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o $(OBJ_DIR)/server/toolcall.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))
 SERVER_OBJS    := $(call objs,$(wildcard $(SRC_DIR)/server/*.c))
 DIFFUSION_OBJS := $(call objs,$(wildcard $(SRC_DIR)/diffusion/cli/*.c))
 RPC_SERVER_OBJS := $(call objs,$(wildcard $(SRC_DIR)/rpc/server/*.c))
 TUI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tui/*.c)) $(SERVER_SHARED)
-TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o
+TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o \
+                  $(OBJ_DIR)/server/toolcall.o
 
 $(SERVER_SHARED) $(OBJ_DIR)/test/test_server_task.o: CFLAGS += $(TASK_CFLAGS)
 
@@ -166,7 +168,18 @@ endef
 ARCH_OPT := $(if $(filter 1,$(CPU_ARCH_OPT)),$(filter aarch64 x86_64,$(CPU_ARCH)),)
 SCALAR_LIB := $(BACKEND_DIR)/libkappai_cpu_scalar$(SHLIB_SUFFIX)
 
-$(eval $(call add_backend,cpu_scalar,$(call cpu_objs,scalar),))
+ifeq ($(CPU_ARCH),aarch64)
+SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common_scalar.o
+$(SCALAR_COMMON_OBJ): $(SRC_DIR)/backend/cpu/common.c $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (scalar)"
+	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
+else
+SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common.o
+endif
+SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(call backend_objs,cpu/nn_ops.o cpu/scalar/core.o cpu/scalar/quants.o)
+
+$(eval $(call add_backend,cpu_scalar,$(SCALAR_OBJS),))
 $(eval $(call add_backend,rpc,$(call backend_objs,rpc/rpc.o),))
 $(eval $(call use_backend,rpc))
 
@@ -210,7 +223,7 @@ ifneq ($(HAS_VULKAN),)
 
 VK_SRC      := $(SRC_DIR)/backend/vulkan/shaders
 VK_OUT      := $(OBJ_DIR)/backend/vulkan
-VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl $(VK_SRC)/*.inc)
+VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
 VK_SPVS     :=
 
 define vk_rule
@@ -218,7 +231,7 @@ VK_SPVS += $(VK_OUT)/$(1).spv
 $(VK_OUT)/$(1).spv: $(VK_SRC)/$(2).comp $(VK_INCLUDES)
 	@mkdir -p $$(@D)
 	@echo "  GLSLC   $(1).spv"
-	@$(GLSLC) -O --target-env=vulkan1.1 -I$(VK_SRC) $(3) $$< -o $$@
+	@$(GLSLC) -O --target-env=vulkan1.1 -I$(VK_SRC) -I$(SRC_DIR)/backend/opengl/shaders $(3) $$< -o $$@
 endef
 
 vk  = $(eval $(call vk_rule,$(1),$(2),$(3)))
@@ -271,10 +284,8 @@ $(call vk,matmul_q6_k_dual_batch,matmul_legacy,-DQ6_K -DNMAT_DUAL -DBATCHED)
 $(call vk,matmul_q4_0_triple_batch,matmul_legacy,-DQ4_0 -DNMAT_TRIPLE -DBATCHED)
 $(call vk,matmul_iq4_nl_batch,matmul_legacy,-DIQ4_NL -DBATCHED)
 $(foreach t,$(VK_QCORE),$(call vk,q_matvec_$(t),matvec,-DMV_QCORE $(call def,$(t))))
-$(foreach t,$(VK_QCORE),$(call vk,q_matvec_wg16_$(t),matvec,-DMV_QCORE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
 $(foreach t,$(VK_QCORE),$(call vk,q_matmul_$(t),q_matmul,$(call def,$(t))))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matvec_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DREPACKED))
-$(foreach t,$(VK_RP_QC),$(call vk,q_matvec_wg16_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE -DREPACKED))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matmul_$(t)_repacked,q_matmul,$(call def,$(t)) -DREPACKED))
 $(call vk,q_matmul_m16_iq4_nl,q_matmul,$(call def,iq4_nl) -DM_TILE=16)
 $(foreach t,q4_0 q8_0 iq4_nl q4_k bf16 f16 f32 q6_k,$(call vk,mmf_$(t),matmul_tiled,$(call def,$(t))))
@@ -283,17 +294,11 @@ $(call vk,matmul_iq2s_tile,matmul_iq2s_tile,-DIQ2_S)
 $(foreach t,q4_k bf16 f16 f32 q6_k,$(call vk,mvk_$(t),matvec,-DMV_MVK $(call def,$(t))))
 $(foreach t,$(VK_IQ),$(call vk,mvk_$(t),matvec,-DMV_MVK $(call upper_def,$(t))))
 $(foreach t,$(VK_KQ),$(call vk,kq_matvec_$(t),matvec,-DMV_KQ $(call def,$(t))))
-$(foreach t,$(VK_KQ),$(call vk,kq_matvec_wg16_$(t),matvec,-DMV_KQ $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
 $(call vk,kq_matvec_q4_k_repacked,matvec,-DMV_KQ $(call def,q4_k) -DREPACKED)
-$(call vk,kq_matvec_wg16_q4_k_repacked,matvec,-DMV_KQ $(call def,q4_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
 $(call vk,kq_matvec_q4_k_repacked_nocache,matvec,-DMV_KQ $(call def,q4_k) -DREPACKED -DQ4K_NO_CACHE)
-$(call vk,kq_matvec_wg16_q4_k_repacked_nocache,matvec,-DMV_KQ $(call def,q4_k) -DWG=16 -DSHARED_REDUCE -DREPACKED -DQ4K_NO_CACHE)
 $(call vk,kq_matvec_q6_k_repacked,matvec,-DMV_KQ $(call def,q6_k) -DREPACKED)
-$(call vk,kq_matvec_wg16_q6_k_repacked,matvec,-DMV_KQ $(call def,q6_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
 $(call vk,kq_matvec_q5_k_repacked,matvec,-DMV_KQ $(call def,q5_k) -DREPACKED)
-$(call vk,kq_matvec_wg16_q5_k_repacked,matvec,-DMV_KQ $(call def,q5_k) -DWG=16 -DSHARED_REDUCE -DREPACKED)
 $(foreach t,$(VK_DENSE),$(call vk,dense_matvec_$(t),matvec,-DMV_DENSE $(call def,$(t))))
-$(foreach t,$(VK_DENSE),$(call vk,dense_matvec_wg16_$(t),matvec,-DMV_DENSE $(call def,$(t)) -DWG=16 -DSHARED_REDUCE))
 $(call vk,q8k_quant,q8_quant,-DQ8K)
 $(call vk,rope_batch,rope,-DBATCHED)
 $(call vk,rope_ext_batch,rope,-DHAS_FF -DBATCHED)
@@ -305,15 +310,11 @@ $(call vk,elementwise_batch,elementwise,-DBATCHED)
 
 $(call rms,,-DHAS_WEIGHT)
 $(call rms,_noweight,)
-$(call rms,_sg,-DHAS_WEIGHT -DUSE_SUBGROUP)
-$(call rms,_noweight_sg,-DUSE_SUBGROUP)
 $(call rms,_per_head,-DHAS_WEIGHT -DPER_HEAD)
-$(call rms,_per_head_sg,-DHAS_WEIGHT -DPER_HEAD -DUSE_SUBGROUP)
 $(call rms,_add,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL)
 $(call rms,_sg_quant,-DHAS_WEIGHT -DUSE_SUBGROUP -DQUANT_OUT)
 $(call rms,_add_norm,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL -DNORM2 -DQUANT_OUT)
 $(call rms,_noweight_per_head,-DPER_HEAD)
-$(call rms,_noweight_per_head_sg,-DPER_HEAD -DUSE_SUBGROUP)
 
 VK_HEADER := $(VK_OUT)/shaders_embedded.h
 
@@ -337,16 +338,105 @@ endif
 
 ifneq ($(HAS_OPENGL),)
 
-GL_SRC    := $(SRC_DIR)/backend/opengl/shaders
-GL_HEADER := $(OBJ_DIR)/backend/opengl/shaders_embedded.h
+GL_SRC          := $(SRC_DIR)/backend/opengl/shaders
+GL_COMP_SHADERS := $(sort $(wildcard $(GL_SRC)/*.comp))
+GL_SHADERS      := $(sort $(GL_COMP_SHADERS) $(wildcard $(GL_SRC)/*.glsl))
+GL_HEADER       := $(OBJ_DIR)/backend/opengl/shaders_embedded.h
+GL_SHADER_STAMP := $(OBJ_DIR)/backend/opengl/shader_check.stamp
 
 $(GL_OBJS): $(GL_HEADER)
 
-$(GL_HEADER): $(sort $(wildcard $(GL_SRC)/*.comp $(GL_SRC)/*.glsl))
+$(GL_SHADER_STAMP): $(GL_SHADERS) $(firstword $(MAKEFILE_LIST))
+	@mkdir -p $(@D)
+	@echo "  CHECK   OpenGL shaders"
+	@set -e; \
+	check() { $(GLSLC) -I$(GL_SRC) -fshader-stage=comp --target-env=opengl $$2 "$$1" -o /dev/null; }; \
+	for comp in $(GL_COMP_SHADERS); do \
+		base=$$(basename $$comp .comp); \
+		case $$base in \
+		matmul_legacy) \
+			check "$$comp" ""; \
+			check "$$comp" "-DQ4_0"; \
+			check "$$comp" "-DIQ4_NL"; \
+			check "$$comp" "-DQ4_1"; \
+			check "$$comp" "-DQ5_0"; \
+			check "$$comp" "-DQ5_1"; \
+			check "$$comp" "-DQ4_0 -DREPACKED"; \
+			check "$$comp" "-DIQ4_NL -DREPACKED"; \
+			check "$$comp" "-DQ4_1 -DREPACKED"; \
+			check "$$comp" "-DQ5_0 -DREPACKED"; \
+			check "$$comp" "-DQ5_1 -DREPACKED"; \
+			check "$$comp" "-DQ4_0 -DMT=4"; \
+			check "$$comp" "-DQ4_0 -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DIQ4_NL -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DQ4_1 -DMT=4"; \
+			check "$$comp" "-DQ5_0 -DMT=4"; \
+			check "$$comp" "-DQ5_1 -DMT=4"; \
+			check "$$comp" "-DQ8_0"; \
+			check "$$comp" "-DQ8_0 -DHAS_DOT"; \
+			check "$$comp" "-DQ8_0 -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DHAS_DOT -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DMT=4 -DREPACKED"; \
+			check "$$comp" "-DQ8_0 -DMT=4 -DREPACKED -DHAS_DOT"; \
+			;; \
+		matmul_k) \
+			check "$$comp" ""; \
+			check "$$comp" "-DQ5K"; \
+			check "$$comp" "-DQ6_K"; \
+			check "$$comp" "-DREPACKED"; \
+			check "$$comp" "-DQ5K -DREPACKED"; \
+			check "$$comp" "-DQ6_K -DREPACKED"; \
+			;; \
+		matmul_iq2_xxs) \
+			check "$$comp" ""; \
+			check "$$comp" "-DIQ2_S"; \
+			check "$$comp" "-DIQ3_XXS"; \
+			check "$$comp" "-DIQ3_S"; \
+			check "$$comp" "-DIQ3_S -DREPACKED"; \
+			check "$$comp" "-DIQ4_XS"; \
+			;; \
+		matmul_mm) \
+			check "$$comp" ""; \
+			check "$$comp" "-DIQ4_NL"; \
+			check "$$comp" "-DQ4_0"; \
+			check "$$comp" "-DQ8_0"; \
+			;; \
+		matmul_dense) \
+			check "$$comp" ""; \
+			check "$$comp" "-DBF16"; \
+			check "$$comp" "-DMT=4"; \
+			check "$$comp" "-DBF16 -DMT=4"; \
+			check "$$comp" "-DF32"; \
+			check "$$comp" "-DF32 -DMT=4"; \
+			check "$$comp" "-DF32 -DFUSED_ACT"; \
+			check "$$comp" "-DF32 -DFUSED_ACT -DMT=4"; \
+			;; \
+		embd_lookup_f16) \
+			check "$$comp" ""; \
+			check "$$comp" "-DF32"; \
+			check "$$comp" "-DBF16"; \
+			;; \
+		quantize_x) \
+			check "$$comp" ""; \
+			check "$$comp" "-DFUSED_ACT"; \
+			check "$$comp" "-DFUSED_NORM"; \
+			;; \
+		quantize_q8_k) \
+			check "$$comp" ""; \
+			check "$$comp" "-DFUSED_ACT"; \
+			;; \
+		*) \
+			check "$$comp" ""; \
+			;; \
+		esac; \
+	done
+	@touch $@
+
+$(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 	@mkdir -p $(@D)
 	@echo "  GEN     $@"
 	@printf '#ifndef SHADERS_H\n#define SHADERS_H\n\n' > $@
-	@for comp in $^; do \
+	@for comp in $(GL_SHADERS); do \
 	        name=$$(basename $$comp); \
 	        name=$${name%.*}; \
 	        varname="gl_shader_$${name}_src"; \
@@ -359,7 +449,9 @@ $(GL_HEADER): $(sort $(wildcard $(GL_SRC)/*.comp $(GL_SRC)/*.glsl))
 endif
 
 .PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server kappai-test kappai-monitor
-.PHONY: config help clean format tidy
+.PHONY: config help clean format tidy shader-check
+
+shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
 
 all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server
 backends: $(BACKEND_LIBS)
@@ -442,7 +534,7 @@ clean:
 
 NPROC       = $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
 ALL_SRCS    = $(shell find $(SRC_DIR) -type f \( -name "*.c" -o -name "*.cpp" \))
-ALL_FILES   = $(ALL_SRCS) $(shell find $(SRC_DIR) -type f \( -name "*.h" -o -name "*.hpp" -o -name "*.comp" -o -name "*.glsl" -o -name "*.inc" \))
+ALL_FILES   = $(ALL_SRCS) $(shell find $(SRC_DIR) -type f \( -name "*.h" -o -name "*.hpp" -o -name "*.comp" -o -name "*.glsl" \))
 TIDY_LOG    := $(OUT_DIR)/tidy.log
 TIDY_SRCS    = $(filter-out $(foreach a,$(filter-out $(CPU_ARCH),aarch64 x86_64),$(SRC_DIR)/backend/cpu/$(a)/%),$(ALL_SRCS))
 

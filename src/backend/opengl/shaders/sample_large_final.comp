@@ -1,4 +1,5 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
 precision highp float;
 precision highp int;
@@ -29,6 +30,9 @@ layout(location = 3) uniform float u_top_p;
 layout(location = 4) uniform float u_min_p;
 layout(location = 5) uniform float u_uniform_sample;
 layout(location = 6) uniform int u_hist_base;
+
+#define SAMPLE_K_MAX 1024
+#include "sample_final_common.glsl"
 
 shared uint	 s_key[N];
 shared uint	 s_idx[N];
@@ -91,46 +95,5 @@ void main() {
 		sum += s_w[i];
 	}
 
-	int kept = k;
-	if (u_top_p < 1.0) {
-		float cumulative = 0.0;
-		for (int i = 0; i < k; i++) {
-			cumulative += s_w[i] / sum;
-			if (cumulative > u_top_p) {
-				kept = i + 1;
-				break;
-			}
-		}
-	}
-	if (u_min_p > 0.0) {
-		float min_prob = u_min_p * (s_w[0] / sum);
-		int	  n_keep   = 0;
-		while (n_keep < kept && (s_w[n_keep] / sum) >= min_prob)
-			n_keep++;
-		kept = n_keep > 0 ? n_keep : 1;
-	}
-
-	float psum = 0.0;
-	for (int i = 0; i < kept; i++)
-		psum += s_w[i];
-	float target = u_uniform_sample * psum;
-	float acc	 = 0.0;
-	int	  picked = kept - 1;
-	for (int i = 0; i < kept; i++) {
-		acc += s_w[i];
-		if (target < acc) {
-			picked = i;
-			break;
-		}
-	}
-
-	uint tok			 = s_idx[picked];
-	reg_idx[u_slot]		 = tok;
-	readback_idx[u_slot] = tok;
-
-	uint base			   = uint(u_hist_base);
-	uint head			   = hist[base + 1u];
-	hist[base + 2u + head] = tok;
-	hist[base + 1u]		   = (head + 1u) % 1024u;
-	hist[base]			   = min(hist[base] + 1u, 1024u);
+	sample_final_pick(s_w, s_idx, k, u_slot, u_top_p, u_min_p, u_uniform_sample, u_hist_base);
 }

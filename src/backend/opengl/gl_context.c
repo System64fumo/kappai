@@ -15,6 +15,8 @@
 static int g_gl_node_indices[GL_MAX_RENDER_NODES];
 static int g_gl_node_count = -1;
 
+static int g_probed = -1;
+
 static int open_render_node_fd(int node_index) {
 	if (node_index < 0 || node_index >= GL_MAX_RENDER_NODES)
 		return -1;
@@ -38,24 +40,6 @@ static void gl_enumerate_render_nodes_impl(void) {
 	}
 }
 
-void gl_enumerate_render_nodes(void) {
-	gl_enumerate_render_nodes_impl();
-}
-
-int gl_render_node_count(void) {
-	if (g_gl_node_count < 0)
-		gl_enumerate_render_nodes_impl();
-	return g_gl_node_count;
-}
-
-int gl_render_node_at(int device_index) {
-	if (g_gl_node_count < 0)
-		gl_enumerate_render_nodes_impl();
-	if (device_index < 0 || device_index >= g_gl_node_count)
-		return -1;
-	return g_gl_node_indices[device_index];
-}
-
 static bool sysfs_read_u64(int fd, const char *link, uint64_t *out) {
 	struct stat st;
 	if (fstat(fd, &st) != 0)
@@ -72,6 +56,35 @@ static bool sysfs_read_u64(int fd, const char *link, uint64_t *out) {
 	if (ok)
 		*out = (uint64_t)v;
 	return ok;
+}
+
+static void query_memory_topology(gl_context *ctx) {
+	ctx->unified_memory		= 1;
+	ctx->video_memory_bytes = 0;
+
+	uint64_t vram = 0;
+	if (sysfs_read_u64(ctx->drm_fd, "mem_info_vram_total", &vram) && vram > 0) {
+		ctx->unified_memory		= 0;
+		ctx->video_memory_bytes = (size_t)vram;
+	}
+}
+
+void gl_enumerate_render_nodes(void) {
+	gl_enumerate_render_nodes_impl();
+}
+
+int gl_render_node_count(void) {
+	if (g_gl_node_count < 0)
+		gl_enumerate_render_nodes_impl();
+	return g_gl_node_count;
+}
+
+int gl_render_node_at(int device_index) {
+	if (g_gl_node_count < 0)
+		gl_enumerate_render_nodes_impl();
+	if (device_index < 0 || device_index >= g_gl_node_count)
+		return -1;
+	return g_gl_node_indices[device_index];
 }
 
 status_code gl_render_node_identity(int node_index, char *out, size_t cap) {
@@ -105,17 +118,6 @@ status_code gl_render_node_identity(int node_index, char *out, size_t cap) {
 	return s;
 }
 
-static void query_memory_topology(gl_context *ctx) {
-	ctx->unified_memory		= 1;
-	ctx->video_memory_bytes = 0;
-
-	uint64_t vram = 0;
-	if (sysfs_read_u64(ctx->drm_fd, "mem_info_vram_total", &vram) && vram > 0) {
-		ctx->unified_memory		= 0;
-		ctx->video_memory_bytes = (size_t)vram;
-	}
-}
-
 bool gl_render_node_uma(int node_index) {
 	int fd = open_render_node_fd(node_index);
 	if (fd < 0)
@@ -125,8 +127,6 @@ bool gl_render_node_uma(int node_index) {
 	close(fd);
 	return !discrete;
 }
-
-static int g_probed = -1;
 
 status_code gl_context_probe(void) {
 	if (g_probed >= 0)

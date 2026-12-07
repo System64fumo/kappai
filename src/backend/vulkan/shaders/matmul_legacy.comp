@@ -4,7 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
 
-#if defined(IQ2_S)
+#if defined(IQ2_S) || defined(IQ2_XXS) || defined(IQ3_S) || defined(IQ3_XXS)
 layout(local_size_x_id = 0) in;
 
 layout(constant_id = 2) const int TILE_K = 2048;
@@ -21,12 +21,32 @@ layout(set = 0, binding = 2) writeonly buffer Y0Buf {
 layout(set = 0, binding = 3) readonly buffer RBuf {
 	float residual[];
 };
+#if defined(IQ3_S)
+#define IQ3S_GRID_BINDING 4
+#else
 #define IQX_GRID_BINDING 4
+#endif
 
 #include "matmul_push.glsl"
 
 #include "common.glsl"
+#if defined(IQ3_S)
+#include "iq3s_grid.glsl"
+#define IQX_BLOCK_BYTES 110u
+#define IQX_SCALE 1.0
+#else
 #include "iqx_grids.glsl"
+#if defined(IQ2_S)
+#define IQX_BLOCK_BYTES 82u
+#define IQX_SCALE 0.125
+#elif defined(IQ2_XXS)
+#define IQX_BLOCK_BYTES 66u
+#define IQX_SCALE 0.125
+#else
+#define IQX_BLOCK_BYTES 98u
+#define IQX_SCALE 0.25
+#endif
+#endif
 
 #define W_NAME w0
 #define W_PFX w0_
@@ -34,9 +54,8 @@ layout(set = 0, binding = 3) readonly buffer RBuf {
 #undef W_NAME
 #undef W_PFX
 
-const int  BLOCK			 = 256;
-const int  BLOCKS_PER_TILE	 = TILE_K / BLOCK;
-const uint IQ2_S_BLOCK_BYTES = 82u;
+const int BLOCK			  = 256;
+const int BLOCKS_PER_TILE = TILE_K / BLOCK;
 
 shared float x_shared[TILE_K];
 shared uint	 xq_packed[TILE_K / 4];
@@ -50,7 +69,7 @@ void main() {
 	int	 k	 = params.k;
 
 	int	 blocks_per_row = k / 256;
-	uint row_stride		= uint(blocks_per_row) * IQ2_S_BLOCK_BYTES;
+	uint row_stride		= uint(blocks_per_row) * IQX_BLOCK_BYTES;
 
 	uint row	= gl_WorkGroupID.y;
 	uint x_off	= row * uint(k);
@@ -81,19 +100,20 @@ void main() {
 			uint row_off = i * row_stride;
 
 			for (int bi = block_start; bi < block_end; bi++) {
-				uint  block_off = row_off + uint(bi) * IQ2_S_BLOCK_BYTES;
+				uint  block_off = row_off + uint(bi) * IQX_BLOCK_BYTES;
 				float d_w		= half_to_float(w0_read_u16(block_off));
 
 				int	  local_bi = bi - block_start;
 				int	  x_base   = bi * 256 - tile_start;
 				float xd	   = xq_d[local_bi];
+				int	  total	   = 0;
 
+#if defined(IQ2_S)
 				uint qs_off		= block_off + 2u;
 				uint signs_off	= block_off + 34u;
 				uint qh_off		= block_off + 66u;
 				uint scales_off = block_off + 74u;
 
-				int tot = 0;
 				for (int ib32 = 0; ib32 < 8; ib32++) {
 					uint scale = w0_read_u8(scales_off + uint(ib32));
 					int	 s0	   = 1 + 2 * int(scale & 0xFu);
@@ -103,177 +123,70 @@ void main() {
 					uint qh	   = w0_read_u8(qh_off + uint(ib32));
 					uint qs_b  = qs_off + uint(ib32) * 4u;
 					uint sg_b  = signs_off + uint(ib32) * 4u;
-
 					for (int l = 0; l < 4; l++) {
-						uint  q		= w0_read_u8(qs_b + uint(l));
-						uint  gidx	= q | ((qh << uint(8 - 2 * l)) & 0x300u);
-						uvec2 grid	= iqx_iq2s_grid(gidx);
-						uint  gw_lo = grid.x;
-						uint  gw_hi = grid.y;
-						int	  g0	= int((gw_lo >> 0u) & 0xFFu);
-						int	  g1	= int((gw_lo >> 8u) & 0xFFu);
-						int	  g2	= int((gw_lo >> 16u) & 0xFFu);
-						int	  g3	= int((gw_lo >> 24u) & 0xFFu);
-						int	  g4	= int((gw_hi >> 0u) & 0xFFu);
-						int	  g5	= int((gw_hi >> 8u) & 0xFFu);
-						int	  g6	= int((gw_hi >> 16u) & 0xFFu);
-						int	  g7	= int((gw_hi >> 24u) & 0xFFu);
-
-						uint sign_byte = w0_read_u8(sg_b + uint(l));
-						int	 s0v	   = (sign_byte & 1u) != 0u ? -g0 : g0;
-						int	 s1v	   = (sign_byte & 2u) != 0u ? -g1 : g1;
-						int	 s2v	   = (sign_byte & 4u) != 0u ? -g2 : g2;
-						int	 s3v	   = (sign_byte & 8u) != 0u ? -g3 : g3;
-						int	 s4v	   = (sign_byte & 16u) != 0u ? -g4 : g4;
-						int	 s5v	   = (sign_byte & 32u) != 0u ? -g5 : g5;
-						int	 s6v	   = (sign_byte & 64u) != 0u ? -g6 : g6;
-						int	 s7v	   = (sign_byte & 128u) != 0u ? -g7 : g7;
-
-						int xw0 = (x_base + ib32 * 32 + l * 8) >> 2;
-						int sum =
+						uint  q			= w0_read_u8(qs_b + uint(l));
+						uint  gidx		= q | ((qh << uint(8 - 2 * l)) & 0x300u);
+						uvec2 grid		= iqx_iq2s_grid(gidx);
+						int	  g0		= int((grid.x >> 0u) & 0xFFu);
+						int	  g1		= int((grid.x >> 8u) & 0xFFu);
+						int	  g2		= int((grid.x >> 16u) & 0xFFu);
+						int	  g3		= int((grid.x >> 24u) & 0xFFu);
+						int	  g4		= int((grid.y >> 0u) & 0xFFu);
+						int	  g5		= int((grid.y >> 8u) & 0xFFu);
+						int	  g6		= int((grid.y >> 16u) & 0xFFu);
+						int	  g7		= int((grid.y >> 24u) & 0xFFu);
+						uint  sign_byte = w0_read_u8(sg_b + uint(l));
+						int	  s0v		= (sign_byte & 1u) != 0u ? -g0 : g0;
+						int	  s1v		= (sign_byte & 2u) != 0u ? -g1 : g1;
+						int	  s2v		= (sign_byte & 4u) != 0u ? -g2 : g2;
+						int	  s3v		= (sign_byte & 8u) != 0u ? -g3 : g3;
+						int	  s4v		= (sign_byte & 16u) != 0u ? -g4 : g4;
+						int	  s5v		= (sign_byte & 32u) != 0u ? -g5 : g5;
+						int	  s6v		= (sign_byte & 64u) != 0u ? -g6 : g6;
+						int	  s7v		= (sign_byte & 128u) != 0u ? -g7 : g7;
+						int	  xw0		= (x_base + ib32 * 32 + l * 8) >> 2;
+						int	  sum =
 							dotPacked4x8EXT(
 								pack32(i8vec4(int8_t(s0v), int8_t(s1v), int8_t(s2v), int8_t(s3v))),
 								int(xq_packed[xw0])) +
 							dotPacked4x8EXT(
 								pack32(i8vec4(int8_t(s4v), int8_t(s5v), int8_t(s6v), int8_t(s7v))),
 								int(xq_packed[xw0 + 1]));
-
 						if (l < 2)
 							sum0 += sum;
 						else
 							sum1 += sum;
 					}
-					tot += s0 * sum0 + s1 * sum1;
+					total += s0 * sum0 + s1 * sum1;
 				}
-				precise float wd = (0.125 * d_w) * xd;
-				acc0			 = fma(wd, float(tot), acc0);
-			}
-		}
-		barrier();
-	}
-
-	if (valid0)
-		y0[y0_off + i] = acc0 + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
-}
-#endif
-
-#if defined(IQ2_XXS)
-layout(local_size_x_id = 0) in;
-
-layout(constant_id = 2) const int TILE_K = 2048;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#define IQX_GRID_BINDING 4
-
-#include "matmul_push.glsl"
-
-#include "common.glsl"
-#include "iqx_grids.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-const int  BLOCK			   = 256;
-const int  BLOCKS_PER_TILE	   = TILE_K / BLOCK;
-const uint IQ2_XXS_BLOCK_BYTES = 66u;
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[BLOCKS_PER_TILE];
-
-#include "quant_x8_block.glsl"
-
-void main() {
-	uint i	 = gl_GlobalInvocationID.x;
-	uint tid = gl_LocalInvocationID.x;
-	int	 k	 = params.k;
-
-	int	 blocks_per_row = k / 256;
-	uint row_stride		= uint(blocks_per_row) * IQ2_XXS_BLOCK_BYTES;
-
-	uint row	= gl_WorkGroupID.y;
-	uint x_off	= row * uint(k);
-	uint y0_off = row * uint(params.n0);
-	uint r_off	= y0_off;
-
-	precise float acc0	 = 0.0;
-	bool		  valid0 = (int(i) < params.n0);
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x)) {
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		}
-		barrier();
-
-		int block_start = tile_start / 256;
-		int block_end	= tile_end / 256;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			xq8_quant_superblock(bi, block_start, tile_start);
-		}
-		barrier();
-
-		if (valid0) {
-			uint row_off = i * row_stride;
-
-			for (int bi = block_start; bi < block_end; bi++) {
-				uint  block_off = row_off + uint(bi) * IQ2_XXS_BLOCK_BYTES;
-				float d_w		= half_to_float(w0_read_u16(block_off));
-
-				int	  local_bi = bi - block_start;
-				int	  x_base   = bi * 256 - tile_start;
-				float xd	   = xq_d[local_bi];
-
-				int tot = 0;
+#elif defined(IQ2_XXS)
 				for (int ib32 = 0; ib32 < 8; ib32++) {
 					uint aux_off = block_off + 2u + uint(ib32) * 8u;
 					uint aux0	 = w0_read_u32(aux_off);
 					uint aux1	 = w0_read_u32(aux_off + 4u);
 					int	 scl	 = 1 + 2 * int(aux1 >> 28u);
 					int	 sum	 = 0;
-
 					for (int l = 0; l < 4; l++) {
 						uint  gidx	= (aux0 >> uint(l * 8)) & 0xFFu;
 						uvec2 grid	= iqx_iq2xxs_grid(gidx);
-						uint  gw_lo = grid.x;
-						uint  gw_hi = grid.y;
-						int	  g0	= int((gw_lo >> 0u) & 0xFFu);
-						int	  g1	= int((gw_lo >> 8u) & 0xFFu);
-						int	  g2	= int((gw_lo >> 16u) & 0xFFu);
-						int	  g3	= int((gw_lo >> 24u) & 0xFFu);
-						int	  g4	= int((gw_hi >> 0u) & 0xFFu);
-						int	  g5	= int((gw_hi >> 8u) & 0xFFu);
-						int	  g6	= int((gw_hi >> 16u) & 0xFFu);
-						int	  g7	= int((gw_hi >> 24u) & 0xFFu);
-
-						uint signs = iqx_ksign((aux1 >> uint(7 * l)) & 127u);
-						int	 s0	   = (signs & 1u) != 0u ? -g0 : g0;
-						int	 s1	   = (signs & 2u) != 0u ? -g1 : g1;
-						int	 s2	   = (signs & 4u) != 0u ? -g2 : g2;
-						int	 s3	   = (signs & 8u) != 0u ? -g3 : g3;
-						int	 s4	   = (signs & 16u) != 0u ? -g4 : g4;
-						int	 s5	   = (signs & 32u) != 0u ? -g5 : g5;
-						int	 s6	   = (signs & 64u) != 0u ? -g6 : g6;
-						int	 s7	   = (signs & 128u) != 0u ? -g7 : g7;
-
-						int xw0 = (x_base + ib32 * 32 + l * 8) >> 2;
+						int	  g0	= int((grid.x >> 0u) & 0xFFu);
+						int	  g1	= int((grid.x >> 8u) & 0xFFu);
+						int	  g2	= int((grid.x >> 16u) & 0xFFu);
+						int	  g3	= int((grid.x >> 24u) & 0xFFu);
+						int	  g4	= int((grid.y >> 0u) & 0xFFu);
+						int	  g5	= int((grid.y >> 8u) & 0xFFu);
+						int	  g6	= int((grid.y >> 16u) & 0xFFu);
+						int	  g7	= int((grid.y >> 24u) & 0xFFu);
+						uint  signs = iqx_ksign((aux1 >> uint(7 * l)) & 127u);
+						int	  s0	= (signs & 1u) != 0u ? -g0 : g0;
+						int	  s1	= (signs & 2u) != 0u ? -g1 : g1;
+						int	  s2	= (signs & 4u) != 0u ? -g2 : g2;
+						int	  s3	= (signs & 8u) != 0u ? -g3 : g3;
+						int	  s4	= (signs & 16u) != 0u ? -g4 : g4;
+						int	  s5	= (signs & 32u) != 0u ? -g5 : g5;
+						int	  s6	= (signs & 64u) != 0u ? -g6 : g6;
+						int	  s7	= (signs & 128u) != 0u ? -g7 : g7;
+						int	  xw0	= (x_base + ib32 * 32 + l * 8) >> 2;
 						sum += dotPacked4x8EXT(
 								   pack32(i8vec4(int8_t(s0), int8_t(s1), int8_t(s2), int8_t(s3))),
 								   int(xq_packed[xw0])) +
@@ -281,141 +194,40 @@ void main() {
 								   pack32(i8vec4(int8_t(s4), int8_t(s5), int8_t(s6), int8_t(s7))),
 								   int(xq_packed[xw0 + 1]));
 					}
-					tot += scl * sum;
+					total += scl * sum;
 				}
-				precise float wd = (0.125 * d_w) * xd;
-				acc0			 = fma(wd, float(tot), acc0);
-			}
-		}
-		barrier();
-	}
-
-	if (valid0)
-		y0[y0_off + i] = acc0 + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
-}
-#endif
-
-#if defined(IQ3_S)
-layout(local_size_x_id = 0) in;
-
-layout(constant_id = 2) const int TILE_K = 2048;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#define IQ3S_GRID_BINDING 4
-
-#include "matmul_push.glsl"
-
-#include "common.glsl"
-#include "iq3s_grid.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-const int  BLOCK			 = 256;
-const int  BLOCKS_PER_TILE	 = TILE_K / BLOCK;
-const uint IQ3_S_BLOCK_BYTES = 110u;
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[BLOCKS_PER_TILE];
-
-#include "quant_x8_block.glsl"
-
-void main() {
-	uint i	 = gl_GlobalInvocationID.x;
-	uint tid = gl_LocalInvocationID.x;
-	int	 k	 = params.k;
-
-	int	 blocks_per_row = k / 256;
-	uint row_stride		= uint(blocks_per_row) * IQ3_S_BLOCK_BYTES;
-
-	uint row	= gl_WorkGroupID.y;
-	uint x_off	= row * uint(k);
-	uint y0_off = row * uint(params.n0);
-	uint r_off	= y0_off;
-
-	precise float acc0	 = 0.0;
-	bool		  valid0 = (int(i) < params.n0);
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x)) {
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		}
-		barrier();
-
-		int block_start = tile_start / 256;
-		int block_end	= tile_end / 256;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			xq8_quant_superblock(bi, block_start, tile_start);
-		}
-		barrier();
-
-		if (valid0) {
-			uint row_off = i * row_stride;
-
-			for (int bi = block_start; bi < block_end; bi++) {
-				uint  block_off = row_off + uint(bi) * IQ3_S_BLOCK_BYTES;
-				float d_w		= half_to_float(w0_read_u16(block_off));
-
-				int	  local_bi = bi - block_start;
-				int	  x_base   = bi * 256 - tile_start;
-				float xd	   = xq_d[local_bi];
-				float d		   = d_w * xd;
-
+#elif defined(IQ3_S)
 				uint qs_off		= block_off + 2u;
 				uint qh_off		= block_off + 66u;
 				uint signs_off	= block_off + 74u;
 				uint scales_off = block_off + 106u;
 
-				int total = 0;
-
-				for (int ib32 = 0; ib32 < 8; ib32 += 2) {
-					int	 step		= ib32 / 2;
-					uint scale_byte = w0_read_u8(scales_off + uint(step));
-					int	 sc1		= 1 + 2 * int(scale_byte & 0xFu);
-					int	 sc2		= 1 + 2 * int(scale_byte >> 4u);
-
-					uint qh0 = w0_read_u8(qh_off + uint(step) * 2u);
-					uint qh1 = w0_read_u8(qh_off + uint(step) * 2u + 1u);
-
+				for (int step = 0; step < 4; step++) {
+					int	 ib32		 = step * 2;
+					uint scale_byte	 = w0_read_u8(scales_off + uint(step));
+					int	 sc1		 = 1 + 2 * int(scale_byte & 0xFu);
+					int	 sc2		 = 1 + 2 * int(scale_byte >> 4u);
+					uint qh0		 = w0_read_u8(qh_off + uint(step) * 2u);
+					uint qh1		 = w0_read_u8(qh_off + uint(step) * 2u + 1u);
 					int	 group_sum1	 = 0;
+					int	 group_sum2	 = 0;
 					uint qs_base1	 = qs_off + uint(step) * 16u;
 					uint signs_base1 = signs_off + uint(step) * 8u;
 					for (int l = 0; l < 4; l++) {
-						uint q2l   = w0_read_u8(qs_base1 + uint(2 * l));
-						uint q2l1  = w0_read_u8(qs_base1 + uint(2 * l + 1));
-						uint gidx1 = q2l | ((qh0 << uint(8 - 2 * l)) & 256u);
-						uint gidx2 = q2l1 | ((qh0 << uint(7 - 2 * l)) & 256u);
-
-						uint gw1  = iq3s_grid_word(gidx1);
-						uint gw2  = iq3s_grid_word(gidx2);
-						int	 g1_0 = int((gw1 >> 0u) & 0xFFu);
-						int	 g1_1 = int((gw1 >> 8u) & 0xFFu);
-						int	 g1_2 = int((gw1 >> 16u) & 0xFFu);
-						int	 g1_3 = int((gw1 >> 24u) & 0xFFu);
-						int	 g2_0 = int((gw2 >> 0u) & 0xFFu);
-						int	 g2_1 = int((gw2 >> 8u) & 0xFFu);
-						int	 g2_2 = int((gw2 >> 16u) & 0xFFu);
-						int	 g2_3 = int((gw2 >> 24u) & 0xFFu);
-
+						uint q2l	   = w0_read_u8(qs_base1 + uint(2 * l));
+						uint q2l1	   = w0_read_u8(qs_base1 + uint(2 * l + 1));
+						uint gidx1	   = q2l | ((qh0 << uint(8 - 2 * l)) & 256u);
+						uint gidx2	   = q2l1 | ((qh0 << uint(7 - 2 * l)) & 256u);
+						uint gw1	   = iq3s_grid_word(gidx1);
+						uint gw2	   = iq3s_grid_word(gidx2);
+						int	 g1_0	   = int((gw1 >> 0u) & 0xFFu);
+						int	 g1_1	   = int((gw1 >> 8u) & 0xFFu);
+						int	 g1_2	   = int((gw1 >> 16u) & 0xFFu);
+						int	 g1_3	   = int((gw1 >> 24u) & 0xFFu);
+						int	 g2_0	   = int((gw2 >> 0u) & 0xFFu);
+						int	 g2_1	   = int((gw2 >> 8u) & 0xFFu);
+						int	 g2_2	   = int((gw2 >> 16u) & 0xFFu);
+						int	 g2_3	   = int((gw2 >> 24u) & 0xFFu);
 						uint sign_byte = w0_read_u8(signs_base1 + uint(l));
 						int	 s0		   = (sign_byte & 1u) != 0u ? -g1_0 : g1_0;
 						int	 s1		   = (sign_byte & 2u) != 0u ? -g1_1 : g1_1;
@@ -425,8 +237,7 @@ void main() {
 						int	 s5		   = (sign_byte & 32u) != 0u ? -g2_1 : g2_1;
 						int	 s6		   = (sign_byte & 64u) != 0u ? -g2_2 : g2_2;
 						int	 s7		   = (sign_byte & 128u) != 0u ? -g2_3 : g2_3;
-
-						int xw0 = (x_base + ib32 * 32 + l * 8) >> 2;
+						int	 xw0	   = (x_base + ib32 * 32 + l * 8) >> 2;
 						group_sum1 += dotPacked4x8EXT(
 							pack32(i8vec4(int8_t(s0), int8_t(s1), int8_t(s2), int8_t(s3))),
 							int(xq_packed[xw0]));
@@ -434,27 +245,23 @@ void main() {
 							pack32(i8vec4(int8_t(s4), int8_t(s5), int8_t(s6), int8_t(s7))),
 							int(xq_packed[xw0 + 1]));
 					}
-
-					int	 group_sum2	 = 0;
 					uint qs_base2	 = qs_base1 + 8u;
 					uint signs_base2 = signs_base1 + 4u;
 					for (int l = 0; l < 4; l++) {
-						uint q2l   = w0_read_u8(qs_base2 + uint(2 * l));
-						uint q2l1  = w0_read_u8(qs_base2 + uint(2 * l + 1));
-						uint gidx1 = q2l | ((qh1 << uint(8 - 2 * l)) & 256u);
-						uint gidx2 = q2l1 | ((qh1 << uint(7 - 2 * l)) & 256u);
-
-						uint gw1  = iq3s_grid_word(gidx1);
-						uint gw2  = iq3s_grid_word(gidx2);
-						int	 g1_0 = int((gw1 >> 0u) & 0xFFu);
-						int	 g1_1 = int((gw1 >> 8u) & 0xFFu);
-						int	 g1_2 = int((gw1 >> 16u) & 0xFFu);
-						int	 g1_3 = int((gw1 >> 24u) & 0xFFu);
-						int	 g2_0 = int((gw2 >> 0u) & 0xFFu);
-						int	 g2_1 = int((gw2 >> 8u) & 0xFFu);
-						int	 g2_2 = int((gw2 >> 16u) & 0xFFu);
-						int	 g2_3 = int((gw2 >> 24u) & 0xFFu);
-
+						uint q2l	   = w0_read_u8(qs_base2 + uint(2 * l));
+						uint q2l1	   = w0_read_u8(qs_base2 + uint(2 * l + 1));
+						uint gidx1	   = q2l | ((qh1 << uint(8 - 2 * l)) & 256u);
+						uint gidx2	   = q2l1 | ((qh1 << uint(7 - 2 * l)) & 256u);
+						uint gw1	   = iq3s_grid_word(gidx1);
+						uint gw2	   = iq3s_grid_word(gidx2);
+						int	 g1_0	   = int((gw1 >> 0u) & 0xFFu);
+						int	 g1_1	   = int((gw1 >> 8u) & 0xFFu);
+						int	 g1_2	   = int((gw1 >> 16u) & 0xFFu);
+						int	 g1_3	   = int((gw1 >> 24u) & 0xFFu);
+						int	 g2_0	   = int((gw2 >> 0u) & 0xFFu);
+						int	 g2_1	   = int((gw2 >> 8u) & 0xFFu);
+						int	 g2_2	   = int((gw2 >> 16u) & 0xFFu);
+						int	 g2_3	   = int((gw2 >> 24u) & 0xFFu);
 						uint sign_byte = w0_read_u8(signs_base2 + uint(l));
 						int	 s0		   = (sign_byte & 1u) != 0u ? -g1_0 : g1_0;
 						int	 s1		   = (sign_byte & 2u) != 0u ? -g1_1 : g1_1;
@@ -464,8 +271,7 @@ void main() {
 						int	 s5		   = (sign_byte & 32u) != 0u ? -g2_1 : g2_1;
 						int	 s6		   = (sign_byte & 64u) != 0u ? -g2_2 : g2_2;
 						int	 s7		   = (sign_byte & 128u) != 0u ? -g2_3 : g2_3;
-
-						int xw0 = (x_base + ib32 * 32 + 32 + l * 8) >> 2;
+						int	 xw0	   = (x_base + ib32 * 32 + 32 + l * 8) >> 2;
 						group_sum2 += dotPacked4x8EXT(
 							pack32(i8vec4(int8_t(s0), int8_t(s1), int8_t(s2), int8_t(s3))),
 							int(xq_packed[xw0]));
@@ -473,129 +279,29 @@ void main() {
 							pack32(i8vec4(int8_t(s4), int8_t(s5), int8_t(s6), int8_t(s7))),
 							int(xq_packed[xw0 + 1]));
 					}
-
 					total += sc1 * group_sum1 + sc2 * group_sum2;
 				}
-
-				acc0 = fma(d, float(total), acc0);
-			}
-		}
-		barrier();
-	}
-
-	if (valid0)
-		y0[y0_off + i] = acc0 + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
-}
-#endif
-
-#if defined(IQ3_XXS)
-layout(local_size_x_id = 0) in;
-
-layout(constant_id = 2) const int TILE_K = 2048;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#define IQX_GRID_BINDING 4
-
-#include "matmul_push.glsl"
-
-#include "common.glsl"
-#include "iqx_grids.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-const int  BLOCK			   = 256;
-const int  BLOCKS_PER_TILE	   = TILE_K / BLOCK;
-const uint IQ3_XXS_BLOCK_BYTES = 98u;
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[BLOCKS_PER_TILE];
-
-#include "quant_x8_block.glsl"
-
-void main() {
-	uint i	 = gl_GlobalInvocationID.x;
-	uint tid = gl_LocalInvocationID.x;
-	int	 k	 = params.k;
-
-	int	 blocks_per_row = k / 256;
-	uint row_stride		= uint(blocks_per_row) * IQ3_XXS_BLOCK_BYTES;
-
-	uint row	= gl_WorkGroupID.y;
-	uint x_off	= row * uint(k);
-	uint y0_off = row * uint(params.n0);
-	uint r_off	= y0_off;
-
-	precise float acc0	 = 0.0;
-	bool		  valid0 = (int(i) < params.n0);
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x)) {
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		}
-		barrier();
-
-		int block_start = tile_start / 256;
-		int block_end	= tile_end / 256;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			xq8_quant_superblock(bi, block_start, tile_start);
-		}
-		barrier();
-
-		if (valid0) {
-			uint row_off = i * row_stride;
-
-			for (int bi = block_start; bi < block_end; bi++) {
-				uint  block_off = row_off + uint(bi) * IQ3_XXS_BLOCK_BYTES;
-				float d_w		= half_to_float(w0_read_u16(block_off));
-
-				int	  local_bi = bi - block_start;
-				int	  x_base   = bi * 256 - tile_start;
-				float xd	   = xq_d[local_bi];
-
+#else
 				uint qs_off	  = block_off + 2u;
 				uint saux_off = block_off + 66u;
-
-				int tot = 0;
 				for (int ib32 = 0; ib32 < 8; ib32++) {
 					uint saux = w0_read_u32(saux_off + uint(ib32) * 4u);
 					int	 scl  = 1 + 2 * int(saux >> 28u);
 					int	 sum  = 0;
 					uint qs_b = qs_off + uint(ib32) * 8u;
-
 					for (int l = 0; l < 4; l++) {
-						uint q1	  = w0_read_u8(qs_b + uint(2 * l));
-						uint q2	  = w0_read_u8(qs_b + uint(2 * l + 1));
-						uint gw1  = iqx_iq3xxs_grid(q1);
-						uint gw2  = iqx_iq3xxs_grid(q2);
-						int	 g1_0 = int((gw1 >> 0u) & 0xFFu);
-						int	 g1_1 = int((gw1 >> 8u) & 0xFFu);
-						int	 g1_2 = int((gw1 >> 16u) & 0xFFu);
-						int	 g1_3 = int((gw1 >> 24u) & 0xFFu);
-						int	 g2_0 = int((gw2 >> 0u) & 0xFFu);
-						int	 g2_1 = int((gw2 >> 8u) & 0xFFu);
-						int	 g2_2 = int((gw2 >> 16u) & 0xFFu);
-						int	 g2_3 = int((gw2 >> 24u) & 0xFFu);
-
+						uint q1	   = w0_read_u8(qs_b + uint(2 * l));
+						uint q2	   = w0_read_u8(qs_b + uint(2 * l + 1));
+						uint gw1   = iqx_iq3xxs_grid(q1);
+						uint gw2   = iqx_iq3xxs_grid(q2);
+						int	 g1_0  = int((gw1 >> 0u) & 0xFFu);
+						int	 g1_1  = int((gw1 >> 8u) & 0xFFu);
+						int	 g1_2  = int((gw1 >> 16u) & 0xFFu);
+						int	 g1_3  = int((gw1 >> 24u) & 0xFFu);
+						int	 g2_0  = int((gw2 >> 0u) & 0xFFu);
+						int	 g2_1  = int((gw2 >> 8u) & 0xFFu);
+						int	 g2_2  = int((gw2 >> 16u) & 0xFFu);
+						int	 g2_3  = int((gw2 >> 24u) & 0xFFu);
 						uint signs = iqx_ksign((saux >> uint(7 * l)) & 127u);
 						int	 s0	   = (signs & 1u) != 0u ? -g1_0 : g1_0;
 						int	 s1	   = (signs & 2u) != 0u ? -g1_1 : g1_1;
@@ -605,8 +311,7 @@ void main() {
 						int	 s5	   = (signs & 32u) != 0u ? -g2_1 : g2_1;
 						int	 s6	   = (signs & 64u) != 0u ? -g2_2 : g2_2;
 						int	 s7	   = (signs & 128u) != 0u ? -g2_3 : g2_3;
-
-						int xw0 = (x_base + ib32 * 32 + l * 8) >> 2;
+						int	 xw0   = (x_base + ib32 * 32 + l * 8) >> 2;
 						sum += dotPacked4x8EXT(
 								   pack32(i8vec4(int8_t(s0), int8_t(s1), int8_t(s2), int8_t(s3))),
 								   int(xq_packed[xw0])) +
@@ -614,10 +319,11 @@ void main() {
 								   pack32(i8vec4(int8_t(s4), int8_t(s5), int8_t(s6), int8_t(s7))),
 								   int(xq_packed[xw0 + 1]));
 					}
-					tot += scl * sum;
+					total += scl * sum;
 				}
-				precise float wd = (0.25 * d_w) * xd;
-				acc0			 = fma(wd, float(tot), acc0);
+#endif
+				precise float wd = (IQX_SCALE * d_w) * xd;
+				acc0			 = fma(wd, float(total), acc0);
 			}
 		}
 		barrier();
@@ -1048,469 +754,13 @@ void main() {
 
 #if defined(Q4_0)
 layout(local_size_x_id = 0) in;
-
-#if defined(NMAT_TRIPLE)
-#define NMAT 3
-#elif defined(NMAT_DUAL)
-#define NMAT 2
-#else
-#define NMAT 1
-#endif
 layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
 layout(constant_id = 2) const int TILE_K		  = 2048;
 
-#if NMAT >= 3
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer W1Buf {
-	uint w1[];
-};
-layout(set = 0, binding = 2) readonly buffer W2Buf {
-	uint w2[];
-};
-layout(set = 0, binding = 3) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 4) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 5) writeonly buffer Y1Buf {
-	float y1[];
-};
-layout(set = 0, binding = 6) writeonly buffer Y2Buf {
-	float y2[];
-};
-#elif NMAT == 2
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer W1Buf {
-	uint w1[];
-};
-layout(set = 0, binding = 2) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 3) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 4) writeonly buffer Y1Buf {
-	float y1[];
-};
-#else
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#endif
-
+#include "matmul_nmat.glsl"
 #include "matmul_push.glsl"
 
 #include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-#if NMAT >= 2
-#define W_NAME w1
-#define W_PFX w1_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-#endif
-
-#if NMAT >= 3
-#define W_NAME w2
-#define W_PFX w2_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-#endif
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[TILE_K / 32];
-shared int	 xq_sum[TILE_K / 32];
-
-#include "xq8_block.glsl"
-
-void main() {
-	uint base_i			= gl_GlobalInvocationID.x * uint(ROWS_PER_THREAD);
-	uint tid			= gl_LocalInvocationID.x;
-	int	 k				= params.k;
-	int	 blocks_per_row = k / 32;
-
-	uint row	= gl_WorkGroupID.y;
-	uint x_off	= row * uint(k);
-	uint y0_off = row * uint(params.n0);
-	uint r_off	= y0_off;
-#if NMAT >= 2
-	uint y1_off = row * uint(params.n1);
-#endif
-#if NMAT >= 3
-	uint y2_off = row * uint(params.n2);
-#endif
-
-	precise float acc0[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		acc0[r] = 0.0;
-	bool valid0[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		valid0[r] = (int(base_i) + r < params.n0);
-
-#if NMAT >= 2
-	precise float acc1[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		acc1[r] = 0.0;
-	bool valid1[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		valid1[r] = (int(base_i) + r < params.n1);
-#endif
-
-#if NMAT >= 3
-	precise float acc2[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		acc2[r] = 0.0;
-	bool valid2[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		valid2[r] = (int(base_i) + r < params.n2);
-#endif
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x))
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		barrier();
-
-		int block_start = tile_start / 32;
-		int block_end	= tile_end / 32;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			int	  local_bi = bi - block_start;
-			float d;
-			int	  sum		 = xq8_quant_block(bi * 32 - tile_start, d);
-			xq_d[local_bi]	 = f32_to_f16_to_f32(d);
-			xq_sum[local_bi] = sum;
-		}
-		barrier();
-
-		for (int bi = block_start; bi < block_end; bi++) {
-			int	  x_base = bi * 32 - tile_start;
-			float d_xq	 = xq_d[bi - block_start];
-			int	  xsum	 = xq_sum[bi - block_start];
-
-			int wp = x_base >> 2;
-			int xq_words[4];
-			int xq_words_hi[4];
-			for (int w4 = 0; w4 < 4; w4++) {
-				xq_words[w4]	= int(xq_packed[wp + w4]);
-				xq_words_hi[w4] = int(xq_packed[wp + 4 + w4]);
-			}
-
-			for (int r = 0; r < ROWS_PER_THREAD; r++) {
-				if (!valid0[r])
-					continue;
-				uint row_idx = base_i + uint(r);
-				uint block_off =
-					row_idx * uint(blocks_per_row) * Q4_0_BLOCK_BYTES + uint(bi) * Q4_0_BLOCK_BYTES;
-				float d		 = half_to_float(w0_read_u16(block_off)) * d_xq;
-				uint  qs_off = block_off + 2u;
-
-				int sumi = 0;
-				{
-					uint words[4];
-					w0_read_u32x4(qs_off, words);
-					for (int w4 = 0; w4 < 4; w4++) {
-						int lo_nibbles = int(words[w4] & 0x0F0F0F0Fu);
-						int hi_nibbles = int((words[w4] >> 4) & 0x0F0F0F0Fu);
-
-						sumi += dotPacked4x8EXT(lo_nibbles, xq_words[w4]);
-						sumi += dotPacked4x8EXT(hi_nibbles, xq_words_hi[w4]);
-					}
-				}
-
-				int corrected = sumi - 8 * xsum;
-				acc0[r]		  = fma(d, float(corrected), acc0[r]);
-			}
-
-#if NMAT >= 2
-			for (int r = 0; r < ROWS_PER_THREAD; r++) {
-				if (!valid1[r])
-					continue;
-				uint row_idx = base_i + uint(r);
-				uint block_off =
-					row_idx * uint(blocks_per_row) * Q4_0_BLOCK_BYTES + uint(bi) * Q4_0_BLOCK_BYTES;
-				float d		 = half_to_float(w1_read_u16(block_off)) * d_xq;
-				uint  qs_off = block_off + 2u;
-
-				int sumi = 0;
-				{
-					uint words[4];
-					w1_read_u32x4(qs_off, words);
-					for (int w4 = 0; w4 < 4; w4++) {
-						int lo_nibbles = int(words[w4] & 0x0F0F0F0Fu);
-						int hi_nibbles = int((words[w4] >> 4) & 0x0F0F0F0Fu);
-
-						sumi += dotPacked4x8EXT(lo_nibbles, xq_words[w4]);
-						sumi += dotPacked4x8EXT(hi_nibbles, xq_words_hi[w4]);
-					}
-				}
-
-				int corrected = sumi - 8 * xsum;
-				acc1[r]		  = fma(d, float(corrected), acc1[r]);
-			}
-#endif
-
-#if NMAT >= 3
-			for (int r = 0; r < ROWS_PER_THREAD; r++) {
-				if (!valid2[r])
-					continue;
-				uint row_idx = base_i + uint(r);
-				uint block_off =
-					row_idx * uint(blocks_per_row) * Q4_0_BLOCK_BYTES + uint(bi) * Q4_0_BLOCK_BYTES;
-				float d		 = half_to_float(w2_read_u16(block_off)) * d_xq;
-				uint  qs_off = block_off + 2u;
-
-				int sumi = 0;
-				{
-					uint words[4];
-					w2_read_u32x4(qs_off, words);
-					for (int w4 = 0; w4 < 4; w4++) {
-						int lo_nibbles = int(words[w4] & 0x0F0F0F0Fu);
-						int hi_nibbles = int((words[w4] >> 4) & 0x0F0F0F0Fu);
-
-						sumi += dotPacked4x8EXT(lo_nibbles, xq_words[w4]);
-						sumi += dotPacked4x8EXT(hi_nibbles, xq_words_hi[w4]);
-					}
-				}
-
-				int corrected = sumi - 8 * xsum;
-				acc2[r]		  = fma(d, float(corrected), acc2[r]);
-			}
-#endif
-		}
-		barrier();
-	}
-
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		if (!valid0[r])
-			continue;
-#if NMAT >= 2
-		y0[y0_off + base_i + uint(r)] = acc0[r];
-#else
-		y0[y0_off + base_i + uint(r)] =
-			acc0[r] + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
-#endif
-	}
-
-#if NMAT >= 2
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		if (!valid1[r])
-			continue;
-		y1[y1_off + base_i + uint(r)] = acc1[r];
-	}
-#endif
-
-#if NMAT >= 3
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		if (!valid2[r])
-			continue;
-		y2[y2_off + base_i + uint(r)] = acc2[r];
-	}
-#endif
-}
-#endif
-
-#if defined(Q4_1)
-layout(local_size_x_id = 0) in;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer YBuf {
-	float y[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-
-#include "matmul_push.glsl"
-
-layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
-layout(constant_id = 2) const int TILE_K		  = 2048;
-
-#include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[TILE_K / 32];
-shared float xq_s[TILE_K / 32];
-
-#include "xq8_block.glsl"
-
-void main() {
-	uint base_i			= gl_GlobalInvocationID.x * uint(ROWS_PER_THREAD);
-	uint tid			= gl_LocalInvocationID.x;
-	int	 k				= params.k;
-	int	 blocks_per_row = k / 32;
-
-	uint row   = gl_WorkGroupID.y;
-	uint x_off = row * uint(k);
-	uint y_off = row * uint(params.n0);
-	uint r_off = y_off;
-
-	precise float acc[ROWS_PER_THREAD];
-	precise float off[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		acc[r] = 0.0;
-		off[r] = 0.0;
-	}
-	bool valid[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		valid[r] = (int(base_i) + r < params.n0);
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x))
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		barrier();
-
-		int block_start = tile_start / 32;
-		int block_end	= tile_end / 32;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			int	  local_bi = bi - block_start;
-			float d;
-			int	  sum	   = xq8_quant_block(bi * 32 - tile_start, d);
-			xq_d[local_bi] = f32_to_f16_to_f32(d);
-			xq_s[local_bi] = f32_to_f16_to_f32(d * float(sum));
-		}
-		barrier();
-
-		for (int bi = block_start; bi < block_end; bi++) {
-			int	  x_base = bi * 32 - tile_start;
-			float d_xq	 = xq_d[bi - block_start];
-			float s_xq	 = xq_s[bi - block_start];
-
-			int wp = x_base >> 2;
-			for (int r = 0; r < ROWS_PER_THREAD; r++) {
-				if (!valid[r])
-					continue;
-				uint row_idx = base_i + uint(r);
-				uint block_off =
-					row_idx * uint(blocks_per_row) * Q4_1_BLOCK_BYTES + uint(bi) * Q4_1_BLOCK_BYTES;
-				float d		 = half_to_float(w0_read_u16(block_off)) * d_xq;
-				uint  qs_off = block_off + 4u;
-				int	  sumi	 = 0;
-				{
-					uint words[4];
-					w0_read_u32x4(qs_off, words);
-					for (int w4 = 0; w4 < 4; w4++) {
-						int lo_nibbles = int(words[w4] & 0x0F0F0F0Fu);
-						int hi_nibbles = int((words[w4] >> 4) & 0x0F0F0F0Fu);
-
-						sumi += dotPacked4x8EXT(lo_nibbles, int(xq_packed[wp + w4]));
-						sumi += dotPacked4x8EXT(hi_nibbles, int(xq_packed[wp + 4 + w4]));
-					}
-				}
-				acc[r] = fma(d, float(sumi), acc[r]);
-				off[r] = fma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, off[r]);
-			}
-		}
-		barrier();
-	}
-
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		if (!valid[r])
-			continue;
-		y[y_off + base_i + uint(r)] =
-			(acc[r] + off[r]) + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
-	}
-}
-#endif
-
-#if defined(Q4_K)
-layout(local_size_x_id = 0) in;
-
-#ifdef NMAT_DUAL
-#define NMAT 2
-#else
-#define NMAT 1
-#endif
-layout(constant_id = 2) const int TILE_K = 2048;
-
-#if NMAT >= 2
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer W1Buf {
-	uint w1[];
-};
-layout(set = 0, binding = 2) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 3) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 4) writeonly buffer Y1Buf {
-	float y1[];
-};
-#else
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#endif
-
-#include "matmul_push.glsl"
-
-#include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-#if NMAT >= 2
-#define W_NAME w1
-#define W_PFX w1_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-#endif
 
 const int BLOCK			  = 256;
 const int BLOCKS_PER_TILE = TILE_K / BLOCK;
@@ -1669,162 +919,25 @@ void main() {
 }
 #endif
 
-#if defined(Q5_0)
+#if defined(Q4_1) || defined(Q5_0) || defined(Q5_1)
 layout(local_size_x_id = 0) in;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer YBuf {
-	float y[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-
-#include "matmul_push.glsl"
-
 layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
 layout(constant_id = 2) const int TILE_K		  = 2048;
 
 #include "common.glsl"
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
 
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-shared float x_shared[TILE_K];
-shared uint	 xq_packed[TILE_K / 4];
-shared float xq_d[TILE_K / 32];
-shared int	 xq_sum[TILE_K / 32];
-
-#include "xq8_block.glsl"
-
-void main() {
-	uint base_i			= gl_GlobalInvocationID.x * uint(ROWS_PER_THREAD);
-	uint tid			= gl_LocalInvocationID.x;
-	int	 k				= params.k;
-	int	 blocks_per_row = k / 32;
-
-	uint row   = gl_WorkGroupID.y;
-	uint x_off = row * uint(k);
-	uint y_off = row * uint(params.n0);
-	uint r_off = y_off;
-
-	precise float acc[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		acc[r] = 0.0;
-	bool valid[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++)
-		valid[r] = (int(base_i) + r < params.n0);
-
-	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
-		int tile_end = min(tile_start + TILE_K, k);
-		int tile_len = tile_end - tile_start;
-
-		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x))
-			x_shared[j] = x[x_off + uint(tile_start + j)];
-		barrier();
-
-		int block_start = tile_start / 32;
-		int block_end	= tile_end / 32;
-
-		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
-			int	  local_bi = bi - block_start;
-			float d;
-			int	  sum		 = xq8_quant_block(bi * 32 - tile_start, d);
-			xq_d[local_bi]	 = f32_to_f16_to_f32(d);
-			xq_sum[local_bi] = sum;
-		}
-		barrier();
-
-		for (int bi = block_start; bi < block_end; bi++) {
-			int	  x_base = bi * 32 - tile_start;
-			float d_xq	 = xq_d[bi - block_start];
-
-			int wp = x_base >> 2;
-			for (int r = 0; r < ROWS_PER_THREAD; r++) {
-				if (!valid[r])
-					continue;
-				uint row_idx = base_i + uint(r);
-				uint block_off =
-					row_idx * uint(blocks_per_row) * Q5_0_BLOCK_BYTES + uint(bi) * Q5_0_BLOCK_BYTES;
-
-				float d		 = half_to_float(w0_read_u16(block_off)) * d_xq;
-				uint  qh	 = w0_read_u32(block_off + 2u);
-				uint  qs_off = block_off + 6u;
-
-				int sumi = 0;
-				for (int w4 = 0; w4 < 4; w4++) {
-					uint word = w0_read_u32(qs_off + uint(w4 * 4));
-					int	 j	  = w4 * 4;
-
-					uint lo_word = 0u;
-					uint hi_word = 0u;
-					for (int b = 0; b < 4; b++) {
-						uint byte	= (word >> uint(b * 8)) & 0xFFu;
-						int	 lo4	= int(byte & 0xFu);
-						int	 hi4	= int(byte >> 4u);
-						int	 lo_bit = int((qh >> uint(j + b)) & 1u);
-						int	 hi_bit = int((qh >> uint(j + b + 16)) & 1u);
-						uint lo_val = uint((lo4 | (lo_bit << 4)) - 16) & 0xFFu;
-						uint hi_val = uint((hi4 | (hi_bit << 4)) - 16) & 0xFFu;
-						lo_word |= lo_val << uint(b * 8);
-						hi_word |= hi_val << uint(b * 8);
-					}
-
-					sumi += dotPacked4x8EXT(int(lo_word), int(xq_packed[wp + w4]));
-					sumi += dotPacked4x8EXT(int(hi_word), int(xq_packed[wp + 4 + w4]));
-				}
-
-				acc[r] = fma(d, float(sumi), acc[r]);
-			}
-		}
-		barrier();
-	}
-
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
-		if (!valid[r])
-			continue;
-		y[y_off + base_i + uint(r)] =
-			acc[r] + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
-	}
-}
+#if defined(Q4_1)
+#define QX_BLOCK_BYTES 20u
+#define QX_HAS_MIN 1
+#elif defined(Q5_0)
+#define QX_BLOCK_BYTES 22u
+#define QX_HAS_MIN 0
+#else
+#define QX_BLOCK_BYTES 24u
+#define QX_HAS_MIN 1
 #endif
-
-#if defined(Q5_1)
-layout(local_size_x_id = 0) in;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer YBuf {
-	float y[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-
-#include "matmul_push.glsl"
-
-layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
-layout(constant_id = 2) const int TILE_K		  = 2048;
-
-#include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
 
 shared float x_shared[TILE_K];
 shared uint	 xq_packed[TILE_K / 4];
@@ -1878,41 +991,72 @@ void main() {
 			int	  x_base = bi * 32 - tile_start;
 			float d_xq	 = xq_d[bi - block_start];
 			float s_xq	 = xq_s[bi - block_start];
-
-			int wp = x_base >> 2;
+			int	  wp	 = x_base >> 2;
 			for (int r = 0; r < ROWS_PER_THREAD; r++) {
 				if (!valid[r])
 					continue;
 				uint row_idx = base_i + uint(r);
 				uint block_off =
-					row_idx * uint(blocks_per_row) * Q5_1_BLOCK_BYTES + uint(bi) * Q5_1_BLOCK_BYTES;
-				float d		 = half_to_float(w0_read_u16(block_off)) * d_xq;
-				uint  qh	 = w0_read_u32(block_off + 4u);
-				uint  qs_off = block_off + 8u;
-
-				int sumi = 0;
+					row_idx * uint(blocks_per_row) * QX_BLOCK_BYTES + uint(bi) * QX_BLOCK_BYTES;
+				float d	   = half_to_float(w0_read_u16(block_off)) * d_xq;
+				int	  sumi = 0;
+#if defined(Q4_1)
+				uint qs_off = block_off + 4u;
+				uint words[4];
+				w0_read_u32x4(qs_off, words);
+				for (int w4 = 0; w4 < 4; w4++) {
+					int lo_nibbles = int(words[w4] & 0x0F0F0F0Fu);
+					int hi_nibbles = int((words[w4] >> 4) & 0x0F0F0F0Fu);
+					sumi += dotPacked4x8EXT(lo_nibbles, int(xq_packed[wp + w4]));
+					sumi += dotPacked4x8EXT(hi_nibbles, int(xq_packed[wp + 4 + w4]));
+				}
+#elif defined(Q5_0)
+				uint qh		= w0_read_u32(block_off + 2u);
+				uint qs_off = block_off + 6u;
+				for (int w4 = 0; w4 < 4; w4++) {
+					uint word	 = w0_read_u32(qs_off + uint(w4 * 4));
+					int	 j		 = w4 * 4;
+					uint lo_word = 0u;
+					uint hi_word = 0u;
+					for (int b = 0; b < 4; b++) {
+						uint byte	= (word >> uint(b * 8)) & 0xFFu;
+						int	 lo4	= int(byte & 0xFu);
+						int	 hi4	= int(byte >> 4u);
+						int	 lo_bit = int((qh >> uint(j + b)) & 1u);
+						int	 hi_bit = int((qh >> uint(j + b + 16)) & 1u);
+						uint lo_val = uint((lo4 | (lo_bit << 4)) - 16) & 0xFFu;
+						uint hi_val = uint((hi4 | (hi_bit << 4)) - 16) & 0xFFu;
+						lo_word |= lo_val << uint(b * 8);
+						hi_word |= hi_val << uint(b * 8);
+					}
+					sumi += dotPacked4x8EXT(int(lo_word), int(xq_packed[wp + w4]));
+					sumi += dotPacked4x8EXT(int(hi_word), int(xq_packed[wp + 4 + w4]));
+				}
+#else
+				uint qh		= w0_read_u32(block_off + 4u);
+				uint qs_off = block_off + 8u;
 				for (int w4 = 0; w4 < 4; w4++) {
 					uint word		= w0_read_u32(qs_off + uint(w4 * 4));
 					int	 lo_nibbles = int(word & 0x0F0F0F0Fu);
 					int	 hi_nibbles = int((word >> 4) & 0x0F0F0F0Fu);
 					int	 j			= w4 * 4;
-
-					int lo_qh	= int((qh >> uint(j)) & 1u) | (int((qh >> uint(j + 1)) & 1u) << 8) |
-								  (int((qh >> uint(j + 2)) & 1u) << 16) |
-								  (int((qh >> uint(j + 3)) & 1u) << 24);
-					int hi_qh	= int((qh >> uint(j + 16)) & 1u) |
-								  (int((qh >> uint(j + 17)) & 1u) << 8) |
-								  (int((qh >> uint(j + 18)) & 1u) << 16) |
-								  (int((qh >> uint(j + 19)) & 1u) << 24);
-					int lo_vals = lo_nibbles | (lo_qh << 4);
-					int hi_vals = hi_nibbles | (hi_qh << 4);
-
+					int	 lo_qh = int((qh >> uint(j)) & 1u) | (int((qh >> uint(j + 1)) & 1u) << 8) |
+								 (int((qh >> uint(j + 2)) & 1u) << 16) |
+								 (int((qh >> uint(j + 3)) & 1u) << 24);
+					int	 hi_qh = int((qh >> uint(j + 16)) & 1u) |
+								 (int((qh >> uint(j + 17)) & 1u) << 8) |
+								 (int((qh >> uint(j + 18)) & 1u) << 16) |
+								 (int((qh >> uint(j + 19)) & 1u) << 24);
+					int	 lo_vals = lo_nibbles | (lo_qh << 4);
+					int	 hi_vals = hi_nibbles | (hi_qh << 4);
 					sumi += dotPacked4x8EXT(lo_vals, int(xq_packed[wp + w4]));
 					sumi += dotPacked4x8EXT(hi_vals, int(xq_packed[wp + 4 + w4]));
 				}
-
+#endif
 				acc[r] = fma(d, float(sumi), acc[r]);
+#if QX_HAS_MIN
 				off[r] = fma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, off[r]);
+#endif
 			}
 		}
 		barrier();
@@ -1921,41 +1065,192 @@ void main() {
 	for (int r = 0; r < ROWS_PER_THREAD; r++) {
 		if (!valid[r])
 			continue;
-		y[y_off + base_i + uint(r)] =
+#if QX_HAS_MIN
+		y0[y_off + base_i + uint(r)] =
 			(acc[r] + off[r]) + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
+#else
+		y0[y_off + base_i + uint(r)] =
+			acc[r] + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
+#endif
 	}
+}
+#endif
+
+#if defined(Q4_K)
+layout(local_size_x_id = 0) in;
+layout(constant_id = 2) const int TILE_K = 2048;
+
+#include "common.glsl"
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
+
+const int BLOCK			  = 256;
+const int BLOCKS_PER_TILE = TILE_K / BLOCK;
+
+shared float x_shared[TILE_K];
+shared uint	 xq_packed[TILE_K / 4];
+shared float xq_d[BLOCKS_PER_TILE];
+shared int	 xq_bsums[BLOCKS_PER_TILE * 16];
+
+#define XQ_HAVE_BSUMS 1
+#include "quant_x8_block.glsl"
+#undef XQ_HAVE_BSUMS
+
+void main() {
+	uint i	 = gl_GlobalInvocationID.x;
+	uint tid = gl_LocalInvocationID.x;
+	int	 k	 = params.k;
+
+	int blocks_per_row = k / 256;
+
+	uint row	= gl_WorkGroupID.y;
+	uint x_off	= row * uint(k);
+	uint y0_off = row * uint(params.n0);
+	uint r_off	= y0_off;
+#if NMAT >= 2
+	uint y1_off = row * uint(params.n1);
+#endif
+
+	precise float acc0	 = 0.0;
+	bool		  valid0 = (int(i) < params.n0);
+
+#if NMAT >= 2
+	precise float acc1	 = 0.0;
+	bool		  valid1 = (int(i) < params.n1);
+#endif
+
+	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
+		int tile_end = min(tile_start + TILE_K, k);
+		int tile_len = tile_end - tile_start;
+
+		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x)) {
+			x_shared[j] = x[x_off + uint(tile_start + j)];
+		}
+		barrier();
+
+		int block_start = tile_start / 256;
+		int block_end	= tile_end / 256;
+
+		for (int bi = block_start + int(tid); bi < block_end; bi += int(gl_WorkGroupSize.x)) {
+			xq8_quant_superblock(bi, block_start, tile_start);
+		}
+		barrier();
+
+		if (valid0) {
+			uint row_off = i * uint(blocks_per_row) * Q4_K_BLOCK_BYTES;
+
+			for (int bi = block_start; bi < block_end; bi++) {
+				uint  block_off = row_off + uint(bi) * Q4_K_BLOCK_BYTES;
+				float d			= half_to_float(w0_read_u16(block_off + 0u));
+				float dmin		= half_to_float(w0_read_u16(block_off + 2u));
+
+				int	  local_bi = bi - block_start;
+				float xd	   = xq_d[local_bi];
+
+				int	 sumi = 0, summ = 0;
+				uint s_off = block_off + 4u;
+				uint q_off = block_off + 16u;
+				int	 ib	   = local_bi * 16;
+				int	 wp	   = (bi * 256 - tile_start) >> 2;
+
+				uint sc_d[8], sc_m[8];
+				w0_get_all_scale_min_k4(s_off, sc_d, sc_m);
+
+				for (int g = 0; g < 4; g++) {
+					int is = g * 2;
+					int s0 = int(sc_d[is]), m0 = int(sc_m[is]);
+					int s1 = int(sc_d[is + 1]), m1 = int(sc_m[is + 1]);
+
+					int dot0 = 0, dot1 = 0;
+					for (int l = 0; l < 32; l += 4) {
+						uint word		= w0_read_u32(q_off + uint(g * 32 + l));
+						int	 lo_nibbles = int(word & 0x0F0F0F0Fu);
+						int	 hi_nibbles = int((word >> 4) & 0x0F0F0F0Fu);
+
+						dot0 += dotPacked4x8EXT(lo_nibbles, int(xq_packed[wp + g * 16 + l / 4]));
+						dot1 +=
+							dotPacked4x8EXT(hi_nibbles, int(xq_packed[wp + g * 16 + l / 4 + 8]));
+					}
+					sumi += s0 * dot0 + s1 * dot1;
+					summ += m0 * (xq_bsums[ib] + xq_bsums[ib + 1]);
+					ib += 2;
+					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
+					ib += 2;
+				}
+				acc0 = fma(xd, d * float(sumi) - dmin * float(summ), acc0);
+			}
+		}
+
+#if NMAT >= 2
+		if (valid1) {
+			uint row_off = i * uint(blocks_per_row) * Q4_K_BLOCK_BYTES;
+			for (int bi = block_start; bi < block_end; bi++) {
+				uint  block_off = row_off + uint(bi) * Q4_K_BLOCK_BYTES;
+				float d			= half_to_float(w1_read_u16(block_off + 0u));
+				float dmin		= half_to_float(w1_read_u16(block_off + 2u));
+
+				int	  local_bi = bi - block_start;
+				float xd	   = xq_d[local_bi];
+
+				int	 sumi = 0, summ = 0;
+				uint s_off = block_off + 4u;
+				uint q_off = block_off + 16u;
+				int	 ib	   = local_bi * 16;
+				int	 wp	   = (bi * 256 - tile_start) >> 2;
+
+				uint sc_d[8], sc_m[8];
+				w1_get_all_scale_min_k4(s_off, sc_d, sc_m);
+
+				for (int g = 0; g < 4; g++) {
+					int is = g * 2;
+					int s0 = int(sc_d[is]), m0 = int(sc_m[is]);
+					int s1 = int(sc_d[is + 1]), m1 = int(sc_m[is + 1]);
+
+					int dot0 = 0, dot1 = 0;
+					for (int l = 0; l < 32; l += 4) {
+						uint word		= w1_read_u32(q_off + uint(g * 32 + l));
+						int	 lo_nibbles = int(word & 0x0F0F0F0Fu);
+						int	 hi_nibbles = int((word >> 4) & 0x0F0F0F0Fu);
+
+						dot0 += dotPacked4x8EXT(lo_nibbles, int(xq_packed[wp + g * 16 + l / 4]));
+						dot1 +=
+							dotPacked4x8EXT(hi_nibbles, int(xq_packed[wp + g * 16 + l / 4 + 8]));
+					}
+					sumi += s0 * dot0 + s1 * dot1;
+					summ += m0 * (xq_bsums[ib] + xq_bsums[ib + 1]);
+					ib += 2;
+					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
+					ib += 2;
+				}
+				acc1 = fma(xd, d * float(sumi) - dmin * float(summ), acc1);
+			}
+		}
+#endif
+		barrier();
+	}
+
+#if NMAT >= 2
+	if (valid0)
+		y0[y0_off + i] = acc0;
+	if (valid1)
+		y1[y1_off + i] = acc1;
+#else
+	if (valid0)
+		y0[y0_off + i] = acc0 + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
+#endif
 }
 #endif
 
 #if defined(Q5_K)
 layout(local_size_x_id = 0) in;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer YBuf {
-	float y[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-
-#include "matmul_push.glsl"
+layout(constant_id = 2) const int TILE_K = 2048;
 
 #include "common.glsl"
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
 
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-layout(constant_id = 2) const int TILE_K = 2048;
-const int BLOCK							 = 256;
-const int BLOCKS_PER_TILE				 = TILE_K / BLOCK;
+const int BLOCK			  = 256;
+const int BLOCKS_PER_TILE = TILE_K / BLOCK;
 
 shared float x_shared[TILE_K];
 shared uint	 xq_packed[TILE_K / 4];
@@ -2088,68 +1383,17 @@ void main() {
 
 	if (!valid)
 		return;
-	y[y_off + i] = acc + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
+	y0[y_off + i] = acc + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
 }
 #endif
 
 #if defined(Q6_K)
 layout(local_size_x_id = 0) in;
-
-#ifdef NMAT_DUAL
-#define NMAT 2
-#else
-#define NMAT 1
-#endif
 layout(constant_id = 2) const int TILE_K = 2048;
 
-#if NMAT >= 2
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer W1Buf {
-	uint w1[];
-};
-layout(set = 0, binding = 2) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 3) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 4) writeonly buffer Y1Buf {
-	float y1[];
-};
-#else
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer Y0Buf {
-	float y0[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-#endif
-
-#include "matmul_push.glsl"
-
 #include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-
-#if NMAT >= 2
-#define W_NAME w1
-#define W_PFX w1_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
-#endif
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
 
 const int BLOCK			  = 256;
 const int BLOCKS_PER_TILE = TILE_K / BLOCK;
@@ -2346,32 +1590,12 @@ void main() {
 
 #if defined(Q8_0)
 layout(local_size_x_id = 0) in;
-
-layout(set = 0, binding = 0) readonly buffer W0Buf {
-	uint w0[];
-};
-layout(set = 0, binding = 1) readonly buffer XBuf {
-	float x[];
-};
-layout(set = 0, binding = 2) writeonly buffer YBuf {
-	float y[];
-};
-layout(set = 0, binding = 3) readonly buffer RBuf {
-	float residual[];
-};
-
-#include "matmul_push.glsl"
-
 layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
 layout(constant_id = 2) const int TILE_K		  = 2048;
 
 #include "common.glsl"
-
-#define W_NAME w0
-#define W_PFX w0_
-#include "weight_io.glsl"
-#undef W_NAME
-#undef W_PFX
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
 
 shared float x_shared[TILE_K];
 shared float dx_scale_shared[TILE_K / 32];
@@ -2442,7 +1666,7 @@ void main() {
 	for (int r = 0; r < ROWS_PER_THREAD; r++) {
 		if (!valid[r])
 			continue;
-		y[y_off + base_i + uint(r)] =
+		y0[y_off + base_i + uint(r)] =
 			acc[r] + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
 	}
 }

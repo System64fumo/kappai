@@ -29,6 +29,154 @@
 #define CACHE_DEFAULT_L2 (512 * 1024)
 #define CACHE_MAX_INDEX 8
 
+#define KDA_L2_EPS_CANON 1e-6f
+#define MATMUL_KERNEL(wt, fn, q8) [(wt)] = {(qonly_fn)fn, wt, q8}
+#define GROUPED_KERNEL(wt, rows, fn) [(wt) - GGML_TYPE_Q8_0_REPACKED] = {wt, rows, fn}
+
+#define CPU_MATMUL_MIN_ROWS_PER_THREAD 32
+#define CPU_MATMUL_MULTI_MAX 8
+#define CPU_QUANTIZE_MIN_ROWS_PER_THREAD 8
+
+enum { FFN_ACTQ_TILE = 256 };
+
+typedef void (*qonly_fn)(const void *, const void *, size_t, float *, int, int, int, int);
+
+typedef struct {
+	const float *kf_base;
+	const float *vf_base;
+	uint8_t		*kd_u8;
+	uint8_t		*vd_u8;
+	uint16_t	*kd_u16;
+	uint16_t	*vd_u16;
+	size_t		 layer_base;
+	size_t		 blk_stride;
+	size_t		 kvh_stride;
+	size_t		 slot_start;
+	int			 in_row_stride;
+	int			 head_dim;
+	int			 n_active;
+	int			 is_q80;
+} cpu_kv_put_batch_job;
+
+typedef struct {
+	const float *x, *w;
+	float		*y;
+	int			 n;
+	float		 eps;
+} cpu_rmsnorm_batch_job;
+
+typedef struct {
+	const buffer *x;
+	const buffer *w;
+	buffer		 *y;
+	int			  n_heads, head_dim, row_stride;
+	float		  eps;
+	int			  noweight;
+} cpu_rmsnorm_row_batch_job;
+
+typedef struct {
+	float		*conv_out, *conv_state;
+	const float *mixed, *conv_w;
+	int			 conv_dim, conv_kernel, n_tokens, mixed_stride, history;
+} gdn_conv_job;
+
+typedef struct {
+	float		*state;
+	const float *conv;
+	const float *z;
+	const float *alpha;
+	const float *beta;
+	float		*out;
+	const float *dt;
+	const float *a;
+	const float *norm_w;
+	float		*scratch;
+	int			 n_tokens;
+	int			 conv_stride;
+	int			 z_stride;
+	int			 alpha_stride;
+	int			 beta_stride;
+	int			 out_stride;
+	int			 nkh;
+	int			 kd;
+	int			 vd;
+	int			 key_dim;
+	int			 scratch_stride;
+	float		 eps;
+} gdn_job;
+
+typedef struct {
+	qonly_fn qonly;
+	uint32_t w_type;
+	int		 q8_class;
+} matmul_kernel;
+
+typedef struct {
+	const void				 *W;
+	uint32_t				  w_type;
+	const void				 *xq;
+	const float				 *xf;
+	float					 *y;
+	int						  n, k, m;
+	size_t					  row_stride;
+	size_t					  xq_row_stride;
+	const float				 *bias;
+	const float				 *residual;
+	int						  group_rows;
+	const matmul_kernel		 *kernel;
+	const cpu_matmul_packing *packing;
+	const void				 *packed_xq;
+	size_t					  xq_row_stride_blocks;
+} cpu_matmul_job;
+
+typedef struct {
+	uint32_t	   w_type;
+	int			   group_rows;
+	tpool_chunk_fn chunk_fn;
+} grouped_matmul_kernel;
+
+typedef struct {
+	int			 q8_class;
+	const float *xf;
+	int			 k;
+	size_t		 row_stride;
+	uint8_t		*xq;
+} cpu_quantize_x_rows_job;
+
+typedef struct {
+	cpu_matmul_job jobs[CPU_MATMUL_MULTI_MAX];
+	int			   row_offset[CPU_MATMUL_MULTI_MAX + 1];
+	int			   n_matmuls;
+	int			   group_offset[CPU_MATMUL_MULTI_MAX + 1];
+	int			   group_rows;
+} cpu_matmul_multi_job;
+
+typedef struct {
+	const float *g, *u;
+	uint8_t		*xq;
+	int			 k;
+	size_t		 stride;
+	int			 activation;
+	int			 q8_class;
+} cpu_ffn_actq_job;
+
+typedef struct {
+	const uint64_t	*p;
+	int				 streams;
+	_Atomic uint64_t sum;
+} cpu_bw_job;
+
+#define REPACK_IDENTITY_ROWS(name, type)                                                           \
+	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
+											 int row_end, int k) {                                 \
+		size_t row = ggml_row_size(type, (size_t)k);                                               \
+		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
+			   (size_t)(row_end - row_begin) * row);                                               \
+	}
+
+static const int8_t q4_0_repacked_values[16] = {-8, -7, -6, -5, -4, -3, -2, -1,
+												0,	1,	2,	3,	4,	5,	6,	7};
+
 static int available_cpu_count(void) {
 #if defined(__linux__)
 	cpu_set_t set;
@@ -173,133 +321,6 @@ static cpu_cache_info cpu_info(void) {
 	info.n_cpus			= available_cpu_count();
 	return info;
 }
-
-#define CPU_MATMUL_MIN_ROWS_PER_THREAD 32
-#define CPU_MATMUL_MULTI_MAX 8
-#define CPU_QUANTIZE_MIN_ROWS_PER_THREAD 8
-
-enum { FFN_ACTQ_TILE = 256 };
-
-typedef void (*qonly_fn)(const void *, const void *, size_t, float *, int, int, int, int);
-
-typedef struct {
-	const float *kf_base;
-	const float *vf_base;
-	uint8_t		*kd_u8;
-	uint8_t		*vd_u8;
-	uint16_t	*kd_u16;
-	uint16_t	*vd_u16;
-	size_t		 layer_base;
-	size_t		 blk_stride;
-	size_t		 kvh_stride;
-	size_t		 slot_start;
-	int			 in_row_stride;
-	int			 head_dim;
-	int			 n_active;
-	int			 is_q80;
-} cpu_kv_put_batch_job;
-
-typedef struct {
-	const float *x, *w;
-	float		*y;
-	int			 n;
-	float		 eps;
-} cpu_rmsnorm_batch_job;
-
-typedef struct {
-	const buffer *x;
-	const buffer *w;
-	buffer		 *y;
-	int			  n_heads, head_dim, row_stride;
-	float		  eps;
-	int			  noweight;
-} cpu_rmsnorm_row_batch_job;
-
-typedef struct {
-	float		*conv_out, *conv_state;
-	const float *mixed, *conv_w;
-	int			 conv_dim, conv_kernel, n_tokens, mixed_stride, history;
-} gdn_conv_job;
-
-typedef struct {
-	float		*state;
-	const float *conv;
-	const float *z;
-	const float *alpha;
-	const float *beta;
-	float		*out;
-	const float *dt;
-	const float *a;
-	const float *norm_w;
-	float		*scratch;
-	int			 n_tokens;
-	int			 conv_stride;
-	int			 z_stride;
-	int			 alpha_stride;
-	int			 beta_stride;
-	int			 out_stride;
-	int			 nkh;
-	int			 kd;
-	int			 vd;
-	int			 key_dim;
-	int			 scratch_stride;
-	float		 eps;
-} gdn_job;
-
-typedef struct {
-	qonly_fn qonly;
-	uint32_t w_type;
-	int		 q8_class;
-} matmul_kernel;
-
-typedef struct {
-	const void				 *W;
-	uint32_t				  w_type;
-	const void				 *xq;
-	const float				 *xf;
-	float					 *y;
-	int						  n, k, m;
-	size_t					  row_stride;
-	size_t					  xq_row_stride;
-	const float				 *bias;
-	const float				 *residual;
-	int						  group_rows;
-	const matmul_kernel		 *kernel;
-	const cpu_matmul_packing *packing;
-	const void				 *packed_xq;
-	size_t					  xq_row_stride_blocks;
-} cpu_matmul_job;
-
-typedef struct {
-	uint32_t	   w_type;
-	int			   group_rows;
-	tpool_chunk_fn chunk_fn;
-} grouped_matmul_kernel;
-
-typedef struct {
-	int			 q8_class;
-	const float *xf;
-	int			 k;
-	size_t		 row_stride;
-	uint8_t		*xq;
-} cpu_quantize_x_rows_job;
-
-typedef struct {
-	cpu_matmul_job jobs[CPU_MATMUL_MULTI_MAX];
-	int			   row_offset[CPU_MATMUL_MULTI_MAX + 1];
-	int			   n_matmuls;
-	int			   group_offset[CPU_MATMUL_MULTI_MAX + 1];
-	int			   group_rows;
-} cpu_matmul_multi_job;
-
-typedef struct {
-	const float *g, *u;
-	uint8_t		*xq;
-	int			 k;
-	size_t		 stride;
-	int			 activation;
-	int			 q8_class;
-} cpu_ffn_actq_job;
 
 void dequant_q3_k_row(const void *blocks, size_t n_blocks, float *dst) {
 	const q3_k_block *b		 = blocks;
@@ -505,41 +526,47 @@ void dequant_q8_0_repacked_row(const void *repacked_buf, size_t n_blocks, float 
 	}
 }
 
-void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
-													float *restrict y, int row_begin, int row_end,
-													int k) {
+static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *restrict xq,
+											   float *restrict y, int row_begin, int row_end, int k,
+											   const int8_t *values) {
 	const int	   blocks_per_row = k / 32;
-	const size_t   group_bytes	  = (size_t)IQ4_NL_REPACKED_ROWS * sizeof(iq4_nl_block);
+	const size_t   group_bytes	  = (size_t)Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
 	const uint8_t *wb			  = w;
 
-	for (int g = row_begin - (row_begin % IQ4_NL_REPACKED_ROWS); g < row_end;
-		 g += IQ4_NL_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(iq4_nl_block);
-		float		   sumf[IQ4_NL_REPACKED_ROWS] = {0};
+	for (int g = row_begin - (row_begin % Q4_0_REPACKED_ROWS); g < row_end;
+		 g += Q4_0_REPACKED_ROWS) {
+		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(q4_0_block);
+		float		   sumf[Q4_0_REPACKED_ROWS] = {0};
 
 		for (int bi = 0; bi < blocks_per_row; bi++) {
 			const uint8_t  *dblk	   = dgroup + (size_t)bi * group_bytes;
 			const uint16_t *d_w		   = (const uint16_t *)dblk;
-			const uint8_t  *qs_w	   = dblk + IQ4_NL_REPACKED_ROWS * sizeof(uint16_t);
+			const uint8_t  *qs_w	   = dblk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
 			const int8_t *restrict xq8 = xq[bi].qs;
 			const float d_xq		   = f16_to_f32(xq[bi].d);
 
-			for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++) {
+			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
 				const uint8_t *row_qs = qs_w + (size_t)r * 16;
 				int32_t		   sumi	  = 0;
 				for (int j = 0; j < 16; j++) {
-					sumi += (int32_t)kvalues_iq4nl[row_qs[j] & 0xF] * (int32_t)xq8[j];
-					sumi += (int32_t)kvalues_iq4nl[row_qs[j] >> 4] * (int32_t)xq8[j + 16];
+					sumi += (int32_t)values[row_qs[j] & 0xF] * (int32_t)xq8[j];
+					sumi += (int32_t)values[row_qs[j] >> 4] * (int32_t)xq8[j + 16];
 				}
 				sumf[r] = fmaf(f16_to_f32(d_w[r]) * d_xq, (float)sumi, sumf[r]);
 			}
 		}
-		for (int r = 0; r < IQ4_NL_REPACKED_ROWS; r++) {
+		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
 			int row = g + r;
 			if (row >= row_begin && row < row_end)
 				y[row] = sumf[r];
 		}
 	}
+}
+
+void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
+													float *restrict y, int row_begin, int row_end,
+													int k) {
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, kvalues_iq4nl);
 }
 
 MATMUL_Q8_F32(iq4_nl_repacked_q8, q8_0_block, 32, quantize_q8_0,
@@ -766,38 +793,7 @@ void matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 void matmul_q4_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	const int	   blocks_per_row = k / 32;
-	const size_t   group_bytes	  = (size_t)Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
-	const uint8_t *wb			  = w;
-
-	for (int g = row_begin - (row_begin % Q4_0_REPACKED_ROWS); g < row_end;
-		 g += Q4_0_REPACKED_ROWS) {
-		const uint8_t *dgroup = wb + (size_t)g * blocks_per_row * sizeof(q4_0_block);
-		float		   sumf[Q4_0_REPACKED_ROWS] = {0};
-
-		for (int bi = 0; bi < blocks_per_row; bi++) {
-			const uint8_t  *dblk	   = dgroup + (size_t)bi * group_bytes;
-			const uint16_t *d_w		   = (const uint16_t *)dblk;
-			const uint8_t  *qs_w	   = dblk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
-			const int8_t *restrict xq8 = xq[bi].qs;
-			const float d_xq		   = f16_to_f32(xq[bi].d);
-
-			for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
-				const uint8_t *row_qs = qs_w + (size_t)r * 16;
-				int32_t		   sumi	  = 0;
-				for (int j = 0; j < 16; j++) {
-					sumi += ((int32_t)(row_qs[j] & 0xF) - 8) * (int32_t)xq8[j];
-					sumi += ((int32_t)(row_qs[j] >> 4) - 8) * (int32_t)xq8[j + 16];
-				}
-				sumf[r] = fmaf(f16_to_f32(d_w[r]) * d_xq, (float)sumi, sumf[r]);
-			}
-		}
-		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
-			int row = g + r;
-			if (row >= row_begin && row < row_end)
-				y[row] = sumf[r];
-		}
-	}
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, q4_0_repacked_values);
 }
 
 MATMUL_Q8_F32(q4_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q4_0_repacked_q8_qonly_f32)
@@ -820,88 +816,41 @@ static void dequant_zero_cells(const void *src, size_t n, float *dst) {
 }
 
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out) {
-	switch (type) {
-	case GGML_TYPE_F32:
-		*fn_out		 = dequant_f32_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_F16:
-		*fn_out		 = dequant_f16_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_BF16:
-		*fn_out		 = dequant_bf16_cells;
-		*divisor_out = 1;
-		return;
-	case GGML_TYPE_Q4_0:
-		*fn_out		 = dequant_q4_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q4_1:
-		*fn_out		 = dequant_q4_1_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q5_0:
-		*fn_out		 = dequant_q5_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q5_1:
-		*fn_out		 = dequant_q5_1_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q8_0:
-		*fn_out		 = dequant_q8_0_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q8_0_REPACKED:
-		*fn_out		 = dequant_q8_0_repacked_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_Q3_K:
-		*fn_out		 = dequant_q3_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q4_K:
-		*fn_out		 = dequant_q4_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q5_K:
-		*fn_out		 = dequant_q5_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_Q6_K:
-		*fn_out		 = dequant_q6_k_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ4_NL:
-		*fn_out		 = dequant_iq4_nl_row;
-		*divisor_out = 32;
-		return;
-	case GGML_TYPE_IQ3_S:
-		*fn_out		 = dequant_iq3_s_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ2_XXS:
-		*fn_out		 = dequant_iq2_xxs_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ3_XXS:
-		*fn_out		 = dequant_iq3_xxs_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ2_S:
-		*fn_out		 = dequant_iq2_s_row;
-		*divisor_out = 256;
-		return;
-	case GGML_TYPE_IQ4_XS:
-		*fn_out		 = dequant_iq4_xs_row;
-		*divisor_out = 256;
-		return;
-	default:
-		*fn_out		 = dequant_zero_cells;
-		*divisor_out = 1;
-		return;
+	static const struct {
+		uint32_t		  type;
+		dequant_blocks_fn fn;
+	} plan[] = {
+		{GGML_TYPE_F32, dequant_f32_cells},
+		{GGML_TYPE_F16, dequant_f16_cells},
+		{GGML_TYPE_BF16, dequant_bf16_cells},
+		{GGML_TYPE_Q4_0, dequant_q4_0_row},
+		{GGML_TYPE_Q4_1, dequant_q4_1_row},
+		{GGML_TYPE_Q5_0, dequant_q5_0_row},
+		{GGML_TYPE_Q5_1, dequant_q5_1_row},
+		{GGML_TYPE_Q8_0, dequant_q8_0_row},
+		{GGML_TYPE_Q8_0_REPACKED, dequant_q8_0_repacked_row},
+		{GGML_TYPE_Q3_K, dequant_q3_k_row},
+		{GGML_TYPE_Q4_K, dequant_q4_k_row},
+		{GGML_TYPE_Q5_K, dequant_q5_k_row},
+		{GGML_TYPE_Q6_K, dequant_q6_k_row},
+		{GGML_TYPE_IQ4_NL, dequant_iq4_nl_row},
+		{GGML_TYPE_IQ3_S, dequant_iq3_s_row},
+		{GGML_TYPE_IQ2_XXS, dequant_iq2_xxs_row},
+		{GGML_TYPE_IQ3_XXS, dequant_iq3_xxs_row},
+		{GGML_TYPE_IQ2_S, dequant_iq2_s_row},
+		{GGML_TYPE_IQ4_XS, dequant_iq4_xs_row},
+	};
+
+	*fn_out = dequant_zero_cells;
+	for (size_t i = 0; i < ARRAY_LEN(plan); i++) {
+		if (plan[i].type == type) {
+			*fn_out = plan[i].fn;
+			break;
+		}
 	}
+
+	size_t elems = 0, bytes = 0;
+	*divisor_out = ggml_type_block_info(type, &elems, &bytes) && elems <= INT_MAX ? (int)elems : 1;
 }
 
 void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *dst) {
@@ -1651,14 +1600,6 @@ void cpu_kv_free(backend *self, buffer *k, buffer *v) {
 	cpu_buffer_free(self, v);
 }
 
-#define REPACK_IDENTITY_ROWS(name, type)                                                           \
-	static void __attribute__((unused)) name(const void *src, void *dst, int row_begin,            \
-											 int row_end, int k) {                                 \
-		size_t row = ggml_row_size(type, (size_t)k);                                               \
-		memcpy((char *)dst + (size_t)row_begin * row, (const char *)src + (size_t)row_begin * row, \
-			   (size_t)(row_end - row_begin) * row);                                               \
-	}
-
 REPACK_IDENTITY_ROWS(repack_iq2_xxs_identity, GGML_TYPE_IQ2_XXS)
 REPACK_IDENTITY_ROWS(repack_iq2_s_identity, GGML_TYPE_IQ2_S)
 REPACK_IDENTITY_ROWS(repack_iq3_xxs_identity, GGML_TYPE_IQ3_XXS)
@@ -1796,12 +1737,6 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 		xfree(ws);
 	return st;
 }
-
-typedef struct {
-	const uint64_t	*p;
-	int				 streams;
-	_Atomic uint64_t sum;
-} cpu_bw_job;
 
 static void cpu_bw_read_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
@@ -2031,8 +1966,6 @@ void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h) {
 	for (int d = 0; d < a->v_head; d++)
 		out_h[d] = dot_f32(a->v_b_h + ((size_t)d * a->kv_lora), VKQ_latent, a->kv_lora) * S_inv;
 }
-
-#define KDA_L2_EPS_CANON 1e-6f
 
 void cpu_l2_normalize_heads(float *x, int n_heads, int head_dim) {
 	for (int h = 0; h < n_heads; h++) {
@@ -2617,13 +2550,21 @@ status_code cpu_split_qgate(backend *self, const buffer *mixed, buffer *q, buffe
 	(void)self;
 	if (n_rows <= 0 || n_heads <= 0 || head_dim <= 0)
 		return OK;
-	cpu_split_qgate_job job = {.mixed	 = cpu_ptr(mixed),
-							   .q		 = cpu_ptr(q),
-							   .gate	 = cpu_ptr(gate),
-							   .n_heads	 = n_heads,
-							   .head_dim = head_dim};
-	cpu_priv		   *p	= self->priv;
+	const float *src = cpu_ptr(mixed);
+	float		*qd	 = cpu_ptr(q);
+	float		*gd	 = cpu_ptr(gate);
+	float		*tmp = NULL;
+	if (src == qd || src == gd) {
+		size_t n = (size_t)n_rows * (size_t)n_heads * (size_t)head_dim * 2;
+		tmp		 = xmalloc(n * sizeof(float));
+		memcpy(tmp, src, n * sizeof(float));
+		src = tmp;
+	}
+	cpu_split_qgate_job job = {
+		.mixed = src, .q = qd, .gate = gd, .n_heads = n_heads, .head_dim = head_dim};
+	cpu_priv *p = self->priv;
 	cpu_run_batch(p ? p->pool : NULL, n_rows, cpu_split_qgate_chunk, &job);
+	xfree(tmp);
 	return OK;
 }
 
@@ -2664,8 +2605,6 @@ status_code cpu_partial_rope_qk(backend *self, buffer *q, buffer *k, int n_heads
 	cpu_run_batch(p ? p->pool : NULL, n_rows, cpu_partial_rope_qk_chunk, &job);
 	return OK;
 }
-
-#define MATMUL_KERNEL(wt, fn, q8) [(wt)] = {(qonly_fn)fn, wt, q8}
 
 static const matmul_kernel k_kernel_by_type[GGML_TYPE_IQ4_XS_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_Q4_0, matmul_q4_q8_qonly_f32, 1),
@@ -2863,8 +2802,6 @@ static void cpu_matmul_groups_worker(int begin, int end, int tid, void *ctx) {
 		return;
 	cpu_matmul_rows_worker(row_begin, row_end, tid, ctx);
 }
-
-#define GROUPED_KERNEL(wt, rows, fn) [(wt) - GGML_TYPE_Q8_0_REPACKED] = {wt, rows, fn}
 
 static const grouped_matmul_kernel k_grouped_by_type[] = {
 	GROUPED_KERNEL(GGML_TYPE_Q8_0_REPACKED, Q8_0_REPACKED_ROWS, cpu_matmul_groups_worker),
@@ -3129,6 +3066,61 @@ static void cpu_matmul_multi_groups_worker(int begin, int end, int tid, void *ct
 	}
 }
 
+static bool cpu_matmul_multi_grouped(cpu_priv *p, cpu_matmul_multi_job *mj, const uint32_t *w_types,
+									 const int *n_list, int n_matmuls) {
+	int has_grouped = 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		if (grouped_matmul_kernel_lookup(w_types[i])) {
+			has_grouped = 1;
+			break;
+		}
+	}
+	if (!has_grouped)
+		return false;
+
+	int all_grouped = 1;
+	int gr			= 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
+		if (!gk) {
+			all_grouped = 0;
+			break;
+		}
+		if (gr == 0)
+			gr = gk->group_rows;
+		else if (gk->group_rows != gr) {
+			all_grouped = 0;
+			break;
+		}
+	}
+
+	if (all_grouped && gr > 0) {
+		mj->group_rows		= gr;
+		mj->group_offset[0] = 0;
+		int total_groups	= 0;
+		for (int i = 0; i < n_matmuls; i++) {
+			int n_groups_i = (n_list[i] + gr - 1) / gr;
+			total_groups += n_groups_i;
+			mj->group_offset[i + 1] = total_groups;
+			mj->jobs[i].group_rows	= gr;
+		}
+		int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
+		if (min_groups_per_thr < 1)
+			min_groups_per_thr = 1;
+		tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
+						   cpu_matmul_multi_groups_worker, mj);
+		return true;
+	}
+
+	for (int i = 0; i < n_matmuls; i++) {
+		cpu_matmul_job *j = &mj->jobs[i];
+		if (j->n == 0)
+			continue;
+		cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], j, cpu_matmul_rows_worker);
+	}
+	return true;
+}
+
 status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_types,
 							 const buffer *x, buffer **y, const int *n_list, int k, int n_matmuls) {
 	cpu_priv	*p	= self->priv;
@@ -3139,11 +3131,6 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		total_rows += n_list[i];
 
 	int cur_tid = tpool_current_tid();
-
-	int has_grouped = 0;
-	for (int i = 0; i < n_matmuls; i++)
-		if (grouped_matmul_kernel_lookup(w_types[i]))
-			has_grouped = 1;
 
 	if (!p->pool || n_matmuls > CPU_MATMUL_MULTI_MAX ||
 		total_rows < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
@@ -3197,46 +3184,8 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		j->row_stride = cpu_matmul_w_row_stride(w_types[i], k);
 	}
 
-	if (has_grouped) {
-		int all_grouped = 1;
-		int gr			= 0;
-		for (int i = 0; i < n_matmuls; i++) {
-			const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
-			if (!gk) {
-				all_grouped = 0;
-				break;
-			}
-			if (gr == 0)
-				gr = gk->group_rows;
-			else if (gk->group_rows != gr) {
-				all_grouped = 0;
-				break;
-			}
-		}
-
-		if (all_grouped && gr > 0) {
-			mj.group_rows	   = gr;
-			mj.group_offset[0] = 0;
-			int total_groups   = 0;
-			for (int i = 0; i < n_matmuls; i++) {
-				int n_groups_i = (n_list[i] + gr - 1) / gr;
-				total_groups += n_groups_i;
-				mj.group_offset[i + 1] = total_groups;
-				mj.jobs[i].group_rows  = gr;
-			}
-			int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
-			if (min_groups_per_thr < 1)
-				min_groups_per_thr = 1;
-			tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
-							   cpu_matmul_multi_groups_worker, &mj);
-			return OK;
-		}
-
-		for (int i = 0; i < n_matmuls; i++)
-			cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], &mj.jobs[i],
-									 cpu_matmul_rows_worker);
+	if (cpu_matmul_multi_grouped(p, &mj, w_types, n_list, n_matmuls))
 		return OK;
-	}
 
 	tpool_parallel_for(p->pool, total_rows, CPU_MATMUL_MIN_ROWS_PER_THREAD, cpu_matmul_multi_worker,
 					   &mj);
@@ -3267,7 +3216,6 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 
 	cpu_matmul_multi_job mj = {.n_matmuls = n_matmuls};
 	mj.row_offset[0]		= 0;
-	int has_grouped			= 0;
 	for (int i = 0; i < n_matmuls; i++) {
 		cpu_matmul_job *j = &mj.jobs[i];
 		j->W			  = cpu_ptr(w[i]);
@@ -3295,8 +3243,6 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 		status_code st		 = cpu_matmul_job_pack(p, j, &packed);
 		if (st != OK)
 			return st;
-		if (grouped_matmul_kernel_lookup(w_types[i]))
-			has_grouped = 1;
 	}
 
 	int total_rows = mj.row_offset[n_matmuls];
@@ -3311,49 +3257,8 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 		return OK;
 	}
 
-	if (has_grouped) {
-		int all_grouped = 1;
-		int gr			= 0;
-		for (int i = 0; i < n_matmuls; i++) {
-			const grouped_matmul_kernel *gk = grouped_matmul_kernel_lookup(w_types[i]);
-			if (!gk) {
-				all_grouped = 0;
-				break;
-			}
-			if (gr == 0)
-				gr = gk->group_rows;
-			else if (gk->group_rows != gr) {
-				all_grouped = 0;
-				break;
-			}
-		}
-
-		if (all_grouped && gr > 0) {
-			mj.group_rows	   = gr;
-			mj.group_offset[0] = 0;
-			int total_groups   = 0;
-			for (int i = 0; i < n_matmuls; i++) {
-				int n_groups_i = (n_list[i] + gr - 1) / gr;
-				total_groups += n_groups_i;
-				mj.group_offset[i + 1] = total_groups;
-				mj.jobs[i].group_rows  = gr;
-			}
-			int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
-			if (min_groups_per_thr < 1)
-				min_groups_per_thr = 1;
-			tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
-							   cpu_matmul_multi_groups_worker, &mj);
-			return OK;
-		}
-
-		for (int i = 0; i < n_matmuls; i++) {
-			cpu_matmul_job *j = &mj.jobs[i];
-			if (j->n == 0)
-				continue;
-			cpu_matmul_dispatch_rows(p->pool, w_types[i], n_list[i], j, cpu_matmul_rows_worker);
-		}
+	if (cpu_matmul_multi_grouped(p, &mj, w_types, n_list, n_matmuls))
 		return OK;
-	}
 
 	tpool_parallel_for(p->pool, total_rows, CPU_MATMUL_MIN_ROWS_PER_THREAD, cpu_matmul_multi_worker,
 					   &mj);
@@ -3673,4 +3578,535 @@ cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffe
 								.kvh_stride = (size_t)n_rows * head_dim,
 								.p			= p,
 								.kv_rows	= n_rows};
+}
+
+status_code cpu_attention(backend *self, const buffer *q, const buffer *k_cache,
+						  const buffer *v_cache, buffer *out, int layer, int pos, int n_heads,
+						  int n_kv_heads, int head_dim, int n_ctx, int flash_attn, float scale,
+						  int n_kv_heads_active) {
+	return cpu_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads, n_kv_heads,
+							  head_dim, n_ctx, flash_attn, scale, 0, n_kv_heads_active);
+}
+
+status_code cpu_attention_swa(backend *self, const buffer *q, const buffer *k_cache,
+							  const buffer *v_cache, buffer *out, int layer, int pos, int n_heads,
+							  int n_kv_heads, int head_dim, int n_ctx, int flash_attn, float scale,
+							  int sliding_window, int n_kv_heads_active) {
+	return cpu_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads, n_kv_heads,
+							  head_dim, n_ctx, flash_attn, scale, sliding_window,
+							  n_kv_heads_active);
+}
+
+status_code cpu_attention_batch(backend *self, const buffer *q, const buffer *k_cache,
+								const buffer *v_cache, buffer *out, int layer, int pos_start,
+								int n_heads, int n_kv_heads, int head_dim, int n_ctx,
+								int flash_attn, float scale, int n_kv_heads_active, int m) {
+	return cpu_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+									n_kv_heads, head_dim, n_ctx, flash_attn, scale, 0,
+									n_kv_heads_active, m);
+}
+
+status_code cpu_attention_swa_batch(backend *self, const buffer *q, const buffer *k_cache,
+									const buffer *v_cache, buffer *out, int layer, int pos_start,
+									int n_heads, int n_kv_heads, int head_dim, int n_ctx,
+									int flash_attn, float scale, int sliding_window,
+									int n_kv_heads_active, int m) {
+	return cpu_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+									n_kv_heads, head_dim, n_ctx, flash_attn, scale, sliding_window,
+									n_kv_heads_active, m);
+}
+
+status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffer *k,
+									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
+									 int head_dim, int n_rows, int flash_attn, float scale) {
+	if (n_rows < 1 || n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || head_dim < 1 ||
+		head_dim > HEAD_DIM_MAX)
+		return ERR_INVALID_ARG;
+	cpu_attn_batch_job job	 = cpu_full_attn_job(self, q, k, v, out, n_heads, n_kv_heads, head_dim,
+												 n_rows, flash_attn, scale);
+	cpu_priv		  *p	 = self->priv;
+	int				   total = n_rows * n_heads;
+	if (p->pool && p->thread_scratch && tpool_current_tid() < 0 && total >= 2)
+		tpool_parallel_for(p->pool, total, 1, cpu_attn_batch_chunk, &job);
+	else
+		cpu_attn_batch_chunk(0, total, 0, &job);
+	return OK;
+}
+
+status_code cpu_add_batch(backend *self, buffer *x, const buffer *y, int n, int m) {
+	cpu_priv		 *p	  = self->priv;
+	cpu_add_batch_job job = {.x = cpu_ptr(x), .y = cpu_ptr(y), .n = n};
+	cpu_run_batch(p->pool, m, cpu_add_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
+								  const buffer *residual, buffer *y, int n, float eps,
+								  float out_scale, int m) {
+	cpu_priv				 *p	  = self->priv;
+	cpu_rmsnorm_add_batch_job job = {.x			= cpu_ptr(x),
+									 .w			= cpu_ptr(w),
+									 .residual	= cpu_ptr(residual),
+									 .y			= cpu_ptr(y),
+									 .n			= n,
+									 .eps		= eps,
+									 .out_scale = out_scale};
+	cpu_run_batch(p->pool, m, cpu_rmsnorm_add_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_argmax(backend *self, const buffer *logits, int n, int32_t *out_idx) {
+	(void)self;
+	*out_idx = cpu_argmax_f32(cpu_ptr(logits), n);
+	return OK;
+}
+
+status_code cpu_rope(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
+					 const float *rope_cos_base, const float *rope_sin_base) {
+	int			 half	  = head_dim / 2;
+	const float *rope_cos = rope_cos_base + ((size_t)pos * half);
+	const float *rope_sin = rope_sin_base + ((size_t)pos * half);
+	cpu_rope_one((float *)cpu_ptr(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
+	return OK;
+}
+
+status_code cpu_rope_qk(backend *self, buffer *q, buffer *k, int n_heads, int n_kv_heads,
+						int head_dim, int pos, const float *rope_cos_base,
+						const float *rope_sin_base) {
+	int			 half	  = head_dim / 2;
+	const float *rope_cos = rope_cos_base + ((size_t)pos * half);
+	const float *rope_sin = rope_sin_base + ((size_t)pos * half);
+	int			 neox	  = self->rope_neox;
+	cpu_rope_one((float *)cpu_ptr(q), n_heads, head_dim, rope_cos, rope_sin, neox);
+	cpu_rope_one((float *)cpu_ptr(k), n_kv_heads, head_dim, rope_cos, rope_sin, neox);
+	return OK;
+}
+
+void cpu_rope_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rope_batch_job *j	 = ctx;
+	int					half = j->head_dim / 2;
+	int					neox = j->rope_neox;
+	for (int row = begin; row < end; row++) {
+		int			 pos = j->pos_start + row;
+		const float *rc	 = j->rope_cos_base + ((size_t)pos * half);
+		const float *rs	 = j->rope_sin_base + ((size_t)pos * half);
+		cpu_rope_one(j->vec + ((size_t)row * j->n_heads * j->head_dim), j->n_heads, j->head_dim, rc,
+					 rs, neox);
+	}
+}
+
+void cpu_rope_qk_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rope_qk_batch_job *j	= ctx;
+	int					   half = j->head_dim / 2;
+	int					   neox = j->rope_neox;
+	for (int row = begin; row < end; row++) {
+		int			 pos = j->pos_start + row;
+		const float *rc	 = j->rope_cos_base + ((size_t)pos * half);
+		const float *rs	 = j->rope_sin_base + ((size_t)pos * half);
+		cpu_rope_one(j->q + ((size_t)row * j->n_heads * j->head_dim), j->n_heads, j->head_dim, rc,
+					 rs, neox);
+		cpu_rope_one(j->k + ((size_t)row * j->n_kv_heads * j->head_dim), j->n_kv_heads, j->head_dim,
+					 rc, rs, neox);
+	}
+}
+
+status_code cpu_rope_batch(backend *self, buffer *vec, int n_heads, int head_dim, int pos_start,
+						   const float *rope_cos_base, const float *rope_sin_base, int m) {
+	cpu_priv		  *p   = self->priv;
+	cpu_rope_batch_job job = {.vec			 = (float *)cpu_ptr(vec),
+							  .n_heads		 = n_heads,
+							  .head_dim		 = head_dim,
+							  .pos_start	 = pos_start,
+							  .rope_cos_base = rope_cos_base,
+							  .rope_sin_base = rope_sin_base,
+							  .rope_neox	 = self->rope_neox};
+	cpu_run_batch(p->pool, m, cpu_rope_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rope_qk_batch(backend *self, buffer *q, buffer *k, int n_heads, int n_kv_heads,
+							  int head_dim, int pos_start, const float *rope_cos_base,
+							  const float *rope_sin_base, int m) {
+	cpu_priv			 *p	  = self->priv;
+	cpu_rope_qk_batch_job job = {.q				= (float *)cpu_ptr(q),
+								 .k				= (float *)cpu_ptr(k),
+								 .n_heads		= n_heads,
+								 .n_kv_heads	= n_kv_heads,
+								 .head_dim		= head_dim,
+								 .pos_start		= pos_start,
+								 .rope_cos_base = rope_cos_base,
+								 .rope_sin_base = rope_sin_base,
+								 .rope_neox		= self->rope_neox};
+	cpu_run_batch(p->pool, m, cpu_rope_qk_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head_dim, int pos_start,
+							   const float *rope_cos_base, const float *rope_sin_base,
+							   const float *freq_factors, int m) {
+	if (m <= 1)
+		return cpu_rope_ext(self, vec, n_heads, head_dim, pos_start, rope_cos_base, rope_sin_base,
+							freq_factors);
+
+	cpu_priv			  *p   = self->priv;
+	cpu_rope_ext_batch_job job = {.base			= (float *)cpu_ptr(vec),
+								  .n_heads		= n_heads,
+								  .head_dim		= head_dim,
+								  .row_stride	= n_heads * head_dim,
+								  .pos_start	= pos_start,
+								  .theta		= self->rope_theta,
+								  .neox			= self->rope_neox,
+								  .freq_factors = freq_factors,
+								  .cos_base		= rope_cos_base,
+								  .sin_base		= rope_sin_base};
+	cpu_run_batch(p->pool, m, cpu_rope_ext_batch_chunk, &job);
+	return OK;
+}
+
+status_code cpu_add_inplace(backend *self, buffer *x, const buffer *y, int n) {
+	cpu_priv *p		  = self->priv;
+	float	 *args[2] = {cpu_ptr(x), (float *)cpu_ptr(y)};
+	cpu_run_batch_full(p->pool, n, CPU_ELEMWISE_MIN_PER_THREAD, 2 * CPU_ELEMWISE_MIN_PER_THREAD,
+					   cpu_add_inplace_chunk, args);
+	return OK;
+}
+
+status_code cpu_matmul_vec(backend *self, const backend_weight *w, const float *x, float *y, int n,
+						   int k) {
+	buffer		xb = buffer_host_view(self, (void *)x, (size_t)k * sizeof(float));
+	buffer		yb = buffer_host_view(self, y, (size_t)n * sizeof(float));
+	status_code st = self->matmul(self, w->buf, w->type, &xb, &yb, n, k);
+	ensure_sync(self);
+	return st;
+}
+
+status_code cpu_hc_init(backend *self, const hc_init_host_desc *d) {
+	(void)self;
+	for (int h = 0; h < d->n_hc; h++)
+		memcpy(d->hc + (size_t)h * d->dim, d->x, (size_t)d->dim * sizeof(float));
+	return OK;
+}
+
+static float f16_to_f32_table[65536];
+
+static inline uint32_t f32_to_bits(float f) {
+	union {
+		float	 v;
+		uint32_t b;
+	} u = {.v = f};
+	return u.b;
+}
+
+static inline float f32_from_bits(uint32_t b) {
+	union {
+		uint32_t b;
+		float	 v;
+	} u = {.b = b};
+	return u.v;
+}
+
+static float f16_to_f32_compute(uint16_t h) {
+	uint32_t w			  = (uint32_t)h << 16;
+	uint32_t sign		  = w & 0x80000000u;
+	uint32_t two_w		  = w + w;
+	uint32_t exp_offset	  = 0xE0u << 23;
+	float	 exp_scale	  = 0x1.0p-112f;
+	float	 normalized	  = f32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
+	uint32_t magic_mask	  = 126u << 23;
+	float	 denormalized = f32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
+	uint32_t cutoff		  = 1u << 27;
+	uint32_t bits		  = two_w < cutoff ? f32_to_bits(denormalized) : f32_to_bits(normalized);
+	return f32_from_bits(sign | bits);
+}
+
+__attribute__((constructor)) static void f16_to_f32_table_init(void) {
+	for (uint32_t h = 0; h < 65536; h++)
+		f16_to_f32_table[h] = f16_to_f32_compute((uint16_t)h);
+}
+
+float cpu_generic_f16_to_f32(uint16_t h) {
+	return f16_to_f32_table[h];
+}
+
+float cpu_generic_bf16_to_f32(uint16_t h) {
+	union {
+		uint32_t u;
+		float	 f;
+	} v;
+	v.u = ((uint32_t)h) << 16;
+	return v.f;
+}
+
+void cpu_generic_f32_to_f16_row(const float *src, uint16_t *dst, int n) {
+	for (int i = 0; i < n; i++)
+		dst[i] = f32_to_f16(src[i]);
+}
+
+void cpu_generic_scale_f32(float *x, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] *= s;
+}
+
+void cpu_generic_add_scale_f32(float *x, const float *y, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] = (x[i] + y[i]) * s;
+}
+
+void cpu_generic_gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay,
+									 float ks, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] *= decay;
+		mem[i] = fmaf(row[i], ks, mem[i]);
+	}
+}
+
+void cpu_generic_gdn_update_accum_f32(float *restrict row, float *restrict y,
+									  const float *restrict delta, float ks, float qs, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] = fmaf(ks, delta[i], row[i]);
+		y[i]   = fmaf(row[i], qs, y[i]);
+	}
+}
+
+void cpu_generic_gdn_out_norm_f32(float *restrict y, const float *restrict norm_w,
+								  const float *restrict z, float inv_rms, int n) {
+	for (int i = 0; i < n; i++)
+		y[i] = y[i] * inv_rms * norm_w[i] * silu(z[i]);
+}
+
+void cpu_generic_dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const q8_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		for (int j = 0; j < 32; j++)
+			dst[(bi * 32) + j] = (float)b[bi].qs[j] * d;
+	}
+}
+
+void cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq2_xxs_block *b = blocks;
+
+	uint32_t	   aux32[2];
+	const uint8_t *aux8 = (const uint8_t *)aux32;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float d = f16_to_f32(b[bi].d);
+		float	   *y = dst + (bi * 256);
+
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			memcpy(aux32, b[bi].qs + 4 * ib32, 8);
+			const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+			for (int l = 0; l < 4; ++l) {
+				const uint8_t *grid	 = (const uint8_t *)&ggml_iq2xxs_grid[aux8[l]];
+				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+				for (int j = 0; j < 8; ++j)
+					y[j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+				y += 8;
+			}
+		}
+	}
+}
+
+void cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq3_xxs_block *b = blocks;
+
+	uint32_t aux32;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d				= f16_to_f32(b[bi].d);
+		const uint8_t *qs				= b[bi].qs;
+		const uint8_t *scales_and_signs = qs + 64;
+		float		  *y				= dst + (bi * 256);
+
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+			const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+			for (int l = 0; l < 4; ++l) {
+				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+				const uint8_t *grid1 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 0]];
+				const uint8_t *grid2 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 1]];
+				for (int j = 0; j < 4; ++j) {
+					y[j + 0] = db * (float)grid1[j] * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+					y[j + 4] = db * (float)grid2[j] * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+				}
+				y += 8;
+			}
+			qs += 8;
+		}
+	}
+}
+
+void cpu_generic_dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq2_s_block *b = blocks;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d	 = f16_to_f32(b[bi].d);
+		const uint8_t *qs	 = b[bi].qs;
+		const uint8_t *qh	 = b[bi].qh;
+		const uint8_t *signs = qs + 32;
+		float		  *y	 = dst + (bi * 256);
+
+		float db[2];
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			db[0] = d * (0.5f + (float)(b[bi].scales[ib32] & 0xf)) * 0.25f;
+			db[1] = d * (0.5f + (float)(b[bi].scales[ib32] >> 4)) * 0.25f;
+			for (int l = 0; l < 4; ++l) {
+				const float	   dl = db[l / 2];
+				const uint8_t *grid =
+					(const uint8_t *)&ggml_iq2s_grid[qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
+				for (int j = 0; j < 8; ++j)
+					y[j] = dl * (float)grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+				y += 8;
+			}
+			qs += 4;
+			signs += 4;
+		}
+	}
+}
+
+void cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq4_xs_block *b = blocks;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d  = f16_to_f32(b[bi].d);
+		const uint8_t *qs = b[bi].qs;
+		float		  *y  = dst + (bi * 256);
+
+		for (int ib = 0; ib < 8; ++ib) {
+			const int	sl = (b[bi].scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf;
+			const int	sh = (b[bi].scales_h >> 2 * ib) & 3;
+			const float dl = d * ((sl | (sh << 4)) - 32);
+			for (int j = 0; j < 16; ++j) {
+				y[j]	  = dl * kvalues_iq4nl[qs[j] & 0xf];
+				y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
+			}
+			y += 32;
+			qs += 16;
+		}
+	}
+}
+
+#if !defined(__aarch64__) || defined(CPU_SCALAR_GENERIC)
+float f16_to_f32(uint16_t h) {
+	return cpu_generic_f16_to_f32(h);
+}
+float bf16_to_f32(uint16_t h) {
+	return cpu_generic_bf16_to_f32(h);
+}
+void f32_to_f16_row(const float *src, uint16_t *dst, int n) {
+	cpu_generic_f32_to_f16_row(src, dst, n);
+}
+void scale_f32(float *x, float s, int n) {
+	cpu_generic_scale_f32(x, s, n);
+}
+void add_scale_f32(float *x, const float *y, float s, int n) {
+	cpu_generic_add_scale_f32(x, y, s, n);
+}
+void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n) {
+	cpu_generic_gdn_decay_accum_f32(row, mem, decay, ks, n);
+}
+void gdn_update_accum_f32(float *restrict row, float *restrict y, const float *restrict delta,
+						  float ks, float qs, int n) {
+	cpu_generic_gdn_update_accum_f32(row, y, delta, ks, qs, n);
+}
+void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
+					  float inv_rms, int n) {
+	cpu_generic_gdn_out_norm_f32(y, norm_w, z, inv_rms, n);
+}
+void dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_q8_0_row(blocks, n_blocks, dst);
+}
+void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq2_s_row(blocks, n_blocks, dst);
+}
+void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq2_xxs_row(blocks, n_blocks, dst);
+}
+void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq3_xxs_row(blocks, n_blocks, dst);
+}
+void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq4_xs_row(blocks, n_blocks, dst);
+}
+#endif
+
+void cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float eps) {
+	enum { HC = HC_SUPPORTED };
+	for (int src = 0; src < HC; src++) {
+		float *col = comb + src * HC;
+		float  mx  = col[0];
+		for (int d = 1; d < HC; d++)
+			mx = fmaxf(mx, col[d]);
+		for (int d = 0; d < HC; d++)
+			col[d] = num_expf(col[d] - mx);
+		float sum = (col[0] + col[1]) + (col[2] + col[3]);
+		for (int d = 0; d < HC; d++)
+			col[d] = col[d] / sum + eps;
+	}
+	for (int it = 0; it < iters; it++) {
+		if (it > 0) {
+			for (int src = 0; src < HC; src++) {
+				float *r   = comb + src * HC;
+				float  sum = eps + ((r[0] + r[1]) + (r[2] + r[3]));
+				for (int d = 0; d < HC; d++)
+					r[d] /= sum;
+			}
+		}
+		for (int d = 0; d < HC; d++) {
+			float sum = eps;
+			for (int src = 0; src < HC; src++)
+				sum += comb[src * HC + d];
+			for (int src = 0; src < HC; src++)
+				comb[src * HC + d] /= sum;
+		}
+	}
+}
+
+void cpu_mla_heads_chunk(int begin, int end, int tid, void *arg) {
+	mla_job			*j	  = arg;
+	float			*sc	  = j->scratch + (size_t)(tid < 0 ? 0 : tid) * j->scratch_stride;
+	float			*lat  = sc + j->n_pos;
+	cpu_mla_abs_args args = {j->q_abs, j->cache,   j->v_b,	  j->out,
+							 j->n_pos, j->kv_lora, j->v_head, j->scale};
+	for (int h = begin; h < end; h++)
+		cpu_mla_abs_head(&args, h, sc, lat);
+}
+
+void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_mla_job *j = ctx;
+	for (int h = begin; h < end; h++) {
+		cpu_mla_head_args args = {
+			.q_src		  = j->qf + ((size_t)h * j->qk_head),
+			.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * j->half_rope),
+			.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * j->half_rope),
+			.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
+			.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
+			.layer_c	  = j->layer_c,
+			.k_pe_rot_all = j->k_pe_rot_all,
+			.qk_head	  = j->qk_head,
+			.qk_nope	  = j->qk_nope,
+			.qk_rope	  = j->qk_rope,
+			.kv_lora	  = j->kv_lora,
+			.v_head		  = j->v_head,
+			.total_dim	  = j->kv_lora + j->qk_rope,
+			.n_pos		  = j->n_pos,
+			.scale		  = j->scale,
+		};
+		cpu_mla_head_canonical(&args, j->outf + ((size_t)h * j->v_head));
+	}
+}
+
+void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_add_batch_job *j = ctx;
+	int				   n = j->n;
+	for (int row = begin; row < end; row++) {
+		float		*xr		 = j->x + ((size_t)row * n);
+		const float *yr		 = j->y + ((size_t)row * n);
+		float		*args[2] = {xr, (float *)yr};
+		cpu_add_inplace_chunk(0, n, 0, args);
+	}
 }

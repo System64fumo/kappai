@@ -536,19 +536,11 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 	}
 	if (dim % qt->block != 0)
 		return;
-	if (!test_type_per_row(qt->type)) {
-		char label[128];
-		snprintf(label, sizeof(label), "%s dequant_parity dim=%d rows=%d (skip)", qt->name, dim,
-				 n_rows);
-		record_result(OPFAM_DEQUANT_PARITY, label, V_SKIP,
-					  "group-repacked type has no per-row lookup");
-		return;
-	}
-
 	int	  vocab = n_rows;
 	void *blocks;
+	void *base_blocks = NULL;
 	seed_test_rng(0xDE44ULL + qt->type + ((uint64_t)dim * 17));
-	blocks = test_make_weight(ref, qt, vocab, dim, NULL);
+	blocks = test_make_weight_base(ref, qt, vocab, dim, NULL, &base_blocks);
 	if (!blocks) {
 		char label[128];
 		snprintf(label, sizeof(label), "%s dequant_parity dim=%d rows=%d", qt->name, dim, n_rows);
@@ -564,10 +556,29 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 		.dims	   = {dim, vocab},
 	};
 
+	uint32_t base_type = qt->type;
+	test_repack_base_type(qt->type, &base_type);
+	size_t base_row_stride = ggml_row_size(base_type, (size_t)dim);
+
 	float *ref_all = xmalloc((size_t)vocab * dim * sizeof(float));
 	for (int row = 0; row < vocab; row++) {
-		const void *row_blocks = (const uint8_t *)blocks + (size_t)row * row_stride;
-		ref->dequant_row(ref, qt->type, row_blocks, dim, ref_all + (row * dim));
+		float	   *dst = ref_all + ((size_t)row * dim);
+		const void *row_blocks =
+			base_blocks ? (const uint8_t *)base_blocks + ((size_t)row * base_row_stride)
+						: (const uint8_t *)blocks + ((size_t)row * row_stride);
+		status_code ref_status = ref->dequant_row(ref, base_type, row_blocks, dim, dst);
+		if (ref_status != OK) {
+			char label[128];
+			char detail[128];
+			snprintf(label, sizeof(label), "%s dequant_parity dim=%d rows=%d", qt->name, dim,
+					 n_rows);
+			snprintf(detail, sizeof(detail), "reference dequant failed: %d", ref_status);
+			record_result(OPFAM_DEQUANT_PARITY, label, V_FAIL, detail);
+			xfree(base_blocks);
+			xfree(blocks);
+			xfree(ref_all);
+			return;
+		}
 	}
 
 	buffer w_tgt   = {0};
@@ -615,6 +626,7 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 		else
 			snprintf(detail, sizeof(detail), "embd_lookup status=%d", s_tgt);
 		record_result(OPFAM_DEQUANT_PARITY, label, v, detail);
+		xfree(base_blocks);
 		xfree(blocks);
 		xfree(ref_all);
 		xfree(tgt_all);
@@ -639,6 +651,7 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 
 	record_result(OPFAM_DEQUANT_PARITY, label, v, detail);
 
+	xfree(base_blocks);
 	xfree(ref_all);
 	xfree(tgt_all);
 	xfree(blocks);

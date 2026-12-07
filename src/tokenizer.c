@@ -85,6 +85,12 @@ static uint8_t	   g_is_newline_tab[256];
 static uint8_t	   g_utf8_len_tab[256];
 static _Atomic int g_tables_ready = 0;
 
+static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
+
+static _Atomic int g_byte_utf8_ready = 0;
+
+static pthread_once_t g_byte_utf8_once = PTHREAD_ONCE_INIT;
+
 static void tokenizer_tables_ensure_impl(void) {
 	if (atomic_load(&g_tables_ready))
 		return;
@@ -102,8 +108,6 @@ static void tokenizer_tables_ensure_impl(void) {
 	}
 	atomic_store(&g_tables_ready, 1);
 }
-
-static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
 
 static void tokenizer_tables_ensure(void) {
 	pthread_once(&g_tables_once, tokenizer_tables_ensure_impl);
@@ -160,13 +164,11 @@ static int utf8_to_cp(const char *s, int len, int *cp) {
 	return 1;
 }
 
-static char		   g_byte_utf8[256][4];
-static uint8_t	   g_byte_utf8_len[256];
-static uint8_t	   g_byte_encode_passthrough[256];
-static uint8_t	   g_byte_decode_passthrough[256];
-static _Atomic int g_byte_utf8_ready = 0;
-
-static void gpt2_byte_table_ensure_impl(void) {
+static char	   g_byte_utf8[256][4];
+static uint8_t g_byte_utf8_len[256];
+static uint8_t g_byte_encode_passthrough[256];
+static uint8_t g_byte_decode_passthrough[256];
+static void	   gpt2_byte_table_ensure_impl(void) {
 	if (atomic_load(&g_byte_utf8_ready))
 		return;
 	for (int i = 0; i < 256; i++) {
@@ -179,8 +181,6 @@ static void gpt2_byte_table_ensure_impl(void) {
 		g_byte_decode_passthrough[i] = (uint8_t)(i < 0x80 && g_cp_to_byte[i] == i);
 	atomic_store(&g_byte_utf8_ready, 1);
 }
-
-static pthread_once_t g_byte_utf8_once = PTHREAD_ONCE_INIT;
 
 static void gpt2_byte_table_ensure(void) {
 	pthread_once(&g_byte_utf8_once, gpt2_byte_table_ensure_impl);

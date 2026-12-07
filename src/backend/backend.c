@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "backend.h"
 #include "backend/cpu/common.h"
-#include "cpu_topology.h"
+#include "backend/cpu/cpu_topology.h"
 #include "log.h"
 #include "model.h"
 #include <dirent.h>
@@ -63,6 +63,14 @@ static struct {
 } g_lib_load_fails[HFB_LIB_MAX];
 static int g_n_lib_load_fails = 0;
 static int g_backend_path_env = 0;
+
+static backend			 *g_host_backend	= NULL;
+static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
+static _Atomic(backend *) g_host_override	= NULL;
+static const char		 *g_host_first_file = "?";
+static int				  g_host_first_line = 0;
+static const char		 *g_host_first_func = "?";
+static _Atomic bool		  g_host_requested	= false;
 
 static void lib_note_search_dir(const char *dir) {
 	if (!dir || !*dir || g_n_lib_search_dirs >= HFB_LIB_MAX)
@@ -212,12 +220,25 @@ static void backend_dump_load_diagnosis(void) {
 		ERROR("  no host fallback trigger recorded");
 }
 
+static backend_reg_entry *registry_find(const char *name) {
+	for (int i = 0; i < g_registry_count; i++)
+		if (strcmp(g_registry[i].name, name) == 0)
+			return &g_registry[i];
+	return NULL;
+}
+
+static int registry_probe(const char *name, backend *probe) {
+	backend_reg_entry *entry = registry_find(name);
+	if (!entry)
+		return -1;
+	memset(probe, 0, sizeof(*probe));
+	return entry->ctor(probe) == OK ? 0 : -1;
+}
+
 void backend_register(const char *name, backend_ctor_fn ctor) {
 	if (g_registry_count >= BACKEND_MAX)
 		return;
-	for (int i = 0; i < g_registry_count; i++) {
-		if (strcmp(g_registry[i].name, name) != 0)
-			continue;
+	if (registry_find(name)) {
 		WARN("backend '%s' registered more than once; ignoring duplicate", name);
 		return;
 	}
@@ -331,12 +352,9 @@ static void log_op_homes(backend *b) {
 		size_t len = strlen(missing);
 		snprintf(missing + len, sizeof(missing) - len, "%s%s", len ? ", " : "", ops[i].op);
 	}
-	if (n_native == n_total) {
-		DEBUG("backend '%s': %d/%d core ops native", b->name, n_native, n_total);
-	} else {
-		DEBUG("backend '%s': %d/%d core ops native", b->name, n_native, n_total);
+	DEBUG("backend '%s': %d/%d core ops native", b->name, n_native, n_total);
+	if (n_native != n_total)
 		DEBUG("backend '%s': missing native ops: %s", b->name, missing);
-	}
 
 	if (b->matmul_type_native) {
 		static const struct {
@@ -400,12 +418,8 @@ status_code backend_create(const char *name, int device_index, backend **out) {
 	backend_load();
 	if (strcmp(name, "cpu") == 0)
 		return backend_create_host_at(device_index, out);
-	for (int i = 0; i < g_registry_count; i++) {
-		if (strcmp(g_registry[i].name, name) != 0)
-			continue;
-		return make_backend(&g_registry[i], device_index, out);
-	}
-	return ERR_NOT_FOUND;
+	backend_reg_entry *entry = registry_find(name);
+	return entry ? make_backend(entry, device_index, out) : ERR_NOT_FOUND;
 }
 
 static status_code backend_host_template(backend *out) {
@@ -518,14 +532,8 @@ bool backend_device_is_host(const char *spec) {
 		return true;
 
 	backend_load();
-	for (int i = 0; i < g_registry_count; i++) {
-		if (strcmp(g_registry[i].name, name) != 0)
-			continue;
-		backend probe;
-		memset(&probe, 0, sizeof(probe));
-		return g_registry[i].ctor(&probe) == OK && (probe.caps & BCAP_IS_HOST) != 0;
-	}
-	return false;
+	backend probe;
+	return registry_probe(name, &probe) == 0 && (probe.caps & BCAP_IS_HOST) != 0;
 }
 
 bool backend_device_uma(const char *spec) {
@@ -535,18 +543,12 @@ bool backend_device_uma(const char *spec) {
 		return false;
 
 	backend_load();
-	for (int i = 0; i < g_registry_count; i++) {
-		if (strcmp(g_registry[i].name, name) != 0)
-			continue;
-		backend probe;
-		memset(&probe, 0, sizeof(probe));
-		if (g_registry[i].ctor(&probe) != OK)
-			return false;
-		if (probe.device_uma)
-			return probe.device_uma(device_index) != 0;
-		return (probe.caps & BCAP_UNIFIED_MEMORY) != 0;
-	}
-	return false;
+	backend probe;
+	if (registry_probe(name, &probe) != 0)
+		return false;
+	if (probe.device_uma)
+		return probe.device_uma(device_index) != 0;
+	return (probe.caps & BCAP_UNIFIED_MEMORY) != 0;
 }
 
 status_code backend_identity(const backend *b, char *out, size_t cap) {
@@ -561,18 +563,10 @@ status_code backend_device_identity(const char *spec, char *out, size_t cap) {
 	if (backend_parse_device(spec, name, sizeof(name), &device_index) != 0)
 		return ERR_INVALID_ARG;
 	backend_load();
-	for (int i = 0; i < g_registry_count; i++) {
-		if (strcmp(g_registry[i].name, name) != 0)
-			continue;
-		backend probe;
-		memset(&probe, 0, sizeof(probe));
-		if (g_registry[i].ctor(&probe) != OK)
-			return ERR_UNSUPPORTED;
-		if (!probe.device_identity)
-			return ERR_UNSUPPORTED;
-		return probe.device_identity(device_index, out, cap);
-	}
-	return ERR_UNSUPPORTED;
+	backend probe;
+	if (registry_probe(name, &probe) != 0 || !probe.device_identity)
+		return ERR_UNSUPPORTED;
+	return probe.device_identity(device_index, out, cap);
 }
 
 void backend_device_label(const char *spec, char *out, size_t cap) {
@@ -658,14 +652,6 @@ void backend_destroy(backend *b) {
 		b->free(b);
 	xfree(b);
 }
-
-static backend			 *g_host_backend	= NULL;
-static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
-static _Atomic(backend *) g_host_override	= NULL;
-static const char		 *g_host_first_file = "?";
-static int				  g_host_first_line = 0;
-static const char		 *g_host_first_func = "?";
-static _Atomic bool		  g_host_requested	= false;
 
 void backend_host_request(void) {
 	atomic_store(&g_host_requested, true);
@@ -813,11 +799,6 @@ size_t backend_mem_total(const backend *b) {
 		return b->mem_total((backend *)b);
 	return 0;
 }
-static int str_ends_with(const char *s, const char *suffix) {
-	size_t ls = strlen(s), lx = strlen(suffix);
-	return ls >= lx && strcmp(s + ls - lx, suffix) == 0;
-}
-
 static int str_starts_with(const char *s, const char *prefix) {
 	return strncmp(s, prefix, strlen(prefix)) == 0;
 }
@@ -875,7 +856,7 @@ static void load_from_dir_dedup(const char *dir) {
 	while ((ent = readdir(d)) != NULL) {
 		if (!str_starts_with(ent->d_name, BACKEND_LIB_PREFIX))
 			continue;
-		if (!str_ends_with(ent->d_name, BACKEND_LIB_SUFFIX))
+		if (!str_has_suffix(ent->d_name, BACKEND_LIB_SUFFIX))
 			continue;
 		char path[4096];
 		snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);

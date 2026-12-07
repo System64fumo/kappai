@@ -1,5 +1,5 @@
+#include "server/toolcall.h"
 #include "test_core.h"
-#include "toolcall.h"
 
 #include <json-c/json.h>
 #include <stdarg.h>

@@ -8,7 +8,7 @@
 #include "kvcache.h"
 #include "memory.h"
 #include "model.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include <pthread.h>
@@ -19,39 +19,21 @@ struct coop;
 struct mtp_state;
 
 typedef struct {
-	model				  m;
-	tokenizer			  tok;
-	kvcache				  kv;
-	compute_scratch		  scratch;
-	sampler				  samp;
-	monitor				  monitor;
-	int					  n_ctx;
-	bool				  flash_attn;
-	bool				  debug_forward;
-	_Atomic sig_atomic_t  interrupt;
-	bool				  context_limit_hit;
-	bool				  session_poisoned;
-	bool				  debug_prompt;
-	bool				  quiet_progress;
-	int					  last_prompt_tokens;
-	backend				 *backend;
-	mem_store			 *mem_store;
-	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
-	int					  n_extra_backends;
-	bool				  borrows_backend;
-	mem_topology		  topo;
-	char				  device_spec[BACKEND_DEVICE_NAME_MAX];
-	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][BACKEND_DEVICE_NAME_MAX + 4];
-	struct coop			 *coop;
-	struct mtp_state	 *mtp;
-	monitor_layer_tracker layer_tracker;
-	chat_template_state	  chat;
-	bool				  warmup_done;
+	backend			 *backend;
+	mem_store		 *mem_store;
+	struct coop		 *coop;
+	struct mtp_state *mtp;
+	char			 *sync_render;
+	void (*yield)(void *ud);
+	void *yield_ud;
+	status_code (*decode_step)(void *ud, int32_t token, int pos, float *logits_out);
+	void	*decode_step_ud;
+	uint64_t device_hist_obs;
+	uint64_t device_hist_appends;
 	struct {
 		pthread_t thread;
 		bool	  active;
 	} idle;
-
 	struct {
 		int32_t *p;
 		int		 cap;
@@ -60,28 +42,41 @@ typedef struct {
 		int32_t *p;
 		int		 cap;
 	} idle_ids_buf;
-
 	struct {
 		int32_t *p;
 		int		 cap;
 		int32_t	 n;
 	} fed_ids;
-
-	char   *sync_render;
-	int32_t sync_tok;
-
-	void (*yield)(void *ud);
-	void *yield_ud;
-
-	status_code (*decode_step)(void *ud, int32_t token, int pos, float *logits_out);
-	void	*decode_step_ud;
-	bool	 logits_on_host;
-	int		 device_hist_slot;
-	bool	 device_hist_valid;
-	uint64_t device_hist_obs;
-	uint64_t device_hist_appends;
-	bool	 has_presampled;
-	int32_t	 presampled_token;
+	monitor_layer_tracker layer_tracker;
+	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
+	sampler				  samp;
+	chat_template_state	  chat;
+	monitor				  monitor;
+	mem_topology		  topo;
+	kvcache				  kv;
+	model				  m;
+	compute_scratch		  scratch;
+	tokenizer			  tok;
+	int					  n_ctx;
+	_Atomic sig_atomic_t  interrupt;
+	int					  last_prompt_tokens;
+	int					  n_extra_backends;
+	int32_t				  sync_tok;
+	int					  device_hist_slot;
+	int32_t				  presampled_token;
+	bool				  flash_attn;
+	bool				  debug_forward;
+	bool				  context_limit_hit;
+	bool				  session_poisoned;
+	bool				  debug_prompt;
+	bool				  quiet_progress;
+	bool				  borrows_backend;
+	bool				  warmup_done;
+	bool				  logits_on_host;
+	bool				  device_hist_valid;
+	bool				  has_presampled;
+	char				  device_spec[BACKEND_DEVICE_NAME_MAX];
+	char				  extra_specs[CONFIG_MAX_LAYER_DEVICES][BACKEND_DEVICE_NAME_MAX + 4];
 } context;
 
 typedef struct {

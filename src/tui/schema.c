@@ -96,14 +96,6 @@ static const char *const repack_choices[] = {
 	 .type	 = FLD_BOOL,                                                                           \
 	 .offset = offsetof(saved_config, f),                                                          \
 	 .uik	 = UIK_TEXT}
-#define S_ENUM(k, l, h, f, ch)                                                                     \
-	{.key	  = k,                                                                                 \
-	 .label	  = l,                                                                                 \
-	 .hint	  = h,                                                                                 \
-	 .type	  = FLD_ENUM,                                                                          \
-	 .offset  = offsetof(saved_config, f),                                                         \
-	 .choices = ch,                                                                                \
-	 .uik	  = UIK_SELECT}
 #define S_U64(k, l, h, f)                                                                          \
 	{.key	 = k,                                                                                  \
 	 .label	 = l,                                                                                  \
@@ -863,7 +855,7 @@ static int sc_load_impl(const char *path, saved_config *sc, bool lenient, ini_wa
 			hcs_set_simple(&sc->hcs, sc->hcs.devices[0].name);
 		const char *base = path_basename(path);
 		size_t		bl	 = strlen(base);
-		if (bl > 5 && strcmp(base + bl - 5, ".conf") == 0)
+		if (str_has_suffix(base, ".conf"))
 			bl -= 5;
 		if (bl >= SC_NAME_MAX)
 			bl = SC_NAME_MAX - 1;

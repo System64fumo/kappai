@@ -15,7 +15,6 @@
 	if (be->name)                                                                                  \
 		present[RPC_OP_##name] = true;
 #define MULTI_MAX 16
-#define HELLO_SYNC_TYPES RPC_TYPE_MAX
 
 static bool op_is_sync(uint32_t op) {
 	switch (op) {
@@ -545,7 +544,15 @@ static status_code exec_generic(srv_session *s, rpc_msg *msg, uint32_t op) {
 	if (!rpc_msg_vals(msg))
 		return ERR_FORMAT;
 	switch (op) {
-#include "rpc/dispatch.inc"
+#define RPC_UNPAREN(...) __VA_ARGS__
+#define RPC_CASE(name, params, vals, dispatch)                                                     \
+	case RPC_OP_##name:                                                                            \
+		return be->name(be, RPC_UNPAREN dispatch);
+
+		RPC_FIELD_OPS_DETAIL(RPC_CASE)
+
+#undef RPC_CASE
+#undef RPC_UNPAREN
 	case RPC_OP_rope:
 		return be->rope(be, RPC_VB(0), RPC_I(1), RPC_I(2), RPC_I(3), TBL(4), TBL(5));
 	case RPC_OP_rope_qk:
@@ -764,7 +771,9 @@ static status_code reply_hello(srv_session *s, rpc_rd *rd, rpc_wr *out) {
 		return st;
 	backend *be					   = s->be;
 	bool	 present[RPC_OP_COUNT] = {false};
-	RPC_ALL_OPS(MARK_OP)
+#define RPC_MARK_FIELD(name, params, vals, dispatch) MARK_OP(name)
+	RPC_ALL_OPS(RPC_MARK_FIELD, MARK_OP)
+#undef RPC_MARK_FIELD
 	uint64_t caps = be->caps;
 	if (s->emulate_moe) {
 		present[RPC_OP_moe_expert_ffn]		   = true;

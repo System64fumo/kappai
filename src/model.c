@@ -6,7 +6,7 @@
 #include "log.h"
 #include "memory.h"
 #include "moe/moe_stream.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "recipe.h"
 #include "threadpool.h"
 #include <fcntl.h>
