@@ -2,8 +2,8 @@
 #define QUANTS_H
 
 #include "../../common.h"
+#include "backend/cpu/scalar/numeric.h"
 #include "loader/gguf.h"
-#include "numeric.h"
 #include <math.h>
 
 #define Q8_0_REPACKED_ROWS 8
@@ -209,6 +209,23 @@ typedef struct {
 	size_t q8_buf_elems;
 } quant_scratch;
 
+float cpu_generic_f16_to_f32(uint16_t h);
+float cpu_generic_bf16_to_f32(uint16_t h);
+void  cpu_generic_f32_to_f16_row(const float *src, uint16_t *dst, int n);
+void  cpu_generic_scale_f32(float *x, float s, int n);
+void  cpu_generic_add_scale_f32(float *x, const float *y, float s, int n);
+void  cpu_generic_gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay,
+									  float ks, int n);
+void  cpu_generic_gdn_update_accum_f32(float *restrict row, float *restrict y,
+									   const float *restrict delta, float ks, float qs, int n);
+void  cpu_generic_gdn_out_norm_f32(float *restrict y, const float *restrict norm_w,
+								   const float *restrict z, float inv_rms, int n);
+void  cpu_generic_dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst);
+void  cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst);
+
 float f16_to_f32(uint16_t h);
 typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 
@@ -240,6 +257,15 @@ static const int8_t iq3_s_repacked_decode[16] = {
 		xq_t *xq = qs->q8_buf;                                                                     \
 		quantize_fn(x, xq, k);                                                                     \
 		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
+	}
+
+#define MATMUL_REPACKED_QX_BATCH(name, xq_t, rows_fn)                                              \
+	void matmul_##name##_qonly_f32(const void *w, const xq_t *restrict xq,                         \
+								   size_t	   xq_row_stride_blocks, float *restrict y,            \
+								   int y_row_stride, int n, int k, int m) {                        \
+		for (int t = 0; t < m; t++)                                                                \
+			rows_fn(w, xq + (size_t)t * xq_row_stride_blocks, y + (size_t)t * y_row_stride, 0, n,  \
+					k);                                                                            \
 	}
 
 #define Q4_K_REPACKED_ROW_BYTES (Q4_K_REPACKED_GROUP_BYTES / Q4_K_REPACKED_ROWS)

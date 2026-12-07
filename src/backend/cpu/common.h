@@ -814,9 +814,27 @@ void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx);
 void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx);
 void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx);
 void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx);
-void cpu_attention_mla_head(int begin, int end, int tid, void *ctx);
-void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t);
-void cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx);
+typedef struct {
+	float		*state;
+	const float *q, *k, *v, *g, *beta;
+	float		*out;
+	int			 head_dim;
+} kda_job;
+
+typedef struct {
+	const float *q_abs;
+	const float *cache;
+	const float *v_b;
+	float		*out;
+	float		*scratch;
+	int			 n_pos, kv_lora, v_head, scratch_stride;
+	float		 scale;
+} mla_job;
+void		cpu_mla_heads_chunk(int begin, int end, int tid, void *arg);
+void		cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float eps);
+void		cpu_attention_mla_head(int begin, int end, int tid, void *ctx);
+void		cpu_mla_krot_one(const cpu_mla_krot_job *j, int t);
+void		cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx);
 status_code cpu_matmul_vec(backend *self, const backend_weight *w, const float *x, float *y, int n,
 						   int k);
 status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_cache,

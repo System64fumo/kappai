@@ -1,7 +1,7 @@
 #ifndef CPU_X86_64_COMMON_H
 #define CPU_X86_64_COMMON_H
 
-#include "numeric.h"
+#include "backend/cpu/scalar/numeric.h"
 
 #include <immintrin.h>
 #include <math.h>

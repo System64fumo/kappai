@@ -8,7 +8,7 @@
 #include "kvcache.h"
 #include "memory.h"
 #include "model.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include <pthread.h>

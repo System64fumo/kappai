@@ -1,11 +1,11 @@
 #include "backend/backend.h"
 #include "backend/cpu/quants.h"
+#include "backend/cpu/scalar/numeric.h"
 #include "common.h"
 #include "gl_context.h"
 #include "loader/repack.h"
 #include "log.h"
 #include "memory.h"
-#include "numeric.h"
 #include "recipe.h"
 #include "shaders_embedded.h"
 

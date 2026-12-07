@@ -1483,18 +1483,6 @@ void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
 		xf[i] += yf[i];
 }
 
-void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
-	cpu_add_batch_job *j = ctx;
-	int				   n = j->n;
-	for (int row = begin; row < end; row++) {
-		float		*xr		 = j->x + ((size_t)row * n);
-		const float *yr		 = j->y + ((size_t)row * n);
-		float		*args[2] = {xr, (float *)yr};
-		cpu_add_inplace_chunk(0, n, 0, args);
-	}
-}
-
 void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
 	cpu_rmsnorm_add_batch_job *j	  = ctx;
@@ -1690,31 +1678,6 @@ int32_t cpu_argmax_f32(const float *restrict logits, int vocab) {
 		}
 	}
 	return best;
-}
-
-void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
-	(void)tid;
-	cpu_mla_job *j = ctx;
-	for (int h = begin; h < end; h++) {
-		cpu_mla_head_args args = {
-			.q_src		  = j->qf + ((size_t)h * j->qk_head),
-			.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * j->half_rope),
-			.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * j->half_rope),
-			.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
-			.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
-			.layer_c	  = j->layer_c,
-			.k_pe_rot_all = j->k_pe_rot_all,
-			.qk_head	  = j->qk_head,
-			.qk_nope	  = j->qk_nope,
-			.qk_rope	  = j->qk_rope,
-			.kv_lora	  = j->kv_lora,
-			.v_head		  = j->v_head,
-			.total_dim	  = j->kv_lora + j->qk_rope,
-			.n_pos		  = j->n_pos,
-			.scale		  = j->scale,
-		};
-		cpu_mla_head_canonical(&args, j->outf + ((size_t)h * j->v_head));
-	}
 }
 
 void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {

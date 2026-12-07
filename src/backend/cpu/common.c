@@ -3788,3 +3788,325 @@ status_code cpu_hc_init(backend *self, const hc_init_host_desc *d) {
 		memcpy(d->hc + (size_t)h * d->dim, d->x, (size_t)d->dim * sizeof(float));
 	return OK;
 }
+
+static float f16_to_f32_table[65536];
+
+static inline uint32_t f32_to_bits(float f) {
+	union {
+		float	 v;
+		uint32_t b;
+	} u = {.v = f};
+	return u.b;
+}
+
+static inline float f32_from_bits(uint32_t b) {
+	union {
+		uint32_t b;
+		float	 v;
+	} u = {.b = b};
+	return u.v;
+}
+
+static float f16_to_f32_compute(uint16_t h) {
+	uint32_t w			  = (uint32_t)h << 16;
+	uint32_t sign		  = w & 0x80000000u;
+	uint32_t two_w		  = w + w;
+	uint32_t exp_offset	  = 0xE0u << 23;
+	float	 exp_scale	  = 0x1.0p-112f;
+	float	 normalized	  = f32_from_bits((two_w >> 4) + exp_offset) * exp_scale;
+	uint32_t magic_mask	  = 126u << 23;
+	float	 denormalized = f32_from_bits((two_w >> 17) | magic_mask) - 0.5f;
+	uint32_t cutoff		  = 1u << 27;
+	uint32_t bits		  = two_w < cutoff ? f32_to_bits(denormalized) : f32_to_bits(normalized);
+	return f32_from_bits(sign | bits);
+}
+
+__attribute__((constructor)) static void f16_to_f32_table_init(void) {
+	for (uint32_t h = 0; h < 65536; h++)
+		f16_to_f32_table[h] = f16_to_f32_compute((uint16_t)h);
+}
+
+float cpu_generic_f16_to_f32(uint16_t h) {
+	return f16_to_f32_table[h];
+}
+
+float cpu_generic_bf16_to_f32(uint16_t h) {
+	union {
+		uint32_t u;
+		float	 f;
+	} v;
+	v.u = ((uint32_t)h) << 16;
+	return v.f;
+}
+
+void cpu_generic_f32_to_f16_row(const float *src, uint16_t *dst, int n) {
+	for (int i = 0; i < n; i++)
+		dst[i] = f32_to_f16(src[i]);
+}
+
+void cpu_generic_scale_f32(float *x, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] *= s;
+}
+
+void cpu_generic_add_scale_f32(float *x, const float *y, float s, int n) {
+	for (int i = 0; i < n; i++)
+		x[i] = (x[i] + y[i]) * s;
+}
+
+void cpu_generic_gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay,
+									 float ks, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] *= decay;
+		mem[i] = fmaf(row[i], ks, mem[i]);
+	}
+}
+
+void cpu_generic_gdn_update_accum_f32(float *restrict row, float *restrict y,
+									  const float *restrict delta, float ks, float qs, int n) {
+	for (int i = 0; i < n; i++) {
+		row[i] = fmaf(ks, delta[i], row[i]);
+		y[i]   = fmaf(row[i], qs, y[i]);
+	}
+}
+
+void cpu_generic_gdn_out_norm_f32(float *restrict y, const float *restrict norm_w,
+								  const float *restrict z, float inv_rms, int n) {
+	for (int i = 0; i < n; i++)
+		y[i] = y[i] * inv_rms * norm_w[i] * silu(z[i]);
+}
+
+void cpu_generic_dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const q8_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		for (int j = 0; j < 32; j++)
+			dst[(bi * 32) + j] = (float)b[bi].qs[j] * d;
+	}
+}
+
+void cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq2_xxs_block *b = blocks;
+
+	uint32_t	   aux32[2];
+	const uint8_t *aux8 = (const uint8_t *)aux32;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float d = f16_to_f32(b[bi].d);
+		float	   *y = dst + (bi * 256);
+
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			memcpy(aux32, b[bi].qs + 4 * ib32, 8);
+			const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+			for (int l = 0; l < 4; ++l) {
+				const uint8_t *grid	 = (const uint8_t *)&ggml_iq2xxs_grid[aux8[l]];
+				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+				for (int j = 0; j < 8; ++j)
+					y[j] = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+				y += 8;
+			}
+		}
+	}
+}
+
+void cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq3_xxs_block *b = blocks;
+
+	uint32_t aux32;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d				= f16_to_f32(b[bi].d);
+		const uint8_t *qs				= b[bi].qs;
+		const uint8_t *scales_and_signs = qs + 64;
+		float		  *y				= dst + (bi * 256);
+
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+			const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+			for (int l = 0; l < 4; ++l) {
+				const uint8_t  signs = ggml_ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+				const uint8_t *grid1 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 0]];
+				const uint8_t *grid2 = (const uint8_t *)&ggml_iq3xxs_grid[qs[2 * l + 1]];
+				for (int j = 0; j < 4; ++j) {
+					y[j + 0] = db * (float)grid1[j] * ((signs & kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+					y[j + 4] = db * (float)grid2[j] * ((signs & kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+				}
+				y += 8;
+			}
+			qs += 8;
+		}
+	}
+}
+
+void cpu_generic_dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq2_s_block *b = blocks;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d	 = f16_to_f32(b[bi].d);
+		const uint8_t *qs	 = b[bi].qs;
+		const uint8_t *qh	 = b[bi].qh;
+		const uint8_t *signs = qs + 32;
+		float		  *y	 = dst + (bi * 256);
+
+		float db[2];
+		for (int ib32 = 0; ib32 < 8; ++ib32) {
+			db[0] = d * (0.5f + (float)(b[bi].scales[ib32] & 0xf)) * 0.25f;
+			db[1] = d * (0.5f + (float)(b[bi].scales[ib32] >> 4)) * 0.25f;
+			for (int l = 0; l < 4; ++l) {
+				const float	   dl = db[l / 2];
+				const uint8_t *grid =
+					(const uint8_t *)&ggml_iq2s_grid[qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
+				for (int j = 0; j < 8; ++j)
+					y[j] = dl * (float)grid[j] * ((signs[l] & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+				y += 8;
+			}
+			qs += 4;
+			signs += 4;
+		}
+	}
+}
+
+void cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq4_xs_block *b = blocks;
+
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		const float	   d  = f16_to_f32(b[bi].d);
+		const uint8_t *qs = b[bi].qs;
+		float		  *y  = dst + (bi * 256);
+
+		for (int ib = 0; ib < 8; ++ib) {
+			const int	sl = (b[bi].scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf;
+			const int	sh = (b[bi].scales_h >> 2 * ib) & 3;
+			const float dl = d * ((sl | (sh << 4)) - 32);
+			for (int j = 0; j < 16; ++j) {
+				y[j]	  = dl * kvalues_iq4nl[qs[j] & 0xf];
+				y[j + 16] = dl * kvalues_iq4nl[qs[j] >> 4];
+			}
+			y += 32;
+			qs += 16;
+		}
+	}
+}
+
+#if !defined(__aarch64__) || defined(CPU_SCALAR_GENERIC)
+float f16_to_f32(uint16_t h) {
+	return cpu_generic_f16_to_f32(h);
+}
+float bf16_to_f32(uint16_t h) {
+	return cpu_generic_bf16_to_f32(h);
+}
+void f32_to_f16_row(const float *src, uint16_t *dst, int n) {
+	cpu_generic_f32_to_f16_row(src, dst, n);
+}
+void scale_f32(float *x, float s, int n) {
+	cpu_generic_scale_f32(x, s, n);
+}
+void add_scale_f32(float *x, const float *y, float s, int n) {
+	cpu_generic_add_scale_f32(x, y, s, n);
+}
+void gdn_decay_accum_f32(float *restrict row, float *restrict mem, float decay, float ks, int n) {
+	cpu_generic_gdn_decay_accum_f32(row, mem, decay, ks, n);
+}
+void gdn_update_accum_f32(float *restrict row, float *restrict y, const float *restrict delta,
+						  float ks, float qs, int n) {
+	cpu_generic_gdn_update_accum_f32(row, y, delta, ks, qs, n);
+}
+void gdn_out_norm_f32(float *restrict y, const float *restrict norm_w, const float *restrict z,
+					  float inv_rms, int n) {
+	cpu_generic_gdn_out_norm_f32(y, norm_w, z, inv_rms, n);
+}
+void dequant_q8_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_q8_0_row(blocks, n_blocks, dst);
+}
+void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq2_s_row(blocks, n_blocks, dst);
+}
+void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq2_xxs_row(blocks, n_blocks, dst);
+}
+void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq3_xxs_row(blocks, n_blocks, dst);
+}
+void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
+	cpu_generic_dequant_iq4_xs_row(blocks, n_blocks, dst);
+}
+#endif
+
+void cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float eps) {
+	enum { HC = HC_SUPPORTED };
+	for (int src = 0; src < HC; src++) {
+		float *col = comb + src * HC;
+		float  mx  = col[0];
+		for (int d = 1; d < HC; d++)
+			mx = fmaxf(mx, col[d]);
+		for (int d = 0; d < HC; d++)
+			col[d] = num_expf(col[d] - mx);
+		float sum = (col[0] + col[1]) + (col[2] + col[3]);
+		for (int d = 0; d < HC; d++)
+			col[d] = col[d] / sum + eps;
+	}
+	for (int it = 0; it < iters; it++) {
+		if (it > 0) {
+			for (int src = 0; src < HC; src++) {
+				float *r   = comb + src * HC;
+				float  sum = eps + ((r[0] + r[1]) + (r[2] + r[3]));
+				for (int d = 0; d < HC; d++)
+					r[d] /= sum;
+			}
+		}
+		for (int d = 0; d < HC; d++) {
+			float sum = eps;
+			for (int src = 0; src < HC; src++)
+				sum += comb[src * HC + d];
+			for (int src = 0; src < HC; src++)
+				comb[src * HC + d] /= sum;
+		}
+	}
+}
+
+void cpu_mla_heads_chunk(int begin, int end, int tid, void *arg) {
+	mla_job			*j	  = arg;
+	float			*sc	  = j->scratch + (size_t)(tid < 0 ? 0 : tid) * j->scratch_stride;
+	float			*lat  = sc + j->n_pos;
+	cpu_mla_abs_args args = {j->q_abs, j->cache,   j->v_b,	  j->out,
+							 j->n_pos, j->kv_lora, j->v_head, j->scale};
+	for (int h = begin; h < end; h++)
+		cpu_mla_abs_head(&args, h, sc, lat);
+}
+
+void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_mla_job *j = ctx;
+	for (int h = begin; h < end; h++) {
+		cpu_mla_head_args args = {
+			.q_src		  = j->qf + ((size_t)h * j->qk_head),
+			.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * j->half_rope),
+			.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * j->half_rope),
+			.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
+			.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
+			.layer_c	  = j->layer_c,
+			.k_pe_rot_all = j->k_pe_rot_all,
+			.qk_head	  = j->qk_head,
+			.qk_nope	  = j->qk_nope,
+			.qk_rope	  = j->qk_rope,
+			.kv_lora	  = j->kv_lora,
+			.v_head		  = j->v_head,
+			.total_dim	  = j->kv_lora + j->qk_rope,
+			.n_pos		  = j->n_pos,
+			.scale		  = j->scale,
+		};
+		cpu_mla_head_canonical(&args, j->outf + ((size_t)h * j->v_head));
+	}
+}
+
+void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_add_batch_job *j = ctx;
+	int				   n = j->n;
+	for (int row = begin; row < end; row++) {
+		float		*xr		 = j->x + ((size_t)row * n);
+		const float *yr		 = j->y + ((size_t)row * n);
+		float		*args[2] = {xr, (float *)yr};
+		cpu_add_inplace_chunk(0, n, 0, args);
+	}
+}

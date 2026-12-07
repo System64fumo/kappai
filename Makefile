@@ -120,16 +120,17 @@ objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
                        $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
-                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c \
+                       $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) $(SRC_DIR)/backend/backend.c \
                        $(SRC_DIR)/backend/cpu/cpu_topology.c
-SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o
+SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o $(OBJ_DIR)/server/toolcall.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))
 SERVER_OBJS    := $(call objs,$(wildcard $(SRC_DIR)/server/*.c))
 DIFFUSION_OBJS := $(call objs,$(wildcard $(SRC_DIR)/diffusion/cli/*.c))
 RPC_SERVER_OBJS := $(call objs,$(wildcard $(SRC_DIR)/rpc/server/*.c))
 TUI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tui/*.c)) $(SERVER_SHARED)
-TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o
+TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o \
+                  $(OBJ_DIR)/server/toolcall.o
 
 $(SERVER_SHARED) $(OBJ_DIR)/test/test_server_task.o: CFLAGS += $(TASK_CFLAGS)
 
@@ -141,7 +142,7 @@ ENGINE_LDFLAGS  := -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)' $(LDFLAGS)
 BACKEND_LDFLAGS := $(SHLIB_LDFLAGS) -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)/..' $(LDFLAGS) $(LTO_FLAGS)
 
 backend_objs = $(addprefix $(BACKEND_OBJ_DIR)/backend/,$(1))
-cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/iq_dequant.o cpu/$(1)/core.o cpu/$(1)/quants.o)
+cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(1)/core.o cpu/$(1)/quants.o)
 
 A64_QUANT_VARIANTS := base dotprod i8mm sve
 A64_QUANT_OBJS     := $(foreach v,$(A64_QUANT_VARIANTS),$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(v).o)
@@ -167,7 +168,18 @@ endef
 ARCH_OPT := $(if $(filter 1,$(CPU_ARCH_OPT)),$(filter aarch64 x86_64,$(CPU_ARCH)),)
 SCALAR_LIB := $(BACKEND_DIR)/libkappai_cpu_scalar$(SHLIB_SUFFIX)
 
-$(eval $(call add_backend,cpu_scalar,$(call cpu_objs,scalar),))
+ifeq ($(CPU_ARCH),aarch64)
+SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common_scalar.o
+$(SCALAR_COMMON_OBJ): $(SRC_DIR)/backend/cpu/common.c $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (scalar)"
+	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
+else
+SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common.o
+endif
+SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(call backend_objs,cpu/nn_ops.o cpu/scalar/core.o cpu/scalar/quants.o)
+
+$(eval $(call add_backend,cpu_scalar,$(SCALAR_OBJS),))
 $(eval $(call add_backend,rpc,$(call backend_objs,rpc/rpc.o),))
 $(eval $(call use_backend,rpc))
 

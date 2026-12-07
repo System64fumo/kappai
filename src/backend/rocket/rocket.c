@@ -1,6 +1,6 @@
 #include "rocket.h"
+#include "backend/cpu/aarch64/numeric_neon.h"
 #include "loader/repack.h"
-#include "numeric_neon.h"
 
 #include <sys/sysinfo.h>
 

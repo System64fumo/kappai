@@ -983,18 +983,6 @@ void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
 		xf[i] += yf[i];
 }
 
-void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
-	cpu_add_batch_job *j = ctx;
-	int				   n = j->n;
-	for (int row = begin; row < end; row++) {
-		float		*xr		 = j->x + ((size_t)row * n);
-		const float *yr		 = j->y + ((size_t)row * n);
-		float		*args[2] = {xr, (float *)yr};
-		cpu_add_inplace_chunk(0, n, 0, args);
-	}
-}
-
 static void cpu_ffn_silu_chunk_avx(int begin, int end, int tid, void *ctx) {
 	(void)tid;
 	cpu_ffn_act_args *a		= ctx;
@@ -1212,31 +1200,6 @@ int32_t cpu_argmax_f32(const float *restrict logits, int vocab) {
 	return best;
 }
 
-void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
-	(void)tid;
-	cpu_mla_job *j = ctx;
-	for (int h = begin; h < end; h++) {
-		cpu_mla_head_args args = {
-			.q_src		  = j->qf + ((size_t)h * j->qk_head),
-			.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * j->half_rope),
-			.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * j->half_rope),
-			.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
-			.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
-			.layer_c	  = j->layer_c,
-			.k_pe_rot_all = j->k_pe_rot_all,
-			.qk_head	  = j->qk_head,
-			.qk_nope	  = j->qk_nope,
-			.qk_rope	  = j->qk_rope,
-			.kv_lora	  = j->kv_lora,
-			.v_head		  = j->v_head,
-			.total_dim	  = j->kv_lora + j->qk_rope,
-			.n_pos		  = j->n_pos,
-			.scale		  = j->scale,
-		};
-		cpu_mla_head_canonical(&args, j->outf + ((size_t)h * j->v_head));
-	}
-}
-
 void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {
 	const float *slot		= j->layer_c + ((size_t)t * j->total_dim);
 	const float *k_pe		= slot + j->kv_lora;
@@ -1296,55 +1259,6 @@ status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
 	}
 	return OK;
 }
-
-static void cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float eps) {
-	enum { HC = HC_SUPPORTED };
-	for (int src = 0; src < HC; src++) {
-		float *col = comb + src * HC;
-		float  mx  = col[0];
-		for (int d = 1; d < HC; d++)
-			mx = fmaxf(mx, col[d]);
-		for (int d = 0; d < HC; d++)
-			col[d] = num_expf(col[d] - mx);
-		float sum = (col[0] + col[1]) + (col[2] + col[3]);
-		for (int d = 0; d < HC; d++)
-			col[d] = col[d] / sum + eps;
-	}
-	for (int it = 0; it < iters; it++) {
-		if (it > 0) {
-			for (int src = 0; src < HC; src++) {
-				float *r   = comb + src * HC;
-				float  sum = eps + ((r[0] + r[1]) + (r[2] + r[3]));
-				for (int d = 0; d < HC; d++)
-					r[d] /= sum;
-			}
-		}
-		for (int d = 0; d < HC; d++) {
-			float sum = eps;
-			for (int src = 0; src < HC; src++)
-				sum += comb[src * HC + d];
-			for (int src = 0; src < HC; src++)
-				comb[src * HC + d] /= sum;
-		}
-	}
-}
-
-typedef struct {
-	float		*state;
-	const float *q, *k, *v, *g, *beta;
-	float		*out;
-	int			 head_dim;
-} kda_job;
-
-typedef struct {
-	const float *q_abs;
-	const float *cache;
-	const float *v_b;
-	float		*out;
-	float		*scratch;
-	int			 n_pos, kv_lora, v_head, scratch_stride;
-	float		 scale;
-} mla_job;
 
 static void l2_normalize_heads(float *x, int n_heads, int head_dim) {
 	cpu_l2_normalize_heads(x, n_heads, head_dim);
@@ -1416,16 +1330,6 @@ status_code cpu_kda(backend *self, const kda_host_desc *d) {
 	return cpu_matmul_vec(self, &d->wo, o, d->out, dim, D);
 }
 
-static void mla_heads(int begin, int end, int tid, void *arg) {
-	mla_job			*j	  = arg;
-	float			*sc	  = j->scratch + (size_t)(tid < 0 ? 0 : tid) * j->scratch_stride;
-	float			*lat  = sc + j->n_pos;
-	cpu_mla_abs_args args = {j->q_abs, j->cache,   j->v_b,	  j->out,
-							 j->n_pos, j->kv_lora, j->v_head, j->scale};
-	for (int h = begin; h < end; h++)
-		cpu_mla_abs_head(&args, h, sc, lat);
-}
-
 status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	const int dim = d->dim, H = d->n_heads, R = d->kv_lora;
 	const int qk = d->qk_head, vh = d->v_head, ql = d->q_lora;
@@ -1462,9 +1366,9 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 					scratch_stride, 1.0f / sqrtf((float)qk)};
 	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
 	if (pool && tpool_current_tid() < 0 && tpool_n_threads(pool) <= d->n_threads + 1)
-		tpool_parallel_for(pool, H, 1, mla_heads, &job);
+		tpool_parallel_for(pool, H, 1, cpu_mla_heads_chunk, &job);
 	else
-		mla_heads(0, H, -1, &job);
+		cpu_mla_heads_chunk(0, H, -1, &job);
 
 	return cpu_matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }

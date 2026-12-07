@@ -5,7 +5,7 @@
 #include "kvcache.h"
 #include "model.h"
 #include "moe/moe_stream.h"
-#include "monitor.h"
+#include "monitor/monitor.h"
 #include "threadpool.h"
 
 #include <math.h>

@@ -62,4 +62,22 @@ static inline float32x4_t gelu_mul_vec4(float32x4_t g, float32x4_t u) {
 	return vmulq_f32(vgeluq_f32(g), u);
 }
 
+static inline void store_i8x16_scaled(int8x16_t v, float *dst, float32x4_t d) {
+	const int16x8_t v0 = vmovl_s8(vget_low_s8(v));
+	const int16x8_t v1 = vmovl_s8(vget_high_s8(v));
+	vst1q_f32(dst + 0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0))), d));
+	vst1q_f32(dst + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0))), d));
+	vst1q_f32(dst + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1))), d));
+	vst1q_f32(dst + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1))), d));
+}
+
+static inline void store_i8x16_scaled_add(int8x16_t v, float *dst, float32x4_t d, float32x4_t m) {
+	const int16x8_t v0 = vmovl_s8(vget_low_s8(v));
+	const int16x8_t v1 = vmovl_s8(vget_high_s8(v));
+	vst1q_f32(dst + 0, vaddq_f32(m, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0))), d)));
+	vst1q_f32(dst + 4, vaddq_f32(m, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0))), d)));
+	vst1q_f32(dst + 8, vaddq_f32(m, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1))), d)));
+	vst1q_f32(dst + 12, vaddq_f32(m, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1))), d)));
+}
+
 #endif
