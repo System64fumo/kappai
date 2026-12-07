@@ -23,7 +23,6 @@ const cpu_matmul_packing *cpu_q8_x4_packing_get(void);
 
 #define CACHE_LINE_BYTES (g_cpu_cache.line_bytes)
 #define L1D_SIZE_BYTES (g_cpu_cache.l1d_bytes)
-#define L2_SIZE_BYTES (g_cpu_cache.l2_bytes)
 
 #ifndef PREFETCH_LOCALITY
 #define PREFETCH_LOCALITY 3
@@ -37,7 +36,6 @@ const cpu_matmul_packing *cpu_q8_x4_packing_get(void);
 #define PREFETCH_MIN_AHEAD_BYTES 512
 
 #define prefetch_ahead(cur, consumed) prefetch_ahead_level((cur), (consumed), PREFETCH_LOCALITY)
-#define prefetch_ahead_l2(cur, consumed) prefetch_ahead_level((cur), (consumed), 2)
 
 static inline void prefetch_ahead_level(const void *cur, size_t consumed, int level) {
 	const char *p = (const char *)cur +

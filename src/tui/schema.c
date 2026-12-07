@@ -96,14 +96,6 @@ static const char *const repack_choices[] = {
 	 .type	 = FLD_BOOL,                                                                           \
 	 .offset = offsetof(saved_config, f),                                                          \
 	 .uik	 = UIK_TEXT}
-#define S_ENUM(k, l, h, f, ch)                                                                     \
-	{.key	  = k,                                                                                 \
-	 .label	  = l,                                                                                 \
-	 .hint	  = h,                                                                                 \
-	 .type	  = FLD_ENUM,                                                                          \
-	 .offset  = offsetof(saved_config, f),                                                         \
-	 .choices = ch,                                                                                \
-	 .uik	  = UIK_SELECT}
 #define S_U64(k, l, h, f)                                                                          \
 	{.key	 = k,                                                                                  \
 	 .label	 = l,                                                                                  \

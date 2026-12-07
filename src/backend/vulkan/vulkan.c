@@ -33,10 +33,8 @@
 #define VK_MV_FIRST 3
 #define VK_MV_PIPE_OFFSET 9
 #define VK_READ_SET_CAP 64
-#define VK_QMV_ROWS 2
 #define VK_QMV_COLS 4
 #define VK_QMM_TILE 64
-#define VK_XQ_BLOCK_BYTES 48
 #define VK_ATTN_DEC_MAX_HEAD_DIM 512
 #define VK_ATTN_DEC_TARGET_WG 256
 #define VK_ATTN_DEC_MAX_SPLITS 64
@@ -4779,61 +4777,21 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 	}
 
 	int shader_type = -1;
-	switch (tok_embd_type) {
-	case GGML_TYPE_F32:
-		shader_type = 0;
-		break;
-	case GGML_TYPE_F16:
-		shader_type = 1;
-		break;
-	case GGML_TYPE_Q4_0:
-		shader_type = 2;
-		break;
-	case GGML_TYPE_Q4_1:
-		shader_type = 3;
-		break;
-	case GGML_TYPE_Q5_0:
-		shader_type = 6;
-		break;
-	case GGML_TYPE_Q5_1:
-		shader_type = 7;
-		break;
-	case GGML_TYPE_Q8_0:
-		shader_type = 8;
-		break;
-	case GGML_TYPE_Q4_K:
-		shader_type = 12;
-		break;
-	case GGML_TYPE_Q5_K:
-		shader_type = 13;
-		break;
-	case GGML_TYPE_Q6_K:
-		shader_type = 14;
-		break;
-	case GGML_TYPE_IQ4_NL:
-		shader_type = 20;
-		break;
-	case GGML_TYPE_IQ3_S:
-		shader_type = 21;
-		break;
-	case GGML_TYPE_IQ2_XXS:
-		shader_type = 16;
-		break;
-	case GGML_TYPE_IQ3_XXS:
-		shader_type = 18;
-		break;
-	case GGML_TYPE_IQ2_S:
-		shader_type = 22;
-		break;
-	case GGML_TYPE_IQ4_XS:
-		shader_type = 23;
-		break;
-	case GGML_TYPE_BF16:
-		shader_type = 30;
-		break;
-	default:
-		break;
-	}
+	static const struct {
+		uint32_t type;
+		int		 shader;
+	} embd_types[] = {
+		{GGML_TYPE_F32, 0},	  {GGML_TYPE_F16, 1},	{GGML_TYPE_Q4_0, 2},  {GGML_TYPE_Q4_1, 3},
+		{GGML_TYPE_Q5_0, 6},  {GGML_TYPE_Q5_1, 7},	{GGML_TYPE_Q8_0, 8},  {GGML_TYPE_Q4_K, 12},
+		{GGML_TYPE_Q5_K, 13}, {GGML_TYPE_Q6_K, 14}, {GGML_TYPE_IQ4_NL, 20},
+		{GGML_TYPE_IQ3_S, 21}, {GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18},
+		{GGML_TYPE_IQ2_S, 22}, {GGML_TYPE_IQ4_XS, 23}, {GGML_TYPE_BF16, 30},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(embd_types); i++)
+		if (embd_types[i].type == tok_embd_type) {
+			shader_type = embd_types[i].shader;
+			break;
+		}
 
 	if (shader_type >= 0) {
 
@@ -4899,20 +4857,7 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 }
 
 static vk_pipeline_set *vk_matmul_batch_pipeline(vk_priv *p, uint32_t w_type, int use_wide);
-static status_code vk_dispatch_iq4_nl_unified(vk_priv *p, int mode, const buffer *w0,
-											  const buffer *b1, const buffer *b2, buffer *y0,
-											  buffer *y1_opt, int n, int n1, int k, int activation,
-											  int has_residual);
 
-static status_code vk_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, buffer *y,
-									int n, float eps, int m);
-static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, const buffer *w,
-											 buffer *y, int n_heads, int head_dim, float eps,
-											 int m);
-static status_code vk_rmsnorm_noweight_batch(backend *self, const buffer *x, buffer *y, int n,
-											 float eps, int m);
-static status_code vk_rmsnorm_noweight_per_head_batch(backend *self, const buffer *x, buffer *y,
-													  int n_heads, int head_dim, float eps, int m);
 static status_code vk_matmul_batch(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								   buffer *y, int n, int k, int m);
 static status_code vk_matmul_multi_batch(backend *self, const buffer **w, const uint32_t *w_types,
@@ -4931,6 +4876,28 @@ static status_code vk_ffn_activate_batch_scales(backend *self, const buffer *gat
 												buffer *out, int n, int activation, int m, float gs,
 												float us);
 static status_code vk_add_batch(backend *self, buffer *x, const buffer *y, int n, int m);
+static status_code vk_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
+										const buffer *residual, buffer *y, int n, float eps,
+										float out_scale, int m);
+static status_code vk_rmsnorm_add_norm_batch(backend *self, const buffer *x, const buffer *w_add,
+											 const buffer *residual, buffer *y_add,
+											 const buffer *w_norm, buffer *y_norm, int n, float eps,
+											 float out_scale, int m);
+static status_code vk_rmsnorm_quant_batch(backend *self, const buffer *x, const buffer *w,
+										  buffer *y, int n, float eps, int m);
+static status_code vk_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, buffer *y,
+									int n, float eps, int m);
+static status_code vk_rmsnorm_noweight_batch(backend *self, const buffer *x, buffer *y, int n,
+											 float eps, int m);
+static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, const buffer *w,
+											 buffer *y, int n_heads, int head_dim, float eps,
+											 int m);
+static status_code vk_dispatch_iq4_nl_unified(vk_priv *p, int mode, const buffer *w0,
+											  const buffer *b1, const buffer *b2, buffer *y0,
+											  buffer *y1_opt, int n, int n1, int k, int activation,
+											  int has_residual);
+static status_code vk_rmsnorm_noweight_per_head_batch(backend *self, const buffer *x, buffer *y,
+													  int n_heads, int head_dim, float eps, int m);
 
 static status_code vk_rmsnorm(backend *self, const buffer *x, const buffer *w, buffer *y, int n,
 							  float eps) {
@@ -5165,16 +5132,11 @@ static status_code vk_repacked_qcore_run(backend *self, uint32_t w_type, const b
 }
 
 static vk_buf *vk_iq_grid_buf(vk_priv *p, uint32_t w_type) {
-	switch (w_type) {
-	case GGML_TYPE_IQ3_S:
+	if (w_type == GGML_TYPE_IQ3_S)
 		return p->iq3s_grid_buf.buf ? &p->iq3s_grid_buf : NULL;
-	case GGML_TYPE_IQ2_XXS:
-	case GGML_TYPE_IQ2_S:
-	case GGML_TYPE_IQ3_XXS:
+	if (w_type == GGML_TYPE_IQ2_XXS || w_type == GGML_TYPE_IQ2_S || w_type == GGML_TYPE_IQ3_XXS)
 		return p->iqx_grid_buf.buf ? &p->iqx_grid_buf : NULL;
-	default:
-		return NULL;
-	}
+	return NULL;
 }
 
 static int vk_mmf_index(uint32_t w_type) {
@@ -5993,48 +5955,9 @@ static status_code vk_attention_impl(backend *self, const buffer *q, const buffe
 	vk_pipeline_set *flash_ps = NULL;
 	int can_flash = flash_attn && vk_ensure_flash_pipeline(p, head_dim, n_groups, &flash_ps) == OK;
 
-	if (can_flash) {
-		int	   kv_q8 = kh->kv_quant == KV_QUANT_Q8_0 ? 1 : 0;
-		size_t kv_row_bytes;
-		if (kv_q8)
-			kv_row_bytes = (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK) * 34;
-		else
-			kv_row_bytes = (size_t)head_dim * sizeof(uint16_t);
-		struct {
-			uint32_t layer_off;
-			int32_t	 pos, n_heads, n_kv_heads, head_dim, n_ctx;
-			float	 scale;
-			int32_t	 stride_head_dim;
-			int32_t	 attn_start;
-			int32_t	 kv_q8;
-			int32_t	 kv_row_bytes;
-		} push = {(uint32_t)(kv_q8 ? vk_kv_layer_off_bytes(kh, layer) : layer_off_flash),
-				  pos,
-				  n_heads,
-				  n_kv_heads,
-				  head_dim,
-				  n_ctx,
-				  scale,
-				  head_dim,
-				  attn_start,
-				  kv_q8,
-				  (int)kv_row_bytes};
-		uint32_t	 groups	 = (uint32_t)vk_flash_groups(p, head_dim, n_heads, n_kv_heads);
-		vk_buf		*bufs[4] = {as_vkbuf(q), kb, vb, as_vkbuf(out)};
-		VkDeviceSize offs[4] = {q->offset, 0, 0, out->offset};
-		return vk_dispatch_ex(p, flash_ps, bufs, offs, NULL, 4, &push, sizeof(push), groups, 1,
-							  1u << 3);
-	}
-
-	status_code s = vk_ensure_scores_buf(self, n_heads, n_ctx);
-	if (s != OK)
-		return s;
-	int	   kv_q8 = kh->kv_quant == KV_QUANT_Q8_0 ? 1 : 0;
-	size_t kv_row_bytes;
-	if (kv_q8)
-		kv_row_bytes = (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK) * 34;
-	else
-		kv_row_bytes = (size_t)head_dim * sizeof(uint16_t);
+	int	   kv_q8		= kh->kv_quant == KV_QUANT_Q8_0 ? 1 : 0;
+	size_t kv_row_bytes = kv_q8 ? (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK) * 34
+								: (size_t)head_dim * sizeof(uint16_t);
 	struct {
 		uint32_t layer_off;
 		int32_t	 pos, n_heads, n_kv_heads, head_dim, n_ctx;
@@ -6043,7 +5966,7 @@ static status_code vk_attention_impl(backend *self, const buffer *q, const buffe
 		int32_t	 attn_start;
 		int32_t	 kv_q8;
 		int32_t	 kv_row_bytes;
-	} push = {(uint32_t)(kv_q8 ? vk_kv_layer_off_bytes(kh, layer) : layer_off_flash),
+	} push = {(uint32_t)layer_off_flash,
 			  pos,
 			  n_heads,
 			  n_kv_heads,
@@ -6054,6 +5977,18 @@ static status_code vk_attention_impl(backend *self, const buffer *q, const buffe
 			  attn_start,
 			  kv_q8,
 			  (int)kv_row_bytes};
+
+	if (can_flash) {
+		uint32_t	 groups	 = (uint32_t)vk_flash_groups(p, head_dim, n_heads, n_kv_heads);
+		vk_buf		*bufs[4] = {as_vkbuf(q), kb, vb, as_vkbuf(out)};
+		VkDeviceSize offs[4] = {q->offset, 0, 0, out->offset};
+		return vk_dispatch_ex(p, flash_ps, bufs, offs, NULL, 4, &push, sizeof(push), groups, 1,
+							  1u << 3);
+	}
+
+	status_code s = vk_ensure_scores_buf(self, n_heads, n_ctx);
+	if (s != OK)
+		return s;
 	vk_buf			*bufs[5] = {as_vkbuf(q), kb, vb, as_vkbuf(&p->attn_scores_buf), as_vkbuf(out)};
 	vk_pipeline_set *ps		 = NULL;
 	if (vk_ensure_attention_pipeline(p, head_dim, &ps) != OK)
@@ -6918,48 +6853,37 @@ static status_code vk_attention_swa(backend *self, const buffer *q, const buffer
 }
 
 static vk_pipeline_set *vk_matmul_batch_pipeline(vk_priv *p, uint32_t w_type, int use_wide) {
-	switch (w_type) {
-	case GGML_TYPE_Q4_0:
-		return &p->p_matmul_q4_0_batch;
-	case GGML_TYPE_Q4_1:
-		return &p->p_matmul_q4_1_batch;
-	case GGML_TYPE_Q5_0:
-		return &p->p_matmul_q5_0_batch;
-	case GGML_TYPE_Q5_1:
-		return &p->p_matmul_q5_1_batch;
-	case GGML_TYPE_Q8_0:
-		return &p->p_matmul_q8_0_batch;
-	case GGML_TYPE_F32:
-		if (use_wide)
-			return &p->p_matmul_f32_wide_batch;
-		return &p->p_matmul_f32_batch;
-	case GGML_TYPE_F16:
-		if (use_wide)
-			return &p->p_matmul_f16_wide_batch;
-		return &p->p_matmul_f16_batch;
-	case GGML_TYPE_BF16:
-		if (use_wide)
-			return &p->p_matmul_bf16_wide_batch;
-		return &p->p_matmul_bf16_batch;
-	case GGML_TYPE_Q4_K:
-		return &p->p_matmul_q4_k_batch;
-	case GGML_TYPE_Q5_K:
-		return &p->p_matmul_q5_k_batch;
-	case GGML_TYPE_Q6_K:
-		return &p->p_matmul_q6_k_batch;
-	case GGML_TYPE_IQ3_S:
-		return &p->p_matmul_iq3_s_batch;
-	case GGML_TYPE_IQ2_S:
-		return &p->p_matmul_iq2_s_batch;
-	case GGML_TYPE_IQ2_XXS:
-		return &p->p_matmul_iq2_xxs_batch;
-	case GGML_TYPE_IQ3_XXS:
-		return &p->p_matmul_iq3_xxs_batch;
-	case GGML_TYPE_IQ4_XS:
-		return &p->p_matmul_iq4_xs_batch;
-	default:
-		return NULL;
-	}
+	static const struct {
+		uint32_t type;
+		size_t	 off;
+		size_t	 wide_off;
+	} map[] = {
+		{GGML_TYPE_Q4_0, offsetof(vk_priv, p_matmul_q4_0_batch), 0},
+		{GGML_TYPE_Q4_1, offsetof(vk_priv, p_matmul_q4_1_batch), 0},
+		{GGML_TYPE_Q5_0, offsetof(vk_priv, p_matmul_q5_0_batch), 0},
+		{GGML_TYPE_Q5_1, offsetof(vk_priv, p_matmul_q5_1_batch), 0},
+		{GGML_TYPE_Q8_0, offsetof(vk_priv, p_matmul_q8_0_batch), 0},
+		{GGML_TYPE_F32, offsetof(vk_priv, p_matmul_f32_batch),
+		 offsetof(vk_priv, p_matmul_f32_wide_batch)},
+		{GGML_TYPE_F16, offsetof(vk_priv, p_matmul_f16_batch),
+		 offsetof(vk_priv, p_matmul_f16_wide_batch)},
+		{GGML_TYPE_BF16, offsetof(vk_priv, p_matmul_bf16_batch),
+		 offsetof(vk_priv, p_matmul_bf16_wide_batch)},
+		{GGML_TYPE_Q4_K, offsetof(vk_priv, p_matmul_q4_k_batch), 0},
+		{GGML_TYPE_Q5_K, offsetof(vk_priv, p_matmul_q5_k_batch), 0},
+		{GGML_TYPE_Q6_K, offsetof(vk_priv, p_matmul_q6_k_batch), 0},
+		{GGML_TYPE_IQ3_S, offsetof(vk_priv, p_matmul_iq3_s_batch), 0},
+		{GGML_TYPE_IQ2_S, offsetof(vk_priv, p_matmul_iq2_s_batch), 0},
+		{GGML_TYPE_IQ2_XXS, offsetof(vk_priv, p_matmul_iq2_xxs_batch), 0},
+		{GGML_TYPE_IQ3_XXS, offsetof(vk_priv, p_matmul_iq3_xxs_batch), 0},
+		{GGML_TYPE_IQ4_XS, offsetof(vk_priv, p_matmul_iq4_xs_batch), 0},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(map); i++)
+		if (map[i].type == w_type) {
+			size_t off = use_wide && map[i].wide_off ? map[i].wide_off : map[i].off;
+			return (vk_pipeline_set *)((char *)p + off);
+		}
+	return NULL;
 }
 
 static status_code vk_matmul_batch(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
@@ -7142,19 +7066,19 @@ static status_code vk_matmul_multi_batch(backend *self, const buffer **w, const 
 		uint32_t wt = w_types[0];
 
 		vk_pipeline_set *ps = NULL;
-		switch (wt) {
-		case GGML_TYPE_Q4_0:
-			ps = &p->p_matmul_q4_0_dual_batch;
-			break;
-		case GGML_TYPE_Q4_K:
-			ps = &p->p_matmul_q4_k_dual_batch;
-			break;
-		case GGML_TYPE_Q6_K:
-			ps = &p->p_matmul_q6_k_dual_batch;
-			break;
-		default:
-			break;
-		}
+		static const struct {
+			uint32_t type;
+			size_t	 off;
+		} dual[] = {
+			{GGML_TYPE_Q4_0, offsetof(vk_priv, p_matmul_q4_0_dual_batch)},
+			{GGML_TYPE_Q4_K, offsetof(vk_priv, p_matmul_q4_k_dual_batch)},
+			{GGML_TYPE_Q6_K, offsetof(vk_priv, p_matmul_q6_k_dual_batch)},
+		};
+		for (size_t i = 0; i < ARRAY_LEN(dual); i++)
+			if (dual[i].type == wt) {
+				ps = (vk_pipeline_set *)((char *)p + dual[i].off);
+				break;
+			}
 
 		if (ps && ps->pipeline && k > 0) {
 			int			   n0	   = n_list[0];
@@ -8592,61 +8516,31 @@ static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 	(void)self;
 	if (d1 % 8u != 0)
 		return ERR_UNSUPPORTED;
-	uint32_t re_type = 0;
-	if ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL ||
-		 type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) &&
-		d0 % 32u == 0) {
-		switch (type) {
-		case GGML_TYPE_Q4_0:
-			re_type = GGML_TYPE_Q4_0_REPACKED;
-			break;
-		case GGML_TYPE_Q8_0:
-			re_type = GGML_TYPE_Q8_0_REPACKED;
-			break;
-		case GGML_TYPE_IQ4_NL:
-			re_type = GGML_TYPE_IQ4_NL_REPACKED;
-			break;
-		case GGML_TYPE_Q5_0:
-			re_type = GGML_TYPE_Q5_0_REPACKED;
-			break;
-		default:
-			re_type = GGML_TYPE_Q5_1_REPACKED;
-			break;
+	static const struct {
+		uint32_t type;
+		uint32_t packed;
+		uint32_t align;
+	} map[] = {
+		{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0_REPACKED, 32},
+		{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0_REPACKED, 32},
+		{GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL_REPACKED, 32},
+		{GGML_TYPE_Q5_0, GGML_TYPE_Q5_0_REPACKED, 32},
+		{GGML_TYPE_Q5_1, GGML_TYPE_Q5_1_REPACKED, 32},
+		{GGML_TYPE_Q4_K, GGML_TYPE_Q4_K_REPACKED, 256},
+		{GGML_TYPE_Q5_K, GGML_TYPE_Q5_K_REPACKED, 256},
+		{GGML_TYPE_Q6_K, GGML_TYPE_Q6_K_REPACKED, 256},
+		{GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS_REPACKED, 256},
+		{GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS_REPACKED, 256},
+		{GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S_REPACKED, 256},
+		{GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS_REPACKED, 256},
+		{GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S_REPACKED, 256},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(map); i++)
+		if (map[i].type == type && d0 % map[i].align == 0) {
+			*re_type_out = map[i].packed;
+			return OK;
 		}
-	} else if (d0 % 256u == 0) {
-		switch (type) {
-		case GGML_TYPE_Q4_K:
-			re_type = GGML_TYPE_Q4_K_REPACKED;
-			break;
-		case GGML_TYPE_Q5_K:
-			re_type = GGML_TYPE_Q5_K_REPACKED;
-			break;
-		case GGML_TYPE_Q6_K:
-			re_type = GGML_TYPE_Q6_K_REPACKED;
-			break;
-		case GGML_TYPE_IQ4_XS:
-			re_type = GGML_TYPE_IQ4_XS_REPACKED;
-			break;
-		case GGML_TYPE_IQ2_XXS:
-			re_type = GGML_TYPE_IQ2_XXS_REPACKED;
-			break;
-		case GGML_TYPE_IQ2_S:
-			re_type = GGML_TYPE_IQ2_S_REPACKED;
-			break;
-		case GGML_TYPE_IQ3_XXS:
-			re_type = GGML_TYPE_IQ3_XXS_REPACKED;
-			break;
-		case GGML_TYPE_IQ3_S:
-			re_type = GGML_TYPE_IQ3_S_REPACKED;
-			break;
-		default:
-			break;
-		}
-	}
-	if (!re_type)
-		return ERR_UNSUPPORTED;
-	*re_type_out = re_type;
-	return OK;
+	return ERR_UNSUPPORTED;
 }
 
 static status_code vk_ctor(backend *out) {

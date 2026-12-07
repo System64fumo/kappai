@@ -13,8 +13,6 @@
 #define Q5_K_BLOCK_BYTES 176u
 #define Q6_K_BLOCK_BYTES 210u
 
-#define BLOCK_ELEMS_32 32
-#define BLOCK_ELEMS_256 256
 
 float bf16_to_float(uint b) {
 	return uintBitsToFloat(b << 16u);

@@ -7,7 +7,6 @@
 #define WG 256u
 #define XQ_WORDS 76u
 #define ROWS 8u
-#define THREADS_PER_ROW 32u
 
 layout(local_size_x = WG) in;
 

@@ -15,7 +15,6 @@
 	if (be->name)                                                                                  \
 		present[RPC_OP_##name] = true;
 #define MULTI_MAX 16
-#define HELLO_SYNC_TYPES RPC_TYPE_MAX
 
 static bool op_is_sync(uint32_t op) {
 	switch (op) {

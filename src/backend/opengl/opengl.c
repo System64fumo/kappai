@@ -4763,6 +4763,16 @@ static status_code gl_kv_read_batched(gl_priv *p, gl_buf *kb, gl_buf *vb, size_t
 	return OK;
 }
 
+static bool gl_kv_batched(gl_priv *p, gl_buf *kb, gl_buf *vb, int pos_start, int n_rows,
+						  int head_dim, int n_ctx, int n_active) {
+	size_t dev_row	 = p->kv_row_bytes;
+	size_t head_span = (size_t)n_ctx * dev_row;
+	return n_rows > 0 && n_active > 0 && kv_row_bytes(p->kv_quant, head_dim) == dev_row &&
+		   pos_start >= 0 && pos_start + n_rows <= n_ctx &&
+		   (size_t)n_active * head_span <= kb->size_bytes &&
+		   (size_t)n_active * head_span <= vb->size_bytes;
+}
+
 static status_code gl_kv_export(backend *self, const buffer *k, const buffer *v, int layer,
 								int pos_start, int n_rows, int n_kv_heads, int head_dim, int n_ctx,
 								int n_kv_heads_active, void *k_dst, void *v_dst) {
@@ -4771,13 +4781,9 @@ static status_code gl_kv_export(backend *self, const buffer *k, const buffer *v,
 	int		n_active  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
 	gl_buf *kb		  = gl_kv_layer_buf(k, layer);
 	gl_buf *vb		  = gl_kv_layer_buf(v, layer);
-	size_t	dev_row	  = p->kv_row_bytes;
-	size_t	head_span = (size_t)n_ctx * dev_row;
-	bool batched = n_rows > 0 && n_active > 0 && kv_row_bytes(p->kv_quant, head_dim) == dev_row &&
-				   pos_start >= 0 && pos_start + n_rows <= n_ctx &&
-				   (size_t)n_active * head_span <= kb->size_bytes &&
-				   (size_t)n_active * head_span <= vb->size_bytes;
-	if (batched)
+	size_t dev_row	 = p->kv_row_bytes;
+	size_t head_span = (size_t)n_ctx * dev_row;
+	if (gl_kv_batched(p, kb, vb, pos_start, n_rows, head_dim, n_ctx, n_active))
 		return gl_kv_read_batched(p, kb, vb, (size_t)pos_start * dev_row, head_span,
 								  (size_t)n_rows * dev_row, n_active, k_dst, v_dst);
 	status_code st = gl_kv_range_transfer(self, k, layer, pos_start, n_rows, head_dim, n_ctx,
@@ -4838,13 +4844,9 @@ static status_code gl_kv_import(backend *self, buffer *k, buffer *v, int layer, 
 	int		n_active  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
 	gl_buf *kb		  = gl_kv_layer_buf(k, layer);
 	gl_buf *vb		  = gl_kv_layer_buf(v, layer);
-	size_t	dev_row	  = p->kv_row_bytes;
-	size_t	head_span = (size_t)n_ctx * dev_row;
-	bool batched = n_rows > 0 && n_active > 0 && kv_row_bytes(p->kv_quant, head_dim) == dev_row &&
-				   pos_start >= 0 && pos_start + n_rows <= n_ctx &&
-				   (size_t)n_active * head_span <= kb->size_bytes &&
-				   (size_t)n_active * head_span <= vb->size_bytes;
-	if (batched)
+	size_t dev_row	 = p->kv_row_bytes;
+	size_t head_span = (size_t)n_ctx * dev_row;
+	if (gl_kv_batched(p, kb, vb, pos_start, n_rows, head_dim, n_ctx, n_active))
 		return gl_kv_write_batched(p, kb, vb, (size_t)pos_start * dev_row, head_span,
 								   (size_t)n_rows * dev_row, n_active, k_src, v_src);
 	status_code st = gl_kv_range_transfer(self, k, layer, pos_start, n_rows, head_dim, n_ctx,

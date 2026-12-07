@@ -3411,7 +3411,6 @@ MK_A64_ROW_DRIVER(matmul_iq4_nl_q8_qonly_f32_row, iq4_nl_block, q8_0_block, 32, 
 
 #if defined(__ARM_FEATURE_SVE)
 
-#define SVE_MAX_B 16
 
 static inline void q4_proc_single_8(const q8_0_block *xrow, int bi,
 									const uint8_t *const row_base[8], svbool_t pg, svfloat32_t dw_v,

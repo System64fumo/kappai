@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <sys/socket.h>
 
-#define RPC_FRAME_HEADER 8
 #define RPC_PROBE_TIMEOUT_MS 2000
 #define RPC_CONF_FILE "rpc.conf"
 #define RPC_CONF_KEY "worker"
