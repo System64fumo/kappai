@@ -79,7 +79,7 @@ ifeq ($(origin ARCH_FLAGS),undefined)
   ARCH_FLAGS :=
 endif
 
-BASE_FLAGS := -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
+BASE_FLAGS := -I$(SRC_DIR) -std=c11 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -MMD -MP \
               $(PKG_CFLAGS)
 MATH_FLAGS := -fno-math-errno -fno-trapping-math -fno-signed-zeros
 
@@ -120,7 +120,8 @@ objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
                        $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
-                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c
+                       $(SRC_DIR)/loader/*.c) $(SRC_DIR)/backend/backend.c \
+                       $(SRC_DIR)/backend/cpu/cpu_topology.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))

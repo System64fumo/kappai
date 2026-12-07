@@ -1,7 +1,6 @@
 #ifndef NUMERIC_GLSL
 #define NUMERIC_GLSL
 
-#extension GL_EXT_gpu_shader5 : enable
 #ifdef GL_EXT_gpu_shader5
 #define num_fma(a, b, c) fma(a, b, c)
 #else

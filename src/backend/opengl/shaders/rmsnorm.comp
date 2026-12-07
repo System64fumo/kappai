@@ -1,4 +1,5 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
 precision highp float;
 #define LOAD_BATCH 8

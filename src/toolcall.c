@@ -1,6 +1,6 @@
 #include "toolcall.h"
 
-#include "json_helpers.h"
+#include "json.h"
 #include "log.h"
 
 #include <ctype.h>

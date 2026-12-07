@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "backend.h"
 #include "backend/cpu/common.h"
-#include "cpu_topology.h"
+#include "backend/cpu/cpu_topology.h"
 #include "log.h"
 #include "model.h"
 #include <dirent.h>

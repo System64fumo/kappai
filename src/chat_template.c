@@ -1,6 +1,6 @@
 #include "chat_template.h"
 
-#include "json_helpers.h"
+#include "json.h"
 #include "log.h"
 
 #include <json-c/json.h>

@@ -4,7 +4,7 @@
 #include "common.h"
 #include "dialog.h"
 #include "hf_meta.h"
-#include "json_helpers.h"
+#include "json.h"
 #include "model_names.h"
 #include "schema.h"
 #include "settings.h"

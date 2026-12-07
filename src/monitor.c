@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "monitor.h"
-#include "json_helpers.h"
+#include "json.h"
 #include "log.h"
 #include "profile.h"
 

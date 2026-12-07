@@ -4,7 +4,7 @@
 #include "decision.h"
 #include "engine.h"
 #include "json-c/json.h"
-#include "json_helpers.h"
+#include "json.h"
 #include "log.h"
 #include "memory.h"
 #include "microhttpd.h"

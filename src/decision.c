@@ -1,7 +1,7 @@
 #include "decision.h"
 #include "chat_template.h"
 #include "jinja.h"
-#include "json_helpers.h"
+#include "json.h"
 #include "log.h"
 #include "recipe.h"
 

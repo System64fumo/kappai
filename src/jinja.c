@@ -1,5 +1,5 @@
 #include "jinja.h"
-#include "json_escape.h"
+#include "json.h"
 
 #include <ctype.h>
 #include <errno.h>
