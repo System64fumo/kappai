@@ -45,6 +45,7 @@
 #define VK_DIRTY_TABLE_SIZE 256
 #define VK_MOE_META_SLOTS 2
 #define VK_SCRATCH_POOL_CAP 32
+#define VK_SCRATCH_POOL_MAX_BYTES (64u << 20)
 
 typedef enum {
 	VK_NN_LAYERNORM_MODULATE,
@@ -199,6 +200,7 @@ typedef struct {
 	uint64_t				 timeline_completed;
 	vk_suballoc_block		*sub_blocks;
 	size_t					 device_local_allocated;
+	size_t					 scratch_pool_bytes;
 	uint64_t				 desc_tick;
 	uint64_t				 total_desc_allocs;
 	VkPipeline				 last_pipeline;
@@ -348,6 +350,7 @@ typedef struct {
 	vk_pipeline_set p_matmul_q5_0_batch;
 	vk_pipeline_set p_matmul_q5_1_batch;
 	vk_pipeline_set p_matmul_q8_0_batch;
+	vk_pipeline_set p_matmul_q3_k_batch;
 	vk_pipeline_set p_matmul_q4_k_batch;
 	vk_pipeline_set p_matmul_q4_k_dual_batch;
 	vk_pipeline_set p_matmul_q5_k_batch;
@@ -973,7 +976,6 @@ static uint32_t find_memory_type(vk_priv *p, uint32_t type_bits, VkMemoryPropert
 }
 
 static void vk_suballoc_release(vk_priv *p, vk_buf *b) {
-	(void)p;
 	vk_suballoc_block *blk = b->sub_block;
 	VkDeviceSize	   lo  = b->sub_off;
 	int				   pos = 0;
@@ -1003,6 +1005,17 @@ static void vk_suballoc_release(vk_priv *p, vk_buf *b) {
 		memmove(blk->ranges + pos + 1, blk->ranges + pos + 2,
 				(size_t)(blk->n_ranges - pos - 2) * sizeof(*blk->ranges));
 		blk->n_ranges--;
+	}
+	if (blk->n_ranges == 1 && blk->ranges[0].off == 0 && blk->ranges[0].size == blk->size) {
+		vk_suballoc_block **pp = &p->sub_blocks;
+		while (*pp && *pp != blk)
+			pp = &(*pp)->next;
+		if (*pp)
+			*pp = blk->next;
+		vkFreeMemory(p->dev, blk->mem, NULL);
+		xfree(blk->ranges);
+		xfree(blk);
+		b->sub_block = NULL;
 	}
 }
 
@@ -1190,6 +1203,7 @@ static void vk_free_buffer(vk_priv *p, vk_buf *b) {
 }
 
 static status_code vk_flush(vk_priv *p);
+static void		   vk_drain_gpu(vk_priv *p);
 static status_code vk_ensure_token_regs(vk_priv *p);
 
 static void vk_queue_desc_free(vk_priv *p, VkDescriptorSet set) {
@@ -2983,6 +2997,8 @@ static status_code vk_init(backend *self, int device_index) {
 
 	VK_CREATE_BATCH_MATMUL_FIELD(q8_0, matmul_q8_0, 4, 24, spec_matmul);
 
+	VK_CREATE_BATCH_MATMUL_FIELD(q3_k, matmul_q3_k, 4, 24, spec_matmul_kquant);
+
 	VK_CREATE_BATCH_MATMUL_FIELD(q4_k, matmul_q4_k, 4, 24, spec_matmul_kquant);
 	VK_CREATE_BATCH_MATMUL_DUAL(q4_k, matmul_q4_k, 5, 24, spec_matmul_kquant);
 
@@ -3284,11 +3300,13 @@ static vk_buf *vk_scratch_pool_take(vk_priv *p, size_t size, int *slot_out) {
 	if (best < 0)
 		return NULL;
 	vk_buf *b = p->scratch_pool[best];
+	vk_invalidate_desc_cache_for_buf(p, b->buf);
 	if (slot_out)
 		*slot_out = best;
 	p->scratch_pool[best]		= p->scratch_pool[p->scratch_pool_count - 1];
 	p->scratch_pool_sizes[best] = p->scratch_pool_sizes[p->scratch_pool_count - 1];
 	p->scratch_pool_count--;
+	p->scratch_pool_bytes -= p->scratch_pool_sizes[best];
 	return b;
 }
 
@@ -3527,9 +3545,12 @@ static void vk_buffer_free(backend *self, buffer *buf) {
 	}
 	vk_buf *b = as_vkbuf(buf);
 
-	if (p->scratch_pool_count < VK_SCRATCH_POOL_CAP) {
+	if (p->scratch_pool_count < VK_SCRATCH_POOL_CAP &&
+		p->scratch_pool_bytes + b->size <= VK_SCRATCH_POOL_MAX_BYTES) {
+		vk_invalidate_desc_cache_for_buf(p, b->buf);
 		p->scratch_pool[p->scratch_pool_count]		 = b;
 		p->scratch_pool_sizes[p->scratch_pool_count] = b->size;
+		p->scratch_pool_bytes += b->size;
 		p->scratch_pool_count++;
 		buf->handle = NULL;
 		buf->size	= 0;
@@ -4808,12 +4829,12 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		uint32_t type;
 		int		 shader;
 	} embd_types[] = {
-		{GGML_TYPE_F32, 0},		 {GGML_TYPE_F16, 1},	  {GGML_TYPE_Q4_0, 2},
-		{GGML_TYPE_Q4_1, 3},	 {GGML_TYPE_Q5_0, 6},	  {GGML_TYPE_Q5_1, 7},
-		{GGML_TYPE_Q8_0, 8},	 {GGML_TYPE_Q4_K, 12},	  {GGML_TYPE_Q5_K, 13},
-		{GGML_TYPE_Q6_K, 14},	 {GGML_TYPE_IQ4_NL, 20},  {GGML_TYPE_IQ3_S, 21},
-		{GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18}, {GGML_TYPE_IQ2_S, 22},
-		{GGML_TYPE_IQ4_XS, 23},	 {GGML_TYPE_BF16, 30},
+		{GGML_TYPE_F32, 0},	   {GGML_TYPE_F16, 1},		{GGML_TYPE_Q4_0, 2},
+		{GGML_TYPE_Q4_1, 3},   {GGML_TYPE_Q5_0, 6},		{GGML_TYPE_Q5_1, 7},
+		{GGML_TYPE_Q8_0, 8},   {GGML_TYPE_Q3_K, 11},	{GGML_TYPE_Q4_K, 12},
+		{GGML_TYPE_Q5_K, 13},  {GGML_TYPE_Q6_K, 14},	{GGML_TYPE_IQ4_NL, 20},
+		{GGML_TYPE_IQ3_S, 21}, {GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18},
+		{GGML_TYPE_IQ2_S, 22}, {GGML_TYPE_IQ4_XS, 23},	{GGML_TYPE_BF16, 30},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(embd_types); i++)
 		if (embd_types[i].type == tok_embd_type) {
@@ -5182,6 +5203,9 @@ static int vk_mmf_index(uint32_t w_type) {
 static int vk_mmf_usable(vk_priv *p, uint32_t w_type, int k, int m) {
 	int idx = vk_mmf_index(w_type);
 	if (idx < 0 || m < VK_QMM_MIN_M || !p->p_mmf[idx].pipeline)
+		return 0;
+	if (w_type == GGML_TYPE_IQ2_XXS || w_type == GGML_TYPE_IQ3_XXS ||
+		w_type == GGML_TYPE_IQ3_S)
 		return 0;
 	if (p->caps.is_mali && idx >= 3 && idx <= 6)
 		return 0;
@@ -6897,6 +6921,7 @@ static vk_pipeline_set *vk_matmul_batch_pipeline(vk_priv *p, uint32_t w_type, in
 		 offsetof(vk_priv, p_matmul_f16_wide_batch)},
 		{GGML_TYPE_BF16, offsetof(vk_priv, p_matmul_bf16_batch),
 		 offsetof(vk_priv, p_matmul_bf16_wide_batch)},
+		{GGML_TYPE_Q3_K, offsetof(vk_priv, p_matmul_q3_k_batch), 0},
 		{GGML_TYPE_Q4_K, offsetof(vk_priv, p_matmul_q4_k_batch), 0},
 		{GGML_TYPE_Q5_K, offsetof(vk_priv, p_matmul_q5_k_batch), 0},
 		{GGML_TYPE_Q6_K, offsetof(vk_priv, p_matmul_q6_k_batch), 0},

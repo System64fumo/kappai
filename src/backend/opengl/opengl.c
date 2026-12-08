@@ -6687,6 +6687,8 @@ static status_code gl_mla_absorbed(backend *self, const mla_absorbed_desc *d) {
 		s = gl_rmsnorm(self, &kv, d->kv_a_norm, &kvn, R, d->norm_eps);
 	if (s == OK)
 		s = gl_copy_buffer(self, &kvn, &latent, R);
+	if (s == OK)
+		as_glbuf(d->latent_cache)->device_dirty = 1;
 	if (s != OK) {
 		self->buffer_free(self, &root);
 		return s;

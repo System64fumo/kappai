@@ -9,55 +9,96 @@
 #define CROSS_DEFAULT_DECODE 8
 #define CROSS_LAYER_REL_TOL 1e-3
 #define CROSS_MAX_ARCH_FILTERS 16
+#define CROSS_MAX_QUANT_FILTERS 32
+#define CROSS_MAX_QUANTS 32
 
 typedef struct {
 	const char *name;
-	const char *(*fixture_path)(void);
 	void (*build)(const char *path, const tsg_arch_spec *spec);
 	model_arch arch;
 	int		   n_layers;
 } cross_arch;
 
-static const char *fixture_llama(void) {
-	return synth_chat_model_path;
+typedef struct {
+	const char *name;
+	uint32_t	type;
+	int			wide_dims;
+} cross_quant;
+
+static void cross_build_llama(const char *path, const tsg_arch_spec *s) {
+	tsg_llama_spec spec = {.dim			 = s->dim,
+						   .n_heads		 = s->n_heads,
+						   .n_kv_heads	 = s->n_kv_heads,
+						   .head_dim	 = s->head_dim,
+						   .n_layers	 = s->n_layers,
+						   .intermediate = s->intermediate,
+						   .ctx			 = s->ctx,
+						   .seed		 = s->seed};
+	tsg_build_chat_llama(path, &spec);
 }
 
-static const char *fixture_lfm2(void) {
-	return synth_lfm2_model_path;
+static void cross_build_lfm2(const char *path, const tsg_arch_spec *s) {
+	static const uint8_t conv_pattern[6] = {1, 1, 0, 1, 0, 1};
+	tsg_lfm2_spec		 spec			 = {.dim		  = s->dim,
+											.n_heads	  = s->n_heads,
+											.n_kv_heads	  = s->n_kv_heads,
+											.head_dim	  = s->head_dim,
+											.n_layers	  = s->n_layers,
+											.intermediate = s->intermediate,
+											.conv_kernel  = 4,
+											.ctx		  = s->ctx,
+											.vocab		  = s->vocab,
+											.seed		  = s->seed,
+											.is_conv	  = conv_pattern};
+	tsg_build_lfm2(path, &spec);
 }
 
-static const char *fixture_glm_dsa(void) {
-	return synth_dsa_model_path;
+static void cross_build_glm_dsa(const char *path, const tsg_arch_spec *s) {
+	tsg_dsa_spec spec = {.dim			 = s->dim,
+						 .n_heads		 = s->n_heads,
+						 .head_dim		 = s->head_dim,
+						 .n_layers		 = s->n_layers,
+						 .dense_layers	 = s->n_layers > 1 ? s->n_layers / 2 : 1,
+						 .intermediate	 = s->dim,
+						 .moe_inter		 = s->dim / 2,
+						 .n_experts		 = 6,
+						 .n_experts_used = 4,
+						 .q_lora		 = s->dim / 2,
+						 .kv_lora		 = s->dim / 4,
+						 .qk_rope		 = s->head_dim / 2,
+						 .qk_nope		 = s->head_dim / 2,
+						 .qk_head		 = s->head_dim,
+						 .v_head		 = s->head_dim,
+						 .ctx			 = s->ctx,
+						 .vocab			 = s->vocab,
+						 .seed			 = s->seed};
+	tsg_build_glm_dsa(path, &spec);
 }
 
 static const cross_arch CROSS_ARCHS[] = {
-	{"llama", fixture_llama, NULL, ARCH_LLAMA, 0},
-	{"lfm2", fixture_lfm2, NULL, ARCH_LFM2, 0},
-	{"glm-dsa", fixture_glm_dsa, NULL, ARCH_GLM_DSA, 0},
-	{"gemma4", NULL, tsg_build_gemma4, ARCH_GEMMA4, 6},
-	{"gemma4-moe", NULL, tsg_build_gemma4_moe, ARCH_GEMMA4_MOE, 6},
-	{"qwen35", NULL, tsg_build_qwen35, ARCH_QWEN35, 4},
-	{"lfm3", NULL, tsg_build_lfm3, ARCH_LFM3, 6},
-	{"glm5-next", NULL, tsg_build_glm5_next, ARCH_GLM5_NEXT, 4},
-	{"qwen3vl", NULL, tsg_build_qwen3vl, ARCH_QWEN3VL, 3},
+	{"llama", cross_build_llama, ARCH_LLAMA, 2},
+	{"lfm2", cross_build_lfm2, ARCH_LFM2, 6},
+	{"glm-dsa", cross_build_glm_dsa, ARCH_GLM_DSA, 4},
+	{"gemma4", tsg_build_gemma4, ARCH_GEMMA4, 6},
+	{"gemma4-moe", tsg_build_gemma4_moe, ARCH_GEMMA4_MOE, 6},
+	{"qwen35", tsg_build_qwen35, ARCH_QWEN35, 4},
+	{"lfm3", tsg_build_lfm3, ARCH_LFM3, 6},
+	{"glm5-next", tsg_build_glm5_next, ARCH_GLM5_NEXT, 4},
+	{"qwen3vl", tsg_build_qwen3vl, ARCH_QWEN3VL, 3},
 };
 
-static int		   cross_wide_dims;
-static const char *cross_quant_name = "f32";
-
-static const char *cross_fixture(const cross_arch *e, char *buf, size_t sz) {
-	if (e->fixture_path)
-		return e->fixture_path();
-	tsg_arch_spec spec = {.dim			= cross_wide_dims ? 256 : 64,
+static const char *cross_fixture(const cross_arch *e, const cross_quant *q, char *buf, size_t sz) {
+	tsg_arch_spec spec = {.dim			= q->wide_dims ? 256 : 64,
 						  .n_heads		= 4,
 						  .n_kv_heads	= 2,
-						  .head_dim		= cross_wide_dims ? 64 : 16,
+						  .head_dim		= q->wide_dims ? 64 : 16,
 						  .n_layers		= e->n_layers,
-						  .intermediate = cross_wide_dims ? 512 : 96,
+						  .intermediate = q->wide_dims ? 512 : 96,
 						  .ctx			= 256,
 						  .vocab		= 96,
 						  .seed			= 0xA2C4ULL + (uint64_t)e->arch};
-	snprintf(buf, sz, "%s/archs_%s_%s.gguf", synth_fixture_dir, e->name, cross_quant_name);
+	tsg_set_quant(q->type);
+	snprintf(buf, sz, "%s/archs_%s_%s.gguf", synth_fixture_dir, e->name, q->name);
 	e->build(buf, &spec);
 	return buf;
 }
@@ -239,6 +280,26 @@ typedef struct {
 	int	   first_layer_over;
 } cross_summary;
 
+typedef struct {
+	const char *arch;
+	const char *quant;
+	char		target[BACKEND_DEVICE_NAME_MAX];
+	verdict		v;
+	char		detail[256];
+	int			n_steps;
+	int			argmax_match;
+	double		worst_rel_peak;
+	int			worst_step;
+	int			first_layer_over;
+	int			nonfinite;
+} cross_row;
+
+static void cross_row_fail(cross_row *row, const char *label, const char *detail) {
+	row->v = V_FAIL;
+	snprintf(row->detail, sizeof(row->detail), "%s", detail);
+	record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL, detail);
+}
+
 static void cross_report_layers(const cross_side *r, const cross_side *t, int n_tokens, int dim,
 								cross_summary *sum) {
 	sum->first_layer_over = -1;
@@ -300,7 +361,7 @@ static void cross_report_step(const char *label, const float *lr, const float *l
 		   same ? "match" : "MISMATCH", st.nonfinite ? " NON-FINITE" : "");
 }
 
-static void cross_quant_summary(const char *path, char *out, size_t sz) {
+static void cross_quant_summary(const char *path, const cross_quant *q, char *out, size_t sz) {
 	gguf_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 	snprintf(out, sz, "unknown");
@@ -314,7 +375,7 @@ static void cross_quant_summary(const char *path, char *out, size_t sz) {
 		weights++;
 		quantized += ctx.tensors[i].type != GGML_TYPE_F32;
 	}
-	snprintf(out, sz, "%zu of %zu matrices stored as %s", quantized, weights, cross_quant_name);
+	snprintf(out, sz, "%zu of %zu matrices stored as %s", quantized, weights, q->name);
 	gguf_free(&ctx);
 }
 
@@ -326,36 +387,43 @@ static uint32_t cross_rng(void) {
 }
 
 static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_spec, backend *tgt,
-						   const char *tgt_spec, int n_prefill, int n_decode, int flash) {
+						   const char *tgt_spec, const cross_quant *q, int n_prefill, int n_decode,
+						   int flash, cross_row *row) {
+	memset(row, 0, sizeof(*row));
+	row->arch			  = e->name;
+	row->quant			  = q->name;
+	row->v				  = V_FAIL;
+	row->worst_step		  = -1;
+	row->first_layer_over = -1;
+	snprintf(row->target, sizeof(row->target), "%s", tgt_spec);
+
 	char label[160];
-	snprintf(label, sizeof(label), "archs.%s[%s] %s vs %s", e->name, cross_quant_name, tgt_spec,
-			 ref_spec);
+	snprintf(label, sizeof(label), "archs.%s[%s] %s vs %s", e->name, q->name, tgt_spec, ref_spec);
 
 	char		built_path[512];
-	const char *path = cross_fixture(e, built_path, sizeof(built_path));
+	const char *path = cross_fixture(e, q, built_path, sizeof(built_path));
 
-	printf("\n=== %s: %s vs %s ===\n", e->name, tgt_spec, ref_spec);
+	printf("\n=== %s[%s]: %s vs %s ===\n", e->name, q->name, tgt_spec, ref_spec);
 	char quant_info[96];
-	cross_quant_summary(path, quant_info, sizeof(quant_info));
+	cross_quant_summary(path, q, quant_info, sizeof(quant_info));
 	printf("  weights: %s\n", quant_info);
 
 	int		   n_ctx = n_prefill + n_decode + 16;
 	cross_side r;
 	cross_side t;
 	if (cross_side_init(&r, path, ref, n_ctx) != OK) {
-		record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL, "failed to load fabricated GGUF on ref");
+		cross_row_fail(row, label, "failed to load fabricated GGUF on ref");
 		cross_side_free(&r);
 		return;
 	}
 	if (cross_side_init(&t, path, tgt, n_ctx) != OK) {
-		record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL,
-					  "failed to load fabricated GGUF on target");
+		cross_row_fail(row, label, "failed to load fabricated GGUF on target");
 		cross_side_free(&r);
 		cross_side_free(&t);
 		return;
 	}
 	if (r.m.arch != e->arch) {
-		record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL, "fixture loaded as a different arch");
+		cross_row_fail(row, label, "fixture loaded as a different arch");
 		cross_side_free(&r);
 		cross_side_free(&t);
 		return;
@@ -382,7 +450,7 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 		char detail[128];
 		snprintf(detail, sizeof(detail), "prefill failed (ref status %d, target status %d)",
 				 (int)sr, (int)st);
-		record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL, detail);
+		cross_row_fail(row, label, detail);
 		goto done;
 	}
 
@@ -401,7 +469,7 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 			char detail[128];
 			snprintf(detail, sizeof(detail), "decode step %d failed (ref %d, target %d)", i,
 					 (int)sr, (int)st);
-			record_result(OPFAM_ARCH_PIPELINE, label, V_FAIL, detail);
+			cross_row_fail(row, label, detail);
 			goto done;
 		}
 		char step_label[24];
@@ -427,7 +495,15 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 				 "argmax %d/%d, worst logit rel_peak %.2e @ %s, first layer over tol: %s",
 				 sum.argmax_match, sum.n_steps, sum.worst_rel_peak, where, layer);
 		printf("  => %s\n", detail);
-		record_result(OPFAM_ARCH_PIPELINE, label, ok ? V_PASS : V_FAIL, detail);
+		row->v				  = ok ? V_PASS : V_FAIL;
+		row->n_steps		  = sum.n_steps;
+		row->argmax_match	  = sum.argmax_match;
+		row->worst_rel_peak	  = sum.worst_rel_peak;
+		row->worst_step		  = sum.worst_step;
+		row->first_layer_over = sum.first_layer_over;
+		row->nonfinite		  = sum.nonfinite;
+		snprintf(row->detail, sizeof(row->detail), "%s", detail);
+		record_result(OPFAM_ARCH_PIPELINE, label, row->v, detail);
 	}
 
 done:
@@ -442,19 +518,24 @@ typedef struct {
 	int			n_prefill;
 	int			n_decode;
 	int			flash;
-	uint32_t	quant;
-	const char *quant_name;
+	const char *quant_filters[CROSS_MAX_QUANT_FILTERS];
+	int			n_quant_filters;
 	const char *filters[CROSS_MAX_ARCH_FILTERS];
 	int			n_filters;
 } cross_options;
 
+typedef struct {
+	cross_row *items;
+	size_t	   n;
+	size_t	   cap;
+} cross_table;
+
 static int cross_parse_options(int argc, char **argv, cross_options *o) {
-	o->n_prefill  = CROSS_DEFAULT_PREFILL;
-	o->n_decode	  = CROSS_DEFAULT_DECODE;
-	o->flash	  = 1;
-	o->quant	  = tsg_quant_by_name("f32");
-	o->quant_name = "f32";
-	o->n_filters  = 0;
+	o->n_prefill	   = CROSS_DEFAULT_PREFILL;
+	o->n_decode		   = CROSS_DEFAULT_DECODE;
+	o->flash		   = 1;
+	o->n_quant_filters = 0;
+	o->n_filters	   = 0;
 	for (int ai = 1; ai < argc; ai++) {
 		if (strcmp(argv[ai], "--n-prefill") == 0 && ai + 1 < argc) {
 			o->n_prefill = atoi(argv[++ai]);
@@ -463,13 +544,17 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 		} else if (strcmp(argv[ai], "--no-flash") == 0) {
 			o->flash = 0;
 		} else if (strcmp(argv[ai], "--quant") == 0 && ai + 1 < argc) {
-			o->quant_name = argv[++ai];
-			o->quant	  = tsg_quant_by_name(o->quant_name);
-			if (o->quant == UINT32_MAX) {
-				fprintf(stderr, "error: unknown quant '%s' (choose from: %s)\n", o->quant_name,
+			if (o->n_quant_filters >= CROSS_MAX_QUANT_FILTERS) {
+				fprintf(stderr, "error: too many --quant filters\n");
+				return -1;
+			}
+			const char *name = argv[++ai];
+			if (tsg_quant_by_name(name) == UINT32_MAX) {
+				fprintf(stderr, "error: unknown quant '%s' (choose from: %s)\n", name,
 						tsg_quant_names());
 				return -1;
 			}
+			o->quant_filters[o->n_quant_filters++] = name;
 		} else if (strcmp(argv[ai], "--arch") == 0 && ai + 1 < argc) {
 			if (o->n_filters >= CROSS_MAX_ARCH_FILTERS) {
 				fprintf(stderr, "error: too many --arch filters\n");
@@ -493,13 +578,61 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 	return 0;
 }
 
-static int cross_arch_wanted(const cross_options *o, const char *name) {
-	if (o->n_filters == 0)
+static int cross_wanted(const char *const *filters, int n_filters, const char *name) {
+	if (n_filters == 0)
 		return 1;
-	for (int i = 0; i < o->n_filters; i++)
-		if (strcmp(o->filters[i], name) == 0)
+	for (int i = 0; i < n_filters; i++)
+		if (strcmp(filters[i], name) == 0)
 			return 1;
 	return 0;
+}
+
+static int cross_collect_quants(const cross_options *o, cross_quant *out, int max) {
+	tsg_quant_info infos[CROSS_MAX_QUANTS];
+	int			   n	= tsg_quant_list(infos, CROSS_MAX_QUANTS);
+	int			   kept = 0;
+	for (int i = 0; i < n && kept < max; i++) {
+		if (!cross_wanted(o->quant_filters, o->n_quant_filters, infos[i].name))
+			continue;
+		out[kept].name		= infos[i].name;
+		out[kept].type		= infos[i].type;
+		out[kept].wide_dims = tsg_quant_block_elems(infos[i].type) >= 256;
+		kept++;
+	}
+	return kept;
+}
+
+static void cross_table_add(cross_table *t, const cross_row *row) {
+	arr_reserve((void **)&t->items, t->n, &t->cap, sizeof(*t->items));
+	t->items[t->n++] = *row;
+}
+
+static void cross_print_table(const cross_table *t) {
+	printf("\n=== arch/quant sweep ===\n");
+	printf("  %-12s %-10s %-8s %-6s %-7s %-12s %-11s %-11s %s\n", "target", "model", "quant",
+		   "result", "argmax", "worst_rel", "worst_step", "first_layer", "detail");
+	for (size_t i = 0; i < t->n; i++) {
+		const cross_row *r			= &t->items[i];
+		char			 argmax[24] = "-";
+		char			 worst[24]	= "-";
+		char			 step[24]	= "-";
+		char			 layer[24]	= "-";
+		if (r->n_steps > 0) {
+			snprintf(argmax, sizeof(argmax), "%d/%d", r->argmax_match, r->n_steps);
+			snprintf(worst, sizeof(worst), "%.2e", r->worst_rel_peak);
+			if (r->worst_step < 0)
+				snprintf(step, sizeof(step), "prefill");
+			else
+				snprintf(step, sizeof(step), "decode+%d", r->worst_step);
+			if (r->first_layer_over < 0)
+				snprintf(layer, sizeof(layer), "none");
+			else
+				snprintf(layer, sizeof(layer), "layer %d", r->first_layer_over);
+		}
+		printf("  %-12s %-10s %-8s %s%-6s%s %-7s %-12s %-11s %-11s %s\n", r->target, r->arch,
+			   r->quant, verdict_color(r->v), verdict_str(r->v), color_reset(), argmax, worst, step,
+			   layer, r->detail);
+	}
 }
 
 int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
@@ -515,45 +648,56 @@ int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
 		return 1;
 	}
 
-	backend *ref = NULL;
-	if (test_device_create(test_find_device(devs, n_devs, sel.ref), &ref) != OK) {
-		fprintf(stderr, "ERROR: reference device '%s' is unavailable\n", sel.ref);
+	backend *ref = test_reference_create(devs, n_devs);
+	if (!ref) {
+		fprintf(stderr, "ERROR: reference device '%s' is unavailable\n", TEST_REFERENCE_DEVICE);
 		return 1;
 	}
-	printf("reference device: %s\n", sel.ref);
+	printf("reference device: %s\n", TEST_REFERENCE_DEVICE);
 
-	tsg_set_quant(opt.quant);
-	cross_quant_name = opt.quant_name;
-	cross_wide_dims	 = tsg_quant_block_elems(opt.quant) >= 256;
 	synth_suite_common_init();
+	cross_quant quants[CROSS_MAX_QUANTS];
+	int			n_quants = cross_collect_quants(&opt, quants, CROSS_MAX_QUANTS);
+	if (n_quants == 0) {
+		fprintf(stderr, "error: no matching quants selected\n");
+		backend_destroy(ref);
+		return 1;
+	}
 
-	int run_all = wants_all(argc, argv);
-	int any_run = 0;
+	cross_table table	= {0};
+	int			run_all = wants_all(argc, argv);
+	int			any_run = 0;
 	for (int di = 0; di < n_devs; di++) {
 		int want = run_all;
 		for (int t = 0; t < sel.n_targets && !want; t++)
 			want = strcmp(sel.targets[t], devs[di].spec) == 0;
-		if (!want || strcmp(devs[di].spec, sel.ref) == 0)
+		if (!want || strcmp(devs[di].spec, TEST_REFERENCE_DEVICE) == 0)
 			continue;
 		for (size_t ai = 0; ai < ARRAY_LEN(CROSS_ARCHS); ai++) {
-			if (!cross_arch_wanted(&opt, CROSS_ARCHS[ai].name))
+			if (!cross_wanted(opt.filters, opt.n_filters, CROSS_ARCHS[ai].name))
 				continue;
-			backend *tgt = NULL;
-			if (test_device_create(&devs[di], &tgt) != OK) {
+			for (int qi = 0; qi < n_quants; qi++) {
+				backend *tgt = NULL;
+				if (test_device_create(&devs[di], &tgt) != OK) {
+					any_run = 1;
+					printf("\n=== %s: SKIPPED (failed to init) ===\n", devs[di].spec);
+					continue;
+				}
 				any_run = 1;
-				printf("\n=== %s: SKIPPED (failed to init) ===\n", devs[di].spec);
-				continue;
+				cross_row row;
+				cross_run_arch(&CROSS_ARCHS[ai], ref, TEST_REFERENCE_DEVICE, tgt, devs[di].spec,
+							   &quants[qi], opt.n_prefill, opt.n_decode, opt.flash, &row);
+				cross_table_add(&table, &row);
+				backend_destroy(tgt);
 			}
-			any_run = 1;
-			cross_run_arch(&CROSS_ARCHS[ai], ref, sel.ref, tgt, devs[di].spec, opt.n_prefill,
-						   opt.n_decode, opt.flash);
-			backend_destroy(tgt);
 		}
 	}
 	if (!any_run)
 		fprintf(stderr, "No matching/available devices were tested.\n");
 	flush_family(OPFAM_ARCH_PIPELINE);
 	print_final_results();
+	cross_print_table(&table);
+	xfree(table.items);
 	backend_destroy(ref);
 	return g_fail > 0 ? 1 : 0;
 }

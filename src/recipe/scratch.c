@@ -46,8 +46,10 @@ int bs_ensure_slot(batch_scratch *bs, backend *owner, uint8_t slot, size_t n_ele
 	size_t bytes = n_elems * sizeof(float);
 	size_t cap	 = bs->layout ? bs->layout->cap[slot] : 0;
 	if (cap && !bs->own[slot]) {
-		if (bytes <= cap)
+		if (bytes <= cap) {
+			bs->pair[slot].b.size = cap;
 			return 0;
+		}
 		WARN(
 			"batch scratch: slot %u needs %zu B but the plan reserves %zu B; allocating it outside "
 			"the arena",

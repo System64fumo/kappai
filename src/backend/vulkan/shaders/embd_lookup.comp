@@ -38,6 +38,10 @@ uint embd_read_u16(uint byte_offset) {
 	return embd_read_u8(byte_offset) | (embd_read_u8(byte_offset + 1u) << 8u);
 }
 
+uint embd_read_u32(uint byte_offset) {
+	return embd_read_u16(byte_offset) | (embd_read_u16(byte_offset + 2u) << 16u);
+}
+
 void get_scale_min_k4(uint s_off, int j, out uint d_out, out uint m_out) {
 	if (j < 4) {
 		d_out = embd_read_u8(s_off + uint(j)) & 63u;
@@ -121,6 +125,34 @@ void main() {
 		uint  byte		= embd_read_u8(block_off + 2u + uint(in_block));
 		int	  q			= byte >= 128u ? int(byte) - 256 : int(byte);
 		val				= float(q) * df;
+		break;
+	}
+	case 11: {
+		int	  block_idx = int(d) / 256;
+		int	  in_block	= int(d) % 256;
+		uint  block_off = row_off + uint(block_idx) * 110u;
+		float d_all		= half_to_float(embd_read_u16(block_off + 108u));
+		int	  n_iter	= in_block / 128;
+		int	  l			= in_block % 128;
+		int	  j			= l / 32;
+		int	  pos		= l % 32;
+		uint  s0		= embd_read_u32(block_off + 96u);
+		uint  s1		= embd_read_u32(block_off + 100u);
+		uint  s2		= embd_read_u32(block_off + 104u);
+		uint  a0		= (s0 & 0x0F0F0F0Fu) | (((s2 >> 0u) & 0x03030303u) << 4u);
+		uint  a1		= (s1 & 0x0F0F0F0Fu) | (((s2 >> 2u) & 0x03030303u) << 4u);
+		uint  a2		= ((s0 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 4u) & 0x03030303u) << 4u);
+		uint  a3		= ((s1 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 6u) & 0x03030303u) << 4u);
+		int	  s_idx		= n_iter * 8 + j * 2 + (pos < 16 ? 0 : 1);
+		uint  sw		= (s_idx < 4) ? a0 : (s_idx < 8) ? a1 : (s_idx < 12) ? a2 : a3;
+		int	  sc		= int((sw >> uint((s_idx & 3) * 8)) & 0xFFu);
+		sc				= sc >= 128 ? sc - 256 : sc;
+		uint  qbyte		= embd_read_u8(block_off + 32u + uint(n_iter * 32 + pos));
+		int	  q2		= int((qbyte >> uint(2 * j)) & 3u);
+		uint  hbit		= embd_read_u8(block_off + uint(pos));
+		uint  mask		= 1u << uint(j + 4 * n_iter);
+		int	  q			= q2 - ((hbit & mask) != 0u ? 0 : 4);
+		val				= d_all * float(sc - 32) * float(q);
 		break;
 	}
 	case 12: {

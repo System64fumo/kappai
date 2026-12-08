@@ -175,8 +175,9 @@ int	 matches_name(int argc, char **argv, const char *name);
 int	 wants_all(int argc, char **argv);
 void usage(const char *prog);
 
+#define TEST_REFERENCE_DEVICE "cpu_scalar0"
+
 typedef struct {
-	const char *ref;
 	const char *targets[TEST_MAX_DEVICES];
 	int			n_targets;
 } device_selection;
@@ -185,9 +186,9 @@ int test_parse_device_selection(int argc, char **argv, const test_device *devs, 
 								device_selection *sel);
 int test_enum_devices(test_device *out, int max);
 const test_device *test_find_device(const test_device *devs, int n, const char *spec);
-const test_device *test_default_reference(const test_device *devs, int n);
-int				   test_device_priority(const test_device *d);
-status_code		   test_device_create(const test_device *d, backend **out);
+
+status_code test_device_create(const test_device *d, backend **out);
+backend	   *test_reference_create(const test_device *devs, int n_devs);
 
 int	 run_per_op_mode(int argc, char **argv, test_device *devs, int n_devs);
 void run_per_op_tests(backend *ref, backend *tgt);

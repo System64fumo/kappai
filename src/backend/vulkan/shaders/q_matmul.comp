@@ -120,7 +120,7 @@ void main() {
 				for (uint j = 0u; j < 4u; j++) {
 					float a = acc[i * 4u + j];
 #ifdef HAS_MIN
-					a = mwi * s_sx[tc * 4u + j] + a;
+					a = fma(mwi, s_sx[tc * 4u + j], a);
 #endif
 					acc[i * 4u + j] = fma(dwi * s_dx[tc * 4u + j], float(sumi[i * 4u + j]), a);
 				}

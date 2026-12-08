@@ -958,11 +958,8 @@ void main() {
 	uint r_off = y_off;
 
 	precise float acc[ROWS_PER_THREAD];
-	precise float off[ROWS_PER_THREAD];
-	for (int r = 0; r < ROWS_PER_THREAD; r++) {
+	for (int r = 0; r < ROWS_PER_THREAD; r++)
 		acc[r] = 0.0;
-		off[r] = 0.0;
-	}
 	bool valid[ROWS_PER_THREAD];
 	for (int r = 0; r < ROWS_PER_THREAD; r++)
 		valid[r] = (int(base_i) + r < params.n0);
@@ -1053,10 +1050,10 @@ void main() {
 					sumi += dotPacked4x8EXT(hi_vals, int(xq_packed[wp + 4 + w4]));
 				}
 #endif
-				acc[r] = fma(d, float(sumi), acc[r]);
 #if QX_HAS_MIN
-				off[r] = fma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, off[r]);
+				acc[r] = fma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, acc[r]);
 #endif
+				acc[r] = fma(d, float(sumi), acc[r]);
 			}
 		}
 		barrier();
@@ -1065,13 +1062,98 @@ void main() {
 	for (int r = 0; r < ROWS_PER_THREAD; r++) {
 		if (!valid[r])
 			continue;
-#if QX_HAS_MIN
-		y0[y_off + base_i + uint(r)] =
-			(acc[r] + off[r]) + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
-#else
 		y0[y_off + base_i + uint(r)] =
 			acc[r] + (params.res_mode != 0 ? residual[r_off + base_i + uint(r)] : 0.0);
+	}
+}
 #endif
+
+#if defined(Q3_K)
+layout(local_size_x_id = 0) in;
+layout(constant_id = 2) const int TILE_K = 2048;
+
+#include "common.glsl"
+#include "matmul_nmat.glsl"
+#include "matmul_push.glsl"
+
+const int BLOCK			  = 256;
+const int BLOCKS_PER_TILE = TILE_K / BLOCK;
+
+shared float x_shared[TILE_K];
+
+void main() {
+	uint i	 = gl_GlobalInvocationID.x;
+	uint tid = gl_LocalInvocationID.x;
+	int	 k	 = params.k;
+
+	int blocks_per_row = k / 256;
+
+	uint row	= gl_WorkGroupID.y;
+	uint x_off	= row * uint(k);
+	uint y0_off = row * uint(params.n0);
+	uint r_off	= y0_off;
+
+	precise float lane[16];
+	for (int l = 0; l < 16; l++)
+		lane[l] = 0.0;
+	bool		  valid0 = (int(i) < params.n0);
+
+	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
+		int tile_end = min(tile_start + TILE_K, k);
+		int tile_len = tile_end - tile_start;
+
+		for (int j = int(tid); j < tile_len; j += int(gl_WorkGroupSize.x))
+			x_shared[j] = x[x_off + uint(tile_start + j)];
+		barrier();
+
+		int block_start = tile_start / 256;
+		int block_end	= tile_end / 256;
+
+		if (valid0) {
+			uint row_off = i * uint(blocks_per_row) * 110u;
+			for (int bi = block_start; bi < block_end; bi++) {
+				uint  block_off = row_off + uint(bi) * 110u;
+				float d			= half_to_float(w0_read_u16(block_off + 108u));
+				uint  s0		= w0_read_u32(block_off + 96u);
+				uint  s1		= w0_read_u32(block_off + 100u);
+				uint  s2		= w0_read_u32(block_off + 104u);
+				uint  a0		= (s0 & 0x0F0F0F0Fu) | (((s2 >> 0u) & 0x03030303u) << 4u);
+				uint  a1		= (s1 & 0x0F0F0F0Fu) | (((s2 >> 2u) & 0x03030303u) << 4u);
+				uint  a2		= ((s0 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 4u) & 0x03030303u) << 4u);
+				uint  a3		= ((s1 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 6u) & 0x03030303u) << 4u);
+				int	  xbase		= bi * 256 - tile_start;
+				float bsum		= 0.0;
+				for (int g = 0; g < 16; g++) {
+					uint sw = (g < 4) ? a0 : (g < 8) ? a1 : (g < 12) ? a2 : a3;
+					int	 sc = int((sw >> uint((g & 3) * 8)) & 0xFFu);
+					sc		= sc >= 128 ? sc - 256 : sc;
+					sc -= 32;
+					int	 n_iter = g / 8;
+					int	 j		= (g % 8) / 2;
+					int	 sub	= g & 1;
+					uint qbase	= block_off + 32u + uint(n_iter * 32 + sub * 16);
+					uint hbase	= block_off + uint(sub * 16);
+					uint mask	= 1u << uint(j + 4 * n_iter);
+					float dl	= d * float(sc);
+					for (int l = 0; l < 16; l++) {
+						uint qword = w0_read_u32(qbase + uint(l & ~3));
+						uint hword = w0_read_u32(hbase + uint(l & ~3));
+						int	 q3	   = int((qword >> uint((l & 3) * 8 + 2 * j)) & 3u);
+						int	 hb	   = int((hword >> uint((l & 3) * 8)) & 0xFFu);
+						int	 q	   = q3 - ((hb & int(mask)) != 0 ? 0 : 4);
+						lane[l] = fma(dl * float(q), x_shared[xbase + g * 16 + l], lane[l]);
+					}
+				}
+			}
+		}
+		barrier();
+	}
+
+	if (valid0) {
+		for (int step = 8; step > 0; step >>= 1)
+			for (int l = 0; l < step; l++)
+				lane[l] += lane[l + step];
+		y0[y0_off + i] = lane[0] + (params.res_mode != 0 ? residual[r_off + i] : 0.0);
 	}
 }
 #endif
