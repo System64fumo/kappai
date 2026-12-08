@@ -25,7 +25,8 @@ void main() {
 	uint tr	  = tid & 15u;
 	uint tc	  = tid >> 4u;
 
-	uint rbase = row_base(min(row0 + lr, n - 1u), kb);
+	uint row_load = min(row0 + lr, n - 1u);
+	uint rbase	  = row_base(row_load, kb);
 	uint xbase = min(col0 + lr, m - 1u) * kb * 32u + qd * 8u;
 
 	float acc[16];
@@ -33,7 +34,7 @@ void main() {
 		acc[i] = 0.0;
 
 	uint raw[NRAW];
-	fetch_raw(rbase, 0u, qd, raw);
+	fetch_raw(rbase, row_load, 0u, qd, raw);
 	float xv[8];
 	for (uint j = 0u; j < 8u; j++)
 		xv[j] = x[xbase + j];
@@ -49,7 +50,7 @@ void main() {
 	uint cur = 0u;
 	for (uint bi = 0u; bi < kb; bi++) {
 		if (bi + 1u < kb) {
-			fetch_raw(rbase, bi + 1u, qd, raw);
+			fetch_raw(rbase, row_load, bi + 1u, qd, raw);
 			xbase += 32u;
 			for (uint j = 0u; j < 8u; j++)
 				xv[j] = x[xbase + j];

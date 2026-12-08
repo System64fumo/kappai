@@ -41,6 +41,7 @@ shared uint	 xq_packed[TILE_K / 4];
 shared float xq_d[TILE_K / BLOCK];
 #define XQ_HAVE_BSUMS
 shared int xq_bsums[(TILE_K / BLOCK) * 16];
+shared int s_iq4[16];
 
 #include "quant_x8_block.glsl"
 
@@ -161,6 +162,11 @@ float repacked_dot(uint row, uint bi, uint local_bi) {
 void main() {
 	uint col = gl_WorkGroupID.y;
 	uint row = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+#ifdef IQ4_XS
+	if (gl_LocalInvocationID.x < 16u)
+		s_iq4[gl_LocalInvocationID.x] = IQ4_XS_DEC[gl_LocalInvocationID.x];
+	barrier();
+#endif
 	uint n	 = uint(params.n);
 	uint k	 = uint(params.kb) * 32u;
 

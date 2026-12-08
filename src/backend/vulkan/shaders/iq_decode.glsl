@@ -38,6 +38,8 @@ int dec_code(uint c) {
 #elif defined(IQ3_S)
 	int v = int(1u + 2u * (c & 7u));
 	return (c & 8u) != 0u ? -v : v;
+#elif defined(IQ4_XS)
+	return s_iq4[c];
 #else
 	return IQ4_XS_DEC[c];
 #endif

@@ -41,13 +41,7 @@ void rp_init() {
 	rp_group_stride = rp_bpr * RP_GROUP_BYTES;
 }
 
-uint rp_addr(uint bo) {
-	uint row = bo / rp_row_stride;
-	uint rem = bo - row * rp_row_stride;
-	uint bi	 = rem / RP_BLOCK_BYTES;
-	uint f	 = rem - bi * RP_BLOCK_BYTES;
-	uint r	 = row & 7u;
-	uint g	 = (row >> 3u) * rp_group_stride + bi * RP_GROUP_BYTES;
+uint rp_off(uint r, uint f) {
 	uint off;
 #if defined(Q8_0)
 	off = f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
@@ -95,7 +89,30 @@ uint rp_addr(uint bo) {
 	else
 		off = 1664u + r * 2u + f - 208u;
 #endif
-	return g + off;
+	return off;
+}
+
+uint rp_addr_raw(uint row, uint bi, uint f) {
+	uint g = (row >> 3u) * rp_group_stride + bi * RP_GROUP_BYTES;
+	return g + rp_off(row & 7u, f);
+}
+
+uint rp_addr(uint bo) {
+	uint row = bo / rp_row_stride;
+	uint rem = bo - row * rp_row_stride;
+	uint bi	 = rem / RP_BLOCK_BYTES;
+	uint f	 = rem - bi * RP_BLOCK_BYTES;
+	return rp_addr_raw(row, bi, f);
+}
+
+uint rp_u32_rb(uint row, uint bi, uint f) {
+	uint a	= rp_addr_raw(row, bi, f);
+	uint wi = a >> 2u;
+	uint sh = (a & 3u) * 8u;
+	uint v	= w[wi];
+	if (sh == 0u)
+		return v;
+	return (v >> sh) | (w[wi + 1u] << (32u - sh));
 }
 
 uint rp_byte(uint bo) {
@@ -189,7 +206,17 @@ uint row_base(uint row, uint kb) {
 #endif
 }
 
-void fetch_raw(uint rbase, uint sb, uint qd, out uint raw[NRAW]) {
+#ifndef BLOCK256
+uint sub_word(uint row, uint rbase, uint sb, uint f) {
+#ifdef REPACKED
+	return rp_u32_rb(row, sb, f);
+#else
+	return word_at(rbase + sb * SUB_BYTES + f);
+#endif
+}
+#endif
+
+void fetch_raw(uint rbase, uint row, uint sb, uint qd, out uint raw[NRAW]) {
 #if defined(Q4_K)
 	uint wi = (rbase + (sb >> 3u) * 144u) >> 2u;
 	uint qo = wi + 4u + ((sb & 6u) << 2u) + qd * 2u;
@@ -217,22 +244,19 @@ void fetch_raw(uint rbase, uint sb, uint qd, out uint raw[NRAW]) {
 	raw[4]	 = byte_at(bo + 192u + (sub >> 2u) * 8u + (qd >> 1u) + qq * 2u);
 	raw[5]	 = word_at(bo + 208u);
 #elif defined(Q4_1)
-	uint bo = rbase + sb * SUB_BYTES;
-	raw[0]	= word_at(bo);
-	raw[1]	= word_at(bo + 4u + (qd & 1u) * 8u);
-	raw[2]	= word_at(bo + 4u + (qd & 1u) * 8u + 4u);
+	raw[0] = sub_word(row, rbase, sb, 0u);
+	raw[1] = sub_word(row, rbase, sb, 4u + (qd & 1u) * 8u);
+	raw[2] = sub_word(row, rbase, sb, 8u + (qd & 1u) * 8u);
 #elif defined(Q5_0)
-	uint bo = rbase + sb * SUB_BYTES;
-	raw[0]	= word_at(bo);
-	raw[1]	= word_at(bo + 2u);
-	raw[2]	= word_at(bo + 6u + (qd & 1u) * 8u);
-	raw[3]	= word_at(bo + 6u + (qd & 1u) * 8u + 4u);
+	raw[0] = sub_word(row, rbase, sb, 0u);
+	raw[1] = sub_word(row, rbase, sb, 2u);
+	raw[2] = sub_word(row, rbase, sb, 6u + (qd & 1u) * 8u);
+	raw[3] = sub_word(row, rbase, sb, 10u + (qd & 1u) * 8u);
 #elif defined(Q5_1)
-	uint bo = rbase + sb * SUB_BYTES;
-	raw[0]	= word_at(bo);
-	raw[1]	= word_at(bo + 4u);
-	raw[2]	= word_at(bo + 8u + (qd & 1u) * 8u);
-	raw[3]	= word_at(bo + 8u + (qd & 1u) * 8u + 4u);
+	raw[0] = sub_word(row, rbase, sb, 0u);
+	raw[1] = sub_word(row, rbase, sb, 4u);
+	raw[2] = sub_word(row, rbase, sb, 8u + (qd & 1u) * 8u);
+	raw[3] = sub_word(row, rbase, sb, 12u + (qd & 1u) * 8u);
 #elif defined(Q5_K)
 	uint bo	 = rbase + (sb >> 3u) * BLOCK256;
 	uint sub = sb & 7u;
@@ -284,15 +308,14 @@ void fetch_raw(uint rbase, uint sb, uint qd, out uint raw[NRAW]) {
 	raw[4]	 = byte_at(bo + 106u + (ib >> 1u));
 	raw[5]	 = word_at(bo);
 #elif defined(Q8_0) || defined(Q4_0) || defined(IQ4_NL)
-	uint bo = rbase + sb * SUB_BYTES;
 #ifdef Q8_0
 	uint qoff = 2u + qd * 8u;
 #else
 	uint qoff = 2u + (qd & 1u) * 8u;
 #endif
-	raw[0] = word_at(bo);
-	raw[1] = word_at(bo + qoff);
-	raw[2] = word_at(bo + qoff + 4u);
+	raw[0] = sub_word(row, rbase, sb, 0u);
+	raw[1] = sub_word(row, rbase, sb, qoff);
+	raw[2] = sub_word(row, rbase, sb, qoff + 4u);
 #else
 	uint wi = (rbase + sb * SUB_BYTES + qd * (SUB_BYTES / 4u)) >> 2u;
 	for (uint i = 0u; i < uint(NRAW); i++)

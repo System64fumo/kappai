@@ -38,12 +38,18 @@ pc;
 #endif
 
 shared float red[WG];
+shared int	 s_iq4[16];
 
 #include "iq_decode.glsl"
 
 void main() {
 	uint  tid  = gl_LocalInvocationID.x;
 	uint  t	   = tid & 31u;
+#ifdef IQ4_XS
+	if (tid < 16u)
+		s_iq4[tid] = IQ4_XS_DEC[tid];
+	barrier();
+#endif
 	uint  row  = gl_WorkGroupID.x * ROWS + (tid >> 5u);
 	uint  n	   = uint(pc.n);
 	uint  kb   = uint(pc.kb);

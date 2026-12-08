@@ -19,6 +19,10 @@
 #define XQ_D_WORD 8u
 #define XQ_S_WORD 9u
 
+#if defined(Q5_0) || defined(Q5_1)
+shared uint s_spread4[16];
+#endif
+
 #ifdef IQ4_NL
 shared uint s_kv[4][16];
 const uint	KV_BYTES[16] = uint[16](0x81u, 0x98u, 0xADu, 0xBFu, 0xCFu, 0xDDu, 0xEAu, 0xF6u, 0x01u,
@@ -36,7 +40,13 @@ uint kv4(uint q, uint shift) {
 		   s_kv[3][bitfieldExtract(q, int(shift + 24u), 4)];
 }
 #else
-void qblock_init() {}
+void qblock_init() {
+#if defined(Q5_0) || defined(Q5_1)
+	for (uint i = gl_LocalInvocationIndex; i < 16u; i += gl_WorkGroupSize.x)
+		s_spread4[i] = ((i & 1u) << 4u) | ((i & 2u) << 11u) | ((i & 4u) << 18u) |
+					   ((i & 8u) << 25u);
+#endif
+}
 #endif
 
 uint sub_bytes(uint v, uint k) {
@@ -44,7 +54,11 @@ uint sub_bytes(uint v, uint k) {
 }
 
 uint spread4(uint h) {
+#if defined(Q5_0) || defined(Q5_1)
+	return s_spread4[h];
+#else
 	return ((h & 1u) << 4u) | ((h & 2u) << 11u) | ((h & 4u) << 18u) | ((h & 8u) << 25u);
+#endif
 }
 
 #ifndef REPACKED

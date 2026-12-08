@@ -124,7 +124,7 @@ static int bench_matmul_one(backend *b, const char *name, void *ud) {
 		printf("   %7s", label);
 	}
 	if (has_bw)
-		printf("   %7s", "head%");
+		printf("   %7s", "eff%");
 	printf("\n");
 	for (int qi = 0; qi < QTYPES_N; qi++) {
 		if (u->k % QTYPES[qi].block != 0)
@@ -162,10 +162,8 @@ static int bench_matmul_one(backend *b, const char *name, void *ud) {
 			if (have1 && g1 > 0.0) {
 				double bpw	 = (double)QTYPES[qi].bytes / (double)QTYPES[qi].block;
 				double bw_ps = g1 * 1e9 * bpw / 2.0;
-				double pct	 = 100.0 * bw_ps / peak_bps;
-				if (pct > 100.0)
-					pct = 100.0;
-				printf("   %6.1f%%", 100.0 - pct);
+				double eff	 = 100.0 * bw_ps / peak_bps;
+				printf("   %6.1f%%", eff);
 			} else {
 				printf("   %6s", "-");
 			}
@@ -229,7 +227,7 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 		printf("  peak read bandwidth: %.2f GB/s (measured)\n", peak_bps / 1e9);
 	printf("  %-39s %12s %12s", "config", "us/call", "GFLOP/s");
 	if (has_bw)
-		printf(" %7s", "head%");
+		printf(" %7s", "eff%");
 	printf("\n");
 	for (unsigned qi = 0; qi < sizeof(quants) / sizeof(quants[0]); qi++)
 		for (unsigned si = 0; si < sizeof(shapes) / sizeof(shapes[0]); si++)
@@ -295,10 +293,8 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 					double kv_bytes = (double)c.kv_heads * (double)nt *
 									  (double)kv_row_bytes(c.kv_quant, c.head_dim) * 2.0;
 					double bw		= best_us > 0 ? kv_bytes * 1e6 / best_us : 0.0;
-					double pct		= 100.0 * bw / peak_bps;
-					if (pct > 100.0)
-						pct = 100.0;
-					printf(" %6.1f%%", 100.0 - pct);
+					double eff		= 100.0 * bw / peak_bps;
+					printf(" %6.1f%%", eff);
 				}
 				printf("\n");
 				fflush(stdout);
