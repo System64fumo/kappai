@@ -112,6 +112,8 @@ static const field_desc MAIN_FIELDS[] = {
 				 SC_PATH_MAX, "image"),
 	S_MODEL_PATH("llm", "Text encoder", "text encoder GGUF file, relative to the models directory",
 				 llm, SC_PATH_MAX, "language"),
+	S_MODEL_PATH("vocoder", "Vocoder path", "vocoder GGUF file, relative to the models directory",
+				 vocoder, SC_PATH_MAX, "audio"),
 	S_MODEL_PATH("mtp_model", "MTP model",
 				 "GGUF holding the MTP head; shown when the main model has none", mtp_model,
 				 SC_PATH_MAX, "language"),
@@ -129,6 +131,11 @@ static const field_desc DIFFUSION_FIELDS[] = {
 		   preview_path, SC_PATH_MAX),
 	S_FLT("preview_interval", "Preview interval", "minimum seconds between preview updates",
 		  preview_interval, 0.0, 3600.0),
+};
+
+static const field_desc TTS_FIELDS[] = {
+	S_PATH("output_dir", "Output directory", "WAV files are saved here, created if missing",
+		   output_dir, SC_PATH_MAX),
 };
 
 static const field_desc ENGINE_FIELDS[] = {
@@ -184,6 +191,7 @@ static const field_desc SERVER_FIELDS[] = {
 const schema_tab SCHEMA_TABS[] = {
 	{"main", MAIN_FIELDS, ARRAY_LEN(MAIN_FIELDS)},
 	{"diffusion", DIFFUSION_FIELDS, ARRAY_LEN(DIFFUSION_FIELDS)},
+	{"tts", TTS_FIELDS, ARRAY_LEN(TTS_FIELDS)},
 	{"llm", ENGINE_FIELDS, ARRAY_LEN(ENGINE_FIELDS)},
 	{"mtp", MTP_FIELDS, ARRAY_LEN(MTP_FIELDS)},
 	{"moe", MOE_FIELDS, ARRAY_LEN(MOE_FIELDS)},
@@ -889,6 +897,7 @@ void sc_resolve_model_paths(saved_config *sc) {
 	resolve_in_place(sc->model, sizeof(sc->model));
 	resolve_in_place(sc->vae, sizeof(sc->vae));
 	resolve_in_place(sc->llm, sizeof(sc->llm));
+	resolve_in_place(sc->vocoder, sizeof(sc->vocoder));
 	resolve_in_place(sc->mtp_model, sizeof(sc->mtp_model));
 }
 
@@ -1055,6 +1064,19 @@ void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, di
 		.preview_interval = sc->preview_interval,
 	};
 	*out = (diffusion_output){.dir = sc->output_dir, .name = sc->name};
+}
+
+void sc_materialize_tts(const saved_config *sc, tts_files *files, tts_params *params,
+						const char **out_dir) {
+	const char *device =
+		sc->hcs.enabled && sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
+	*files = (tts_files){
+		.model	 = sc->model,
+		.vocoder = sc->vocoder,
+		.device	 = device,
+	};
+	*params	 = (tts_params){.seed = sc->seed};
+	*out_dir = sc->output_dir;
 }
 
 void sc_multi_parse(const char *val, const char *const choices[], int n, bool empty_all,

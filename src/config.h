@@ -56,6 +56,7 @@ typedef struct config {
 	bool disable_failsafes;
 	bool shared_weights;
 	bool mtp;
+	bool raw;
 } config;
 
 config config_defaults(void);

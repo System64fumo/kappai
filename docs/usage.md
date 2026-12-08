@@ -109,3 +109,22 @@ Generate something:
 ```
 
 Leave out `-p` and you get an interactive session where every prompt makes a new image. Handy options: `-W` / `-H` for size (default 512, multiples of 32), `--steps` (default 20), `--cfg-scale` (default 6.0), `--seed`, and `-n` for a negative prompt. Without `--device` it runs on the CPU.
+
+## kappai-tts
+
+Text to speech with Soprano 1.1 80M. It needs two files:
+
+- Backbone: [Soprano-1.1-80M-Q8_0.gguf](https://huggingface.co/ggml-org/Soprano-1.1-80M-GGUF)
+- Vocoder: [mmproj-Soprano-1.1-80M-F16.gguf](https://huggingface.co/ggml-org/Soprano-1.1-80M-GGUF)
+
+Synthesize some speech:
+
+```bash
+./build/kappai-tts \
+  --model Soprano-1.1-80M-Q8_0.gguf \
+  --vocoder mmproj-Soprano-1.1-80M-F16.gguf \
+  -p "Hello world!" \
+  -o hello.wav
+```
+
+Leave out `-p` and you get an interactive session where each line is written to a timestamped WAV file:

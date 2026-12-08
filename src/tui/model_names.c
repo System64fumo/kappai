@@ -19,8 +19,8 @@ bool model_has_safetensors_suffix(const char *name) {
 	return str_has_suffix_ci(name, SAFETENSORS_SUFFIX);
 }
 
-const char *const MODEL_TYPE_NAMES[MODEL_TYPE_COUNT] = {"language",	 "image",	 "audio",
-														"embedding", "decision", "other"};
+const char *const MODEL_TYPE_NAMES[MODEL_TYPE_COUNT] = {"language", "image",  "audio", "embedding",
+														"decision", "speech", "other"};
 
 int model_type_index(const char *name) {
 	for (int i = 0; i < MODEL_TYPE_COUNT; i++)

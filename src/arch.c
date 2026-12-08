@@ -101,6 +101,14 @@ static const arch_info k_registry[] = {
 		.has_qk_norm		= true,
 		.uses_neox_rope		= true,
 	},
+	{
+		.arch				= ARCH_QWEN3,
+		.gguf_name			= "qwen3",
+		.key_prefix			= "qwen3",
+		.default_rope_theta = 10000.0f,
+		.has_qk_norm		= true,
+		.uses_neox_rope		= true,
+	},
 };
 
 const arch_info *arch_lookup(model_arch a) {
