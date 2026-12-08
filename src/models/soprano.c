@@ -200,7 +200,6 @@ static bool load_vocos(soprano_vocoder *s, const char *path) {
 			b->pw2.n_out != v->n_hidden)
 			return false;
 	}
-	INFO("soprano: vocoder %d Hz, %d blocks, %d bins", SOPRANO_SAMPLE_RATE, v->n_blocks, v->n_bins);
 	return true;
 }
 

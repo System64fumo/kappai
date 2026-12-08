@@ -4,6 +4,7 @@
 #include "common.h"
 #include "schema.h"
 #include "settings.h"
+#include "tts/tts.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -70,8 +71,12 @@ static void scan_dir(model_lib *lib, const char *root, const char *rel, int dept
 			continue;
 		if (S_ISDIR(sb.st_mode) && depth < LIB_MAX_DEPTH)
 			scan_dir(lib, root, child, depth + 1);
-		else if (S_ISREG(sb.st_mode) && has_model_suffix(de->d_name))
-			fill_model(&lib->items[lib->count++], child, (size_t)sb.st_size, false);
+		else if (S_ISREG(sb.st_mode) && has_model_suffix(de->d_name)) {
+			lib_model *m = &lib->items[lib->count++];
+			fill_model(m, child, (size_t)sb.st_size, false);
+			if (m->type == MODEL_TYPE_AUDIO && tts_probe(full))
+				m->type = MODEL_TYPE_SPEECH;
+		}
 	}
 	closedir(d);
 }

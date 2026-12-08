@@ -1,4 +1,5 @@
 #include "hcs.h"
+#include "tts/tts.h"
 
 #include "backend/backend.h"
 #include "common.h"
@@ -691,6 +692,11 @@ int hcs_validate(const hcs_config *config, const char *model_path, bool moe_stre
 		if (diffusion_probe(model_path)) {
 			if (h->n_devices > 1)
 				add_violation(&v, NULL, "devices", "diffusion models run on a single device");
+			return err[0] ? -1 : 0;
+		}
+		if (tts_probe(model_path)) {
+			if (h->n_devices > 1)
+				add_violation(&v, NULL, "devices", "TTS models run on a single device");
 			return err[0] ? -1 : 0;
 		}
 		if (hcs_probe_model(model_path, &n_layers, &n_experts, &n_kv_layers) == 0)

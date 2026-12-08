@@ -4,6 +4,7 @@
 #include "config.h"
 #include "diffusion/runner.h"
 #include "hcs.h"
+#include "tts/tts.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -27,6 +28,7 @@ typedef struct {
 	char model[SC_PATH_MAX];
 	char vae[SC_PATH_MAX];
 	char llm[SC_PATH_MAX];
+	char vocoder[SC_PATH_MAX];
 	char mtp_model[SC_PATH_MAX];
 	char mtp_device[SC_TEXT_MAX];
 	char diffusion_vae_device[SC_TEXT_MAX];
@@ -141,6 +143,8 @@ int	 sc_delete(const sc_entry *entry, char *err, size_t errlen);
 void sc_materialize(const saved_config *sc, config *cfg, cli_args *a);
 void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, diffusion_params *p,
 							  diffusion_output *out);
+void sc_materialize_tts(const saved_config *sc, tts_files *files, tts_params *params,
+						const char **out_dir);
 
 void sc_multi_parse(const char *val, const char *const choices[], int n, bool empty_all, bool *sel);
 void sc_multi_format(char *out, size_t cap, const char *const choices[], int n, bool empty_all,

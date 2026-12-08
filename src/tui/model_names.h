@@ -4,7 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define MODEL_TYPE_COUNT 6
+#define MODEL_TYPE_AUDIO 2
+#define MODEL_TYPE_SPEECH 5
+#define MODEL_TYPE_COUNT 7
 #define MODEL_TYPE_OTHER (MODEL_TYPE_COUNT - 1)
 #define MODEL_QUANT_MAX 16
 

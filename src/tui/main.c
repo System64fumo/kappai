@@ -8,6 +8,7 @@
 #include "server/openai.h"
 #include "settings.h"
 #include "setup.h"
+#include "tts/tts.h"
 #include "ui.h"
 
 #include <locale.h>
@@ -76,6 +77,18 @@ static int run_saved_config(saved_config *sc, bool server_mode) {
 		diffusion_output out;
 		sc_materialize_diffusion(sc, &files, &params, &out);
 		return diffusion_run(&files, &params, &out, false);
+	}
+
+	if (tts_probe(sc->model)) {
+		if (server_mode) {
+			fprintf(stderr, "kappai: server mode is not supported for TTS models\n");
+			return 1;
+		}
+		tts_files	files;
+		tts_params	params;
+		const char *out_dir;
+		sc_materialize_tts(sc, &files, &params, &out_dir);
+		return tts_run(&files, &params, NULL, out_dir, false);
 	}
 
 	config	 cfg;

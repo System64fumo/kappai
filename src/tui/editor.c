@@ -7,6 +7,7 @@
 #include "hcs.h"
 #include "model_picker.h"
 #include "settings.h"
+#include "tts/tts.h"
 #include "ui.h"
 
 #include <string.h>
@@ -34,6 +35,7 @@ typedef struct {
 	bool		 probed;
 	bool		 probe_ok;
 	bool		 probe_diffusion;
+	bool		 probe_tts;
 	bool		 probe_mtp;
 	int			 n_layers;
 	int			 n_experts;
@@ -144,7 +146,7 @@ typedef struct {
 } editor_hcs_caps;
 
 static editor_hcs_caps editor_hcs_main_caps(const editor_state *st) {
-	bool llm = st->probe_ok && !st->probe_diffusion;
+	bool llm = st->probe_ok && !st->probe_diffusion && !st->probe_tts;
 	bool moe = llm && editor_model_is_moe(st);
 	return (editor_hcs_caps){.tasks		  = llm,
 							 .layers	  = llm,
@@ -160,15 +162,23 @@ static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 								 const field_desc *f) {
 	const char *name = tab->name;
 	if (strcmp(name, "llm") == 0)
-		return !st->probe_diffusion;
+		return !st->probe_diffusion && !st->probe_tts;
 	if (strcmp(name, "main") == 0) {
+		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitor") == 0)
+			return true;
+		if (strcmp(f->key, "vocoder") == 0)
+			return st->probe_tts;
 		if (strcmp(f->key, "mtp_model") == 0)
-			return st->probe_ok && !st->probe_diffusion && !st->probe_mtp;
-		return st->probe_diffusion || (strcmp(f->key, "vae") != 0 && strcmp(f->key, "llm") != 0);
+			return st->probe_ok && !st->probe_diffusion && !st->probe_tts && !st->probe_mtp;
+		if (strcmp(f->key, "vae") == 0 || strcmp(f->key, "llm") == 0)
+			return st->probe_diffusion;
+		return true;
 	}
 	if (strcmp(name, "sampling") == 0) {
 		bool diffusion_option = strcmp(f->key, "negative_prompt") == 0 ||
 								strcmp(f->key, "steps") == 0 || strcmp(f->key, "cfg_scale") == 0;
+		if (st->probe_tts)
+			return false;
 		return st->probe_diffusion ? diffusion_option : !diffusion_option;
 	}
 	return true;
@@ -187,13 +197,15 @@ static bool editor_tab_visible(const editor_state *st, int tab) {
 	if (editor_tab_is_hcs(tab))
 		return true;
 	const char *name  = editor_schema_tab(tab)->name;
-	bool		known = st->probe_ok || st->probe_diffusion;
+	bool		known = st->probe_ok || st->probe_diffusion || st->probe_tts;
 	if (strcmp(name, "diffusion") == 0)
 		return st->probe_diffusion;
+	if (strcmp(name, "tts") == 0)
+		return st->probe_tts;
 	if (strcmp(name, "llm") == 0 || strcmp(name, "mtp") == 0)
-		return known && !st->probe_diffusion;
+		return known && !st->probe_diffusion && !st->probe_tts;
 	if (strcmp(name, "sampling") == 0)
-		return known;
+		return known && !st->probe_tts;
 	if (strcmp(name, "moe") != 0)
 		return true;
 	return editor_model_is_moe(st) && !st->sc.hcs.enabled;
@@ -598,6 +610,7 @@ static void editor_refresh_probe(editor_state *st) {
 	st->probed	 = true;
 	st->probe_ok = hcs_probe_model(model, &st->n_layers, &st->n_experts, &st->n_kv_layers) == 0;
 	st->probe_diffusion = diffusion_probe(model);
+	st->probe_tts		= tts_probe(model);
 	st->probe_mtp		= mtp_probe(model) >= 0;
 	editor_pools_build(st);
 	if (!editor_model_is_dense(st))
