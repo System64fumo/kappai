@@ -921,14 +921,7 @@ static status_code rkt_softcap(backend *self, buffer *x, float cap, int n) {
 	status_code s = ERR_UNSUPPORTED;
 	if (cap > 0.0f && !p->npu_failed) {
 		pthread_mutex_lock(&p->lock);
-		s = rkt_ensure_capacity((void **)&p->scale_tmp, &p->scale_tmp_cap, (size_t)n, sizeof(float))
-				? OK
-				: ERR_OUT_OF_MEMORY;
-		if (s == OK) {
-			s = rkt_lut_softcap_rows(p, &p->lut, rkt_ptr(x), p->scale_tmp, n, cap);
-			if (s == OK)
-				memcpy(rkt_ptr(x), p->scale_tmp, (size_t)n * sizeof(float));
-		}
+		s = rkt_lut_softcap_rows(p, &p->lut, rkt_ptr(x), rkt_ptr(x), n, cap);
 		if (s != OK && s != ERR_UNSUPPORTED && !p->npu_failed) {
 			rkt_npu_record_failure(p);
 			WARN("rocket: npu softcap failed (n=%d status=%d, errno=%d)", n, s, errno);
@@ -1005,7 +998,14 @@ static status_code rkt_matmul_gate_act_batch(backend *self, const buffer *w_gate
 	if (s != OK)
 		return ERR_UNSUPPORTED;
 	size_t total = (size_t)n * (size_t)m;
-	for (size_t i = 0; i < total; i++)
+	size_t i	 = 0;
+	for (; i + 8 <= total; i += 8) {
+		vst1q_f32(act + i, vmulq_f32(vld1q_f32(act + i), vld1q_f32(up + i)));
+		vst1q_f32(act + i + 4, vmulq_f32(vld1q_f32(act + i + 4), vld1q_f32(up + i + 4)));
+	}
+	for (; i + 4 <= total; i += 4)
+		vst1q_f32(act + i, vmulq_f32(vld1q_f32(act + i), vld1q_f32(up + i)));
+	for (; i < total; i++)
 		act[i] *= up[i];
 	return OK;
 }
@@ -1277,15 +1277,16 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 		double theta_scale = 0.0;
 		if (freq_factors)
 			theta_scale = pow((double)theta, -2.0 / (double)head_dim);
-		float cs_stack[512];
+		float  cs_stack[512];
+		float *cs = freq_factors && half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : NULL;
 		for (int r = 0; r < m; r++) {
 			int			 pos = pos_start + r;
 			const float *c;
 			const float *sn;
-			float		*cs = NULL;
+			float		*cs_row = NULL;
 			if (freq_factors) {
-				cs = half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : cs_stack;
-				rope_cs_fill(cs, half, pos, theta_scale, freq_factors);
+				cs_row = cs ? cs : cs_stack;
+				rope_cs_fill(cs_row, half, pos, theta_scale, freq_factors);
 				c  = NULL;
 				sn = NULL;
 			} else {
@@ -1300,8 +1301,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 				float		*sv	 = p->rope_sin + row;
 				if (neox) {
 					for (int j = 0; j < half; j++) {
-						float cc	  = cs ? cs[2 * j] : c[j];
-						float ss	  = cs ? cs[2 * j + 1] : sn[j];
+						float cc	  = cs_row ? cs_row[2 * j] : c[j];
+						float ss	  = cs_row ? cs_row[2 * j + 1] : sn[j];
 						prt[j]		  = src[j + half];
 						prt[j + half] = src[j];
 						cv[j]		  = cc;
@@ -1311,8 +1312,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 					}
 				} else {
 					for (int j = 0; j < half; j++) {
-						float cc	   = cs ? cs[2 * j] : c[j];
-						float ss	   = cs ? cs[2 * j + 1] : sn[j];
+						float cc	   = cs_row ? cs_row[2 * j] : c[j];
+						float ss	   = cs_row ? cs_row[2 * j + 1] : sn[j];
 						prt[2 * j]	   = src[2 * j + 1];
 						prt[2 * j + 1] = src[2 * j];
 						cv[2 * j]	   = cc;
@@ -1322,9 +1323,8 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 					}
 				}
 			}
-			if (cs && cs != cs_stack)
-				xfree(cs);
 		}
+		xfree(cs);
 		size_t rows = (size_t)m * (size_t)n_heads;
 		return rkt_lut_rope_rows(p, &p->lut, base, p->rope_partner, p->rope_cos, p->rope_sin,
 								 p->rope_cos, p->rope_partner, base, head_dim, (int)rows);
@@ -1497,7 +1497,14 @@ static status_code rmsnorm_inv_locked(rkt_priv *p, const float *xf, int n, float
 								 sizeof(float)) ||
 			!rkt_ensure_capacity((void **)&p->rms_op, &p->rms_op_cap, elems * 3, sizeof(float)))
 			return ERR_OUT_OF_MEMORY;
-		for (size_t i = 0; i < elems; i++) {
+		size_t i = 0;
+		for (; i + 4 <= elems; i += 4) {
+			float32x4_t x = vld1q_f32(xf + i);
+			float32x4_t h = vcvt_f32_f16(vcvt_f16_f32(x));
+			vst1q_f32(p->rms_x_hi + i, h);
+			vst1q_f32(p->rms_x_lo + i, vsubq_f32(x, h));
+		}
+		for (; i < elems; i++) {
 			float h		   = f16_bits_to_f32(f32_to_f16_bits(xf[i]));
 			p->rms_x_hi[i] = h;
 			p->rms_x_lo[i] = xf[i] - h;
@@ -1555,13 +1562,31 @@ static status_code rmsnorm_inv_locked(rkt_priv *p, const float *xf, int n, float
 
 static void rmsnorm_store_rows(float *y, const float *prod, int n, int m, const float *residual,
 							   float out_scale) {
+	float32x4_t scale_v = vdupq_n_f32(out_scale);
 	for (int r = 0; r < m; r++) {
 		float		*dst = y + (size_t)r * n;
 		const float *g0	 = prod + (size_t)r * n;
 		const float *g1	 = prod + (size_t)(m + r) * n;
 		const float *g2	 = prod + (size_t)(2 * m + r) * n;
 		const float *rr	 = residual ? residual + (size_t)r * n : NULL;
-		for (int j = 0; j < n; j++) {
+		int			 j	 = 0;
+		for (; j + 16 <= n; j += 16) {
+			for (int q = 0; q < 16; q += 4) {
+				float32x4_t v = vaddq_f32(vaddq_f32(vld1q_f32(g0 + j + q), vld1q_f32(g1 + j + q)),
+										  vld1q_f32(g2 + j + q));
+				if (rr)
+					v = vaddq_f32(v, vld1q_f32(rr + j + q));
+				vst1q_f32(dst + j + q, vmulq_f32(v, scale_v));
+			}
+		}
+		for (; j + 4 <= n; j += 4) {
+			float32x4_t v =
+				vaddq_f32(vaddq_f32(vld1q_f32(g0 + j), vld1q_f32(g1 + j)), vld1q_f32(g2 + j));
+			if (rr)
+				v = vaddq_f32(v, vld1q_f32(rr + j));
+			vst1q_f32(dst + j, vmulq_f32(v, scale_v));
+		}
+		for (; j < n; j++) {
 			float v = g0[j] + g1[j] + g2[j];
 			if (rr)
 				v += rr[j];
@@ -2645,7 +2670,6 @@ static void rkt_free(backend *self) {
 	xfree(p->quant_s_act);
 	xfree(p->quant_sum);
 	xfree(p->ref_act);
-	xfree(p->scale_tmp);
 	xfree(p->attn_ws);
 	xfree(p->ffn_act_tmp);
 	xfree(p->gate_tmp);

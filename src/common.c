@@ -39,13 +39,24 @@ enum {
 	MEM_ENTRY_TOMB,
 };
 
-static mem_entry	  *g_mem_entries;
-static size_t		   g_mem_cap;
-static size_t		   g_mem_used;
-static size_t		   g_mem_tombs;
-static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic size_t  g_mem_class_bytes[3];
-static _Atomic int	   g_mem_class = MEM_ALLOC_OTHER;
+#define MEM_SHARDS 16
+
+typedef struct {
+	mem_entry	   *entries;
+	size_t			cap;
+	size_t			used;
+	size_t			tombs;
+	pthread_mutex_t mtx;
+} mem_shard;
+
+static mem_shard	  g_mem_shards[MEM_SHARDS];
+static _Atomic size_t g_mem_class_bytes[3];
+static _Atomic int	  g_mem_class = MEM_ALLOC_OTHER;
+
+__attribute__((constructor)) static void mem_shards_init(void) {
+	for (int i = 0; i < MEM_SHARDS; i++)
+		pthread_mutex_init(&g_mem_shards[i].mtx, NULL);
+}
 
 int mkdir_p(const char *path, char *err, size_t errlen) {
 	char tmp[PATH_MAX];
@@ -128,17 +139,17 @@ static size_t mem_hash(void *p, size_t cap) {
 	return (size_t)x & (cap - 1);
 }
 
-static mem_entry *mem_lookup_locked(void *p) {
-	if (!g_mem_cap)
+static mem_entry *mem_lookup_locked(mem_shard *shard, void *p) {
+	if (!shard->cap)
 		return NULL;
-	size_t idx = mem_hash(p, g_mem_cap);
-	for (size_t n = 0; n < g_mem_cap; n++) {
-		mem_entry *e = &g_mem_entries[idx];
+	size_t idx = mem_hash(p, shard->cap);
+	for (size_t n = 0; n < shard->cap; n++) {
+		mem_entry *e = &shard->entries[idx];
 		if (e->state == MEM_ENTRY_EMPTY)
 			return NULL;
 		if (e->state == MEM_ENTRY_USED && e->ptr == p)
 			return e;
-		idx = (idx + 1) & (g_mem_cap - 1);
+		idx = (idx + 1) & (shard->cap - 1);
 	}
 	return NULL;
 }
@@ -150,39 +161,39 @@ static void mem_rehash_insert(mem_entry *entries, size_t cap, const mem_entry *s
 	entries[idx] = *src;
 }
 
-static void mem_reserve_locked(void) {
-	if (g_mem_cap && (g_mem_used + g_mem_tombs + 1) * 10 <= g_mem_cap * 7)
+static void mem_reserve_locked(mem_shard *shard) {
+	if (shard->cap && (shard->used + shard->tombs + 1) * 10 <= shard->cap * 7)
 		return;
-	size_t	   cap	= g_mem_cap ? g_mem_cap * 2 : 4096;
+	size_t	   cap	= shard->cap ? shard->cap * 2 : 256;
 	mem_entry *next = calloc(cap, sizeof(*next));
 	if (!next)
 		oom_abort(cap * sizeof(*next));
-	for (size_t i = 0; i < g_mem_cap; i++)
-		if (g_mem_entries[i].state == MEM_ENTRY_USED)
-			mem_rehash_insert(next, cap, &g_mem_entries[i]);
-	free(g_mem_entries);
-	g_mem_entries = next;
-	g_mem_cap	  = cap;
-	g_mem_tombs	  = 0;
+	for (size_t i = 0; i < shard->cap; i++)
+		if (shard->entries[i].state == MEM_ENTRY_USED)
+			mem_rehash_insert(next, cap, &shard->entries[i]);
+	free(shard->entries);
+	shard->entries = next;
+	shard->cap	   = cap;
+	shard->tombs   = 0;
 }
 
-static void mem_insert_locked(void *p, size_t size, uint8_t cls, bool mapped) {
-	mem_reserve_locked();
-	size_t idx	= mem_hash(p, g_mem_cap);
+static void mem_insert_locked(mem_shard *shard, void *p, size_t size, uint8_t cls, bool mapped) {
+	mem_reserve_locked(shard);
+	size_t idx	= mem_hash(p, shard->cap);
 	size_t tomb = SIZE_MAX;
 	for (;;) {
-		mem_entry *e = &g_mem_entries[idx];
+		mem_entry *e = &shard->entries[idx];
 		if (e->state == MEM_ENTRY_EMPTY) {
 			if (tomb != SIZE_MAX) {
-				e = &g_mem_entries[tomb];
-				g_mem_tombs--;
+				e = &shard->entries[tomb];
+				shard->tombs--;
 			}
 			e->ptr	  = p;
 			e->size	  = size;
 			e->cls	  = cls;
 			e->mapped = mapped;
 			e->state  = MEM_ENTRY_USED;
-			g_mem_used++;
+			shard->used++;
 			return;
 		}
 		if (e->state == MEM_ENTRY_TOMB) {
@@ -196,24 +207,30 @@ static void mem_insert_locked(void *p, size_t size, uint8_t cls, bool mapped) {
 			atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
 			return;
 		}
-		idx = (idx + 1) & (g_mem_cap - 1);
+		idx = (idx + 1) & (shard->cap - 1);
 	}
+}
+
+static mem_shard *mem_shard_for(void *p) {
+	return &g_mem_shards[mem_hash(p, MEM_SHARDS)];
 }
 
 static void mem_track_alloc_class(void *p, size_t requested, int cls) {
 	if (!p)
 		return;
-	size_t size = mem_alloc_size(p, requested);
-	pthread_mutex_lock(&g_mem_mtx);
-	mem_insert_locked(p, size, (uint8_t)cls, false);
-	pthread_mutex_unlock(&g_mem_mtx);
+	size_t	   size	 = mem_alloc_size(p, requested);
+	mem_shard *shard = mem_shard_for(p);
+	pthread_mutex_lock(&shard->mtx);
+	mem_insert_locked(shard, p, size, (uint8_t)cls, false);
+	pthread_mutex_unlock(&shard->mtx);
 	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
 }
 
 static void mem_track_mmap(void *p, size_t size, int cls) {
-	pthread_mutex_lock(&g_mem_mtx);
-	mem_insert_locked(p, size, (uint8_t)cls, true);
-	pthread_mutex_unlock(&g_mem_mtx);
+	mem_shard *shard = mem_shard_for(p);
+	pthread_mutex_lock(&shard->mtx);
+	mem_insert_locked(shard, p, size, (uint8_t)cls, true);
+	pthread_mutex_unlock(&shard->mtx);
 	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
 }
 
@@ -225,26 +242,27 @@ static void mem_track_alloc(void *p, size_t requested) {
 static bool mem_track_remove(void *p, uint8_t *cls, size_t *size, bool *mapped) {
 	if (!p)
 		return false;
-	bool found = false;
-	pthread_mutex_lock(&g_mem_mtx);
-	mem_entry *e = mem_lookup_locked(p);
+	mem_shard *shard = mem_shard_for(p);
+	bool	   found = false;
+	pthread_mutex_lock(&shard->mtx);
+	mem_entry *e = mem_lookup_locked(shard, p);
 	if (e) {
 		*cls	 = e->cls;
 		*size	 = e->size;
 		*mapped	 = e->mapped;
 		e->state = MEM_ENTRY_TOMB;
-		g_mem_used--;
-		g_mem_tombs++;
+		shard->used--;
+		shard->tombs++;
 		atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls], e->size, memory_order_relaxed);
-		if (g_mem_used == 0) {
-			free(g_mem_entries);
-			g_mem_entries = NULL;
-			g_mem_cap	  = 0;
-			g_mem_tombs	  = 0;
+		if (shard->used == 0) {
+			free(shard->entries);
+			shard->entries = NULL;
+			shard->cap	   = 0;
+			shard->tombs   = 0;
 		}
 		found = true;
 	}
-	pthread_mutex_unlock(&g_mem_mtx);
+	pthread_mutex_unlock(&shard->mtx);
 	return found;
 }
 

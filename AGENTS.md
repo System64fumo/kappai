@@ -5,7 +5,7 @@
 - Run `make -j$(nproc)` to compile, No need to run `make clean` after making changes.
 
 ## Testing
-- Use `./build/kappai-test reference_backend target_backend` to test for any regressions. (e.g. cpu_scalar vulkan)
+- Use `./build/kappai-test target_backend` to test for any regressions. `cpu_scalar0` is the built-in reference. (e.g. `./build/kappai-test vulkan0` or `./build/kappai-test --all`)
 - Avoid running `./build/kappai-test --bench backend`, All performance critical testing should be done by the user to avoid OS background noise.
 - Favor running tests once piped to a log file then read that instead of constantly re-running tests.
 

@@ -148,14 +148,41 @@ float *tensor_to_f32(backend *be, const gguf_tensor *t) {
 
 status_code tensor_upload_f32(backend *be, const gguf_tensor *t, size_t first, size_t count,
 							  float offset, buffer *out) {
-	float *host = tensor_to_f32(be, t);
+	size_t n = tensor_elems(t);
+	if (first > n)
+		return ERR_INVALID_ARG;
+	if (!count)
+		count = n - first;
+	if (count > n - first)
+		return ERR_INVALID_ARG;
+
+	if (t->type == GGML_TYPE_F32 && offset == 0.0f)
+		return buffer_upload_f32(be, (const float *)t->data + first, count, out);
+
+	size_t block_elems = 0;
+	size_t block_bytes = 0;
+	if (!ggml_type_block_info(t->type, &block_elems, &block_bytes) || block_elems == 0)
+		return ERR_FORMAT;
+
+	size_t begin = (first / block_elems) * block_elems;
+	size_t end	 = ((first + count + block_elems - 1) / block_elems) * block_elems;
+	if (end > n)
+		end = n;
+	size_t		n_deq = end - begin;
+	const char *src	  = (const char *)t->data + (begin / block_elems) * block_bytes;
+	backend	   *host  = backend_has_cap(be, BCAP_IS_HOST) ? be : backend_host();
 	if (!host)
 		return ERR_FORMAT;
-	if (!count)
-		count = tensor_elems(t);
+
+	float *tmp = xmalloc(n_deq * sizeof(float));
+	if (host->dequant_row(host, t->type, src, (int)n_deq, tmp) != OK) {
+		xfree(tmp);
+		return ERR_FORMAT;
+	}
+	size_t off = first - begin;
 	for (size_t i = 0; i < count; i++)
-		host[first + i] += offset;
-	status_code s = buffer_upload_f32(be, host + first, count, out);
-	xfree(host);
+		tmp[off + i] += offset;
+	status_code s = buffer_upload_f32(be, tmp + off, count, out);
+	xfree(tmp);
 	return s;
 }

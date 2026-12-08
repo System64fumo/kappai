@@ -244,7 +244,7 @@ VK_PLAIN := argmax argmax_reduce sample_topk sample_final sample_penalty sample_
             upsample_shortcut hc_init hc_final hc_post hc_pre_coef hc_pre_mix kda_conv kda_l2norm \
             kda_gate kda_delta kda_out mla_absorb_q mla_absorb_attn mla_kv_put mla_attention \
             gdn_conv gdn_heads shortconv
-VK_MATMUL := matmul_q4_0 matmul_q4_1 matmul_q5_0 matmul_q5_1 matmul_q8_0 matmul_q4_k matmul_q5_k \
+VK_MATMUL := matmul_q4_0 matmul_q4_1 matmul_q5_0 matmul_q5_1 matmul_q8_0 matmul_q3_k matmul_q4_k matmul_q5_k \
              matmul_q6_k matmul_iq3_s matmul_iq2_s matmul_iq2_xxs \
              matmul_iq3_xxs matmul_iq4_xs
 VK_QCORE := q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl
@@ -270,6 +270,7 @@ $(call vk,matmul_iq3_xxs_repacked_iq,matmul_repacked_iq,-DIQ3_XXS -DREPACKED_GRO
 $(call vk,matmul_iq3_s_repacked_iq,matmul_repacked_iq,-DIQ3_S -DREPACKED_GROUP_BYTES=1072u -DREPACKED_QS_OFFSET=48u -DREPACKED_BLOCK_BYTES=134u)
 $(call vk,matmul_q5_k_repacked_iq_tile,matmul_repacked_iq_tile,-DQ5_K -DREPACKED_GROUP_BYTES=1440u -DREPACKED_QS_OFFSET=0u)
 $(call vk,matmul_iq4_xs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
+$(call vk,matmul_iq4_xs_repacked_iq_tile_m1,matmul_repacked_iq_tile,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DMAX_COLS=1 -DROWS=128)
 $(call vk,matmul_iq2_xxs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ2_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
 $(call vk,matmul_iq2_s_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ2_S -DREPACKED_GROUP_BYTES=1168u -DREPACKED_QS_OFFSET=144u)
 $(call vk,matmul_iq3_xxs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ3_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
@@ -287,7 +288,9 @@ $(foreach t,$(VK_QCORE),$(call vk,q_matvec_$(t),matvec,-DMV_QCORE $(call def,$(t
 $(foreach t,$(VK_QCORE),$(call vk,q_matmul_$(t),q_matmul,$(call def,$(t))))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matvec_$(t)_repacked,matvec,-DMV_QCORE $(call def,$(t)) -DREPACKED))
 $(foreach t,$(VK_RP_QC),$(call vk,q_matmul_$(t)_repacked,q_matmul,$(call def,$(t)) -DREPACKED))
-$(call vk,q_matmul_m16_iq4_nl,q_matmul,$(call def,iq4_nl) -DM_TILE=16)
+$(foreach t,q4_0 q4_1 q5_0 q8_0,$(call vk,matvec_qcore_rows_$(t)_repacked,matvec_qcore_rows,$(call def,$(t)) -DREPACKED -DROWS=16))
+$(call vk,matvec_qcore_rows_q5_1_repacked,matvec_qcore_rows,$(call def,q5_1) -DREPACKED -DROWS=32)
+$(call vk,matvec_qcore_rows_iq4_nl_repacked,matvec_qcore_rows,-DIQ4_NL -DREPACKED -DROWS=64)
 $(foreach t,q4_0 q8_0 iq4_nl q4_k bf16 f16 f32 q6_k,$(call vk,mmf_$(t),matmul_tiled,$(call def,$(t))))
 $(foreach t,$(VK_IQ),$(call vk,mmf_$(t),matmul_tiled,$(call upper_def,$(t))))
 $(call vk,matmul_iq2s_tile,matmul_iq2s_tile,-DIQ2_S)

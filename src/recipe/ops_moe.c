@@ -1011,6 +1011,7 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 				moe_expert_slot *es = &ctx->bs->moe_per_token_slots[(size_t)row * K + k];
 				if (es->eid < 0 || !es->gate_w)
 					continue;
+				moe_stream_wait_slot(es);
 
 				if (es->gate_up_fused) {
 					host_matmul_generic(es->gate_w, es->gate_type, xb_row, gu_h, I * 2, dim);
@@ -1214,7 +1215,9 @@ status_code moe_shared_batch(exec_ctx *ctx) {
 	}
 
 down_batch:
-	ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size = (size_t)ctx->rows.n_rows * sh_inter * sizeof(float);
+	size_t act_bytes = (size_t)ctx->rows.n_rows * sh_inter * sizeof(float);
+	if (ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size < act_bytes)
+		ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size = act_bytes;
 
 	size_t out_elems = (size_t)ctx->rows.n_rows * dim;
 	if (!(caps & MOE_SH_COPY)) {
@@ -1241,7 +1244,9 @@ down_batch:
 		if (st != OK)
 			return st;
 	}
-	ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size = (size_t)ctx->rows.n_rows * dim * sizeof(float);
+	size_t out_bytes = (size_t)ctx->rows.n_rows * dim * sizeof(float);
+	if (ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size < out_bytes)
+		ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size = out_bytes;
 	return OK;
 }
 

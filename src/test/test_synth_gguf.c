@@ -147,6 +147,17 @@ static const tsg_quant_desc TSG_QUANTS[] = {
 
 static uint32_t tsg_quant_type = GGML_TYPE_F32;
 
+int tsg_quant_list(tsg_quant_info *out, int max) {
+	int n = (int)ARRAY_LEN(TSG_QUANTS);
+	if (n > max)
+		n = max;
+	for (int i = 0; i < n; i++) {
+		out[i].name = TSG_QUANTS[i].name;
+		out[i].type = TSG_QUANTS[i].type;
+	}
+	return n;
+}
+
 uint32_t tsg_quant_by_name(const char *name) {
 	for (size_t i = 0; i < ARRAY_LEN(TSG_QUANTS); i++)
 		if (strcmp(TSG_QUANTS[i].name, name) == 0)

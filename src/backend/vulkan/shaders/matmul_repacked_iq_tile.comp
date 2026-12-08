@@ -5,8 +5,12 @@
 #extension GL_EXT_integer_dot_product : require
 
 #define XQ_WORDS 76u
+#ifndef ROWS
 #define ROWS 64u
+#endif
+#ifndef MAX_COLS
 #define MAX_COLS 32u
+#endif
 #if defined(Q5_K) || defined(Q4_K)
 #define SX_WORDS 76u
 #else
@@ -44,6 +48,7 @@ pc;
 
 shared uint	 s_xq[MAX_COLS * SX_WORDS];
 shared float s_dx[MAX_COLS];
+shared int	 s_iq4[16];
 
 #include "iq_decode.glsl"
 
@@ -202,8 +207,13 @@ void accum_q5k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 }
 
 void main() {
-	uint  tid	= gl_LocalInvocationID.x;
-	uint  row	= gl_WorkGroupID.y * ROWS + tid;
+	uint tid = gl_LocalInvocationID.x;
+	uint row = gl_WorkGroupID.y * ROWS + tid;
+#ifdef IQ4_XS
+	if (tid < 16u)
+		s_iq4[tid] = IQ4_XS_DEC[tid];
+	barrier();
+#endif
 	uint  col0	= gl_WorkGroupID.x * MAX_COLS;
 	uint  n		= uint(pc.n);
 	uint  m		= uint(pc.m);

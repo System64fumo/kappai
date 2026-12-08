@@ -10,6 +10,7 @@ typedef struct {
 	uint32_t		 caps;
 	int				 node;
 	int				 op_index;
+	int				 coalesce_run_len;
 	_Atomic uint64_t us;
 	_Atomic uint64_t calls;
 } exec_step;
@@ -163,26 +164,28 @@ static exec_ctx layer_run_ctx(layer_run *w) {
 }
 
 static status_code layer_run_step(layer_run *w, exec_ctx *ctx, const recipe_op *lops, int n_ops,
-								  int j, int node_id, op_handler fn, uint32_t caps, int *advance) {
+								  const exec_step *step, int *advance) {
 	model			*m	 = w->m;
 	int				 li	 = w->li;
+	int				 j	 = step->op_index;
 	const recipe_op *rop = &lops[j];
 	*advance			 = 1;
 
-	int run_len = (int)rop->coalesce_run_len;
+	int run_len = step->coalesce_run_len;
 	if (run_len > 1) {
 		status_code coalesced_status;
 		buffer	   *ys[RECIPE_COALESCE_MAX];
 		for (int q = 0; q < run_len; q++)
 			ys[q] = batch_slot(w->bs, lops[j + q].out);
 		int consumed = exec_matmul_run_coalesced_batch(&lops[j], run_len, m, w->s, li,
-													   batch_slot(w->bs, rop->in[0]), ys,
-													   w->rows.n_rows, &coalesced_status);
+													   ctx->wtab_row, batch_slot(w->bs, rop->in[0]),
+													   ys, w->rows.n_rows, &coalesced_status);
 		if (consumed == 0 && coalesced_status == OK)
-			consumed = exec_matmul_run_qonly(&lops[j], run_len, m, batch_slot(w->bs, rop->in[0]),
-											 ys, li, w->rows.n_rows, &coalesced_status);
+			consumed = exec_matmul_run_qonly(&lops[j], run_len, m, ctx->wtab_row,
+											 batch_slot(w->bs, rop->in[0]), ys, li, w->rows.n_rows,
+											 &coalesced_status);
 		if (consumed != 0 && coalesced_status != OK) {
-			ERROR("layer %d op[%d] node %d coalesced matmul failed: %s", li, j, node_id,
+			ERROR("layer %d op[%d] node %d coalesced matmul failed: %s", li, j, step->node,
 				  status_str(coalesced_status));
 			return coalesced_status;
 		}
@@ -202,13 +205,13 @@ static status_code layer_run_step(layer_run *w, exec_ctx *ctx, const recipe_op *
 		}
 	}
 
-	if (!fn)
+	if (!step->fn)
 		return ERR_INVALID_ARG;
 	ctx->op		   = rop;
-	ctx->caps	   = caps;
-	status_code st = fn(ctx);
+	ctx->caps	   = step->caps;
+	status_code st = step->fn(ctx);
 	if (st != OK)
-		ERROR("layer %d op[%d] node %d kind=%d (stage=%d) w_idx=%d failed: %s", li, j, node_id,
+		ERROR("layer %d op[%d] node %d kind=%d (stage=%d) w_idx=%d failed: %s", li, j, step->node,
 			  rop->kind, rop->stage, rop->w_idx, status_str(st));
 	return st;
 }
@@ -237,8 +240,7 @@ static status_code layer_run_schedule(layer_run *w) {
 			continue;
 		int			advance;
 		uint64_t	t0 = prof_on ? time_ns() : 0;
-		status_code st = layer_run_step(w, &ctx, sch->ops, sch->n_ops, step->op_index, step->node,
-										step->fn, step->caps, &advance);
+		status_code st = layer_run_step(w, &ctx, sch->ops, sch->n_ops, step, &advance);
 		if (prof_on)
 			exec_step_account(step, t0);
 		if (st != OK)
@@ -296,10 +298,11 @@ static int exec_schedule_build(exec_schedule *sch, const cg_graph *g, cg_section
 		const recipe_op *op = &ops[n->recipe_index];
 		if (op->kind < 0 || op->kind >= OP_KIND_COUNT)
 			return CG_NONE;
-		sch->steps[k].op	   = op;
-		sch->steps[k].fn	   = g_op_handlers[op->kind];
-		sch->steps[k].node	   = begin + k;
-		sch->steps[k].op_index = n->recipe_index;
+		sch->steps[k].op			   = op;
+		sch->steps[k].fn			   = g_op_handlers[op->kind];
+		sch->steps[k].node			   = begin + k;
+		sch->steps[k].op_index		   = n->recipe_index;
+		sch->steps[k].coalesce_run_len = op->coalesce_run_len;
 	}
 	return OK;
 }

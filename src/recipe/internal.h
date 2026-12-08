@@ -68,6 +68,9 @@ struct batch_scratch {
 	float_buf		  arena_host;
 	size_t			  arena_bytes;
 	const mem_layout *layout;
+	const mem_plan	 *bound_plan;
+	backend			 *bound_owner;
+	int				  bound_bucket;
 	mem_layout_cache  layouts;
 
 	int	  *moe_router_ids;
@@ -161,10 +164,10 @@ float		*recipe_slot_write_stage(const exec_ctx *ctx, uint8_t idx, float_buf *sta
 status_code	 recipe_slot_write_commit(const exec_ctx *ctx, uint8_t idx, const float *staged, int n);
 void		 profile_weight_bytes(profile *prof, stage s, uint32_t w_type, int rows, int k);
 int exec_matmul_run_coalesced_batch(const recipe_op *ops, int n_ops, model *m, compute_scratch *s,
-									int li, buffer *xb, buffer *ys[], int n_rows,
-									status_code *out_status);
-int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, buffer *xb, buffer **y_list,
-						  int li, int n_rows, status_code *out_status);
+									int li, weight_ref *const *wtab_row, buffer *xb, buffer *ys[],
+									int n_rows, status_code *out_status);
+int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, weight_ref *const *wtab_row,
+						  buffer *xb, buffer **y_list, int li, int n_rows, status_code *out_status);
 status_code op_ffn_activate_ex(exec_ctx *ctx);
 status_code op_rope_ext_batched(exec_ctx *ctx);
 status_code op_rope_ext(exec_ctx *ctx);

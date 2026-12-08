@@ -119,9 +119,16 @@ void profile_weight_bytes(profile *prof, stage s, uint32_t w_type, int rows, int
 	profile_add_bytes(prof, s, (uint64_t)rb * (uint64_t)rows);
 }
 
+static inline weight_ref *coalesced_weight_ref(weight_ref *const *wtab_row, const model *m, int li,
+											   uint8_t w_idx) {
+	if (wtab_row && wtab_row[w_idx])
+		return wtab_row[w_idx];
+	return resolve_weight_ref(m, li, w_idx);
+}
+
 int exec_matmul_run_coalesced_batch(const recipe_op *ops, int n_ops, model *m, compute_scratch *s,
-									int li, buffer *xb, buffer *ys[], int n_rows,
-									status_code *out_status) {
+									int li, weight_ref *const *wtab_row, buffer *xb, buffer *ys[],
+									int n_rows, status_code *out_status) {
 	backend *a = model_layer_backend(m, li);
 	if (!a->matmul_multi_batch || n_ops < 2) {
 		*out_status = OK;
@@ -135,7 +142,7 @@ int exec_matmul_run_coalesced_batch(const recipe_op *ops, int n_ops, model *m, c
 	int			  k = ops[0].u.matmul.k;
 
 	for (int i = 0; i < n; i++) {
-		weight_ref *w = resolve_weight_ref(m, li, ops[i].w_idx);
+		weight_ref *w = coalesced_weight_ref(wtab_row, m, li, ops[i].w_idx);
 		w_list[i]	  = &w->buf;
 		w_types[i]	  = w->type;
 		n_out[i]	  = ops[i].u.matmul.n;
@@ -156,8 +163,9 @@ int exec_matmul_run_coalesced_batch(const recipe_op *ops, int n_ops, model *m, c
 	return n;
 }
 
-int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, buffer *xb, buffer **y_list,
-						  int li, int n_rows, status_code *out_status) {
+int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, weight_ref *const *wtab_row,
+						  buffer *xb, buffer **y_list, int li, int n_rows,
+						  status_code *out_status) {
 	backend *a	= model_layer_backend(m, li);
 	*out_status = OK;
 	if (n_ops < 2 || !backend_has_cap(a, BCAP_MATMUL_QONLY) || !a->prequantize_x ||
@@ -167,12 +175,12 @@ int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, buffer *xb,
 	int n = n_ops > RECIPE_COALESCE_MAX ? RECIPE_COALESCE_MAX : n_ops;
 
 	int		 k	= ops[0].u.matmul.k;
-	uint32_t q8 = wtype_to_q8type(resolve_weight_ref(m, li, ops[0].w_idx)->type);
+	uint32_t q8 = wtype_to_q8type(coalesced_weight_ref(wtab_row, m, li, ops[0].w_idx)->type);
 	if (!q8)
 		return 0;
 	for (int i = 1; i < n; i++) {
 		if (ops[i].u.matmul.k != k ||
-			wtype_to_q8type(resolve_weight_ref(m, li, ops[i].w_idx)->type) != q8) {
+			wtype_to_q8type(coalesced_weight_ref(wtab_row, m, li, ops[i].w_idx)->type) != q8) {
 			n = i;
 			break;
 		}
@@ -192,7 +200,7 @@ int exec_matmul_run_qonly(const recipe_op *ops, int n_ops, model *m, buffer *xb,
 	}
 
 	for (int i = 0; i < n; i++) {
-		weight_ref *w = resolve_weight_ref(m, li, ops[i].w_idx);
+		weight_ref *w = coalesced_weight_ref(wtab_row, m, li, ops[i].w_idx);
 		status_code ost =
 			a->matmul_qonly(a, &w->buf, w->type, &xq, q8, y_list[i], ops[i].u.matmul.n, k, n_rows);
 		if (ost != OK) {

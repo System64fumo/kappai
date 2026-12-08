@@ -19,6 +19,10 @@
 #define XQ_D_WORD 8u
 #define XQ_S_WORD 9u
 
+#if defined(Q5_0) || defined(Q5_1)
+shared uint s_spread4[16];
+#endif
+
 #ifdef IQ4_NL
 shared uint s_kv[4][16];
 const uint	KV_BYTES[16] = uint[16](0x81u, 0x98u, 0xADu, 0xBFu, 0xCFu, 0xDDu, 0xEAu, 0xF6u, 0x01u,
@@ -36,7 +40,12 @@ uint kv4(uint q, uint shift) {
 		   s_kv[3][bitfieldExtract(q, int(shift + 24u), 4)];
 }
 #else
-void qblock_init() {}
+void qblock_init() {
+#if defined(Q5_0) || defined(Q5_1)
+	for (uint i = gl_LocalInvocationIndex; i < 16u; i += gl_WorkGroupSize.x)
+		s_spread4[i] = ((i & 1u) << 4u) | ((i & 2u) << 11u) | ((i & 4u) << 18u) | ((i & 8u) << 25u);
+#endif
+}
 #endif
 
 uint sub_bytes(uint v, uint k) {
@@ -44,7 +53,11 @@ uint sub_bytes(uint v, uint k) {
 }
 
 uint spread4(uint h) {
+#if defined(Q5_0) || defined(Q5_1)
+	return s_spread4[h];
+#else
 	return ((h & 1u) << 4u) | ((h & 2u) << 11u) | ((h & 4u) << 18u) | ((h & 8u) << 25u);
+#endif
 }
 
 #ifndef REPACKED
@@ -113,14 +126,38 @@ void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out flo
 	wb	   = sub_bytes((q >> 4u) & 0x0F0F0F0Fu, 0x08080808u);
 #endif
 }
+
+#if defined(Q4_0) || defined(Q5_0)
+void load_wpart_row_u(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+					  out float mn) {
+	uint g = (row >> 3u) * uint(pc.kb) * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
+	uint r = row & 7u;
+	d	   = unpackHalf2x16(rp_w16(g + r * 2u)).x;
+	mn	   = 0.0;
+#if defined(Q4_0)
+	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
+	wa	   = q & 0x0F0F0F0Fu;
+	wb	   = (q >> 4u) & 0x0F0F0F0Fu;
+#else
+	uint qh = rp_w32(g + 16u + r * 4u);
+	uint q	= rp_w32(g + 48u + r * 16u + p * 4u);
+	wa		= q & 0x0F0F0F0Fu;
+	wb		= (q >> 4u) & 0x0F0F0F0Fu;
+	wa |= spread4((qh >> (4u * p)) & 0xFu);
+	wb |= spread4((qh >> (16u + 4u * p)) & 0xFu);
+#endif
+}
+#endif
 #endif
 
 #ifndef REPACKED
 void load_wpart(uint b, uint p, out uint wa, out uint wb, out float d, out float mn) {
-	d = unpackHalf2x16(wq16(b)).x;
 #ifdef HAS_MIN
-	mn = unpackHalf2x16(wq16(b + 1u)).x;
+	vec2 dm = unpackHalf2x16(wq32(b));
+	d		= dm.x;
+	mn		= dm.y;
 #else
+	d  = unpackHalf2x16(wq16(b)).x;
 	mn = 0.0;
 #endif
 #ifdef Q8_0

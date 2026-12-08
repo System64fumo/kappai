@@ -3,12 +3,6 @@
 int test_parse_device_selection(int argc, char **argv, const test_device *devs, int n_devs,
 								device_selection *sel) {
 	memset(sel, 0, sizeof(*sel));
-	const test_device *default_ref = test_default_reference(devs, n_devs);
-	if (!default_ref) {
-		fprintf(stderr, "error: no compute devices available\n");
-		return -1;
-	}
-
 	const char *pos[TEST_MAX_DEVICES + 1];
 	int			n_pos = 0;
 	for (int ai = 1; ai < argc; ai++) {
@@ -29,39 +23,13 @@ int test_parse_device_selection(int argc, char **argv, const test_device *devs, 
 			fprintf(stderr, "error: unknown device '%s'\n", pos[i]);
 			return -1;
 		}
-	}
-
-	if (n_pos == 0) {
-		sel->ref = default_ref->spec;
-		return 0;
-	}
-	if (n_pos == 1 && strcmp(pos[0], default_ref->spec) == 0) {
-		const test_device *best		 = NULL;
-		int				   best_prio = -1;
-		for (int i = 0; i < n_devs; i++) {
-			if (strcmp(devs[i].spec, pos[0]) == 0 || !backend_device_is_host(devs[i].spec))
-				continue;
-			int prio = test_device_priority(&devs[i]);
-			if (prio > best_prio) {
-				best_prio = prio;
-				best	  = &devs[i];
-			}
-		}
-		if (!best) {
-			fprintf(stderr,
-					"error: '%s' is the only host device; pass two devices to "
-					"compare (e.g. '%s <other>')\n",
-					pos[0], pos[0]);
+		if (strcmp(pos[i], TEST_REFERENCE_DEVICE) == 0) {
+			fprintf(stderr, "error: '%s' is the built-in reference device; pass a target device\n",
+					TEST_REFERENCE_DEVICE);
 			return -1;
 		}
-		sel->ref					   = best->spec;
-		sel->targets[sel->n_targets++] = pos[0];
-		return 0;
-	}
-
-	sel->ref = pos[0];
-	for (int i = 1; i < n_pos; i++)
 		sel->targets[sel->n_targets++] = pos[i];
+	}
 	return 0;
 }
 
@@ -74,15 +42,15 @@ int run_per_op_mode(int argc, char **argv, test_device *devs, int n_devs) {
 		return 1;
 	}
 
-	backend *ref = NULL;
-	if (test_device_create(test_find_device(devs, n_devs, sel.ref), &ref) != OK) {
-		fprintf(stderr, "ERROR: reference device '%s' is unavailable\n", sel.ref);
+	backend *ref = test_reference_create(devs, n_devs);
+	if (!ref) {
+		fprintf(stderr, "ERROR: reference device '%s' is unavailable\n", TEST_REFERENCE_DEVICE);
 		return 1;
 	}
 	if (ref->desc)
-		printf("reference device: %s  (%s)\n", sel.ref, ref->desc);
+		printf("reference device: %s  (%s)\n", TEST_REFERENCE_DEVICE, ref->desc);
 	else
-		printf("reference device: %s\n", sel.ref);
+		printf("reference device: %s\n", TEST_REFERENCE_DEVICE);
 
 	synth_suite_common_init();
 
@@ -127,7 +95,7 @@ int run_per_op_mode(int argc, char **argv, test_device *devs, int n_devs) {
 				if (strcmp(sel.targets[t], devs[di].spec) == 0)
 					want = 1;
 		}
-		if (!want || strcmp(devs[di].spec, sel.ref) == 0)
+		if (!want || strcmp(devs[di].spec, TEST_REFERENCE_DEVICE) == 0)
 			continue;
 		backend *tgt = NULL;
 		if (test_device_create(&devs[di], &tgt) != OK) {

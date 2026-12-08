@@ -1,4 +1,5 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
 #ifdef HAS_DOT
 #extension GL_EXT_integer_dot_product : require
 #endif
@@ -363,11 +364,11 @@ void main(void) {
 			load_block(min(row0 + uint(r), last), bi, wd, r0, r1, r2, r3);
 #ifdef IQ4_NL
 			for (int c = 0; c < MT; c++) {
-				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs  = xq4[xi + 2u];
-				int	  sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
-							dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
-				acc[r * MT + c] += wd * uintBitsToFloat(xs.x) * float(sum);
+				uint  xi		= min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs		= xq4[xi + 2u];
+				int	  sum		= dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
+								  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
+				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x), float(sum), acc[r * MT + c]);
 			}
 #else
 			uvec4 q0 = unpack_w(r0);
@@ -380,7 +381,7 @@ void main(void) {
 				int	  sum = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
 							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u])) -
 							8 * int(xs.z);
-				acc[r * MT + c] += wd * uintBitsToFloat(xs.x) * float(sum);
+				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x), float(sum), acc[r * MT + c]);
 			}
 #endif
 		}
@@ -401,8 +402,8 @@ void main(void) {
 				int	  hs  = pair_field_sum(
 					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-				acc[r * MT + c] +=
-					wd * uintBitsToFloat(xs.x) * float(nib + 16 * hs - 16 * int(xs.z));
+				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x),
+									  float(nib + 16 * hs - 16 * int(xs.z)), acc[r * MT + c]);
 			}
 		}
 #else
@@ -428,14 +429,14 @@ void main(void) {
 							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u]));
 				float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
 #ifdef Q4_1
-				acc[r * MT + c] +=
-					h2f(w0) * uintBitsToFloat(xs.x) * float(nib) + h2f(w0 >> 16u) * sxq;
+				float acc0		= fma(h2f(w0 >> 16u), sxq, acc[r * MT + c]);
+				acc[r * MT + c] = fma(h2f(w0) * uintBitsToFloat(xs.x), float(nib), acc0);
 #else
 				int hs = pair_field_sum(
 					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-				acc[r * MT + c] +=
-					h2f(w0) * uintBitsToFloat(xs.x) * float(nib + 16 * hs) + h2f(w0 >> 16u) * sxq;
+				float acc0		= fma(h2f(w0 >> 16u), sxq, acc[r * MT + c]);
+				acc[r * MT + c] = fma(h2f(w0) * uintBitsToFloat(xs.x), float(nib + 16 * hs), acc0);
 #endif
 			}
 		}
@@ -476,7 +477,7 @@ void main(void) {
 			int sumi = dot4_s8(q[0], xlo.x) + dot4_s8(q[1], xlo.y) + dot4_s8(q[2], xlo.z) +
 					   dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
 					   dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
-			acc[r] += wd * dxq * float(sumi);
+			acc[r]	 = fma(wd * dxq, float(sumi), acc[r]);
 		}
 #elif defined(Q4_0) || defined(IQ4_NL)
 		for (int r = 0; r < ROWS; r++) {
@@ -491,7 +492,7 @@ void main(void) {
 					  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u])) -
 					  8 * int(xs.z);
 #endif
-			acc[r] += wd * dxq * float(sum);
+			acc[r] = fma(wd * dxq, float(sum), acc[r]);
 		}
 #elif defined(Q5_0)
 		for (int r = 0; r < ROWS; r++) {
@@ -503,21 +504,22 @@ void main(void) {
 			int hs =
 				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-			acc[r] += wd * dxq * float(nib + 16 * hs - 16 * int(xq4[xi + 2u].z));
+			acc[r] = fma(wd * dxq, float(nib + 16 * hs - 16 * int(xq4[xi + 2u].z)), acc[r]);
 		}
 #else
 		for (int r = 0; r < ROWS; r++) {
 			uint wi = (row_off[r] + uint(bi) * QX_BLOCK_BYTES) >> 2u;
 			uint w0 = w[wi];
 #ifdef Q4_1
-			uint  w1  = w[wi + 1u];
-			uint  w2  = w[wi + 2u];
-			uint  w3  = w[wi + 3u];
-			uint  w4  = w[wi + 4u];
-			int	  nib = pair_field_sum(dot_pairs(w1, xq4[xi + 3u]) + dot_pairs(w2, xq4[xi + 4u])) +
-						pair_field_sum(dot_pairs(w3, xq4[xi + 5u]) + dot_pairs(w4, xq4[xi + 6u]));
-			float sxq = round_f16(sxq_base * xsum);
-			acc[r] += h2f(w0) * dxq * float(nib) + h2f(w0 >> 16u) * sxq;
+			uint  w1   = w[wi + 1u];
+			uint  w2   = w[wi + 2u];
+			uint  w3   = w[wi + 3u];
+			uint  w4   = w[wi + 4u];
+			int	  nib  = pair_field_sum(dot_pairs(w1, xq4[xi + 3u]) + dot_pairs(w2, xq4[xi + 4u])) +
+						 pair_field_sum(dot_pairs(w3, xq4[xi + 5u]) + dot_pairs(w4, xq4[xi + 6u]));
+			float sxq  = round_f16(sxq_base * xsum);
+			float acc0 = fma(h2f(w0 >> 16u), sxq, acc[r]);
+			acc[r]	   = fma(h2f(w0) * dxq, float(nib), acc0);
 #else
 			uint qh	 = w[wi + 1u];
 			uint w2	 = w[wi + 2u];
@@ -529,8 +531,9 @@ void main(void) {
 			int	 hs =
 				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
 							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-			float sxq = round_f16(sxq_base * xsum);
-			acc[r] += h2f(w0) * dxq * float(nib + 16 * hs) + h2f(w0 >> 16u) * sxq;
+			float sxq  = round_f16(sxq_base * xsum);
+			float acc0 = fma(h2f(w0 >> 16u), sxq, acc[r]);
+			acc[r]	   = fma(h2f(w0) * dxq, float(nib + 16 * hs), acc0);
 #endif
 		}
 #endif

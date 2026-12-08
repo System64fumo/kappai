@@ -3,11 +3,11 @@
 #include "backend/cpu/common.h"
 #include "log.h"
 #include "profile.h"
+#include "threadpool.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +17,6 @@
 #include <unistd.h>
 
 #define GGUF_LOAD_CHUNK_TARGET_BYTES ((size_t)(16 * 1024 * 1024))
-#define GGUF_LOAD_MAX_THREADS 64
 
 typedef struct {
 	uint32_t	type;
@@ -46,7 +45,6 @@ typedef struct {
 	uint64_t		   file_off;
 	size_t			   len;
 	void			  *dst;
-	size_t			   tidx;
 	int				   plain;
 } gguf_load_chunk;
 
@@ -55,11 +53,9 @@ typedef struct {
 	int				 plain_fd;
 	int				 direct_fd;
 	size_t			 align;
-	_Atomic size_t	 next;
 	gguf_load_chunk *chunks;
 	size_t			 n_chunks;
 	_Atomic int		 first_err;
-	_Atomic size_t	*chunk_remaining;
 } gguf_load_job;
 
 static inline size_t align_up_bytes(size_t v, size_t a) {
@@ -1145,35 +1141,21 @@ static size_t gguf_tensor_slop(const gguf_ctx *ctx, const gguf_tensor *t, size_t
 	return (size_t)((ctx->data_file_offset + t->offset) & (uint64_t)(align - 1));
 }
 
-static void *gguf_load_worker(void *arg) {
+static void gguf_load_chunk_fn(int begin, int end, int tid, void *arg) {
+	(void)tid;
 	gguf_load_job *j = (gguf_load_job *)arg;
-	for (;;) {
-		size_t i = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
-		if (i >= j->n_chunks)
-			break;
+	for (int i = begin; i < end; i++) {
 		if (atomic_load_explicit(&j->first_err, memory_order_relaxed) != OK)
-			break;
+			return;
 
 		gguf_load_chunk *ch = &j->chunks[i];
 		int rr = gguf_range_read(j->plain_fd, ch->plain ? -1 : j->direct_fd, j->align, ch->file_off,
 								 ch->len, ch->dst);
 		if (rr != 0) {
-			atomic_fetch_sub_explicit(&j->chunk_remaining[ch->tidx], 1, memory_order_acq_rel);
 			atomic_store(&j->first_err, ERR_IO);
-			break;
+			return;
 		}
-		if (atomic_fetch_sub_explicit(&j->chunk_remaining[ch->tidx], 1, memory_order_acq_rel) != 1)
-			continue;
 	}
-	return NULL;
-}
-
-static int gguf_affinity_thread_count(void) {
-	int n_cpu = MIN(backend_host_cpu_info().n_cpus, GGUF_LOAD_MAX_THREADS);
-	int n	  = n_cpu * 4;
-	if (n < 8)
-		n = 8;
-	return n;
 }
 
 #ifdef O_DIRECT
@@ -1321,7 +1303,7 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 }
 
 static void gguf_chunk_tensor(gguf_load_chunk *chunks, size_t *n_chunks, const gguf_ctx *ctx,
-							  gguf_tensor *t, size_t tidx, size_t chunk_bytes, uint64_t file_end) {
+							  gguf_tensor *t, size_t chunk_bytes, uint64_t file_end) {
 	size_t	 align	  = ctx->sparse_align;
 	size_t	 slop	  = gguf_tensor_slop(ctx, t, align);
 	uint64_t base_off = ctx->data_file_offset + t->offset - slop;
@@ -1338,7 +1320,6 @@ static void gguf_chunk_tensor(gguf_load_chunk *chunks, size_t *n_chunks, const g
 			.file_off = base_off + off,
 			.len	  = piece,
 			.dst	  = (char *)t->data_alloc + off,
-			.tidx	  = tidx,
 			.plain	  = align > 0 && (piece & (align - 1)) != 0,
 		};
 		off += piece;
@@ -1367,48 +1348,28 @@ static status_code gguf_sparse_read_matching(gguf_ctx *ctx, int layer, const ggu
 	uint64_t file_end = fstat(ctx->sparse_fd, &fst) == 0 ? (uint64_t)fst.st_size
 														 : (ctx->data_file_offset + ctx->data_size);
 
-	gguf_load_chunk *chunks			 = xmalloc(n_chunks_cap * sizeof(*chunks));
-	_Atomic size_t	*chunk_remaining = xcalloc(n_sel, sizeof(*chunk_remaining));
-	size_t			 n_chunks		 = 0;
-	size_t			 load_idx		 = 0;
+	gguf_load_chunk *chunks	  = xmalloc(n_chunks_cap * sizeof(*chunks));
+	size_t			 n_chunks = 0;
 	for (size_t i = 0; i < ctx->n_tensors; i++) {
 		gguf_tensor *t = &ctx->tensors[i];
 		if (!gguf_sparse_wanted(t, layer, only))
 			continue;
-		size_t first = n_chunks;
-		gguf_chunk_tensor(chunks, &n_chunks, ctx, t, load_idx, chunk_bytes, file_end);
-		chunk_remaining[load_idx++] = n_chunks - first;
+		gguf_chunk_tensor(chunks, &n_chunks, ctx, t, chunk_bytes, file_end);
 	}
 
 	gguf_load_job job = {
-		.ctx			 = ctx,
-		.plain_fd		 = ctx->sparse_fd,
-		.direct_fd		 = ctx->sparse_direct_fd,
-		.align			 = align,
-		.chunks			 = chunks,
-		.n_chunks		 = n_chunks,
-		.chunk_remaining = chunk_remaining,
+		.ctx	   = ctx,
+		.plain_fd  = ctx->sparse_fd,
+		.direct_fd = ctx->sparse_direct_fd,
+		.align	   = align,
+		.chunks	   = chunks,
+		.n_chunks  = n_chunks,
 	};
-	atomic_store(&job.next, 0);
 	atomic_store(&job.first_err, OK);
 
-	int n_threads = MIN(gguf_affinity_thread_count(), GGUF_LOAD_MAX_THREADS);
-	if ((size_t)n_threads > n_chunks)
-		n_threads = n_chunks > 0 ? (int)n_chunks : 1;
-
-	pthread_t threads[GGUF_LOAD_MAX_THREADS];
-	int		  n_started = 0;
-	for (int t = 1; t < n_threads; t++) {
-		if (pthread_create(&threads[n_started], NULL, gguf_load_worker, &job) != 0)
-			break;
-		n_started++;
-	}
-	gguf_load_worker(&job);
-	for (int t = 0; t < n_started; t++)
-		pthread_join(threads[t], NULL);
+	tpool_parallel_for(tpool_fetch_pool(), (int)n_chunks, 1, gguf_load_chunk_fn, &job);
 
 	xfree(chunks);
-	xfree(chunk_remaining);
 
 	status_code err = (status_code)atomic_load(&job.first_err);
 	if (err != OK)

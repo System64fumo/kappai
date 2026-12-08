@@ -687,19 +687,23 @@ void main() {
 shared float red[256];
 
 void main() {
-	uint tid   = gl_LocalInvocationID.x;
-	uint t	   = tid & 31u;
-	uint row   = gl_WorkGroupID.x * 8u + (tid >> 5u);
-	uint n	   = uint(pc.n);
-	uint kb	   = uint(pc.kb);
-	uint qd	   = t & 3u;
-	uint eb	   = elem_base(qd);
-	uint rbase = row_base(min(row, n - 1u), kb);
+#ifdef REPACKED
+	rp_init();
+#endif
+	uint tid	 = gl_LocalInvocationID.x;
+	uint t		 = tid & 31u;
+	uint row	 = gl_WorkGroupID.x * 8u + (tid >> 5u);
+	uint n		 = uint(pc.n);
+	uint kb		 = uint(pc.kb);
+	uint qd		 = t & 3u;
+	uint eb		 = elem_base(qd);
+	uint row_eff = min(row, n - 1u);
+	uint rbase	 = row_base(row_eff, kb);
 
 	float acc = 0.0;
 	for (uint sb = t >> 2u; sb < kb; sb += 8u) {
 		uint raw[NRAW];
-		fetch_raw(rbase, sb, qd, raw);
+		fetch_raw(rbase, row_eff, sb, qd, raw);
 		float o[8];
 		dequant8(raw, sb, qd, o);
 		uint xo = sb * 32u + eb;

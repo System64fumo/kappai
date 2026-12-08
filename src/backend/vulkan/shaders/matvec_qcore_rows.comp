@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+#ifndef ROWS
+#define ROWS 64u
+#endif
+layout(local_size_x = ROWS) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+	uint16_t w16[];
+};
+#define W16 w16
+layout(set = 0, binding = 1) readonly buffer XQ {
+	uint xq[];
+};
+layout(set = 0, binding = 2) buffer Y {
+	float y[];
+};
+layout(set = 0, binding = 3) readonly buffer R {
+	float res[];
+};
+
+layout(push_constant) uniform Params {
+	int n;
+	int kb;
+	int m;
+	int res_mode;
+}
+pc;
+
+#include "qblock.glsl"
+
+shared uint	 s_xq[XQ_BLOCK_WORDS];
+shared float s_xd;
+shared float s_xs;
+shared int	 s_qsum;
+
+void main() {
+	qblock_init();
+	barrier();
+
+	uint  tid = gl_LocalInvocationID.x;
+	uint  row = gl_WorkGroupID.x * ROWS + tid;
+	uint  col = gl_WorkGroupID.y;
+	uint  n	  = uint(pc.n);
+	uint  kb  = uint(pc.kb);
+	float acc = 0.0;
+
+	for (uint bi = 0u; bi < kb; bi++) {
+		uint xb = (col * kb + bi) * XQ_BLOCK_WORDS;
+		for (uint i = tid; i < XQ_BLOCK_WORDS; i += ROWS)
+			s_xq[i] = xq[xb + i];
+		if (tid == 0u) {
+			s_xd = uintBitsToFloat(xq[xb + XQ_D_WORD]);
+			s_xs = uintBitsToFloat(xq[xb + XQ_S_WORD]);
+#if defined(Q4_0) || defined(Q5_0)
+			s_qsum = int(xq[xb + 10u]);
+#endif
+		}
+		barrier();
+		if (row < n) {
+			int	  sumi = 0;
+			float d = 0.0, mn = 0.0;
+			for (uint p = 0u; p < 4u; p++) {
+				uint wa, wb;
+#if (defined(Q4_0) || defined(Q5_0)) && defined(REPACKED)
+				load_wpart_row_u(row, bi, p, wa, wb, d, mn);
+#else
+				load_wpart_row(row, bi, p, wa, wb, d, mn);
+#endif
+				sumi += dotPacked4x8EXT(int(wa), int(s_xq[XW_A(p)])) +
+						dotPacked4x8EXT(int(wb), int(s_xq[XW_B(p)]));
+			}
+#if defined(Q4_0) && defined(REPACKED)
+			sumi -= 8 * s_qsum;
+#elif defined(Q5_0) && defined(REPACKED)
+			sumi -= 16 * s_qsum;
+#endif
+#ifdef HAS_MIN
+			acc = fma(mn, s_xs, acc);
+#endif
+			acc = fma(d * s_xd, float(sumi), acc);
+		}
+		barrier();
+	}
+
+	if (row < n && col < uint(pc.m)) {
+		uint  yi = col * n + row;
+		float v	 = acc;
+		if (pc.res_mode == 1)
+			v += res[row];
+		else if (pc.res_mode == 2)
+			v += y[yi];
+		y[yi] = v;
+	}
+}

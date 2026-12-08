@@ -57,10 +57,12 @@ const char		   *cpu_arch_name(void);
 	BACKEND_REGISTER(name_str, ctor_fn)
 
 typedef struct {
-	quant_scratch qscratch;
-	float		 *scores;
-	size_t		  scores_cap;
+	_Alignas(64) quant_scratch qscratch;
+	float *scores;
+	size_t scores_cap;
 } cpu_thread_scratch;
+
+_Static_assert(sizeof(cpu_thread_scratch) % 64 == 0, "thread scratch must not share cache lines");
 
 typedef struct {
 	float		*buf;

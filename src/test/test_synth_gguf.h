@@ -106,7 +106,13 @@ typedef struct {
 	uint64_t seed;
 } tsg_arch_spec;
 
-void		tsg_seed(uint64_t s);
+void tsg_seed(uint64_t s);
+typedef struct {
+	const char *name;
+	uint32_t	type;
+} tsg_quant_info;
+
+int			tsg_quant_list(tsg_quant_info *out, int max);
 uint32_t	tsg_quant_by_name(const char *name);
 uint32_t	tsg_quant_block_elems(uint32_t type);
 void		tsg_set_quant(uint32_t type);

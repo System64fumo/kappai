@@ -45,6 +45,7 @@
 #define VK_DIRTY_TABLE_SIZE 256
 #define VK_MOE_META_SLOTS 2
 #define VK_SCRATCH_POOL_CAP 32
+#define VK_SCRATCH_POOL_MAX_BYTES (64u << 20)
 
 typedef enum {
 	VK_NN_LAYERNORM_MODULATE,
@@ -177,11 +178,12 @@ typedef struct {
 } vk_kv_handle;
 
 typedef struct {
-	VkCommandBuffer cmd;
-	int				recording;
-	int				has_work;
-	uint64_t		signal_value;
-	int				submitted;
+	VkCommandBuffer		 cmd;
+	int					 recording;
+	int					 has_work;
+	uint64_t			 signal_value;
+	int					 submitted;
+	VkPipelineStageFlags stages;
 } vk_ring_slot;
 
 typedef struct {
@@ -198,6 +200,7 @@ typedef struct {
 	uint64_t				 timeline_completed;
 	vk_suballoc_block		*sub_blocks;
 	size_t					 device_local_allocated;
+	size_t					 scratch_pool_bytes;
 	uint64_t				 desc_tick;
 	uint64_t				 total_desc_allocs;
 	VkPipeline				 last_pipeline;
@@ -290,6 +293,8 @@ typedef struct {
 	VkBuffer						 read_set[VK_READ_SET_CAP];
 	VkPhysicalDeviceMemoryProperties mem_props;
 	VkBuffer						 dirty_table[VK_DIRTY_TABLE_SIZE];
+	VkDeviceSize					 dirty_off[VK_DIRTY_TABLE_SIZE];
+	VkDeviceSize					 dirty_size[VK_DIRTY_TABLE_SIZE];
 	struct {
 		int			 enabled;
 		VkQueryPool	 pool;
@@ -345,6 +350,7 @@ typedef struct {
 	vk_pipeline_set p_matmul_q5_0_batch;
 	vk_pipeline_set p_matmul_q5_1_batch;
 	vk_pipeline_set p_matmul_q8_0_batch;
+	vk_pipeline_set p_matmul_q3_k_batch;
 	vk_pipeline_set p_matmul_q4_k_batch;
 	vk_pipeline_set p_matmul_q4_k_dual_batch;
 	vk_pipeline_set p_matmul_q5_k_batch;
@@ -388,6 +394,7 @@ typedef struct {
 	vk_pipeline_set p_nn[VK_NN_COUNT];
 	vk_pipeline_set p_qmm[VQ_MM_COUNT];
 	vk_pipeline_set p_qmm_rp[VQ_MM_COUNT];
+	vk_pipeline_set p_qcore_rows[VQ_MM_COUNT];
 	vk_pipeline_set p_qmm_iq4_m16;
 	vk_pipeline_set p_iq2s_tile;
 
@@ -396,6 +403,7 @@ typedef struct {
 	vk_pipeline_set p_rp[VK_RP_TYPES];
 	vk_pipeline_set p_rp_tile[VK_RP_TYPES];
 	vk_pipeline_set p_rp_mv[VK_RP_TYPES];
+	vk_pipeline_set p_rp_m1[VK_RP_TYPES];
 	vk_pipeline_set p_qmv[VQ_COUNT][2];
 	vk_attn_cache	attn_cache[VK_ATTN_KIND_MAX];
 	uint32_t		queue_family;
@@ -469,10 +477,13 @@ typedef struct {
 	{shader_q_matmul_##type##_repacked_spv, sizeof(shader_q_matmul_##type##_repacked_spv),         \
 	 "q_matmul_" label "_rp"}
 
-static const uint32_t VQ_MV_SPEC[2][4]		  = {{64, 1, 4, 0}, {64, VK_QMV_COLS, 2, 0}};
-static const uint32_t VQ_MV_SPEC_MALI[2][4]	  = {{16, 1, 4, 1}, {16, VK_QMV_COLS, 2, 1}};
-static const uint32_t VQ_MV_FAM0_SPEC[4]	  = {64, 1, 8, 0};
-static const uint32_t VQ_MV_FAM0_SPEC_MALI[4] = {16, 1, 8, 1};
+static const uint32_t VQ_MV_SPEC[2][4]			 = {{64, 1, 4, 0}, {64, VK_QMV_COLS, 2, 0}};
+static const uint32_t VQ_MV_SPEC_MALI[2][4]		 = {{16, 1, 4, 1}, {16, VK_QMV_COLS, 2, 1}};
+static const uint32_t VQ_MV_SPEC_K[2][4]		 = {{64, 1, 4, 0}, {64, 3, 2, 0}};
+static const uint32_t VQ_MV_SPEC_MALI_K[2][4]	 = {{16, 1, 4, 1}, {16, 3, 2, 1}};
+static const uint32_t VQ_MV_FAM0_SPEC[4]		 = {64, 1, 8, 0};
+static const uint32_t VQ_MV_FAM0_SPEC_MALI[4]	 = {16, 1, 8, 1};
+static const uint32_t VQ_MV_FAM0_SPEC_MALI_32[4] = {32, 1, 8, 1};
 
 typedef struct {
 	const uint32_t *spv;
@@ -486,6 +497,8 @@ typedef struct {
 	int				block_elems;
 	int				q8k;
 	int				tile_cols;
+	const uint32_t *m1_spv;
+	size_t			m1_len;
 } vk_repacked_def;
 
 static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
@@ -511,7 +524,9 @@ static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
 	{shader_matmul_iq4_xs_repacked_iq_spv, sizeof(shader_matmul_iq4_xs_repacked_iq_spv),
 	 "matmul_iq4_xs_repacked_iq", shader_matmul_iq4_xs_repacked_iq_tile_spv,
 	 sizeof(shader_matmul_iq4_xs_repacked_iq_tile_spv), shader_matvec_iq4_xs_repacked_iq_spv,
-	 sizeof(shader_matvec_iq4_xs_repacked_iq_spv), GGML_TYPE_IQ4_XS_REPACKED, 256, 1, 32},
+	 sizeof(shader_matvec_iq4_xs_repacked_iq_spv), GGML_TYPE_IQ4_XS_REPACKED, 256, 1, 32,
+	 shader_matmul_iq4_xs_repacked_iq_tile_m1_spv,
+	 sizeof(shader_matmul_iq4_xs_repacked_iq_tile_m1_spv)},
 	{shader_matmul_iq2_xxs_repacked_iq_spv, sizeof(shader_matmul_iq2_xxs_repacked_iq_spv),
 	 "matmul_iq2_xxs_repacked_iq", shader_matmul_iq2_xxs_repacked_iq_tile_spv,
 	 sizeof(shader_matmul_iq2_xxs_repacked_iq_tile_spv), NULL, 0, GGML_TYPE_IQ2_XXS_REPACKED, 256,
@@ -970,7 +985,6 @@ static uint32_t find_memory_type(vk_priv *p, uint32_t type_bits, VkMemoryPropert
 }
 
 static void vk_suballoc_release(vk_priv *p, vk_buf *b) {
-	(void)p;
 	vk_suballoc_block *blk = b->sub_block;
 	VkDeviceSize	   lo  = b->sub_off;
 	int				   pos = 0;
@@ -1000,6 +1014,17 @@ static void vk_suballoc_release(vk_priv *p, vk_buf *b) {
 		memmove(blk->ranges + pos + 1, blk->ranges + pos + 2,
 				(size_t)(blk->n_ranges - pos - 2) * sizeof(*blk->ranges));
 		blk->n_ranges--;
+	}
+	if (blk->n_ranges == 1 && blk->ranges[0].off == 0 && blk->ranges[0].size == blk->size) {
+		vk_suballoc_block **pp = &p->sub_blocks;
+		while (*pp && *pp != blk)
+			pp = &(*pp)->next;
+		if (*pp)
+			*pp = blk->next;
+		vkFreeMemory(p->dev, blk->mem, NULL);
+		xfree(blk->ranges);
+		xfree(blk);
+		b->sub_block = NULL;
 	}
 }
 
@@ -1187,6 +1212,7 @@ static void vk_free_buffer(vk_priv *p, vk_buf *b) {
 }
 
 static status_code vk_flush(vk_priv *p);
+static void		   vk_drain_gpu(vk_priv *p);
 static status_code vk_ensure_token_regs(vk_priv *p);
 
 static void vk_queue_desc_free(vk_priv *p, VkDescriptorSet set) {
@@ -1417,6 +1443,7 @@ static status_code vk_ring_begin(vk_priv *p, int idx) {
 	r->recording				= 1;
 	r->has_work					= 0;
 	r->submitted				= 0;
+	r->stages					= 0;
 	p->cmd						= r->cmd;
 	p->cmd_recording			= 1;
 	p->pending_dispatches		= 0;
@@ -1465,6 +1492,7 @@ static void vk_ring_invalidate(vk_priv *p, int idx) {
 	r->recording			= 0;
 	r->has_work				= 0;
 	r->submitted			= 0;
+	r->stages				= 0;
 	p->prof.n_rec[idx]		= 0;
 	p->prof.reset_done[idx] = 0;
 	if (p->cmd == r->cmd) {
@@ -1525,10 +1553,19 @@ static status_code vk_ring_submit(vk_priv *p, int idx, int wait_now) {
 		p->timeline_value++;
 		r->signal_value = p->timeline_value;
 
-		uint64_t					  wait_value = p->last_signal_value;
-		uint32_t					  wait_count = wait_value > 0 ? 1u : 0u;
-		VkPipelineStageFlags		  wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-		VkTimelineSemaphoreSubmitInfo tsi		 = {
+		uint64_t			 wait_value = p->last_signal_value;
+		uint32_t			 wait_count = wait_value > 0 ? 1u : 0u;
+		VkPipelineStageFlags wait_stage;
+		if ((r->stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+			(r->stages & VK_PIPELINE_STAGE_TRANSFER_BIT))
+			wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		else if (r->stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+			wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		else if (r->stages & VK_PIPELINE_STAGE_TRANSFER_BIT)
+			wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		else
+			wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		VkTimelineSemaphoreSubmitInfo tsi = {
 			.sType					   = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
 			.signalSemaphoreValueCount = 1,
 			.pSignalSemaphoreValues	   = &r->signal_value,
@@ -1850,56 +1887,47 @@ static inline uint32_t vk_dirty_index(VkBuffer buf) {
 
 static void vk_dirty_clear(vk_priv *p) {
 	memset(p->dirty_table, 0, sizeof(p->dirty_table));
+	memset(p->dirty_off, 0, sizeof(p->dirty_off));
+	memset(p->dirty_size, 0, sizeof(p->dirty_size));
 	p->dirty_count = 0;
 	vk_reads_clear(p);
 }
 
-static int vk_dirty_lookup(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	= vk_dirty_index(buf) & mask;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer s = p->dirty_table[(idx + i) & mask];
-		if (s == VK_NULL_HANDLE)
-			return 0;
-		if (s == buf)
-			return 1;
-	}
-	return 0;
+static void vk_dirty_global_barrier(vk_priv *p) {
+	VkMemoryBarrier barrier = {
+		.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+	};
+	p->stats.barriers++;
+	vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	vk_dirty_clear(p);
 }
 
-static void vk_dirty_insert(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask	 = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	 = vk_dirty_index(buf) & mask;
-	uint32_t	   reuse = VK_DIRTY_TABLE_SIZE;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer *s = &p->dirty_table[(idx + i) & mask];
-		if (*s == buf)
-			return;
-		if (*s == VK_NULL_HANDLE) {
-			if (reuse < VK_DIRTY_TABLE_SIZE)
-				s = &p->dirty_table[reuse];
-			*s = buf;
-			p->dirty_count++;
-			return;
-		}
-		if (*s == (VkBuffer)0x1 && reuse == VK_DIRTY_TABLE_SIZE)
-			reuse = (idx + i) & mask;
+static int vk_dirty_find(vk_priv *p, VkBuffer buf) {
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	return p->dirty_table[at] == buf ? (int)at : -1;
+}
+
+static void vk_dirty_insert(vk_priv *p, VkBuffer buf, VkDeviceSize off, VkDeviceSize size) {
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	if (p->dirty_table[at] != VK_NULL_HANDLE && p->dirty_table[at] != buf)
+		vk_dirty_global_barrier(p);
+	if (p->dirty_table[at] != buf) {
+		p->dirty_table[at] = buf;
+		p->dirty_count++;
 	}
+	p->dirty_off[at]  = off;
+	p->dirty_size[at] = size;
 }
 
 static void vk_dirty_remove(vk_priv *p, VkBuffer buf) {
-	const uint32_t mask = VK_DIRTY_TABLE_SIZE - 1;
-	uint32_t	   idx	= vk_dirty_index(buf) & mask;
-	for (uint32_t i = 0; i < VK_DIRTY_TABLE_SIZE; i++) {
-		VkBuffer *s = &p->dirty_table[(idx + i) & mask];
-		if (*s == VK_NULL_HANDLE)
-			return;
-		if (*s == buf) {
-			*s = (VkBuffer)0x1;
-			p->dirty_count--;
-			return;
-		}
-	}
+	uint32_t at = vk_dirty_index(buf) & (VK_DIRTY_TABLE_SIZE - 1);
+	if (p->dirty_table[at] != buf)
+		return;
+	p->dirty_table[at] = VK_NULL_HANDLE;
+	p->dirty_count--;
 }
 
 static inline uint64_t vk_desc_hash(const VkBuffer *bufs, const VkDeviceSize *offs, int n_bufs) {
@@ -1911,24 +1939,28 @@ static inline uint64_t vk_desc_hash(const VkBuffer *bufs, const VkDeviceSize *of
 	return h;
 }
 
-static void vk_dirty_add(vk_priv *p, const VkBuffer *bufs, int n_bufs, uint32_t write_mask) {
+static void vk_dirty_add(vk_priv *p, const VkBuffer *bufs, const VkDeviceSize *offs,
+						 const VkDeviceSize *ranges, int n_bufs, uint32_t write_mask) {
 	for (int i = 0; i < n_bufs; i++) {
 		if (!(write_mask & (1u << i)))
 			continue;
-		if (p->dirty_count >= VK_DIRTY_MAX) {
-			VkMemoryBarrier barrier = {
-				.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-				.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-			};
-			p->stats.barriers++;
-			vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-								 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0,
-								 NULL);
-			vk_dirty_clear(p);
+		if (p->dirty_count >= VK_DIRTY_MAX)
+			vk_dirty_global_barrier(p);
+		VkDeviceSize off  = offs ? offs[i] : 0;
+		VkDeviceSize size = ranges ? ranges[i] : VK_WHOLE_SIZE;
+		int			 at	  = vk_dirty_find(p, bufs[i]);
+		if (at < 0) {
+			vk_dirty_insert(p, bufs[i], off, size);
+			continue;
 		}
-		if (!vk_dirty_lookup(p, bufs[i]))
-			vk_dirty_insert(p, bufs[i]);
+		if (p->dirty_size[at] == VK_WHOLE_SIZE || size == VK_WHOLE_SIZE) {
+			p->dirty_off[at]  = 0;
+			p->dirty_size[at] = VK_WHOLE_SIZE;
+			continue;
+		}
+		VkDeviceSize end  = MAX(p->dirty_off[at] + p->dirty_size[at], off + size);
+		p->dirty_off[at]  = MIN(p->dirty_off[at], off);
+		p->dirty_size[at] = end - p->dirty_off[at];
 	}
 }
 
@@ -2016,7 +2048,8 @@ static status_code vk_dispatch_ex(vk_priv *p, vk_pipeline_set *ps, vk_buf **bufs
 		VkBufferMemoryBarrier bars[VK_MAX_BINDINGS];
 		int					  nbar = 0;
 		for (int i = 0; i < n_bufs; i++) {
-			if (!vk_dirty_lookup(p, key[i]))
+			int at = vk_dirty_find(p, key[i]);
+			if (at < 0)
 				continue;
 			bars[nbar++] = (VkBufferMemoryBarrier){
 				.sType				 = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -2025,8 +2058,8 @@ static status_code vk_dispatch_ex(vk_priv *p, vk_pipeline_set *ps, vk_buf **bufs
 				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.buffer				 = key[i],
-				.offset				 = 0,
-				.size				 = VK_WHOLE_SIZE,
+				.offset				 = p->dirty_off[at],
+				.size				 = p->dirty_size[at],
 			};
 			vk_dirty_remove(p, key[i]);
 		}
@@ -2189,10 +2222,11 @@ have_set:;
 
 	int pq = vk_prof_begin(p, ps->name);
 	vkCmdDispatch(p->cmd, groups_x, groups_y, 1);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	vk_prof_end(p, pq);
 	p->stats.dispatches++;
 
-	vk_dirty_add(p, key, n_bufs, write_mask);
+	vk_dirty_add(p, key, key_offs, ranges, n_bufs, write_mask);
 	for (int i = 0; i < n_bufs; i++)
 		if (!((write_mask >> i) & 1u))
 			vk_reads_add(p, key[i]);
@@ -2308,6 +2342,10 @@ static void vk_qcore_init(vk_priv *p) {
 				vk_create_pipeline(p, VK_RP_DEFS[i].mv_spv, VK_RP_DEFS[i].mv_len, 4, 16,
 								   &p->p_rp_mv[i]) == OK)
 				p->p_rp_mv[i].name = VK_RP_DEFS[i].name;
+			if (VK_RP_DEFS[i].m1_spv &&
+				vk_create_pipeline(p, VK_RP_DEFS[i].m1_spv, VK_RP_DEFS[i].m1_len, 4, 16,
+								   &p->p_rp_m1[i]) == OK)
+				p->p_rp_m1[i].name = VK_RP_DEFS[i].name;
 		}
 	}
 	p->qcore_ok = 0;
@@ -2376,15 +2414,37 @@ static void vk_qcore_init(vk_priv *p) {
 		[VQ_Q5_0] = VQ_MM_RP(q5_0, "q5_0"), [VQ_Q5_1] = VQ_MM_RP(q5_1, "q5_1"),
 		[VQ_Q8_0] = VQ_MM_RP(q8_0, "q8_0"), [VQ_IQ4_NL] = VQ_MM_RP(iq4_nl, "iq4_nl"),
 	};
+	static const struct {
+		const uint32_t *spv;
+		size_t			len;
+		const char	   *name;
+	} MVRQ[VQ_MM_COUNT] = {
+		[VQ_Q4_0]	= {shader_matvec_qcore_rows_q4_0_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_q4_0_repacked_spv), "q4_0_rows"},
+		[VQ_Q4_1]	= {shader_matvec_qcore_rows_q4_1_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_q4_1_repacked_spv), "q4_1_rows"},
+		[VQ_Q5_0]	= {shader_matvec_qcore_rows_q5_0_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_q5_0_repacked_spv), "q5_0_rows"},
+		[VQ_Q5_1]	= {shader_matvec_qcore_rows_q5_1_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_q5_1_repacked_spv), "q5_1_rows"},
+		[VQ_Q8_0]	= {shader_matvec_qcore_rows_q8_0_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_q8_0_repacked_spv), "q8_0_rows"},
+		[VQ_IQ4_NL] = {shader_matvec_qcore_rows_iq4_nl_repacked_spv,
+					   sizeof(shader_matvec_qcore_rows_iq4_nl_repacked_spv), "iq4_nl_rows"},
+	};
 	for (int t = 0; t < VQ_COUNT; t++) {
 		if (!MVRP[t].spv)
 			continue;
 		for (int c = 0; c < 2; c++) {
-			const uint32_t *spec = p->caps.is_mali
-									   ? (c == 0 ? VQ_MV_FAM0_SPEC_MALI : VQ_MV_SPEC_MALI[c])
-									   : (c == 0 ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c]);
-			const uint32_t *spv	 = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].spv_c1 : MVRP[t].spv;
-			size_t			len	 = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].len_c1 : MVRP[t].len;
+			int				k_low = t == VQ_Q4_K || t == VQ_Q5_K;
+			const uint32_t *spec =
+				p->caps.is_mali
+					? (c == 0 ? ((t == VQ_Q8_0 || t == VQ_Q4_K) ? VQ_MV_FAM0_SPEC_MALI_32
+																: VQ_MV_FAM0_SPEC_MALI)
+							  : (k_low ? VQ_MV_SPEC_MALI_K[c] : VQ_MV_SPEC_MALI[c]))
+					: (c == 0 ? VQ_MV_FAM0_SPEC : (k_low ? VQ_MV_SPEC_K[c] : VQ_MV_SPEC[c]));
+			const uint32_t *spv = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].spv_c1 : MVRP[t].spv;
+			size_t			len = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].len_c1 : MVRP[t].len;
 			if (vk_create_pipeline_spec(p, spv, len, MVRP[t].nbufs ? MVRP[t].nbufs : 4, 16, spec,
 										sizeof(VQ_MV_SPEC[0]), &p->p_qmv_rp[t][c]) != OK)
 				return;
@@ -2398,8 +2458,15 @@ static void vk_qcore_init(vk_priv *p) {
 			return;
 		p->p_qmm_rp[t].name = MMRP[t].name;
 	}
-	if (vk_create_pipeline(p, shader_q_matmul_m16_iq4_nl_spv, shader_q_matmul_m16_iq4_nl_spv_len, 4,
-						   16, &p->p_qmm_iq4_m16) == OK)
+	for (int t = 0; t < VQ_MM_COUNT; t++) {
+		if (!MVRQ[t].spv)
+			continue;
+		if (vk_create_pipeline(p, MVRQ[t].spv, MVRQ[t].len, 4, 16, &p->p_qcore_rows[t]) == OK)
+			p->p_qcore_rows[t].name = MVRQ[t].name;
+	}
+	uint32_t m16_tile = 16u;
+	if (vk_create_pipeline_spec(p, shader_q_matmul_iq4_nl_spv, shader_q_matmul_iq4_nl_spv_len, 4,
+								16, &m16_tile, sizeof(m16_tile), &p->p_qmm_iq4_m16) == OK)
 		p->p_qmm_iq4_m16.name = "q_matmul_m16_iq4_nl";
 	if (vk_create_pipeline(p, shader_matmul_iq2s_tile_spv, shader_matmul_iq2s_tile_spv_len, 5, 16,
 						   &p->p_iq2s_tile) == OK)
@@ -2707,6 +2774,7 @@ static status_code vk_init(backend *self, int device_index) {
 	p->caps.unified_memory = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
 							 props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
 	self->mem.access	   = BACKEND_MEM_NATIVE;
+	self->caps |= BCAP_MEM_BANDWIDTH;
 	if (p->caps.unified_memory) {
 		self->caps |= BCAP_UNIFIED_MEMORY;
 		self->mem.alloc	   = BACKEND_MEM_NATIVE | BACKEND_MEM_HOST_PTR;
@@ -2971,6 +3039,8 @@ static status_code vk_init(backend *self, int device_index) {
 
 	VK_CREATE_BATCH_MATMUL_FIELD(q8_0, matmul_q8_0, 4, 24, spec_matmul);
 
+	VK_CREATE_BATCH_MATMUL_FIELD(q3_k, matmul_q3_k, 4, 24, spec_matmul_kquant);
+
 	VK_CREATE_BATCH_MATMUL_FIELD(q4_k, matmul_q4_k, 4, 24, spec_matmul_kquant);
 	VK_CREATE_BATCH_MATMUL_DUAL(q4_k, matmul_q4_k, 5, 24, spec_matmul_kquant);
 
@@ -3093,14 +3163,17 @@ static void vk_free(backend *self) {
 			vk_destroy_pipeline(p, &p->p_rp[i]);
 			vk_destroy_pipeline(p, &p->p_rp_tile[i]);
 			vk_destroy_pipeline(p, &p->p_rp_mv[i]);
+			vk_destroy_pipeline(p, &p->p_rp_m1[i]);
 		}
 		for (int i = 0; i < VK_NN_COUNT; i++)
 			vk_destroy_pipeline(p, &p->p_nn[i]);
 		for (int i = 0; i < VQ_COUNT; i++)
 			for (int c = 0; c < 2; c++)
 				vk_destroy_pipeline(p, &p->p_qmv_rp[i][c]);
-		for (int i = 0; i < VQ_MM_COUNT; i++)
+		for (int i = 0; i < VQ_MM_COUNT; i++) {
 			vk_destroy_pipeline(p, &p->p_qmm_rp[i]);
+			vk_destroy_pipeline(p, &p->p_qcore_rows[i]);
+		}
 		for (int i = 0; i < VK_QCORE_PIPES; i++)
 			vk_destroy_pipeline(p, vk_qcore_pipe(p, i));
 		for (int i = 0; i < 2; i++) {
@@ -3272,11 +3345,13 @@ static vk_buf *vk_scratch_pool_take(vk_priv *p, size_t size, int *slot_out) {
 	if (best < 0)
 		return NULL;
 	vk_buf *b = p->scratch_pool[best];
+	vk_invalidate_desc_cache_for_buf(p, b->buf);
 	if (slot_out)
 		*slot_out = best;
 	p->scratch_pool[best]		= p->scratch_pool[p->scratch_pool_count - 1];
 	p->scratch_pool_sizes[best] = p->scratch_pool_sizes[p->scratch_pool_count - 1];
 	p->scratch_pool_count--;
+	p->scratch_pool_bytes -= p->scratch_pool_sizes[best];
 	return b;
 }
 
@@ -3336,6 +3411,12 @@ static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *d
 			return rs;
 		VkBufferCopy copy = {.srcOffset = p->wbatch_off, .dstOffset = off, .size = len};
 		vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, dst->buf, 1, &copy);
+		p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+		p->wbatch_off += len;
+		p->wbatch_count++;
+		p->ring[p->ring_cur].has_work = 1;
+	}
+	if (p->wbatch_count) {
 		VkMemoryBarrier wbar = {
 			.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3343,9 +3424,6 @@ static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *d
 		};
 		vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 							 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wbar, 0, NULL, 0, NULL);
-		p->wbatch_off += len;
-		p->wbatch_count++;
-		p->ring[p->ring_cur].has_work = 1;
 	}
 	return OK;
 }
@@ -3512,9 +3590,12 @@ static void vk_buffer_free(backend *self, buffer *buf) {
 	}
 	vk_buf *b = as_vkbuf(buf);
 
-	if (p->scratch_pool_count < VK_SCRATCH_POOL_CAP) {
+	if (p->scratch_pool_count < VK_SCRATCH_POOL_CAP &&
+		p->scratch_pool_bytes + b->size <= VK_SCRATCH_POOL_MAX_BYTES) {
+		vk_invalidate_desc_cache_for_buf(p, b->buf);
 		p->scratch_pool[p->scratch_pool_count]		 = b;
 		p->scratch_pool_sizes[p->scratch_pool_count] = b->size;
+		p->scratch_pool_bytes += b->size;
 		p->scratch_pool_count++;
 		buf->handle = NULL;
 		buf->size	= 0;
@@ -3602,6 +3683,7 @@ static status_code vk_buffer_alloc_from_host(backend *self, const void *host_dat
 		memcpy(p->staging_buf.mapped + p->wbatch_off, host_data, size);
 		VkBufferCopy copy = {.srcOffset = p->wbatch_off, .dstOffset = 0, .size = size};
 		vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, b->buf, 1, &copy);
+		p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 		VkMemoryBarrier wbar = {
 			.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3924,9 +4006,16 @@ static status_code vk_buffer_upload(backend *self, buffer *buf, const void *host
 	if (p->device_lost)
 		return ERR_INTERNAL;
 
-	status_code fs = vk_flush(p);
+	status_code fs = vk_wbatch_flush(p);
 	if (fs != OK)
 		return fs;
+
+	vk_ring_slot *r = &p->ring[p->ring_cur];
+	if (!r->recording) {
+		status_code bs = vk_ring_begin(p, p->ring_cur);
+		if (bs != OK)
+			return bs;
+	}
 
 	status_code s = vk_ensure_staging_cap(p, size);
 	if (s != OK)
@@ -3937,6 +4026,8 @@ static status_code vk_buffer_upload(backend *self, buffer *buf, const void *host
 
 	VkBufferCopy copy = {.dstOffset = off, .size = size};
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, vb->buf, 1, &copy);
+	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	r->has_work				 = 1;
 	p->staging_read_recorded = 1;
 	return vk_run_cmd(p);
 }
@@ -3980,6 +4071,7 @@ static status_code vk_buf_download_raw(backend *self, vk_buf *vb, size_t off, vo
 
 	VkBufferCopy copy = {.srcOffset = off, .size = size};
 	vkCmdCopyBuffer(p->cmd, vb->buf, p->staging_buf.buf, 1, &copy);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 	status_code rs = vk_run_cmd_sync(p);
 	if (rs != OK)
@@ -4015,6 +4107,7 @@ static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
 	}
 	p->stream_seq++;
 	vkCmdFillBuffer(p->cmd, b->buf, 0, VK_WHOLE_SIZE, value);
+	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	r->has_work = 1;
 	return vk_run_cmd_sync(p);
 }
@@ -4590,6 +4683,7 @@ static status_code vk_kv_export(backend *self, const buffer *k, const buffer *v,
 	vkCmdCopyBuffer(p->cmd, r.kb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 0);
 	vkCmdCopyBuffer(p->cmd, r.vb->buf, p->staging_buf.buf, (uint32_t)n_active, regions);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	xfree(regions);
 
 	s = vk_run_cmd_sync(p);
@@ -4646,6 +4740,7 @@ static status_code vk_kv_import(backend *self, buffer *k, buffer *v, int layer, 
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.kb->buf, (uint32_t)n_active, regions);
 	vk_kv_range_regions(&r, side, regions, 1);
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, r.vb->buf, (uint32_t)n_active, regions);
+	p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	xfree(regions);
 	p->staging_read_recorded = 1;
 	return vk_run_cmd(p);
@@ -4779,12 +4874,12 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		uint32_t type;
 		int		 shader;
 	} embd_types[] = {
-		{GGML_TYPE_F32, 0},		 {GGML_TYPE_F16, 1},	  {GGML_TYPE_Q4_0, 2},
-		{GGML_TYPE_Q4_1, 3},	 {GGML_TYPE_Q5_0, 6},	  {GGML_TYPE_Q5_1, 7},
-		{GGML_TYPE_Q8_0, 8},	 {GGML_TYPE_Q4_K, 12},	  {GGML_TYPE_Q5_K, 13},
-		{GGML_TYPE_Q6_K, 14},	 {GGML_TYPE_IQ4_NL, 20},  {GGML_TYPE_IQ3_S, 21},
-		{GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18}, {GGML_TYPE_IQ2_S, 22},
-		{GGML_TYPE_IQ4_XS, 23},	 {GGML_TYPE_BF16, 30},
+		{GGML_TYPE_F32, 0},	   {GGML_TYPE_F16, 1},		{GGML_TYPE_Q4_0, 2},
+		{GGML_TYPE_Q4_1, 3},   {GGML_TYPE_Q5_0, 6},		{GGML_TYPE_Q5_1, 7},
+		{GGML_TYPE_Q8_0, 8},   {GGML_TYPE_Q3_K, 11},	{GGML_TYPE_Q4_K, 12},
+		{GGML_TYPE_Q5_K, 13},  {GGML_TYPE_Q6_K, 14},	{GGML_TYPE_IQ4_NL, 20},
+		{GGML_TYPE_IQ3_S, 21}, {GGML_TYPE_IQ2_XXS, 16}, {GGML_TYPE_IQ3_XXS, 18},
+		{GGML_TYPE_IQ2_S, 22}, {GGML_TYPE_IQ4_XS, 23},	{GGML_TYPE_BF16, 30},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(embd_types); i++)
 		if (embd_types[i].type == tok_embd_type) {
@@ -5115,16 +5210,24 @@ static status_code vk_repacked_qcore_run(backend *self, uint32_t w_type, const b
 
 	vk_pipeline_set *ps;
 	uint32_t		 gx, gy;
-	if (t < VQ_MM_COUNT && m >= VK_QMM_MIN_M) {
+	if (p->caps.is_mali && t < VQ_MM_COUNT && t != VQ_Q8_0 && m == 1 &&
+		p->p_qcore_rows[t].pipeline) {
+		ps		 = &p->p_qcore_rows[t];
+		int rows = t == VQ_IQ4_NL ? 64 : (t == VQ_Q5_1 ? 32 : 16);
+		gx		 = (uint32_t)((n + rows - 1) / rows);
+		gy		 = 1u;
+	} else if (t < VQ_MM_COUNT && m >= VK_QMM_MIN_M) {
 		ps = &p->p_qmm_rp[t];
 		gx = (uint32_t)((m + 63) / 64);
 		gy = (uint32_t)((n + 63) / 64);
 	} else {
-		int c	 = m == 1 ? 0 : 1;
-		int rows = c == 0 ? 8 : (int)VQ_MV_SPEC[c][2];
-		ps		 = &p->p_qmv_rp[t][c];
-		gx		 = (uint32_t)((n + rows - 1) / rows);
-		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][1] - 1) / (int)VQ_MV_SPEC[c][1]);
+		int c	  = m == 1 ? 0 : 1;
+		int k_low = t == VQ_Q4_K || t == VQ_Q5_K;
+		int rows  = c == 0 ? 8 : (int)VQ_MV_SPEC[c][2];
+		int cols  = c == 0 ? 1 : (k_low ? 3 : (int)VQ_MV_SPEC[c][1]);
+		ps		  = &p->p_qmv_rp[t][c];
+		gx		  = (uint32_t)((n + rows - 1) / rows);
+		gy		  = (uint32_t)((m + cols - 1) / cols);
 	}
 	return vk_dispatch_ex(p, ps, bufs, offs, NULL, ps->n_bindings, push, sizeof(push), gx, gy,
 						  1u << 2);
@@ -5153,6 +5256,8 @@ static int vk_mmf_index(uint32_t w_type) {
 static int vk_mmf_usable(vk_priv *p, uint32_t w_type, int k, int m) {
 	int idx = vk_mmf_index(w_type);
 	if (idx < 0 || m < VK_QMM_MIN_M || !p->p_mmf[idx].pipeline)
+		return 0;
+	if (w_type == GGML_TYPE_IQ2_XXS || w_type == GGML_TYPE_IQ3_XXS || w_type == GGML_TYPE_IQ3_S)
 		return 0;
 	if (p->caps.is_mali && idx >= 3 && idx <= 6)
 		return 0;
@@ -5222,6 +5327,18 @@ static status_code vk_repacked_run(backend *self, const buffer *w, uint32_t w_ty
 	vk_buf		 *bufs[4] = {as_vkbuf(w), as_vkbuf(x), as_vkbuf(y),
 							 residual ? as_vkbuf(residual) : vk_dummy_buf(p)};
 	VkDeviceSize  offs[4] = {w->offset, x->offset, y->offset, residual ? residual->offset : 0};
+	if (VK_RP_DEFS[idx].q8k && m == 1 && p->p_rp_m1[idx].pipeline && p->qcore_ok &&
+		p->p_q8_quant[1].pipeline && k % 256 == 0) {
+		status_code qs = vk_qcore_quantize(self, 1, x, NULL, -1, k, m);
+		if (qs == OK) {
+			vk_buf		*tbufs[4] = {as_vkbuf(w), as_vkbuf(&p->xq_buf[1]), as_vkbuf(y),
+									 residual ? as_vkbuf(residual) : vk_dummy_buf(p)};
+			VkDeviceSize toffs[4] = {w->offset, p->xq_buf[1].offset, y->offset,
+									 residual ? residual->offset : 0};
+			return vk_dispatch_ex(p, &p->p_rp_m1[idx], tbufs, toffs, NULL, 4, push, sizeof(push),
+								  1u, (uint32_t)((n + 127) / 128), 1u << 2);
+		}
+	}
 	if (VK_RP_DEFS[idx].q8k && m == 1 && p->p_rp_mv[idx].pipeline && p->qcore_ok &&
 		p->p_q8_quant[1].pipeline && k % 256 == 0) {
 		status_code qs = vk_qcore_quantize(self, 1, x, NULL, -1, k, m);
@@ -6868,6 +6985,7 @@ static vk_pipeline_set *vk_matmul_batch_pipeline(vk_priv *p, uint32_t w_type, in
 		 offsetof(vk_priv, p_matmul_f16_wide_batch)},
 		{GGML_TYPE_BF16, offsetof(vk_priv, p_matmul_bf16_batch),
 		 offsetof(vk_priv, p_matmul_bf16_wide_batch)},
+		{GGML_TYPE_Q3_K, offsetof(vk_priv, p_matmul_q3_k_batch), 0},
 		{GGML_TYPE_Q4_K, offsetof(vk_priv, p_matmul_q4_k_batch), 0},
 		{GGML_TYPE_Q5_K, offsetof(vk_priv, p_matmul_q5_k_batch), 0},
 		{GGML_TYPE_Q6_K, offsetof(vk_priv, p_matmul_q6_k_batch), 0},

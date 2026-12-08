@@ -1,4 +1,5 @@
 #include "test_core.h"
+#include "test_synth_gguf.h"
 
 #include <stdarg.h>
 #include <unistd.h>
@@ -932,40 +933,28 @@ const test_device *test_find_device(const test_device *devs, int n, const char *
 	return NULL;
 }
 
-const test_device *test_default_reference(const test_device *devs, int n) {
-	for (int i = 0; i < n; i++)
-		if (strcmp(devs[i].backend, "cpu_scalar") == 0)
-			return &devs[i];
-	for (int i = 0; i < n; i++)
-		if (strcmp(devs[i].backend, "cpu") == 0)
-			return &devs[i];
-	return n > 0 ? &devs[0] : NULL;
-}
-
-int test_device_priority(const test_device *d) {
-	backend_info infos[BACKEND_MAX];
-	int			 n = backend_list(infos, BACKEND_MAX);
-	for (int i = 0; i < n; i++)
-		if (strcmp(infos[i].name, d->backend) == 0)
-			return infos[i].priority;
-	return -1;
-}
-
 status_code test_device_create(const test_device *d, backend **out) {
 	return backend_create(d->backend, d->index, out);
+}
+
+backend *test_reference_create(const test_device *devs, int n_devs) {
+	const test_device *d   = test_find_device(devs, n_devs, TEST_REFERENCE_DEVICE);
+	backend			  *ref = NULL;
+	if (!d || test_device_create(d, &ref) != OK)
+		return NULL;
+	return ref;
 }
 
 void usage(const char *prog) {
 	fprintf(
 		stderr,
 		"Usage:\n"
-		"  %s [--all | <device>...]        per-op validation: device(s) vs default reference\n"
-		"  %s <ref> <device>...            device-vs-device: <ref> is the reference\n"
+		"  %s [--all | <device>...]        per-op validation: device(s) vs cpu_scalar0\n"
 		"  %s --bench [matmul|attn|dequant|tok|e2e|all] [--all | <device>]   benchmarks\n"
-		"  %s --archs [--all | [<ref>] <device>...]  per-architecture cross-device check\n"
+		"  %s --archs [--all | <device>...]  all-architecture and all-quant cross-device sweep\n"
 		"\n"
 		"Modes:\n"
-		"  (default)    per-op correctness (each op vs reference) plus combined-op tests\n"
+		"  (default)    per-op correctness (each op vs cpu_scalar0) plus combined-op tests\n"
 		"               (single layer, multi-layer prefill, decode chains, and a full\n"
 		"               prompt-processing + %d-token generation sweep across "
 		"architectures) --\n"
@@ -974,20 +963,20 @@ void usage(const char *prog) {
 		"  --bench      matmul GFLOPS | attention latency | dequant throughput |\n"
 		"               tokenizer throughput | end-to-end tok/s | memory bandwidth\n"
 		"               (pick: matmul attn dequant tok e2e mem all)\n"
-		"  --archs      fabricate a GGUF per architecture, run prefill + decode on two\n"
-		"               devices and report where and by how much they diverge\n"
+		"  --archs      fabricate a GGUF for every architecture and quant, run prefill +\n"
+		"               decode against cpu_scalar0, and print a final sweep table\n"
 		"\n"
 		"Options:\n"
-		"  --all              run against every available device\n"
+		"  --all              run against every available device except cpu_scalar0\n"
 		"  --n-prefill N      override prefill token count (archs mode, e2e bench)\n"
 		"  --n-decode  N      override decode token count (archs mode, e2e bench)\n"
 		"  --arch NAME        restrict --archs to one architecture (repeatable)\n"
-		"  --quant TYPE       store fabricated weights as TYPE (f32 f16 bf16 q4_0 q4_1 q5_0 q5_1\n"
-		"                     q8_0 iq4_nl q3_k q4_k q5_k q6_k iq4_xs iq3_s iq3_xxs iq2_xxs iq2_s)\n"
+		"  --quant TYPE       restrict --archs to one quant (repeatable; default: all)\n"
+		"                     choose from: %s\n"
 		"  -h, --help         this message\n"
 		"\n"
 		"Available devices: ",
-		prog, prog, prog, prog, ARCH_GENERATE_N_DECODE);
+		prog, prog, prog, ARCH_GENERATE_N_DECODE, tsg_quant_names());
 	test_device devs[TEST_MAX_DEVICES];
 	int			n = test_enum_devices(devs, TEST_MAX_DEVICES);
 	for (int i = 0; i < n; i++)

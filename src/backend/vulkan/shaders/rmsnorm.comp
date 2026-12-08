@@ -189,7 +189,7 @@ void main() {
 		}
 		xq[dst + 8u]  = floatBitsToUint(f32_to_f16_to_f32(d));
 		xq[dst + 9u]  = floatBitsToUint(f32_to_f16_to_f32(d * float(sum)));
-		xq[dst + 10u] = 0u;
+		xq[dst + 10u] = uint(sum);
 		xq[dst + 11u] = 0u;
 	}
 #endif
