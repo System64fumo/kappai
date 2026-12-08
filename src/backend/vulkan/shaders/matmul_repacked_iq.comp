@@ -167,8 +167,8 @@ void main() {
 		s_iq4[gl_LocalInvocationID.x] = IQ4_XS_DEC[gl_LocalInvocationID.x];
 	barrier();
 #endif
-	uint n	 = uint(params.n);
-	uint k	 = uint(params.kb) * 32u;
+	uint n = uint(params.n);
+	uint k = uint(params.kb) * 32u;
 
 	precise float acc = 0.0;
 	for (uint tile_start = 0u; tile_start < k; tile_start += uint(TILE_K)) {

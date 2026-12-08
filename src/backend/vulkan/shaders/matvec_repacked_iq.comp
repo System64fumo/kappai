@@ -43,8 +43,8 @@ shared int	 s_iq4[16];
 #include "iq_decode.glsl"
 
 void main() {
-	uint  tid  = gl_LocalInvocationID.x;
-	uint  t	   = tid & 31u;
+	uint tid = gl_LocalInvocationID.x;
+	uint t	 = tid & 31u;
 #ifdef IQ4_XS
 	if (tid < 16u)
 		s_iq4[tid] = IQ4_XS_DEC[tid];

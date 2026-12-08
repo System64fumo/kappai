@@ -690,15 +690,15 @@ void main() {
 #ifdef REPACKED
 	rp_init();
 #endif
-	uint tid   = gl_LocalInvocationID.x;
-	uint t	   = tid & 31u;
-	uint row   = gl_WorkGroupID.x * 8u + (tid >> 5u);
-	uint n	   = uint(pc.n);
-	uint kb	   = uint(pc.kb);
-	uint qd	   = t & 3u;
-	uint eb	   = elem_base(qd);
+	uint tid	 = gl_LocalInvocationID.x;
+	uint t		 = tid & 31u;
+	uint row	 = gl_WorkGroupID.x * 8u + (tid >> 5u);
+	uint n		 = uint(pc.n);
+	uint kb		 = uint(pc.kb);
+	uint qd		 = t & 3u;
+	uint eb		 = elem_base(qd);
 	uint row_eff = min(row, n - 1u);
-	uint rbase   = row_base(row_eff, kb);
+	uint rbase	 = row_base(row_eff, kb);
 
 	float acc = 0.0;
 	for (uint sb = t >> 2u; sb < kb; sb += 8u) {

@@ -1096,7 +1096,7 @@ void main() {
 	precise float lane[16];
 	for (int l = 0; l < 16; l++)
 		lane[l] = 0.0;
-	bool		  valid0 = (int(i) < params.n0);
+	bool valid0 = (int(i) < params.n0);
 
 	for (int tile_start = 0; tile_start < k; tile_start += TILE_K) {
 		int tile_end = min(tile_start + TILE_K, k);
@@ -1128,20 +1128,20 @@ void main() {
 					int	 sc = int((sw >> uint((g & 3) * 8)) & 0xFFu);
 					sc		= sc >= 128 ? sc - 256 : sc;
 					sc -= 32;
-					int	 n_iter = g / 8;
-					int	 j		= (g % 8) / 2;
-					int	 sub	= g & 1;
-					uint qbase	= block_off + 32u + uint(n_iter * 32 + sub * 16);
-					uint hbase	= block_off + uint(sub * 16);
-					uint mask	= 1u << uint(j + 4 * n_iter);
-					float dl	= d * float(sc);
+					int	  n_iter = g / 8;
+					int	  j		 = (g % 8) / 2;
+					int	  sub	 = g & 1;
+					uint  qbase	 = block_off + 32u + uint(n_iter * 32 + sub * 16);
+					uint  hbase	 = block_off + uint(sub * 16);
+					uint  mask	 = 1u << uint(j + 4 * n_iter);
+					float dl	 = d * float(sc);
 					for (int l = 0; l < 16; l++) {
 						uint qword = w0_read_u32(qbase + uint(l & ~3));
 						uint hword = w0_read_u32(hbase + uint(l & ~3));
 						int	 q3	   = int((qword >> uint((l & 3) * 8 + 2 * j)) & 3u);
 						int	 hb	   = int((hword >> uint((l & 3) * 8)) & 0xFFu);
 						int	 q	   = q3 - ((hb & int(mask)) != 0 ? 0 : 4);
-						lane[l] = fma(dl * float(q), x_shared[xbase + g * 16 + l], lane[l]);
+						lane[l]	   = fma(dl * float(q), x_shared[xbase + g * 16 + l], lane[l]);
 					}
 				}
 			}

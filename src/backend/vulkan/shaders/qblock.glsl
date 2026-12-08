@@ -43,8 +43,7 @@ uint kv4(uint q, uint shift) {
 void qblock_init() {
 #if defined(Q5_0) || defined(Q5_1)
 	for (uint i = gl_LocalInvocationIndex; i < 16u; i += gl_WorkGroupSize.x)
-		s_spread4[i] = ((i & 1u) << 4u) | ((i & 2u) << 11u) | ((i & 4u) << 18u) |
-					   ((i & 8u) << 25u);
+		s_spread4[i] = ((i & 1u) << 4u) | ((i & 2u) << 11u) | ((i & 4u) << 18u) | ((i & 8u) << 25u);
 #endif
 }
 #endif
@@ -127,6 +126,28 @@ void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out flo
 	wb	   = sub_bytes((q >> 4u) & 0x0F0F0F0Fu, 0x08080808u);
 #endif
 }
+
+#if defined(Q4_0) || defined(Q5_0)
+void load_wpart_row_u(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+					  out float mn) {
+	uint g = (row >> 3u) * uint(pc.kb) * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
+	uint r = row & 7u;
+	d	   = unpackHalf2x16(rp_w16(g + r * 2u)).x;
+	mn	   = 0.0;
+#if defined(Q4_0)
+	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
+	wa	   = q & 0x0F0F0F0Fu;
+	wb	   = (q >> 4u) & 0x0F0F0F0Fu;
+#else
+	uint qh = rp_w32(g + 16u + r * 4u);
+	uint q	= rp_w32(g + 48u + r * 16u + p * 4u);
+	wa		= q & 0x0F0F0F0Fu;
+	wb		= (q >> 4u) & 0x0F0F0F0Fu;
+	wa |= spread4((qh >> (4u * p)) & 0xFu);
+	wb |= spread4((qh >> (16u + 4u * p)) & 0xFu);
+#endif
+}
+#endif
 #endif
 
 #ifndef REPACKED

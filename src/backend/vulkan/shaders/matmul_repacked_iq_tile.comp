@@ -48,7 +48,7 @@ pc;
 
 shared uint	 s_xq[MAX_COLS * SX_WORDS];
 shared float s_dx[MAX_COLS];
-shared int	s_iq4[16];
+shared int	 s_iq4[16];
 
 #include "iq_decode.glsl"
 
@@ -207,8 +207,8 @@ void accum_q5k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 }
 
 void main() {
-	uint  tid	= gl_LocalInvocationID.x;
-	uint  row	= gl_WorkGroupID.y * ROWS + tid;
+	uint tid = gl_LocalInvocationID.x;
+	uint row = gl_WorkGroupID.y * ROWS + tid;
 #ifdef IQ4_XS
 	if (tid < 16u)
 		s_iq4[tid] = IQ4_XS_DEC[tid];
