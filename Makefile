@@ -119,14 +119,15 @@ TASK_CFLAGS := $(if $(HAVE_UCONTEXT),-DKAPPAI_TASK_UCONTEXT=1)
 objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
-                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/rpc/*.c \
-                       $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) $(SRC_DIR)/backend/backend.c \
-                       $(SRC_DIR)/backend/cpu/cpu_topology.c
+                       $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/tts/*.c \
+                       $(SRC_DIR)/rpc/*.c $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) \
+                       $(SRC_DIR)/backend/backend.c $(SRC_DIR)/backend/cpu/cpu_topology.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o $(OBJ_DIR)/server/toolcall.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))
 SERVER_OBJS    := $(call objs,$(wildcard $(SRC_DIR)/server/*.c))
 DIFFUSION_OBJS := $(call objs,$(wildcard $(SRC_DIR)/diffusion/cli/*.c))
+TTS_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tts/cli/*.c))
 RPC_SERVER_OBJS := $(call objs,$(wildcard $(SRC_DIR)/rpc/server/*.c))
 TUI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tui/*.c)) $(SERVER_SHARED)
 TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o \
@@ -451,12 +452,12 @@ $(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 
 endif
 
-.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server kappai-test kappai-monitor
+.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-monitor
 .PHONY: config help clean format tidy shader-check
 
 shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
 
-all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-rpc-server
+all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server
 backends: $(BACKEND_LIBS)
 libkappai: $(ENGINE)
 
@@ -472,6 +473,7 @@ $(eval $(call link_binary,kappai,$(TUI_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-cli,$(CLI_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-server,$(SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-diffusion,$(DIFFUSION_OBJS),$(PKG_LIBS)))
+$(eval $(call link_binary,kappai-tts,$(TTS_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
 
@@ -513,7 +515,7 @@ endef
 
 $(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
 
--include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
+-include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(TTS_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
                 $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
 
 config:
@@ -527,7 +529,7 @@ config:
 help:
 	@echo "make config [BUILD=debug|release] [BACKENDS=$(subst $(space),$(comma),$(AVAILABLE_BACKENDS))]"
 	@echo "            [CPU_ARCH_OPT=0|1] [TSAN=0|1] [TASK_BACKEND=auto|ucontext|pthread]"
-	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-rpc-server"
+	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-tts, kappai-rpc-server"
 	@echo "make kappai-test      backend regression tests"
 	@echo "make kappai-monitor   monitor viewer"
 	@echo "make clean | format | tidy"

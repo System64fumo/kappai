@@ -15,6 +15,7 @@ typedef enum {
 	ARCH_LFM3,
 	ARCH_GLM5_NEXT,
 	ARCH_QWEN3VL,
+	ARCH_QWEN3,
 } model_arch;
 
 typedef struct {

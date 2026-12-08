@@ -582,6 +582,75 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 	return 1;
 }
 
+static int soprano_class(int cp) {
+	return cp_is_letter(cp) || cp_is_digit(cp) || cp == '_';
+}
+
+static size_t next_pretoken_soprano(const char *s, size_t len, size_t *pos) {
+	size_t i = *pos;
+	if (i >= len)
+		return 0;
+
+	int cp_len = 1;
+	int cp	   = cp_at(s, len, i, &cp_len);
+
+	if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') {
+		size_t j = i + (size_t)cp_len;
+		while (j < len) {
+			int l;
+			int c = cp_at(s, len, j, &l);
+			if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v')
+				break;
+			j += (size_t)l;
+		}
+		*pos = j;
+		return j - i;
+	}
+
+	int	   cls = soprano_class(cp);
+	size_t j   = i + (size_t)cp_len;
+	while (j < len) {
+		int l;
+		int c = cp_at(s, len, j, &l);
+		if ((c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') ||
+			(soprano_class(c) != cls))
+			break;
+		j += (size_t)l;
+	}
+	*pos = j;
+	return j - i;
+}
+
+static char *soprano_normalize(const char *text, size_t len) {
+	char  *out	   = xmalloc(len + 1);
+	size_t written = 0;
+	bool   space   = false;
+	for (size_t i = 0; i < len;) {
+		int cp;
+		int n = utf8_to_cp(text + i, (int)(len - i), &cp);
+		if (n <= 0) {
+			n  = 1;
+			cp = (unsigned char)text[i];
+		}
+		if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') {
+			if (!space)
+				out[written++] = ' ';
+			space = true;
+		} else {
+			if (cp >= 'A' && cp <= 'Z') {
+				out[written++] = (char)(cp + ('a' - 'A'));
+			} else {
+				memcpy(out + written, text + i, (size_t)n);
+				written += (size_t)n;
+			}
+			space = false;
+		}
+		i += (size_t)n;
+	}
+	out[written] = '\0';
+	return out;
+}
+
 static void *bpe_take(uintptr_t *cursor, size_t align, size_t count, size_t elem_size) {
 	*cursor = (*cursor + (align - 1)) & ~(uintptr_t)(align - 1);
 	void *p = (void *)*cursor;
@@ -992,13 +1061,19 @@ static int encode_gpt2_chunk(tokenizer *t, const char *text, size_t start, size_
 			plen = next_pretoken_unicode(text, end, &sub_pos, 3);
 		else if (t->pre_type == TOK_PRE_QWEN35)
 			plen = next_pretoken_unicode(text, end, &sub_pos, 1);
+		else if (t->pre_type == TOK_PRE_SOPRANO)
+			plen = next_pretoken_soprano(text, end, &sub_pos);
 		else
 			plen = next_pretoken(text, end, &sub_pos);
 		if (plen == 0)
 			break;
 		size_t		enc_len;
-		const char *enc = gpt2_encode_bytes(t, text + pstart, plen, &enc_len);
-		int			n;
+		const char *enc = text + pstart;
+		if (t->pre_type != TOK_PRE_SOPRANO)
+			enc = gpt2_encode_bytes(t, text + pstart, plen, &enc_len);
+		else
+			enc_len = plen;
+		int n;
 		if (tokenizer_bpe_encode(t, enc, enc_len, out_ids + *written, max_out - *written, &n) < 0) {
 			return -1;
 		}
@@ -1316,6 +1391,8 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 			t->pre_type = TOK_PRE_LLAMA3;
 		} else if (strstr(pre_str, "qwen")) {
 			t->pre_type = TOK_PRE_QWEN35;
+		} else if (strstr(pre_str, "soprano")) {
+			t->pre_type = TOK_PRE_SOPRANO;
 		}
 	} else if (!t->is_sentencepiece && model_name && (strstr(model_name, "gpt2") == NULL)) {
 		WARN("tokenizer: pretokenizer unset, assuming GPT-2 regex (wrong for some models)");
@@ -1483,6 +1560,14 @@ int tokenizer_encode_with_specials(tokenizer *t, const char *text, int add_speci
 	}
 
 	size_t len = strlen(text);
+	if (t->pre_type == TOK_PRE_SOPRANO) {
+		char  *normalized = soprano_normalize(text, len);
+		size_t nlen		  = strlen(normalized);
+		int	   rc		  = encode_text_chunk(t, normalized, 0, nlen, out_ids, max_out, &written);
+		xfree(normalized);
+		profile_end(prof, &ps);
+		return rc < 0 ? -1 : written;
+	}
 	size_t pos = 0;
 	while (pos < len) {
 		size_t	best_at;

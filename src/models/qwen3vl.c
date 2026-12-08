@@ -13,3 +13,4 @@ static model_recipe *build_qwen3vl_recipe(const model *m) {
 }
 
 RECIPE_REGISTER(qwen3vl, "qwen3vl", build_qwen3vl_recipe)
+RECIPE_REGISTER(qwen3, "qwen3", build_qwen3vl_recipe)

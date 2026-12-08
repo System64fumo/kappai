@@ -28,6 +28,7 @@ See [benchmarks](docs/benchmarks.md) for some examples.
 - An OpenAI-compatible server with tool calling
 - Decision models
 - Image generation
+- Text to Speech
 - MTP drafting
 
 ## Getting started

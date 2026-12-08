@@ -540,7 +540,7 @@ status_code context_init(context *c, const config *cfg) {
 		goto fail_model;
 	}
 
-	s = c->m.full_sequence ? OK : chat_template_init(&c->chat, &c->m.gctx, &c->tok);
+	s = (c->m.full_sequence || cfg->raw) ? OK : chat_template_init(&c->chat, &c->m.gctx, &c->tok);
 	if (s != OK) {
 		ERROR("failed to init chat template");
 		goto fail_tokenizer;
