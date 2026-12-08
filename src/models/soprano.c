@@ -2,6 +2,7 @@
 #include "context.h"
 #include "loader/loader.h"
 #include "log.h"
+#include "threadpool.h"
 #include "tts/tts.h"
 
 #include <math.h>
@@ -11,10 +12,20 @@
 #define SOPRANO_STOP_TOKEN 3
 #define SOPRANO_TEXT_TOKEN 1
 #define SOPRANO_START_TOKEN 2
+#define SOPRANO_CTX 1024
+
+typedef struct soprano_vocoder soprano_vocoder;
+
+typedef struct {
+	tts_model		 base;
+	context			 ctx;
+	soprano_vocoder *vocoder;
+	bool			 context_ready;
+} soprano;
+
 #define SOPRANO_SAMPLE_RATE 32000
 #define SOPRANO_HOP 512
 #define SOPRANO_UPSCALE 4
-#define SOPRANO_CTX 1024
 
 typedef struct {
 	int	   n_in, n_out;
@@ -35,13 +46,10 @@ typedef struct {
 	soprano_block *blocks;
 } soprano_vocos;
 
-typedef struct {
-	tts_model	  base;
-	context		  ctx;
-	gguf_ctx	  voc;
+struct soprano_vocoder {
+	gguf_ctx	  g;
 	soprano_vocos v;
-	bool		  context_ready, voc_ready;
-} soprano;
+};
 
 static float half_to_float(uint16_t h) {
 	uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
@@ -112,13 +120,12 @@ static bool load_linear(const gguf_ctx *g, const char *prefix, soprano_linear *l
 	return l->w && l->b;
 }
 
-static bool load_vocos(soprano *s, const char *path) {
-	if (loader_load(&s->voc, path) != OK) {
+static bool load_vocos(soprano_vocoder *s, const char *path) {
+	if (loader_load(&s->g, path) != OK) {
 		ERROR("soprano: cannot load vocoder '%s'", path);
 		return false;
 	}
-	s->voc_ready = true;
-	gguf_ctx *g	 = &s->voc;
+	gguf_ctx *g = &s->g;
 
 	int32_t blocks = 0;
 	if (gguf_get_i32(g, "clip.gen.audio.block_count", &blocks) != OK || blocks <= 0) {
@@ -223,56 +230,132 @@ static void free_vocos(soprano_vocos *v) {
 	memset(v, 0, sizeof(*v));
 }
 
-static void layernorm(float *x, const float *g, const float *b, int c, int t, float eps) {
-	for (int i = 0; i < t; i++) {
+typedef struct {
+	float		*x;
+	const float *g, *b;
+	int			 c, t;
+	float		 eps;
+} soprano_norm_job;
+
+static void layernorm_frames(int begin, int end, int tid, void *ctx) {
+	soprano_norm_job *j = ctx;
+	(void)tid;
+	for (int i = begin; i < end; i++) {
 		float mean = 0.0f;
-		for (int j = 0; j < c; j++)
-			mean += x[(size_t)j * t + i];
-		mean /= (float)c;
+		for (int k = 0; k < j->c; k++)
+			mean += j->x[(size_t)k * j->t + i];
+		mean /= (float)j->c;
 		float var = 0.0f;
-		for (int j = 0; j < c; j++) {
-			float d = x[(size_t)j * t + i] - mean;
+		for (int k = 0; k < j->c; k++) {
+			float d = j->x[(size_t)k * j->t + i] - mean;
 			var += d * d;
 		}
-		var /= (float)c;
-		float inv = 1.0f / sqrtf(var + eps);
-		for (int j = 0; j < c; j++)
-			x[(size_t)j * t + i] = (x[(size_t)j * t + i] - mean) * inv * g[j] + b[j];
+		var /= (float)j->c;
+		float inv = 1.0f / sqrtf(var + j->eps);
+		for (int k = 0; k < j->c; k++)
+			j->x[(size_t)k * j->t + i] =
+				(j->x[(size_t)k * j->t + i] - mean) * inv * j->g[k] + j->b[k];
 	}
 }
 
-static void linear(float *out, const float *in, const soprano_linear *l, int t) {
-	for (int o = 0; o < l->n_out; o++) {
-		float *dst = out + (size_t)o * t;
-		float  bv  = l->b[o];
-		for (int i = 0; i < t; i++)
+static void layernorm(tpool *pool, float *x, const float *g, const float *b, int c, int t,
+					  float eps) {
+	soprano_norm_job job = {.x = x, .g = g, .b = b, .c = c, .t = t, .eps = eps};
+	tpool_parallel_for(pool, t, 8, layernorm_frames, &job);
+}
+
+typedef struct {
+	float				 *out;
+	const float			 *in;
+	const soprano_linear *l;
+	int					  t;
+} soprano_linear_job;
+
+static void linear_rows(int begin, int end, int tid, void *ctx) {
+	soprano_linear_job *j = ctx;
+	(void)tid;
+	for (int o = begin; o < end; o++) {
+		float *dst = j->out + (size_t)o * j->t;
+		float  bv  = j->l->b[o];
+		for (int i = 0; i < j->t; i++)
 			dst[i] = bv;
-		const float *w = l->w + (size_t)o * l->n_in;
-		for (int i = 0; i < l->n_in; i++) {
+		const float *w = j->l->w + (size_t)o * j->l->n_in;
+		for (int i = 0; i < j->l->n_in; i++) {
 			float		 wv	 = w[i];
-			const float *src = in + (size_t)i * t;
-			for (int j = 0; j < t; j++)
-				dst[j] += wv * src[j];
+			const float *src = j->in + (size_t)i * j->t;
+			for (int k = 0; k < j->t; k++)
+				dst[k] += wv * src[k];
 		}
 	}
 }
 
-static void depthwise3(float *out, const float *in, const soprano_linear *l, int t) {
-	for (int c = 0; c < l->n_out; c++) {
-		const float *w	 = l->w + (size_t)c * 3;
-		float		 bv	 = l->b[c];
-		const float *src = in + (size_t)c * t;
-		float		*dst = out + (size_t)c * t;
-		for (int i = 0; i < t; i++) {
+static void linear(tpool *pool, float *out, const float *in, const soprano_linear *l, int t) {
+	soprano_linear_job job = {.out = out, .in = in, .l = l, .t = t};
+	tpool_parallel_for(pool, l->n_out, 8, linear_rows, &job);
+}
+
+typedef struct {
+	float				 *out;
+	const float			 *in;
+	const soprano_linear *l;
+	int					  t;
+} soprano_dw_job;
+
+static void depthwise3_channels(int begin, int end, int tid, void *ctx) {
+	soprano_dw_job *j = ctx;
+	(void)tid;
+	for (int c = begin; c < end; c++) {
+		const float *w	 = j->l->w + (size_t)c * 3;
+		float		 bv	 = j->l->b[c];
+		const float *src = j->in + (size_t)c * j->t;
+		float		*dst = j->out + (size_t)c * j->t;
+		for (int i = 0; i < j->t; i++) {
 			float v = bv;
 			if (i > 0)
 				v += w[0] * src[i - 1];
 			v += w[1] * src[i];
-			if (i + 1 < t)
+			if (i + 1 < j->t)
 				v += w[2] * src[i + 1];
 			dst[i] = v;
 		}
 	}
+}
+
+static void depthwise3(tpool *pool, float *out, const float *in, const soprano_linear *l, int t) {
+	soprano_dw_job job = {.out = out, .in = in, .l = l, .t = t};
+	tpool_parallel_for(pool, l->n_out, 8, depthwise3_channels, &job);
+}
+
+static void gelu_chunk(int begin, int end, int tid, void *ctx) {
+	float *x = ctx;
+	(void)tid;
+	for (int i = begin; i < end; i++) {
+		float z = x[i];
+		x[i]	= 0.5f * z * (1.0f + erff(z * 0.7071067811865476f));
+	}
+}
+
+typedef struct {
+	float		*dst;
+	const float *res, *gamma;
+	int			 c, t;
+} soprano_gamma_job;
+
+static void gamma_add_channels(int begin, int end, int tid, void *ctx) {
+	soprano_gamma_job *j = ctx;
+	(void)tid;
+	for (int ch = begin; ch < end; ch++) {
+		float g = j->gamma[ch];
+		for (int i = 0; i < j->t; i++) {
+			size_t idx	= (size_t)ch * j->t + i;
+			j->dst[idx] = j->res[idx] + j->dst[idx] * g;
+		}
+	}
+}
+
+static void gamma_add(tpool *pool, float *dst, const float *res, const float *gamma, int c, int t) {
+	soprano_gamma_job job = {.dst = dst, .res = res, .gamma = gamma, .c = c, .t = t};
+	tpool_parallel_for(pool, c, 8, gamma_add_channels, &job);
 }
 
 static void fft_radix2(float *re, float *im, int n, int inverse) {
@@ -318,58 +401,63 @@ static void fft_radix2(float *re, float *im, int n, int inverse) {
 	}
 }
 
-static status_code vocos_decode(const soprano_vocos *v, const float *features, int n_frames,
-								float **pcm, int *n_samples) {
+typedef struct {
+	const float *features;
+	float		*x;
+	int			 n_frames, n_up, c;
+} soprano_upsample_job;
+
+static void upsample_frames(int begin, int end, int tid, void *ctx) {
+	soprano_upsample_job *j = ctx;
+	(void)tid;
+	for (int o = begin; o < end; o++) {
+		float p	 = (float)o * (float)(j->n_frames - 1) / (float)(j->n_up - 1);
+		int	  i0 = (int)p;
+		int	  i1 = i0 + 1 < j->n_frames ? i0 + 1 : i0;
+		float f	 = p - (float)i0;
+		for (int k = 0; k < j->c; k++) {
+			float a						  = j->features[(size_t)i0 * j->c + k];
+			float b						  = j->features[(size_t)i1 * j->c + k];
+			j->x[(size_t)k * j->n_up + o] = a + (b - a) * f;
+		}
+	}
+}
+
+static status_code vocos_decode(tpool *pool, const soprano_vocos *v, const float *features,
+								int n_frames, float **pcm, int *n_samples) {
 	if (n_frames < 2)
 		return ERR_INVALID_ARG;
 	int n_up = SOPRANO_UPSCALE * (n_frames - 1) + 1;
 	int c	 = v->n_input;
 
-	float *x = xmalloc((size_t)c * n_up * sizeof(float));
-	for (int o = 0; o < n_up; o++) {
-		float p	 = (float)o * (float)(n_frames - 1) / (float)(n_up - 1);
-		int	  i0 = (int)p;
-		int	  i1 = i0 + 1 < n_frames ? i0 + 1 : i0;
-		float f	 = p - (float)i0;
-		for (int j = 0; j < c; j++) {
-			float a					= features[(size_t)i0 * c + j];
-			float b					= features[(size_t)i1 * c + j];
-			x[(size_t)j * n_up + o] = a + (b - a) * f;
-		}
-	}
+	float				*x	= xmalloc((size_t)c * n_up * sizeof(float));
+	soprano_upsample_job up = {
+		.features = features, .x = x, .n_frames = n_frames, .n_up = n_up, .c = c};
+	tpool_parallel_for(pool, n_up, 8, upsample_frames, &up);
 
 	float *h   = xmalloc((size_t)v->n_hidden * n_up * sizeof(float));
 	float *tmp = xmalloc((size_t)v->blocks[0].pw1.n_out * n_up * sizeof(float));
 	float *res = xmalloc((size_t)v->n_hidden * n_up * sizeof(float));
 
-	linear(h, x, &v->input, n_up);
-	layernorm(h, v->norm_w, v->norm_b, v->n_hidden, n_up, v->eps);
+	linear(pool, h, x, &v->input, n_up);
+	layernorm(pool, h, v->norm_w, v->norm_b, v->n_hidden, n_up, v->eps);
 
 	for (int i = 0; i < v->n_blocks; i++) {
 		const soprano_block *b = &v->blocks[i];
 		memcpy(res, h, (size_t)v->n_hidden * n_up * sizeof(float));
-		depthwise3(tmp, h, &b->dw, n_up);
-		layernorm(tmp, b->norm_w, b->norm_b, v->n_hidden, n_up, v->eps);
+		depthwise3(pool, tmp, h, &b->dw, n_up);
+		layernorm(pool, tmp, b->norm_w, b->norm_b, v->n_hidden, n_up, v->eps);
 		float *pw = xmalloc((size_t)b->pw1.n_out * n_up * sizeof(float));
-		linear(pw, tmp, &b->pw1, n_up);
-		for (size_t k = 0; k < (size_t)b->pw1.n_out * n_up; k++) {
-			float z = pw[k];
-			pw[k]	= 0.5f * z * (1.0f + erff(z * 0.7071067811865476f));
-		}
-		linear(h, pw, &b->pw2, n_up);
+		linear(pool, pw, tmp, &b->pw1, n_up);
+		tpool_parallel_for(pool, (int)((size_t)b->pw1.n_out * n_up), 4096, gelu_chunk, pw);
+		linear(pool, h, pw, &b->pw2, n_up);
 		xfree(pw);
-		for (int ch = 0; ch < v->n_hidden; ch++) {
-			float g = b->gamma[ch];
-			for (int t = 0; t < n_up; t++) {
-				size_t idx = (size_t)ch * n_up + t;
-				h[idx]	   = res[idx] + h[idx] * g;
-			}
-		}
+		gamma_add(pool, h, res, b->gamma, v->n_hidden, n_up);
 	}
 
-	layernorm(h, v->out_norm_w, v->out_norm_b, v->n_hidden, n_up, v->eps);
+	layernorm(pool, h, v->out_norm_w, v->out_norm_b, v->n_hidden, n_up, v->eps);
 	float *spec = xmalloc((size_t)v->n_out * n_up * sizeof(float));
-	linear(spec, h, &v->output, n_up);
+	linear(pool, spec, h, &v->output, n_up);
 
 	int	   n_fft = v->n_fft;
 	int	   hop	 = SOPRANO_HOP;
@@ -428,6 +516,32 @@ static status_code vocos_decode(const soprano_vocos *v, const float *features, i
 	return OK;
 }
 
+static void soprano_vocoder_close(soprano_vocoder *v) {
+	if (!v)
+		return;
+	free_vocos(&v->v);
+	gguf_free(&v->g);
+	xfree(v);
+}
+
+static soprano_vocoder *soprano_vocoder_open(const char *path) {
+	soprano_vocoder *v = xcalloc(1, sizeof(*v));
+	if (!load_vocos(v, path)) {
+		soprano_vocoder_close(v);
+		return NULL;
+	}
+	return v;
+}
+
+static int soprano_vocoder_input_dim(const soprano_vocoder *v) {
+	return v ? v->v.n_input : 0;
+}
+
+static status_code soprano_vocoder_decode(soprano_vocoder *v, tpool *pool, const float *features,
+										  int n_frames, float **pcm, int *n_samples) {
+	return vocos_decode(pool, &v->v, features, n_frames, pcm, n_samples);
+}
+
 static bool soprano_detect(const gguf_ctx *g) {
 	const char *arch = NULL;
 	const char *pre	 = NULL;
@@ -442,9 +556,7 @@ static void soprano_close(tts_model *base) {
 	soprano *s = (soprano *)base;
 	if (s->context_ready)
 		context_free(&s->ctx);
-	free_vocos(&s->v);
-	if (s->voc_ready)
-		gguf_free(&s->voc);
+	soprano_vocoder_close(s->vocoder);
 	xfree(s);
 }
 
@@ -466,6 +578,13 @@ static int argmax(const float *x, int n) {
 		if (x[i] > x[best])
 			best = i;
 	return best;
+}
+
+static tpool *soprano_vocoder_pool(soprano *s) {
+	tpool *pool = model_get_pool(&s->ctx.m);
+	if (pool && backend_has_cap(s->ctx.backend, BCAP_IS_HOST))
+		tpool_bind_phase(pool, TPOOL_PHASE_DECODE);
+	return pool;
 }
 
 static status_code soprano_generate(tts_model *base, const tts_params *p, float **pcm,
@@ -558,7 +677,8 @@ static status_code soprano_generate(tts_model *base, const tts_params *p, float 
 	}
 	xfree(norm);
 
-	st = vocos_decode(&s->v, features, n_feat, pcm, n_samples);
+	st = soprano_vocoder_decode(s->vocoder, soprano_vocoder_pool(s), features, n_feat, pcm,
+								n_samples);
 	xfree(features);
 	if (st == OK)
 		*sample_rate = SOPRANO_SAMPLE_RATE;
@@ -572,7 +692,13 @@ static tts_model *soprano_open(const tts_files *files, gguf_ctx *g) {
 	s->base.ops = &soprano_ops;
 	gguf_free(g);
 
-	if (!load_vocos(s, files->vocoder)) {
+	if (!files->vocoder || !files->vocoder[0]) {
+		ERROR("soprano: requires a vocoder file (--vocoder)");
+		soprano_close(&s->base);
+		return NULL;
+	}
+	s->vocoder = soprano_vocoder_open(files->vocoder);
+	if (!s->vocoder) {
 		soprano_close(&s->base);
 		return NULL;
 	}
@@ -590,9 +716,9 @@ static tts_model *soprano_open(const tts_files *files, gguf_ctx *g) {
 		return NULL;
 	}
 	s->context_ready = true;
-	if (s->v.n_input != s->ctx.m.dim) {
-		ERROR("soprano: vocoder expects %d inputs, backbone provides %d", s->v.n_input,
-			  s->ctx.m.dim);
+	int voc_in		 = soprano_vocoder_input_dim(s->vocoder);
+	if (voc_in != s->ctx.m.dim) {
+		ERROR("soprano: vocoder expects %d inputs, backbone provides %d", voc_in, s->ctx.m.dim);
 		soprano_close(&s->base);
 		return NULL;
 	}

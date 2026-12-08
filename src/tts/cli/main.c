@@ -6,7 +6,7 @@
 
 static void usage(const char *prog) {
 	fprintf(stderr,
-			"usage: %s --model PATH --vocoder PATH [-p TEXT] [options]\n"
+			"usage: %s --model PATH [--vocoder PATH] [-p TEXT] [options]\n"
 			"  without -p an interactive session starts, each line is synthesized to a wav file\n"
 			"  -o, --out PATH            exact output file, only with -p\n"
 			"      --out-dir DIR         (default ., wav files are named automatically)\n"
