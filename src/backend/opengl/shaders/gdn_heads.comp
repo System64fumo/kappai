@@ -38,6 +38,7 @@ layout(location = 6) uniform int u_value_dim;
 layout(location = 7) uniform int u_conv_dim;
 layout(location = 8) uniform float u_eps;
 layout(location = 9) uniform int u_reset;
+layout(location = 10) uniform int u_sigmoid_gate;
 
 const int MAX_PER_THREAD = 8;
 
@@ -131,7 +132,8 @@ void main(void) {
 			if (j >= vd)
 				continue;
 			float zv			  = z[zbase + uint(j)];
-			out_[zbase + uint(j)] = y[jj] * inv_rms * norm_w[j] * num_silu(zv);
+			float zg			  = u_sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
+			out_[zbase + uint(j)] = y[jj] * inv_rms * norm_w[j] * zg;
 		}
 	}
 }

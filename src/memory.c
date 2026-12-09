@@ -169,8 +169,9 @@ static size_t calc_embeddings_bytes(const model *m) {
 		total += ggml_row_size(m->output_w.type, m->dim) * m->vocab_size;
 	if (m->has_per_layer_embeddings) {
 		size_t n_ple = (size_t)m->layer_dims.n_embd_per_layer * (size_t)m->n_layers;
-		total +=
-			ggml_row_size(m->layer_dims.per_layer_tok_embd.type, n_ple) * (size_t)m->vocab_size;
+		if (m->arch != ARCH_QWEN4)
+			total +=
+				ggml_row_size(m->layer_dims.per_layer_tok_embd.type, n_ple) * (size_t)m->vocab_size;
 		total += ggml_row_size(m->layer_dims.per_layer_model_proj.type, m->dim) * n_ple;
 		total +=
 			ggml_row_size(m->layer_dims.per_layer_proj_norm_w.type, m->layer_dims.n_embd_per_layer);
@@ -179,6 +180,15 @@ static size_t calc_embeddings_bytes(const model *m) {
 }
 
 static size_t calc_ple_bytes(const model *m, int i) {
+	if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
+		const layer_weights *L	   = &m->layers[i];
+		size_t				 hc	   = (size_t)m->kda.hc_count * m->dim;
+		size_t				 total = ggml_row_size(L->ple_key_w.type, m->dim) * hc;
+		total += ggml_row_size(L->ple_value_w.type, m->dim) * m->dim;
+		total += 3 * hc * sizeof(float);
+		total += ggml_row_size(L->ple_conv1d_w.type, m->ngram.conv_kernel) * hc;
+		return total;
+	}
 	if (!m->has_per_layer_embeddings)
 		return 0;
 	const layer_weights *L	   = &m->layers[i];
@@ -194,7 +204,22 @@ static size_t calc_ple_bytes(const model *m, int i) {
 static size_t calc_attn_bytes(const model *m, int i) {
 	const layer_weights *L	   = &m->layers[i];
 	size_t				 total = 0;
-	if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
+	if (m->arch_info->has_hyper_connections && m->arch == ARCH_QWEN4) {
+		size_t hc	 = (size_t)m->kda.hc_count * m->dim;
+		size_t hc_lr = (size_t)m->kda.hc_low_rank;
+		total += 2 * hc * sizeof(float);
+		total += ggml_row_size(L->hc_attn_up_w.type, hc_lr) * hc;
+		total += ggml_row_size(L->hc_ffn_up_w.type, hc_lr) * hc;
+		total +=
+			ggml_row_size(L->hc_attn_down_inject_w.type, hc) * (hc_lr + (size_t)m->kda.hc_count);
+		total +=
+			ggml_row_size(L->hc_ffn_down_inject_w.type, hc) * (hc_lr + (size_t)m->kda.hc_count);
+	}
+	if (m->arch == ARCH_QWEN4 && model_layer_is_recurrent(m, i)) {
+		total += ggml_row_size(L->attn_qkv_w.type, m->dim) *
+				 ((size_t)m->hybrid.conv_dim + m->hybrid.value_dim);
+		total += ggml_row_size(L->ssm_out_w.type, m->hybrid.value_dim) * m->dim;
+	} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
 		const size_t d_inner = (size_t)m->hybrid.value_dim;
 		total += 3 * ggml_row_size(L->wq.type, m->dim) * d_inner;
 		total += ggml_row_size(L->wo.type, d_inner) * m->dim;
@@ -332,6 +357,16 @@ size_t model_kv_cache_bytes_quant(const model *m, int n_ctx, kv_quant_type kv_qu
 	if (m->arch_info->is_hybrid_recurrent && !m->arch_info->hybrid_shortconv && m->backend &&
 		m->backend->gated_delta_net)
 		kv_cache += model_gdn_state_bytes(m);
+	if (m->qsa.n_heads > 0) {
+		int	   n_pool = (n_ctx + m->qsa.kpool - 1) / m->qsa.kpool;
+		size_t per_kv =
+			(size_t)n_ctx * (size_t)m->n_kv_heads * (size_t)m->head_dim * 2 * sizeof(float);
+		size_t per_idx = (size_t)n_pool * (size_t)m->qsa.head_dim * sizeof(float) +
+						 (size_t)m->qsa.kpool * (size_t)m->qsa.head_dim * sizeof(float);
+		for (int i = 0; i < m->n_layers; i++)
+			if (!model_layer_is_recurrent(m, i))
+				kv_cache += per_kv + per_idx;
+	}
 	int n_kv_layers =
 		m->layer_dims.n_layer_kv_from_start > 0 ? m->layer_dims.n_layer_kv_from_start : m->n_layers;
 	if (n_kv_layers > m->n_layers)

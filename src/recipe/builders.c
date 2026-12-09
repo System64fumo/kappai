@@ -180,6 +180,39 @@ recipe_op mk_hc_post(uint8_t sub, uint8_t coef, uint8_t hc) {
 	return mk_op_base(OP_HC_POST, sub, coef, hc, hc, WIDX_NONE, STAGE_ADD);
 }
 
+recipe_op mk_qwen4_hc_mix(uint8_t stream, uint8_t x, uint8_t coef, uint8_t widx) {
+	recipe_op op = mk_op_base(OP_HC_QWEN4_MIX, stream, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, x, widx,
+							  STAGE_ATTN);
+	op.out1		 = coef;
+	return op;
+}
+
+recipe_op mk_qwen4_hc_post(uint8_t sub, uint8_t coef, uint8_t hc) {
+	return mk_op_base(OP_HC_QWEN4_POST, sub, coef, hc, hc, WIDX_NONE, STAGE_ADD);
+}
+
+recipe_op mk_qwen4_hc_head(uint8_t stream, uint8_t x) {
+	return mk_op_base(OP_HC_QWEN4_HEAD, stream, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, x, WIDX_NONE,
+					  STAGE_LOGITS_NORM);
+}
+
+recipe_op mk_ple_ngram(uint8_t stream) {
+	return mk_op_base(OP_PLE_NGRAM, stream, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, stream, WIDX_NONE,
+					  STAGE_PLE);
+}
+
+recipe_op mk_qsa_attention(uint8_t q, uint8_t k, uint8_t v, uint8_t x, uint8_t out, int n_heads,
+						   int n_kv_heads, int head_dim, float scale) {
+	recipe_op op			  = mk_op_base(OP_QSA_ATTENTION, q, k, v, out, WIDX_NONE, STAGE_ATTN);
+	op.in[3]				  = x;
+	op.u.attention.n_heads	  = n_heads;
+	op.u.attention.n_kv_heads = n_kv_heads;
+	op.u.attention.head_dim	  = head_dim;
+	op.u.attention.scale	  = scale;
+	op.u.attention.n_kv_heads_active = n_kv_heads;
+	return op;
+}
+
 recipe_op mk_shortconv(uint8_t in, uint8_t out) {
 	return mk_op_base(OP_SHORTCONV, in, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE, out, RECIPE_NO_WEIGHT,
 					  STAGE_ATTN);
@@ -438,7 +471,7 @@ void recipe_build_pre_ops(model_recipe *r, const model *m) {
 	int n = 1;
 	if (m->arch_info->has_scale_embeddings)
 		n++;
-	if (m->has_per_layer_embeddings)
+	if (m->has_per_layer_embeddings || m->ngram.n_heads > 0)
 		n++;
 	recipe_op *ops = xcalloc((size_t)n, sizeof(recipe_op));
 	int		   i   = 0;
@@ -447,7 +480,7 @@ void recipe_build_pre_ops(model_recipe *r, const model *m) {
 	if (m->arch_info->has_scale_embeddings) {
 		ops[i++] = mk_scale_embeddings();
 	}
-	if (m->has_per_layer_embeddings) {
+	if (m->has_per_layer_embeddings || m->ngram.n_heads > 0) {
 		ops[i++] = mk_ple_build(RECIPE_SLOT_X);
 	}
 	r->pre_ops	 = ops;

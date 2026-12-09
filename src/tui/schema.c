@@ -159,9 +159,14 @@ static const field_desc MTP_FIELDS[] = {
 
 static const field_desc MOE_FIELDS[] = {
 	S_BOOL("stream", "Expert streaming", "streaming expert cache for MoE models", moe_stream),
-	S_BOOL("preload", "Preload experts", "load all expert weights at startup", moe_preload),
+	S_BOOL("preload", "Preload experts", "preload experts even with streaming on", moe_preload),
 	S_STR("pin_list", "Pin list", "comma-separated expert ids, e.g. 3,17,42", moe_pin_list,
 		  SC_PINLIST_MAX),
+};
+
+static const field_desc NGRAM_FIELDS[] = {
+	S_INT("cache_mb", "Cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto", ngram_cache_mb, 0,
+		  INT_MAX),
 };
 
 static const field_desc SAMPLING_FIELDS[] = {
@@ -195,6 +200,7 @@ const schema_tab SCHEMA_TABS[] = {
 	{"llm", ENGINE_FIELDS, ARRAY_LEN(ENGINE_FIELDS)},
 	{"mtp", MTP_FIELDS, ARRAY_LEN(MTP_FIELDS)},
 	{"moe", MOE_FIELDS, ARRAY_LEN(MOE_FIELDS)},
+	{"ngram", NGRAM_FIELDS, ARRAY_LEN(NGRAM_FIELDS)},
 	{"sampling", SAMPLING_FIELDS, ARRAY_LEN(SAMPLING_FIELDS)},
 	{"server", SERVER_FIELDS, ARRAY_LEN(SERVER_FIELDS)},
 };
@@ -1012,16 +1018,17 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->seed		  = sc->seed;
 	cfg->ctx_size	  = sc->ctx_size;
 	hcs_materialize(&sc->hcs, sc->model, cfg);
-	cfg->use_mmap	  = sc->use_mmap;
-	cfg->flash_attn	  = sc->flash_attn;
-	cfg->moe_stream	  = sc->moe_stream;
-	cfg->moe_preload  = sc->moe_preload;
-	cfg->reasoning	  = sc->reasoning;
-	cfg->mtp		  = sc->mtp;
-	cfg->mtp_draft	  = sc->mtp_draft;
-	cfg->mtp_min_prob = sc->mtp_min_prob;
-	cfg->mtp_device	  = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
-	cfg->mtp_model	  = sc->mtp_model[0] ? sc->mtp_model : NULL;
+	cfg->use_mmap		= sc->use_mmap;
+	cfg->flash_attn		= sc->flash_attn;
+	cfg->moe_stream		= sc->moe_stream;
+	cfg->moe_preload	= sc->moe_preload;
+	cfg->ngram_cache_mb = sc->ngram_cache_mb;
+	cfg->reasoning		= sc->reasoning;
+	cfg->mtp			= sc->mtp;
+	cfg->mtp_draft		= sc->mtp_draft;
+	cfg->mtp_min_prob	= sc->mtp_min_prob;
+	cfg->mtp_device		= sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
+	cfg->mtp_model		= sc->mtp_model[0] ? sc->mtp_model : NULL;
 
 	a->system		  = sc->system;
 	a->temperature	  = sc->temperature;

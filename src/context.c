@@ -709,6 +709,9 @@ void context_reset_session(context *c) {
 void context_reset(context *c) {
 	context_reset_session(c);
 	kvcache_reset(&c->kv);
+	if (c->m.ngram.history)
+		for (int i = 0; i < c->m.ngram.history_cap; i++)
+			c->m.ngram.history[i] = -1;
 	mtp_reset(c);
 	c->fed_ids.n		= 0;
 	c->warmup_done		= false;

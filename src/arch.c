@@ -109,6 +109,24 @@ static const arch_info k_registry[] = {
 		.has_qk_norm		= true,
 		.uses_neox_rope		= true,
 	},
+	{
+		.arch					 = ARCH_QWEN4,
+		.gguf_name				 = "qwen4exp",
+		.key_prefix				 = "qwen4exp",
+		.default_rope_theta		 = 10000000.0f,
+		.has_qk_norm			 = true,
+		.has_attn_output_gate	 = true,
+		.uses_neox_rope			 = true,
+		.is_moe					 = true,
+		.has_shared_expert		 = true,
+		.has_hyper_connections	 = true,
+		.is_hybrid_recurrent	 = true,
+		.uses_moe_softmax_router = true,
+		.uses_moe_raw_router	 = true,
+		.uses_moe_norm_topk_prob = true,
+		.has_ngram_ple			 = true,
+		.uses_gdn_sigmoid_gate	 = true,
+	},
 };
 
 const arch_info *arch_lookup(model_arch a) {

@@ -109,7 +109,8 @@ void config_usage(FILE *fp, bool is_server) {
 			"  --fuse LIST              load-time weight fusion, comma list: qkv\n"
 			"  --moe-stream [bool]      streaming expert cache for MoE models (default: off)\n"
 			"  --moe-cache <n>          per-layer LRU capacity for expert cache\n"
-			"  --moe-preload            eagerly load all expert weights at startup\n"
+			"  --ngram-cache <mb>       RAM cap for on-disk n-gram rows (0 = auto)\n"
+			"  --moe-preload            preload all expert weights even with streaming on\n"
 			"  --moe-pin <n>            pin first n experts per layer (never evicted)\n"
 			"  --moe-pin-list <ids>     pin specific expert ids, e.g. \"3,17,42\"\n"
 			"  --stream [bool]          stream partial output as it's generated (default: on)\n"
@@ -382,6 +383,7 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_DEBUG_FWD,
 		OPT_DEBUG,
 		OPT_MOE_CACHE,
+		OPT_NGRAM_CACHE,
 		OPT_MOE_STREAM,
 		OPT_MOE_PRELOAD,
 		OPT_MOE_PIN,
@@ -429,6 +431,7 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"debug-forward", OPT_DEBUG_FWD, CLI_OPT_FLAG_TRUE, &cfg->debug_forward, 0, 0},
 		{"debug", OPT_DEBUG, CLI_OPT_FLAG_TRUE, &cfg->debug, 0, 0},
 		{"moe-cache", OPT_MOE_CACHE, CLI_OPT_INT, &cfg->moe_cache_cap, 0, INT_MAX},
+		{"ngram-cache", OPT_NGRAM_CACHE, CLI_OPT_INT, &cfg->ngram_cache_mb, 0, INT_MAX},
 		{"moe-stream", OPT_MOE_STREAM, CLI_OPT_BOOL_FLAG, &cfg->moe_stream, 0, 0},
 		{"moe-preload", OPT_MOE_PRELOAD, CLI_OPT_FLAG_TRUE, &cfg->moe_preload, 0, 0},
 		{"moe-pin", OPT_MOE_PIN, CLI_OPT_INT, &cfg->moe_pin, 0, INT_MAX},

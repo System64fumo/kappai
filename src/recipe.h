@@ -148,6 +148,12 @@ typedef enum {
 	OP_ACTIVATE,
 	OP_ATTENTION_FULL,
 
+	OP_PLE_NGRAM,
+	OP_HC_QWEN4_MIX,
+	OP_HC_QWEN4_POST,
+	OP_HC_QWEN4_HEAD,
+	OP_QSA_ATTENTION,
+
 	OP_KIND_COUNT
 } op_kind;
 
@@ -547,6 +553,12 @@ recipe_op mk_gated_delta_net(uint8_t proj_in, uint8_t gate_in, uint8_t alpha_in,
 							 uint8_t out);
 recipe_op mk_hc_pre(uint8_t stream, uint8_t x, uint8_t coef, uint8_t widx);
 recipe_op mk_hc_post(uint8_t sub, uint8_t coef, uint8_t hc);
+recipe_op mk_qwen4_hc_mix(uint8_t stream, uint8_t x, uint8_t coef, uint8_t widx);
+recipe_op mk_qwen4_hc_post(uint8_t sub, uint8_t coef, uint8_t hc);
+recipe_op mk_qwen4_hc_head(uint8_t stream, uint8_t x);
+recipe_op mk_ple_ngram(uint8_t stream);
+recipe_op mk_qsa_attention(uint8_t q, uint8_t k, uint8_t v, uint8_t x, uint8_t out, int n_heads,
+						   int n_kv_heads, int head_dim, float scale);
 recipe_op mk_backend_op(op_kind kind, uint8_t in, uint8_t out, uint8_t widx, stage stage);
 recipe_op mk_shortconv(uint8_t in, uint8_t out);
 recipe_op mk_mla_qkv_proj_fused(uint8_t in, uint8_t out, int n, int k);

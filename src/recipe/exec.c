@@ -517,6 +517,11 @@ static const op_handler g_op_handlers[OP_KIND_COUNT] = {
 	[OP_HC_PRE]				= op_hc_pre,
 	[OP_HC_POST]			= op_hc_post,
 	[OP_HC_FINAL]			= op_hc_final,
+	[OP_PLE_NGRAM]			= op_ple_ngram,
+	[OP_HC_QWEN4_MIX]		= op_hc_qwen4_mix,
+	[OP_HC_QWEN4_POST]		= op_hc_qwen4_post,
+	[OP_HC_QWEN4_HEAD]		= op_hc_qwen4_head,
+	[OP_QSA_ATTENTION]		= op_qsa_attention,
 	[OP_KDA]				= op_kda,
 	[OP_MLA_ABSORBED]		= op_mla_absorbed,
 };

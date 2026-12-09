@@ -1266,6 +1266,9 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 			WARN("gguf: ignoring tensor '%s' (unsupported type %u or bad dims)", t->name, t->type);
 			continue;
 		}
+		if (strcmp(t->name, "per_layer_token_embd.weight") == 0 &&
+			tbytes >= (size_t)256 * 1024 * 1024)
+			continue;
 		if (t->offset > ctx->data_size || tbytes > ctx->data_size - t->offset) {
 			ERROR("gguf_load_sparse: tensor '%s' extends past end of data section", t->name);
 			ret = ERR_FORMAT;
@@ -1595,6 +1598,30 @@ status_code gguf_get_arr_bool(const gguf_ctx *c, const char *k, const uint8_t **
 	if (st == OK)
 		*o = (const uint8_t *)raw;
 	return st;
+}
+
+status_code gguf_get_arr_u64(const gguf_ctx *c, const char *k, const uint64_t **o,
+							 size_t *out_count) {
+	const void *raw = NULL;
+	status_code st	= gguf_get_arr_raw(c, k, GGUF_TYPE_U64, &raw, out_count);
+	if (st == OK)
+		*o = (const uint64_t *)raw;
+	return st;
+}
+
+status_code gguf_tensor_read_rows(const gguf_ctx *c, const gguf_tensor *t, uint64_t row,
+								  size_t row_bytes, int n_rows, void *dst) {
+	if (!c || !t || !dst || n_rows < 1 || row_bytes == 0)
+		return ERR_INVALID_ARG;
+	size_t bytes = row_bytes * (size_t)n_rows;
+	if ((uint64_t)bytes > t->byte_size || row > (t->byte_size - bytes) / row_bytes)
+		return ERR_INVALID_ARG;
+	if (t->data) {
+		memcpy(dst, (const uint8_t *)t->data + (size_t)row * row_bytes, bytes);
+		return OK;
+	}
+	gguf_tensor_source src = {.ctx = (gguf_ctx *)c, .t = t};
+	return gguf_tensor_read(&src, (size_t)row * row_bytes, dst, bytes);
 }
 
 const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name) {

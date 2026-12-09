@@ -1183,8 +1183,9 @@ status_code moe_stream_cache_init(struct model *m) {
 		return OK;
 	}
 	const config *cfg			= config_get();
-	int			  full_resident = !m->use_mmap && cfg->moe_stream == 0;
 	int			  hcs_parts		= m->n_expert_parts > 0;
+	int			  full_resident = !m->use_mmap && cfg->moe_stream == 0 && !hcs_parts;
+	int			  mmap_resident = m->use_mmap && cfg->moe_stream == 0 && !hcs_parts;
 	int			  dev_upload	= hcs_parts || (full_resident && m->backend);
 	m->moe_stream_enabled		= (cfg->moe_stream != 0) || !m->use_mmap || hcs_parts;
 	moe_hcs_plan plan			= {0};
@@ -1370,7 +1371,10 @@ status_code moe_stream_cache_init(struct model *m) {
 			size_t total	  = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layers;
 			double total_gb	  = total / (1024.0 * 1024.0 * 1024.0);
 			INFO("MoE: %.2f GB total, mode=%s, cache lru=%d, pinned=%d/layer", total_gb,
-				 full_resident ? "full-resident" : (m->moe_stream_enabled ? "streaming" : "direct"),
+				 full_resident			 ? "full-resident"
+				 : mmap_resident		 ? "resident"
+				 : m->moe_stream_enabled ? "streaming"
+										 : "direct",
 				 lru_cap, c->n_pinned);
 		}
 	}
@@ -1486,6 +1490,11 @@ status_code moe_stream_cache_init(struct model *m) {
 		status_code us = moe_upload_resident(m, c);
 		if (us != OK)
 			return us;
+	}
+	if (mmap_resident) {
+		status_code ps = moe_stream_preload_all(m);
+		if (ps != OK)
+			return ps;
 	}
 
 	return OK;

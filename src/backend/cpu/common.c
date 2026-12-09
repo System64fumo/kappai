@@ -102,6 +102,7 @@ typedef struct {
 	int			 vd;
 	int			 key_dim;
 	int			 scratch_stride;
+	int			 sigmoid_gate;
 	float		 eps;
 } gdn_job;
 
@@ -1895,6 +1896,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->rope_batch						 = cpu_rope_batch;
 	out->rope_qk_batch					 = cpu_rope_qk_batch;
 	out->attention_full_batch			 = cpu_attention_full_batch;
+	out->attention_selected_batch		 = cpu_attention_selected_batch;
 	out->attention_batch				 = cpu_attention_batch;
 	out->attention_swa_batch			 = cpu_attention_swa_batch;
 	out->rmsnorm_add					 = cpu_rmsnorm_add;
@@ -2407,7 +2409,12 @@ static void gdn_heads(int vh0, int vh1, const gdn_job *j, float *scratch) {
 				gdn_update_accum_f32(shead + (size_t)d * vd, y, delta, k_s[d], q_s[d], vd);
 
 			float inv_rms = num_rms_scale(rmsnorm_sum_sq(y, vd), vd, j->eps);
-			gdn_out_norm_f32(y, j->norm_w, z_t, inv_rms, vd);
+			if (j->sigmoid_gate) {
+				for (int jj = 0; jj < vd; jj++)
+					y[jj] = y[jj] * inv_rms * j->norm_w[jj] * sigmoidf(z_t[jj]);
+			} else {
+				gdn_out_norm_f32(y, j->norm_w, z_t, inv_rms, vd);
+			}
 		}
 	}
 }
@@ -2482,6 +2489,7 @@ status_code cpu_gated_delta_net(backend *self, const gdn_desc *d) {
 		.vd				= d->value_head_dim,
 		.key_dim		= d->key_dim,
 		.scratch_stride = scratch_stride,
+		.sigmoid_gate	= d->sigmoid_gate,
 		.eps			= d->eps,
 	};
 	if (pool && d->n_value_heads > 1)
@@ -3629,6 +3637,50 @@ status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffe
 	cpu_priv		  *p	 = self->priv;
 	int				   total = n_rows * n_heads;
 	if (p->pool && p->thread_scratch && tpool_current_tid() < 0 && total >= 2)
+		tpool_parallel_for(p->pool, total, 1, cpu_attn_batch_chunk, &job);
+	else
+		cpu_attn_batch_chunk(0, total, 0, &job);
+	return OK;
+}
+
+status_code cpu_attention_selected_batch(backend *self, const buffer *q, const buffer *k,
+										 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
+										 int head_dim, int n_keys, int n_q, int flash_attn,
+										 float scale) {
+	if (n_keys < 1 || n_q < 1 || n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 ||
+		head_dim < 1 || head_dim > HEAD_DIM_MAX)
+		return ERR_INVALID_ARG;
+	cpu_priv	*p		= self->priv;
+	size_t		 elems	= (size_t)n_keys * n_kv_heads * head_dim;
+	uint16_t	*packed = (uint16_t *)float_buf_ensure_nocopy(&p->full_attn_kv, 2 * elems, 64);
+	const float *kf = cpu_ptr(k), *vf = cpu_ptr(v);
+	for (int h = 0; h < n_kv_heads; h++) {
+		for (int row = 0; row < n_keys; row++) {
+			size_t src = ((size_t)row * n_kv_heads + h) * head_dim;
+			size_t dst = ((size_t)h * n_keys + row) * head_dim;
+			cpu_kv_put_f16_head(packed + dst, packed + elems + dst, kf + src, vf + src, head_dim);
+		}
+	}
+	cpu_attn_batch_job job		   = {.kl_base		= packed,
+									  .vl_base		= packed + elems,
+									  .qf			= cpu_ptr(q),
+									  .outf			= cpu_ptr(out),
+									  .n_groups		= n_heads / n_kv_heads,
+									  .head_dim		= head_dim,
+									  .hd_stride	= head_dim,
+									  .n_heads		= n_heads,
+									  .pos_start	= n_keys - 1,
+									  .m			= n_q,
+									  .flash_attn	= flash_attn,
+									  .decode_order = 1,
+									  .scale		= scale,
+									  .kvh_stride	= (size_t)n_keys * head_dim,
+									  .p			= p,
+									  .kv_quant		= KV_QUANT_F16};
+	int				   total	   = n_q * n_heads;
+	int				   cur_tid	   = tpool_current_tid();
+	int				   can_recurse = cur_tid < 0;
+	if (can_recurse && p->pool && p->thread_scratch && total >= 2)
 		tpool_parallel_for(p->pool, total, 1, cpu_attn_batch_chunk, &job);
 	else
 		cpu_attn_batch_chunk(0, total, 0, &job);

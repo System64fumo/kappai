@@ -439,6 +439,40 @@ static const op_requirement OP_REQUIREMENTS[OP_KIND_COUNT] =
 				.reads	 = {OP_TOUCH_IN0},
 				.writes	 = {OP_TOUCH_OUT},
 			},
+		[OP_PLE_NGRAM] =
+			{
+				.name		  = "ple_ngram",
+				.state_reads  = CG_STATE_RECURRENT,
+				.state_writes = CG_STATE_RECURRENT,
+				.reads		  = {OP_TOUCH_IN0},
+				.writes		  = {OP_TOUCH_OUT},
+			},
+		[OP_HC_QWEN4_MIX] =
+			{
+				.name	= "hc_qwen4_mix",
+				.reads	= {OP_TOUCH_IN0},
+				.writes = {OP_TOUCH_OUT, OP_TOUCH_OUT1},
+			},
+		[OP_HC_QWEN4_POST] =
+			{
+				.name	= "hc_qwen4_post",
+				.reads	= {OP_TOUCH_IN0, OP_TOUCH_IN1, OP_TOUCH_IN2},
+				.writes = {OP_TOUCH_OUT},
+			},
+		[OP_HC_QWEN4_HEAD] =
+			{
+				.name	= "hc_qwen4_head",
+				.reads	= {OP_TOUCH_IN0},
+				.writes = {OP_TOUCH_OUT},
+			},
+		[OP_QSA_ATTENTION] =
+			{
+				.name		  = "qsa_attention",
+				.state_reads  = CG_STATE_KV | CG_STATE_RECURRENT,
+				.state_writes = CG_STATE_KV | CG_STATE_RECURRENT,
+				.reads		  = {OP_TOUCH_IN0, OP_TOUCH_IN1, OP_TOUCH_IN2, OP_TOUCH_IN3},
+				.writes		  = {OP_TOUCH_OUT},
+			},
 		[OP_KDA] =
 			{
 				.name		  = "kda",

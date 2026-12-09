@@ -231,7 +231,14 @@ status_code	   op_hc_init(exec_ctx *ctx);
 status_code	   op_hc_final(exec_ctx *ctx);
 status_code	   op_hc_pre(exec_ctx *ctx);
 status_code	   op_hc_post(exec_ctx *ctx);
-status_code	   op_kda(exec_ctx *ctx);
+status_code	   op_ple_ngram(exec_ctx *ctx);
+status_code	   op_hc_qwen4_mix(exec_ctx *ctx);
+status_code	   op_hc_qwen4_post(exec_ctx *ctx);
+status_code	   op_hc_qwen4_head(exec_ctx *ctx);
+status_code	   op_qsa_attention(exec_ctx *ctx);
+void qwen4_group_rms(float *dst, const float *src, const float *w, int hc, int dim, float eps);
+void qwen4_host_matmul(const void *w, uint32_t type, const float *x, float *y, int n, int k, int m);
+status_code op_kda(exec_ctx *ctx);
 
 status_code op_mla_qkv_proj_fused(exec_ctx *ctx);
 status_code op_mla_q_proj(exec_ctx *ctx);

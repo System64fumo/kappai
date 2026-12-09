@@ -223,8 +223,46 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 										(size_t)m->hybrid.value_head_dim;
 		q->conv_total		= (size_t)m->n_layers * q->conv_stride;
 		q->recurrent_total	= (size_t)m->n_layers * q->recurrent_stride;
-		q->n_layers			= m->n_layers;
-		c->hybrid			= q;
+		if (m->ngram.n_heads > 0 && m->ngram.conv_kernel > 1) {
+			q->ple_state_stride = (size_t)(m->ngram.conv_kernel - 1) * (size_t)m->ngram.ngram_size *
+								  (size_t)m->kda.hc_count * (size_t)m->dim;
+			q->ple_state		= xcalloc(1, q->ple_state_stride * sizeof(float));
+		}
+		q->n_layers = m->n_layers;
+
+		if (m->qsa.n_heads > 0) {
+			kvcache_qsa *s = xcalloc(1, sizeof(*s));
+			s->n_layers	   = m->n_layers;
+			s->n_ctx	   = n_ctx;
+			s->n_pool	   = (n_ctx + m->qsa.kpool - 1) / m->qsa.kpool;
+			s->n_kv_heads  = m->n_kv_heads;
+			s->head_dim	   = m->head_dim;
+			s->idx_heads   = m->qsa.n_heads;
+			s->idx_dim	   = m->qsa.head_dim;
+			s->kpool	   = m->qsa.kpool;
+			s->top_blocks  = m->qsa.top_k / m->qsa.kpool;
+			s->max_sel	   = m->qsa.top_k + m->qsa.kpool;
+			s->sel_k   = xcalloc((size_t)s->max_sel * s->n_kv_heads * s->head_dim, sizeof(float));
+			s->sel_v   = xcalloc((size_t)s->max_sel * s->n_kv_heads * s->head_dim, sizeof(float));
+			s->sel_pos = xcalloc((size_t)s->max_sel, sizeof(int));
+			s->heap_score = xcalloc((size_t)s->top_blocks, sizeof(float));
+			s->heap_idx	  = xcalloc((size_t)s->top_blocks, sizeof(int));
+			s->k		  = xcalloc((size_t)m->n_layers, sizeof(float *));
+			s->v		  = xcalloc((size_t)m->n_layers, sizeof(float *));
+			s->pool		  = xcalloc((size_t)m->n_layers, sizeof(float *));
+			s->acc		  = xcalloc((size_t)m->n_layers, sizeof(float *));
+			for (int li = 0; li < m->n_layers; li++) {
+				if (model_layer_is_recurrent(m, li))
+					continue;
+				size_t kv	= (size_t)n_ctx * (size_t)m->n_kv_heads * (size_t)m->head_dim;
+				s->k[li]	= kv ? xcalloc(kv, sizeof(float)) : NULL;
+				s->v[li]	= kv ? xcalloc(kv, sizeof(float)) : NULL;
+				s->pool[li] = xcalloc((size_t)s->n_pool * (size_t)s->idx_dim, sizeof(float));
+				s->acc[li]	= xcalloc((size_t)s->kpool * (size_t)s->idx_dim, sizeof(float));
+			}
+			c->qsa = s;
+		}
+		c->hybrid = q;
 		if (m->arch_info->is_kda) {
 			q->mla_latent_stride = (size_t)n_ctx * (size_t)m->mla.kv_lora;
 			q->owns_all_kv		 = 1;
@@ -328,6 +366,27 @@ static void kv_pair_free(backend *be, buffer *k, buffer *v, bool mla) {
 	buffer_release(v);
 }
 
+static void kvcache_qsa_free(kvcache_qsa *s) {
+	if (!s)
+		return;
+	for (int i = 0; i < s->n_layers; i++) {
+		xfree(s->k ? s->k[i] : NULL);
+		xfree(s->v ? s->v[i] : NULL);
+		xfree(s->pool ? s->pool[i] : NULL);
+		xfree(s->acc ? s->acc[i] : NULL);
+	}
+	xfree(s->k);
+	xfree(s->v);
+	xfree(s->pool);
+	xfree(s->acc);
+	xfree(s->sel_k);
+	xfree(s->sel_v);
+	xfree(s->sel_pos);
+	xfree(s->heap_score);
+	xfree(s->heap_idx);
+	xfree(s);
+}
+
 void kvcache_free(kvcache *c) {
 	if (!c->backend)
 		return;
@@ -346,9 +405,12 @@ void kvcache_free(kvcache *c) {
 		kvcache_free_layer_states(c->hybrid);
 		xfree(c->hybrid->conv_state);
 		xfree(c->hybrid->recurrent_state);
+		xfree(c->hybrid->ple_state);
 		xfree(c->hybrid);
 		c->hybrid = NULL;
 	}
+	kvcache_qsa_free(c->qsa);
+	c->qsa = NULL;
 	xfree(c->primary_remap);
 	c->primary_remap   = NULL;
 	c->n_primary_remap = 0;
@@ -548,6 +610,24 @@ void kvcache_reset(kvcache *c) {
 			memset(c->hybrid->conv_state, 0, c->hybrid->conv_total * sizeof(float));
 		if (c->hybrid->recurrent_state && c->hybrid->recurrent_total > 0)
 			memset(c->hybrid->recurrent_state, 0, c->hybrid->recurrent_total * sizeof(float));
+		if (c->hybrid->ple_state && c->hybrid->ple_state_stride > 0)
+			memset(c->hybrid->ple_state, 0, c->hybrid->ple_state_stride * sizeof(float));
+	}
+	kvcache_qsa *s = c->qsa;
+	if (s) {
+		size_t kv	= (size_t)s->n_ctx * (size_t)s->n_kv_heads * (size_t)s->head_dim;
+		size_t pool = (size_t)s->n_pool * (size_t)s->idx_dim;
+		size_t acc	= (size_t)s->kpool * (size_t)s->idx_dim;
+		for (int i = 0; i < s->n_layers; i++) {
+			if (s->k[i])
+				memset(s->k[i], 0, kv * sizeof(float));
+			if (s->v[i])
+				memset(s->v[i], 0, kv * sizeof(float));
+			if (s->pool[i])
+				memset(s->pool[i], 0, pool * sizeof(float));
+			if (s->acc[i])
+				memset(s->acc[i], 0, acc * sizeof(float));
+		}
 	}
 }
 
