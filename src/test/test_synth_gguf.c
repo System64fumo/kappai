@@ -114,6 +114,10 @@ static void tsg_kv_arr_str(tsg_writer *w, const char *key, const char *const *v,
 	for (size_t i = 0; i < n; i++)
 		tsg_str(&w->body, v[i]);
 }
+static void tsg_kvp_i32(tsg_writer *w, const char *prefix, const char *suffix, int32_t v);
+static void tsg_kvp_f32(tsg_writer *w, const char *prefix, const char *suffix, float v);
+static void tsg_kvp_arr_i32(tsg_writer *w, const char *prefix, const char *suffix, const int32_t *v,
+							size_t n);
 
 typedef struct {
 	const char *name;
@@ -499,29 +503,41 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 					: s->is_conv[i]							? 0
 															: s->n_kv_heads;
 
-	tsg_kv_str(&w, "general.architecture", "lfm2");
-	tsg_kv_i32(&w, "lfm2.context_length", s->ctx);
-	tsg_kv_i32(&w, "lfm2.block_count", s->n_layers);
-	tsg_kv_i32(&w, "lfm2.embedding_length", s->dim);
+	const char *prefix = s->n_experts > 0 ? "lfm2moe" : "lfm2";
+	tsg_kv_str(&w, "general.architecture", prefix);
+	tsg_kvp_i32(&w, prefix, "context_length", s->ctx);
+	tsg_kvp_i32(&w, prefix, "block_count", s->n_layers);
+	tsg_kvp_i32(&w, prefix, "embedding_length", s->dim);
 	if (s->n_decision_layers) {
 		int32_t *ffn = malloc((size_t)s->n_layers * sizeof(int32_t));
 		for (int i = 0; i < s->n_layers; i++)
 			ffn[i] =
 				i >= s->n_layers - s->n_decision_layers ? 2 * s->intermediate : s->intermediate;
-		tsg_kv_arr_i32(&w, "lfm2.feed_forward_length", ffn, (size_t)s->n_layers);
+		tsg_kvp_arr_i32(&w, prefix, "feed_forward_length", ffn, (size_t)s->n_layers);
 		xfree(ffn);
-		tsg_kv_str(&w, "lfm2.decision.type", "lfm2-d1-omni");
-		tsg_kv_i32(&w, "lfm2.decision.block_count", s->n_decision_layers);
-		tsg_kv_bool(&w, "lfm2.attention.causal", 0);
-		tsg_kv_f32(&w, "lfm2.attention.layer_norm_epsilon", 1e-5f);
+		char key[160];
+		snprintf(key, sizeof(key), "%s.decision.type", prefix);
+		tsg_kv_str(&w, key, "lfm2-d1-omni");
+		tsg_kvp_i32(&w, prefix, "decision.block_count", s->n_decision_layers);
+		snprintf(key, sizeof(key), "%s.attention.causal", prefix);
+		tsg_kv_bool(&w, key, 0);
+		snprintf(key, sizeof(key), "%s.attention.layer_norm_epsilon", prefix);
+		tsg_kv_f32(&w, key, 1e-5f);
 		tsg_kv_str(&w, "tokenizer.chat_template.systemone", "{{ state }}");
 	} else
-		tsg_kv_i32(&w, "lfm2.feed_forward_length", s->intermediate);
-	tsg_kv_i32(&w, "lfm2.attention.head_count", s->n_heads);
-	tsg_kv_arr_i32(&w, "lfm2.attention.head_count_kv", kv_arr, (size_t)s->n_layers);
-	tsg_kv_i32(&w, "lfm2.attention.key_length", s->head_dim);
-	tsg_kv_f32(&w, "lfm2.attention.layer_norm_rms_epsilon", 1e-5f);
-	tsg_kv_i32(&w, "lfm2.shortconv.l_cache", s->conv_kernel);
+		tsg_kvp_i32(&w, prefix, "feed_forward_length", s->intermediate);
+	tsg_kvp_i32(&w, prefix, "attention.head_count", s->n_heads);
+	tsg_kvp_arr_i32(&w, prefix, "attention.head_count_kv", kv_arr, (size_t)s->n_layers);
+	tsg_kvp_i32(&w, prefix, "attention.key_length", s->head_dim);
+	tsg_kvp_f32(&w, prefix, "attention.layer_norm_rms_epsilon", 1e-5f);
+	tsg_kvp_i32(&w, prefix, "shortconv.l_cache", s->conv_kernel);
+	if (s->n_experts > 0) {
+		tsg_kvp_i32(&w, prefix, "expert_count", s->n_experts);
+		tsg_kvp_i32(&w, prefix, "expert_used_count", s->n_experts_used);
+		tsg_kvp_i32(&w, prefix, "expert_feed_forward_length", s->moe_inter);
+		tsg_kvp_i32(&w, prefix, "leading_dense_block_count", s->dense_layers);
+		tsg_kvp_i32(&w, prefix, "expert_gating_func", 2);
+	}
 	xfree(kv_arr);
 
 	int	 V		  = s->vocab;
@@ -588,12 +604,28 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 		}
 		snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", i);
 		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->intermediate, (uint64_t)s->dim, 0.08f);
+		if (s->n_experts > 0 && i >= s->dense_layers) {
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp.weight", i);
+			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->n_experts, 0.30f);
+			snprintf(nm, sizeof(nm), "blk.%d.exp_probs_b.bias", i);
+			tsg_add1(&w, nm, (uint64_t)s->n_experts, 0.10f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", i);
+			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
+					 0.06f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", i);
+			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
+					 0.06f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", i);
+			tsg_add3(&w, nm, (uint64_t)s->moe_inter, (uint64_t)s->dim, (uint64_t)s->n_experts,
+					 0.06f);
+		} else {
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", i);
+			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", i);
+			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
+			tsg_add2(&w, nm, (uint64_t)s->intermediate, (uint64_t)s->dim, 0.08f);
+		}
 	}
 
 	if (tsg_finish(&w, path) != 0)

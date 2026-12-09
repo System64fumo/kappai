@@ -2,9 +2,22 @@
 #include "common.h"
 #include "kvcache.h"
 #include "model.h"
+#include "moe/moe_stream.h"
 #include "recipe.h"
 
 enum { LFM_MAX_OPS_PER_LAYER = 24 };
+
+static void lfm_append_ffn(op_emitter *e, const model *m, int li) {
+	if (model_layer_is_moe(m, li)) {
+		OP_EMIT(e, mk_add(RECIPE_SLOT_X, RECIPE_SLOT_ATTN_OUT, STAGE_ADD));
+		OP_EMIT(e, mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_FFN_NORM, m->norm_eps,
+							  STAGE_RMSNORM));
+		recipe_emit_moe_ffn(e, m, RECIPE_SLOT_XB, RECIPE_SLOT_XB, RECIPE_SLOT_XB2);
+		OP_EMIT(e, mk_add(RECIPE_SLOT_X, RECIPE_SLOT_XB2, STAGE_ADD));
+	} else {
+		recipe_emit_dense_ffn(e, m, li, WIDX_FFN_NORM);
+	}
+}
 
 static void lfm_append_conv_block(op_emitter *e, const model *m, int li) {
 	int						   dim = m->dim;
@@ -19,7 +32,7 @@ static void lfm_append_conv_block(op_emitter *e, const model *m, int li) {
 	OP_EMIT(e, conv);
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB2, RECIPE_SLOT_ATTN_OUT, WIDX_SSM_OUT, dim, p->value_dim,
 						 STAGE_MATMUL));
-	recipe_emit_dense_ffn(e, m, li, WIDX_FFN_NORM);
+	lfm_append_ffn(e, m, li);
 }
 
 static void lfm_append_attention_block(op_emitter *e, const model *m, int li) {
@@ -51,7 +64,7 @@ static void lfm_append_attention_block(op_emitter *e, const model *m, int li) {
 	}
 	OP_EMIT(e, attn);
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB2, RECIPE_SLOT_ATTN_OUT, WIDX_WO, dim, q_out, STAGE_MATMUL));
-	recipe_emit_dense_ffn(e, m, li, WIDX_FFN_NORM);
+	lfm_append_ffn(e, m, li);
 }
 
 void recipe_emit_lfm_layer(op_emitter *e, const model *m, int li) {
@@ -65,9 +78,16 @@ static model_recipe *build_lfm2_recipe(const model *m) {
 	model_recipe *r = xcalloc(1, sizeof(*r));
 	recipe_build_pre_ops(r, m);
 
-	recipe_build_layers(r, m, LFM_MAX_OPS_PER_LAYER, "lfm2", recipe_emit_lfm_layer);
+	recipe_build_layers(r, m, LFM_MAX_OPS_PER_LAYER, m->arch_info->gguf_name,
+						recipe_emit_lfm_layer);
 	recipe_build_post_ops(r, m);
+	if (m->arch_info->is_moe && moe_stream_cache_init((struct model *)m) != OK) {
+		ERROR("recipe: failed to init MoE expert cache");
+		recipe_free(r);
+		return NULL;
+	}
 	return r;
 }
 
 RECIPE_REGISTER(lfm2, "lfm2", build_lfm2_recipe)
+RECIPE_REGISTER(lfm2moe, "lfm2moe", build_lfm2_recipe)
