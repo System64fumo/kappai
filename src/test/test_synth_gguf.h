@@ -74,6 +74,10 @@ typedef struct {
 	int			   ctx;
 	int			   vocab;
 	int			   n_decision_layers;
+	int			   n_experts;
+	int			   n_experts_used;
+	int			   moe_inter;
+	int			   dense_layers;
 	uint64_t	   seed;
 	const uint8_t *is_conv;
 } tsg_lfm2_spec;

@@ -34,6 +34,7 @@
 | `llama`       | Llama 3.2                    |
 | `gemma4`      | Gemma 4 (E2B, A4B, 12B, 26B) |
 | `lfm`         | LFM 2.5                      |
+| `lfm2moe`     | LFM2 8B A1B                  |
 | `lfm-d1`      | LFM 2.5 D1                   |
 | `lfm-d1-omni` | LFM 2 D1 Omni                |
 | `qwen35`      | Qwen 3.5, Qwen 3.6, Qwen 3.8 |

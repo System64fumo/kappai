@@ -81,6 +81,18 @@ static const arch_info k_registry[] = {
 		.hybrid_shortconv	 = true,
 	},
 	{
+		.arch					 = ARCH_LFM2MOE,
+		.gguf_name				 = "lfm2moe",
+		.key_prefix				 = "lfm2moe",
+		.default_rope_theta		 = 1000000.0f,
+		.has_qk_norm			 = true,
+		.uses_neox_rope			 = true,
+		.is_hybrid_recurrent	 = true,
+		.hybrid_shortconv		 = true,
+		.is_moe					 = true,
+		.uses_moe_norm_topk_prob = true,
+	},
+	{
 		.arch				   = ARCH_LFM3,
 		.gguf_name			   = "lfm3",
 		.key_prefix			   = "lfm3",

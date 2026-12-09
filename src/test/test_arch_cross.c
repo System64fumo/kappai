@@ -53,6 +53,26 @@ static void cross_build_lfm2(const char *path, const tsg_arch_spec *s) {
 	tsg_build_lfm2(path, &spec);
 }
 
+static void cross_build_lfm2moe(const char *path, const tsg_arch_spec *s) {
+	static const uint8_t conv_pattern[6] = {1, 1, 0, 1, 0, 1};
+	tsg_lfm2_spec		 spec			 = {.dim			  = s->dim,
+											.n_heads	  = s->n_heads,
+											.n_kv_heads	  = s->n_kv_heads,
+											.head_dim	  = s->head_dim,
+											.n_layers	  = s->n_layers,
+											.intermediate = s->intermediate,
+											.conv_kernel  = 4,
+											.ctx		  = s->ctx,
+											.vocab		  = s->vocab,
+											.n_experts	  = 4,
+											.n_experts_used = 2,
+											.moe_inter	  = s->intermediate / 2,
+											.dense_layers = 2,
+											.seed		  = s->seed,
+											.is_conv	  = conv_pattern};
+	tsg_build_lfm2(path, &spec);
+}
+
 static void cross_build_glm_dsa(const char *path, const tsg_arch_spec *s) {
 	tsg_dsa_spec spec = {.dim			 = s->dim,
 						 .n_heads		 = s->n_heads,
@@ -78,6 +98,7 @@ static void cross_build_glm_dsa(const char *path, const tsg_arch_spec *s) {
 static const cross_arch CROSS_ARCHS[] = {
 	{"llama", cross_build_llama, ARCH_LLAMA, 2},
 	{"lfm2", cross_build_lfm2, ARCH_LFM2, 6},
+	{"lfm2moe", cross_build_lfm2moe, ARCH_LFM2MOE, 6},
 	{"glm-dsa", cross_build_glm_dsa, ARCH_GLM_DSA, 4},
 	{"gemma4", tsg_build_gemma4, ARCH_GEMMA4, 6},
 	{"gemma4-moe", tsg_build_gemma4_moe, ARCH_GEMMA4_MOE, 6},
