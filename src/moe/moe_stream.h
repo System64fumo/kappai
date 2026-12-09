@@ -115,6 +115,7 @@ void		moe_stream_release_slot(struct model *m, int layer, const moe_expert_slot 
 void moe_stream_release_slots(struct model *m, int layer, const moe_expert_slot *slots, int n);
 
 status_code moe_stream_preload_all(struct model *m);
+status_code moe_stream_prefill_caches(struct model *m);
 
 void moe_stream_get_stats(const moe_stream_cache *c, moe_stream_stats *out);
 void moe_stream_summarize(const struct model *m, moe_stats_summary *out);

@@ -7,6 +7,7 @@
 
 #define CONFIG_MAX_LAYER_DEVICES 8
 #define CONFIG_MAX_CPU_CLUSTERS 8
+#define CONFIG_PIN_LIST_MAX 256
 #define CONFIG_PRIORITY_UNSET (-1)
 
 struct backend;
@@ -41,6 +42,7 @@ typedef struct config {
 	int			expert_counts[CONFIG_MAX_LAYER_DEVICES];
 	int			expert_priorities[CONFIG_MAX_LAYER_DEVICES];
 	const char *expert_pins[CONFIG_MAX_LAYER_DEVICES];
+	char		expert_pin_storage[CONFIG_MAX_LAYER_DEVICES][CONFIG_PIN_LIST_MAX];
 	int			host_priority;
 	int			tpool_spin_us;
 	int			tpool_done_spin_us;

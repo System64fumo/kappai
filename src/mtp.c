@@ -54,13 +54,17 @@ static int mtp_head_block(const gguf_ctx *g) {
 	return gguf_find_tensor(g, key) ? block : -1;
 }
 
+int mtp_probe_gguf(const gguf_ctx *g) {
+	return g ? mtp_head_block(g) : -1;
+}
+
 int mtp_probe(const char *path) {
 	if (!path || !path[0])
 		return -1;
 	gguf_ctx g;
 	if (loader_load_metadata(&g, path) != OK)
 		return -1;
-	int block = mtp_head_block(&g);
+	int block = mtp_probe_gguf(&g);
 	gguf_free(&g);
 	return block;
 }

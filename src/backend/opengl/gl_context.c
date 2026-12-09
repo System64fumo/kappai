@@ -12,8 +12,9 @@
 
 #define GL_MAX_RENDER_NODES 8
 
-static int g_gl_node_indices[GL_MAX_RENDER_NODES];
-static int g_gl_node_count = -1;
+static int	g_gl_node_indices[GL_MAX_RENDER_NODES];
+static char g_gl_node_names[GL_MAX_RENDER_NODES][128];
+static int	g_gl_node_count = -1;
 
 static int g_probed = -1;
 
@@ -33,6 +34,7 @@ static void gl_enumerate_render_nodes_impl(void) {
 		gl_context tmp;
 		memset(&tmp, 0, sizeof(tmp));
 		if (gl_context_init(&tmp, i) == OK) {
+			snprintf(g_gl_node_names[i], sizeof(g_gl_node_names[i]), "%s", tmp.renderer);
 			gl_context_free(&tmp);
 			if (g_gl_node_count < GL_MAX_RENDER_NODES)
 				g_gl_node_indices[g_gl_node_count++] = i;
@@ -116,6 +118,15 @@ status_code gl_render_node_identity(int node_index, char *out, size_t cap) {
 	}
 	close(fd);
 	return s;
+}
+
+status_code gl_render_node_name(int node_index, char *out, size_t cap) {
+	if (g_gl_node_count < 0)
+		gl_enumerate_render_nodes_impl();
+	if (node_index < 0 || node_index >= GL_MAX_RENDER_NODES || !g_gl_node_names[node_index][0])
+		return ERR_UNSUPPORTED;
+	snprintf(out, cap, "%s", g_gl_node_names[node_index]);
+	return OK;
 }
 
 bool gl_render_node_uma(int node_index) {

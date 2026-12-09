@@ -22,6 +22,10 @@ static const tts_ops *tts_find_ops(const gguf_ctx *g) {
 	return NULL;
 }
 
+bool tts_probe_gguf(const gguf_ctx *g) {
+	return g && tts_find_ops(g) != NULL;
+}
+
 bool tts_probe(const char *path) {
 	if (!path || !*path)
 		return false;

@@ -95,20 +95,34 @@ int hcs_parse_pinlist(const char *text, char *out, size_t cap) {
 	for (;;) {
 		while (*p == ' ' || *p == '\t')
 			p++;
-		char *tail = NULL;
-		long  v	   = strtol(p, &tail, 10);
-		if (tail == p || v < 0)
+		char *tail	= NULL;
+		long  start = strtol(p, &tail, 10);
+		if (tail == p || start < 0)
 			return -1;
-		char piece[24];
-		snprintf(piece, sizeof(piece), "%s%ld", len ? "," : "", v);
-		size_t plen = strlen(piece);
-		if (len + plen + 1 > cap)
-			return -1;
-		memcpy(out + len, piece, plen + 1);
-		len += plen;
 		p = tail;
 		while (*p == ' ' || *p == '\t')
 			p++;
+		long end = start;
+		if (*p == '-') {
+			p++;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			end = strtol(p, &tail, 10);
+			if (tail == p || end < start)
+				return -1;
+			p = tail;
+			while (*p == ' ' || *p == '\t')
+				p++;
+		}
+		for (long v = start; v <= end; v++) {
+			char piece[24];
+			snprintf(piece, sizeof(piece), "%s%ld", len ? "," : "", v);
+			size_t plen = strlen(piece);
+			if (len + plen + 1 > cap)
+				return -1;
+			memcpy(out + len, piece, plen + 1);
+			len += plen;
+		}
 		if (*p == ',') {
 			p++;
 			continue;
@@ -128,6 +142,8 @@ int hcs_parse_tasks(const char *text, unsigned *out) {
 			mask |= HCS_TASK_PREFILL;
 		else if (strcasecmp(tok, "decode") == 0)
 			mask |= HCS_TASK_DECODE;
+		else if (strcasecmp(tok, "mtp") == 0)
+			mask |= HCS_TASK_MTP;
 		else
 			return -1;
 	}
@@ -136,8 +152,21 @@ int hcs_parse_tasks(const char *text, unsigned *out) {
 }
 
 void hcs_format_tasks(unsigned tasks, char *buf, size_t cap) {
-	snprintf(buf, cap, "%s%s%s", (tasks & HCS_TASK_PREFILL) ? "prefill" : "",
-			 tasks == HCS_TASKS_ALL ? ", " : "", (tasks & HCS_TASK_DECODE) ? "decode" : "");
+	size_t used = 0;
+	buf[0]		= '\0';
+#define APPEND_TASK(bit, name)                                                                     \
+	do {                                                                                           \
+		if (!(tasks & (bit)))                                                                      \
+			break;                                                                                 \
+		int _n = snprintf(buf + used, cap - used, "%s%s", used ? ", " : "", name);                 \
+		if (_n < 0 || (size_t)_n >= cap - used)                                                    \
+			return;                                                                                \
+		used += (size_t)_n;                                                                        \
+	} while (0)
+	APPEND_TASK(HCS_TASK_PREFILL, "prefill");
+	APPEND_TASK(HCS_TASK_DECODE, "decode");
+	APPEND_TASK(HCS_TASK_MTP, "mtp");
+#undef APPEND_TASK
 }
 
 void hcs_format_devices_subset(const hcs_config *h, const int *idx, int n, char *buf, size_t cap) {
@@ -188,6 +217,142 @@ static hcs_config hcs_effective(const hcs_config *h) {
 	hcs_config simple = {0};
 	hcs_set_simple(&simple, h->devices[0].name);
 	return simple;
+}
+
+typedef struct {
+	int	 devices[HCS_MAX_DEVICES];
+	int	 n_devices;
+	bool host;
+	char identity[64];
+} hcs_pool_group;
+
+static int hcs_build_pools(const hcs_config *h, hcs_pool_group *pools) {
+	memset(pools, 0, sizeof(*pools) * HCS_MAX_DEVICES);
+	int n_pools = 0;
+	for (int i = 0; i < h->n_devices; i++) {
+		bool shares_host =
+			backend_device_is_host(h->devices[i].name) || backend_device_uma(h->devices[i].name);
+		int pool = -1;
+		if (shares_host) {
+			for (int p = 0; p < n_pools; p++)
+				if (pools[p].host) {
+					pool = p;
+					break;
+				}
+		} else {
+			char identity[64];
+			if (backend_device_identity(h->devices[i].name, identity, sizeof(identity)) == OK) {
+				for (int p = 0; p < n_pools; p++)
+					if (!pools[p].host && strcmp(pools[p].identity, identity) == 0) {
+						pool = p;
+						break;
+					}
+			}
+		}
+		if (pool < 0) {
+			if (n_pools >= HCS_MAX_DEVICES)
+				break;
+			pool					= n_pools++;
+			pools[pool].host		= shares_host;
+			pools[pool].identity[0] = '\0';
+			if (!shares_host)
+				backend_device_identity(h->devices[i].name, pools[pool].identity,
+										sizeof(pools[pool].identity));
+		}
+		pools[pool].devices[pools[pool].n_devices++] = i;
+	}
+	return n_pools;
+}
+
+static int int_cmp(const void *a, const void *b) {
+	int va = *(const int *)a;
+	int vb = *(const int *)b;
+	return (va > vb) - (va < vb);
+}
+
+static void merge_pins_into(hcs_device *dst, const hcs_device *const *src, int n_src) {
+	int ids[128];
+	int n_ids = 0;
+	for (int i = 0; i < n_src; i++) {
+		int tmp[128];
+		int n = hcs_pin_list_ids(src[i]->pins, tmp, 128);
+		for (int k = 0; k < n; k++) {
+			bool seen = false;
+			for (int j = 0; j < n_ids; j++)
+				if (ids[j] == tmp[k]) {
+					seen = true;
+					break;
+				}
+			if (!seen && n_ids < 128)
+				ids[n_ids++] = tmp[k];
+		}
+	}
+	qsort(ids, (size_t)n_ids, sizeof(ids[0]), int_cmp);
+	dst->pins[0] = '\0';
+	size_t used	 = 0;
+	for (int i = 0; i < n_ids; i++) {
+		int n = snprintf(dst->pins + used, sizeof(dst->pins) - used, "%s%d", i ? "," : "", ids[i]);
+		if (n < 0 || (size_t)n >= sizeof(dst->pins) - used)
+			break;
+		used += (size_t)n;
+	}
+}
+
+bool hcs_normalize_pools(hcs_config *h) {
+	if (!h || h->n_devices <= 0)
+		return false;
+	hcs_config	   old = *h;
+	hcs_pool_group pools[HCS_MAX_DEVICES];
+	int			   n_pools = hcs_build_pools(h, pools);
+	for (int p = 0; p < n_pools; p++) {
+		hcs_pool_group *g = &pools[p];
+		if (g->n_devices <= 0)
+			continue;
+		const hcs_device *members[HCS_MAX_DEVICES];
+		for (int i = 0; i < g->n_devices; i++)
+			members[i] = &h->devices[g->devices[i]];
+
+		int	 layers		  = HCS_COUNT_UNSET;
+		bool layers_all	  = false;
+		int	 experts	  = HCS_COUNT_UNSET;
+		bool experts_all  = false;
+		bool has_priority = false;
+		int	 priority	  = 0;
+		for (int i = 0; i < g->n_devices; i++) {
+			const hcs_device *d = members[i];
+			if (d->layers == HCS_COUNT_ALL)
+				layers_all = true;
+			else if (d->layers >= 0)
+				layers = (layers == HCS_COUNT_UNSET ? 0 : layers) + d->layers;
+			if (d->experts == HCS_COUNT_ALL)
+				experts_all = true;
+			else if (d->experts >= 0)
+				experts = experts == HCS_COUNT_UNSET ? d->experts : MAX(experts, d->experts);
+			if (d->has_priority && !has_priority) {
+				has_priority = true;
+				priority	 = d->priority;
+			}
+		}
+		hcs_device pin_tmp = {0};
+		merge_pins_into(&pin_tmp, members, g->n_devices);
+		char merged_pins[HCS_PINLIST_MAX];
+		snprintf(merged_pins, sizeof(merged_pins), "%s", pin_tmp.pins);
+
+		for (int i = 0; i < g->n_devices; i++) {
+			hcs_device *d	= &h->devices[g->devices[i]];
+			d->layers		= 0;
+			d->experts		= HCS_COUNT_UNSET;
+			d->pins[0]		= '\0';
+			d->has_priority = false;
+		}
+		hcs_device *rep	  = &h->devices[g->devices[0]];
+		rep->layers		  = layers_all ? HCS_COUNT_ALL : layers;
+		rep->experts	  = experts_all ? HCS_COUNT_ALL : experts;
+		rep->has_priority = has_priority;
+		rep->priority	  = priority;
+		snprintf(rep->pins, sizeof(rep->pins), "%s", merged_pins);
+	}
+	return memcmp(&old, h, sizeof(old)) != 0;
 }
 
 void hcs_loader_init(hcs_loader *l) {
@@ -292,12 +457,12 @@ static int set_section_key(hcs_section *s, const char *key, const char *value, c
 	}
 	if (rc < 0) {
 		if (bit == SEEN_TASKS)
-			snprintf(err, errlen, "'tasks' expects a comma list of prefill, decode, got '%s'",
+			snprintf(err, errlen, "'tasks' expects a comma list of prefill, decode, mtp, got '%s'",
 					 value);
 		else if (bit == SEEN_PRIORITY)
 			snprintf(err, errlen, "'priority' expects a non-negative integer, got '%s'", value);
 		else if (bit == SEEN_PINS)
-			snprintf(err, errlen, "'pins' expects a comma-separated expert id list, got '%s'",
+			snprintf(err, errlen, "'pins' expects comma-separated expert ids or ranges, got '%s'",
 					 value);
 		else
 			snprintf(err, errlen, "'%s' expects a non-negative integer or '*', got '%s'", key,
@@ -463,14 +628,17 @@ static void check_device_name(violations *v, const hcs_config *h, int idx,
 }
 
 static void check_device_fields(violations *v, const hcs_config *h, int idx, int *star_owner) {
-	const hcs_device *d = &h->devices[idx];
+	const hcs_device *d		  = &h->devices[idx];
+	unsigned		  regular = d->tasks & HCS_TASKS_ALL;
 	if (!d->tasks)
-		add_violation(v, d->name, "tasks", "no tasks listed; use prefill, decode or both");
-	else if (d->tasks != HCS_TASKS_ALL && !backend_device_is_host(d->name) &&
-			 !(d->tasks == HCS_TASK_PREFILL && backend_device_uma(d->name)))
+		add_violation(v, d->name, "tasks",
+					  "no tasks listed; use prefill, decode, mtp or a "
+					  "combination");
+	else if (regular && regular != HCS_TASKS_ALL && !backend_device_is_host(d->name) &&
+			 !(regular == HCS_TASK_PREFILL && backend_device_uma(d->name)))
 		add_violation(v, d->name, "tasks",
 					  "only cpu devices, or a unified-memory device running 'prefill' alone, can "
-					  "run a single task; this device must run both prefill and decode "
+					  "run a single regular task; this device must run both prefill and decode "
 					  "('tasks = prefill, decode')");
 	if (d->layers == HCS_COUNT_UNSET)
 		add_violation(v, d->name, "layers", "not set; use a layer count or '*'");
@@ -605,6 +773,10 @@ static void check_pin_rules(violations *v, const hcs_config *h, int n_experts) {
 	for (int i = 0; i < h->n_devices; i++)
 		len[i] = hcs_pin_list_ids(h->devices[i].pins, list[i], 128);
 	for (int i = 0; i < h->n_devices; i++) {
+		if (h->devices[i].experts >= 0 && len[i] > h->devices[i].experts)
+			add_violation(v, h->devices[i].name, "pins",
+						  "%d pinned expert(s) exceed the experts capacity of %d", len[i],
+						  h->devices[i].experts);
 		for (int k = 0; k < len[i]; k++) {
 			for (int t = 0; t < k; t++)
 				if (list[i][t] == list[i][k])
@@ -645,10 +817,6 @@ static void check_model_rules(violations *v, const hcs_config *h, int n_layers, 
 			add_violation(v, d->name, "experts", "model is not a MoE model; remove this key");
 		if (n_experts == 0 && d->has_priority)
 			add_violation(v, d->name, "priority", "model is not a MoE model; remove this key");
-		bool no_experts = (d->experts == 0 || d->experts == HCS_COUNT_UNSET) && !d->pins[0];
-		if (held[i] == 0 && no_experts && d->layers != HCS_COUNT_UNSET &&
-			!backend_device_is_host(d->name) && d->tasks != HCS_TASK_PREFILL)
-			add_violation(v, d->name, "device", "holds nothing; remove it from 'devices'");
 	}
 }
 
@@ -663,10 +831,11 @@ int hcs_probe_model(const char *path, int *n_layers, int *n_experts, int *n_kv_l
 
 int hcs_validate(const hcs_config *config, const char *model_path, bool moe_stream, char *err,
 				 size_t errlen) {
-	hcs_config		  eff = hcs_effective(config);
-	const hcs_config *h	  = &eff;
-	violations		  v	  = {err, errlen, 0};
-	err[0]				  = '\0';
+	hcs_config eff = hcs_effective(config);
+	hcs_normalize_pools(&eff);
+	const hcs_config *h = &eff;
+	violations		  v = {err, errlen, 0};
+	err[0]				= '\0';
 
 	char available[HCS_DEVICE_LIST_MAX][BACKEND_DEVICE_NAME_MAX];
 	int	 n_available = backend_enum_devices(available, HCS_DEVICE_LIST_MAX);
@@ -719,7 +888,8 @@ int hcs_layout_order(const hcs_config *h, int *order) {
 	return n;
 }
 
-static void materialize_layer_map(const hcs_config *h, int n_layers, config *cfg) {
+static void materialize_layer_map(const hcs_config *h, const hcs_config *names, int n_layers,
+								  config *cfg) {
 	int held[HCS_MAX_DEVICES];
 	int order[HCS_MAX_DEVICES];
 	hcs_resolve_counts(h, HCS_FIELD_LAYERS, n_layers, held);
@@ -728,7 +898,7 @@ static void materialize_layer_map(const hcs_config *h, int n_layers, config *cfg
 		int d = order[i];
 		if (held[d] == 0)
 			continue;
-		cfg->layer_devices[cfg->n_layer_devices] = h->devices[d].name;
+		cfg->layer_devices[cfg->n_layer_devices] = names->devices[d].name;
 		cfg->layer_counts[cfg->n_layer_devices]	 = held[d];
 		cfg->n_layer_devices++;
 	}
@@ -736,7 +906,8 @@ static void materialize_layer_map(const hcs_config *h, int n_layers, config *cfg
 		cfg->device = cfg->layer_devices[0];
 }
 
-static void materialize_expert_parts(const hcs_config *h, int n_experts, config *cfg) {
+static void materialize_expert_parts(const hcs_config *h, const hcs_config *names, int n_experts,
+									 config *cfg) {
 	bool any_pins = false;
 	for (int d = 0; d < h->n_devices; d++)
 		any_pins |= h->devices[d].pins[0] != '\0';
@@ -749,15 +920,23 @@ static void materialize_expert_parts(const hcs_config *h, int n_experts, config 
 		bool has_pins = h->devices[d].pins[0] != '\0';
 		if (held <= 0 && !has_pins)
 			continue;
-		cfg->expert_devices[cfg->n_expert_devices] = h->devices[d].name;
-		cfg->expert_counts[cfg->n_expert_devices]  = held;
-		cfg->expert_priorities[cfg->n_expert_devices] =
+		int slot				  = cfg->n_expert_devices;
+		cfg->expert_devices[slot] = names->devices[d].name;
+		cfg->expert_counts[slot]  = held;
+		cfg->expert_priorities[slot] =
 			h->devices[d].has_priority ? h->devices[d].priority : CONFIG_PRIORITY_UNSET;
-		cfg->expert_pins[cfg->n_expert_devices] = has_pins ? h->devices[d].pins : NULL;
+		if (has_pins) {
+			snprintf(cfg->expert_pin_storage[slot], CONFIG_PIN_LIST_MAX, "%s", h->devices[d].pins);
+			cfg->expert_pins[slot] = cfg->expert_pin_storage[slot];
+		} else {
+			cfg->expert_pins[slot] = NULL;
+		}
 		cfg->n_expert_devices++;
 	}
 	for (int d = 0; d < h->n_devices; d++) {
-		if (backend_device_is_host(h->devices[d].name) && h->devices[d].has_priority) {
+		if ((backend_device_is_host(h->devices[d].name) ||
+			 backend_device_uma(h->devices[d].name)) &&
+			h->devices[d].has_priority) {
 			cfg->host_priority = h->devices[d].priority;
 			break;
 		}
@@ -781,21 +960,31 @@ static void materialize_cpu_tasks(const hcs_config *eff, config *cfg) {
 			backend_parse_device(eff->devices[d].name, name, sizeof(name), &cluster) != 0 ||
 			cluster >= CONFIG_MAX_CPU_CLUSTERS)
 			continue;
-		cfg->cpu_cluster_tasks[cluster] |= eff->devices[d].tasks;
+		unsigned tasks = eff->devices[d].tasks;
+		if (tasks & HCS_TASK_MTP)
+			tasks |= HCS_TASKS_ALL;
+		cfg->cpu_cluster_tasks[cluster] |= tasks & HCS_TASKS_ALL;
 	}
 }
 
 void hcs_materialize(const hcs_config *h, const char *model_path, config *cfg) {
 	hcs_config eff = hcs_effective(h);
-	cfg->ngl	   = -1;
-	cfg->device	   = h->devices[0].name;
+	hcs_normalize_pools(&eff);
+	cfg->ngl	= -1;
+	cfg->device = h->devices[0].name;
 	materialize_cpu_tasks(&eff, cfg);
+	cfg->mtp_device = NULL;
+	for (int d = 0; d < h->n_devices; d++)
+		if (h->devices[d].tasks & HCS_TASK_MTP) {
+			cfg->mtp_device = h->devices[d].name;
+			break;
+		}
 
 	int	 n_layers = 0, n_experts = 0, n_kv_layers = 0;
 	bool probed = hcs_probe_model(model_path, &n_layers, &n_experts, &n_kv_layers) == 0;
 	if (probed && eff.n_devices >= 2)
-		materialize_layer_map(h, n_layers, cfg);
-	materialize_expert_parts(h, n_experts, cfg);
+		materialize_layer_map(&eff, h, n_layers, cfg);
+	materialize_expert_parts(&eff, h, n_experts, cfg);
 
 	int expert_held[HCS_MAX_DEVICES];
 	hcs_resolve_counts(&eff, HCS_FIELD_EXPERTS, n_experts > 0 ? n_experts : 0, expert_held);

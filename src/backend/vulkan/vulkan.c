@@ -576,6 +576,7 @@ typedef struct {
 	int			uma;
 	status_code identity_rc;
 	char		identity[VK_DEVICE_IDENTITY_CAP];
+	char		name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 } vk_device_info;
 
 static pthread_once_t  g_device_infos_once = PTHREAD_ONCE_INIT;
@@ -942,6 +943,8 @@ static void vk_device_infos_init(void) {
 			vkGetPhysicalDeviceProperties(devs[i], &props);
 			g_device_infos[i].uma = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
 									props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+			snprintf(g_device_infos[i].name, sizeof(g_device_infos[i].name), "%s",
+					 props.deviceName);
 			g_device_infos[i].identity_rc = vk_device_identity_query(
 				devs[i], g_device_infos[i].identity, VK_DEVICE_IDENTITY_CAP);
 		}
@@ -984,6 +987,14 @@ static status_code vk_device_identity(int device_index, char *out, size_t cap) {
 	if (info->identity_rc != OK)
 		return info->identity_rc;
 	snprintf(out, cap, "%s", info->identity);
+	return OK;
+}
+
+static status_code vk_device_name(int device_index, char *out, size_t cap) {
+	const vk_device_info *info = vk_device_info_at(device_index);
+	if (!info || !info->name[0])
+		return ERR_UNSUPPORTED;
+	snprintf(out, cap, "%s", info->name);
 	return OK;
 }
 
@@ -8807,6 +8818,7 @@ static status_code vk_ctor(backend *out) {
 	out->probe = vk_probe;
 	out->device_count					 = vk_device_count;
 	out->device_identity				 = vk_device_identity;
+	out->device_name					 = vk_device_name;
 	out->device_uma						 = vk_device_uma;
 	out->init							 = vk_init;
 	out->free							 = vk_free;

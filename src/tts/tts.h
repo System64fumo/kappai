@@ -39,6 +39,7 @@ void tts_register(const tts_ops *ops);
 	}
 
 bool		tts_probe(const char *path);
+bool		tts_probe_gguf(const gguf_ctx *g);
 tts_model  *tts_open(const tts_files *files, char *err, size_t err_len);
 void		tts_close(tts_model *m);
 status_code tts_generate(tts_model *m, const tts_params *p, float **pcm, int *n_samples,

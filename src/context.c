@@ -529,6 +529,12 @@ status_code context_init(context *c, const config *cfg) {
 		monitor_emit_load_phase_model_failed(&c->monitor, s);
 		goto fail_model;
 	}
+	s = model_ngram_cache_init(&c->m);
+	if (s != OK) {
+		ERROR("failed to allocate n-gram row cache");
+		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		goto fail_model;
+	}
 
 	uint64_t load_us = time_us() - load_t0;
 	monitor_emit_load_phase_model_done(&c->monitor, load_us / 1000, c->m.n_layers, c->m.dim,

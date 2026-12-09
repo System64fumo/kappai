@@ -44,6 +44,7 @@ int gl_render_node_count(void);
 int gl_render_node_at(int device_index);
 
 status_code gl_render_node_identity(int node_index, char *out, size_t cap);
+status_code gl_render_node_name(int node_index, char *out, size_t cap);
 
 bool gl_render_node_uma(int node_index);
 

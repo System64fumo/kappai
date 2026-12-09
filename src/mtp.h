@@ -80,6 +80,7 @@ typedef struct mtp_state {
 } mtp_state;
 
 int mtp_probe(const char *path);
+int mtp_probe_gguf(const struct gguf_ctx *g);
 
 status_code mtp_init(context *c, const config *cfg, backend *be);
 void		mtp_free(context *c);

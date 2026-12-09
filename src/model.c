@@ -2682,33 +2682,51 @@ static status_code metadata_layer_counts(const gguf_ctx *g, const char *prefix, 
 	return OK;
 }
 
-status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers) {
-	gguf_ctx	g;
-	status_code s = loader_load_metadata(&g, path);
-	if (s != OK)
-		return s;
+bool model_probe_ngram(const char *path) {
+	if (!path || !*path)
+		return false;
+	log_mute_push();
+	gguf_ctx g;
+	bool	 has = false;
+	if (loader_load_metadata(&g, path) == OK) {
+		has = gguf_find_tensor(&g, "per_layer_token_embd.weight") != NULL;
+		gguf_free(&g);
+	}
+	log_mute_pop();
+	return has;
+}
 
+status_code model_probe_shape_gguf(const gguf_ctx *g, int *n_layers, int *n_experts,
+								   int *n_kv_layers) {
 	const char *prefix = NULL;
 	int			n_all = 0, n_nextn = 0;
-	model_arch	arch = arch_detect(&g);
-	if (arch == ARCH_UNKNOWN || gguf_get_str(&g, "general.architecture", &prefix) != OK ||
-		metadata_layer_counts(&g, prefix, &n_all, &n_nextn) != OK) {
-		gguf_free(&g);
+	model_arch	arch = arch_detect(g);
+	if (arch == ARCH_UNKNOWN || gguf_get_str(g, "general.architecture", &prefix) != OK ||
+		metadata_layer_counts(g, prefix, &n_all, &n_nextn) != OK)
 		return ERR_FORMAT;
-	}
 
-	int32_t experts = 0;
-	if (akey_i32(&g, prefix, "expert_count", &experts) != OK) {
+	status_code s		= OK;
+	int32_t		experts = 0;
+	if (akey_i32(g, prefix, "expert_count", &experts) != OK) {
 		experts = 0;
 		if (arch_lookup(arch)->is_moe)
 			s = ERR_FORMAT;
 	}
 
 	int32_t kv_shared = 0;
-	akey_i32(&g, prefix, "attention.shared_kv_layers", &kv_shared);
+	akey_i32(g, prefix, "attention.shared_kv_layers", &kv_shared);
 	*n_layers	 = n_all - n_nextn;
 	*n_experts	 = experts;
 	*n_kv_layers = kv_shared > 0 && kv_shared < *n_layers ? *n_layers - kv_shared : *n_layers;
+	return s;
+}
+
+status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers) {
+	gguf_ctx	g;
+	status_code s = loader_load_metadata(&g, path);
+	if (s != OK)
+		return s;
+	s = model_probe_shape_gguf(&g, n_layers, n_experts, n_kv_layers);
 	gguf_free(&g);
 	return s;
 }

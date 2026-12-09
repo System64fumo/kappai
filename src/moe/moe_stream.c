@@ -752,70 +752,90 @@ static status_code moe_plan_hcs(const struct model *m, const config *cfg, moe_hc
 	int	   moe_layers = m->n_layers - first_moe;
 	size_t per_expert = moe_calc_expert_bytes(m, first_moe, 0).total;
 
+	int	 listed_len[MODEL_MAX_EXPERT_PARTS] = {0};
+	bool hcs_counts							= false;
+	int	 host_cap							= 0;
+	int	 host_pins							= 0;
+	for (int i = 0; i < m->n_expert_parts; i++) {
+		const char *text = i < cfg->n_expert_devices ? cfg->expert_pins[i] : NULL;
+		int			ids[128];
+		listed_len[i] = text ? hcs_pin_list_ids(text, ids, 128) : 0;
+		int cnt		  = m->expert_parts[i].count;
+		if (cnt > 0)
+			hcs_counts = true;
+		if (m->expert_parts[i].be == NULL) {
+			host_cap += cnt;
+			host_pins += listed_len[i];
+		}
+	}
+
 	int tier_part = moe_pick_tier_part(m, cfg);
 	if (tier_part >= 0) {
 		p->tier_pool = moe_tier_part_pool(m, tier_part);
-		p->tier_cap =
-			moe_tier_pool_capacity(&m->topo->pools[p->tier_pool], per_expert * (size_t)moe_layers,
-								   m->expert_parts[tier_part].count);
-		if (tier_part < cfg->n_expert_devices && cfg->expert_pins[tier_part]) {
-			int tier_pins[128];
-			int n_tier_pins = hcs_pin_list_ids(cfg->expert_pins[tier_part], tier_pins, 128);
-			p->tier_cap		= p->tier_cap > n_tier_pins ? p->tier_cap - n_tier_pins : n_tier_pins;
-			DEBUG("MoE: %d tier pool slot(s)/layer reserved for pins", n_tier_pins);
-		}
+		int tier_lru = MAX(m->expert_parts[tier_part].count - listed_len[tier_part], 0);
+		p->tier_cap	 = moe_tier_pool_capacity(&m->topo->pools[p->tier_pool],
+											  per_expert * (size_t)moe_layers, tier_lru);
 		if (p->tier_cap > 0)
 			p->tier_be = m->expert_parts[tier_part].be;
 		else
 			tier_part = -1;
 	}
 
-	int n_dev  = 0;
-	int n_host = 0;
+	int n_dev = 0;
 	for (int i = 0; i < m->n_expert_parts; i++) {
-		int cnt = m->expert_parts[i].count;
-		if (i == tier_part)
+		if (i == tier_part || !moe_backend_resident_capable(m->expert_parts[i].be))
 			continue;
-		if (moe_backend_resident_capable(m->expert_parts[i].be))
-			n_dev += MIN(cnt, n_exp - n_dev);
-		else
-			n_host += cnt;
+		int cap = MAX(m->expert_parts[i].count - listed_len[i], 0);
+		n_dev += MIN(cap, n_exp - n_dev);
 	}
-	n_host		   = MIN(n_host, n_exp - n_dev);
-	int unassigned = n_exp - n_dev - n_host;
 
 	size_t avail   = mem_topology_host_available(m->topo);
 	size_t budget  = moe_tier_pool_budget(avail);
 	size_t layer_b = per_expert * (size_t)moe_layers;
 	int	   fit	   = moe_tier_fit(budget, layer_b, n_exp);
 
-	int pin_host = n_host;
-	int lru_need = unassigned;
-	if (tier_part >= 0) {
-		pin_host = 0;
-		lru_need += n_host;
-	} else if (n_host > fit) {
-		if (!cfg->moe_stream && !cfg->disable_failsafes) {
-			ERROR("MoE: %d host expert(s)/layer (%.1f GB) exceed the %.1f GB RAM budget and "
-				  "streaming is off -- enable --moe-stream or move experts to a device",
-				  n_host, (double)(layer_b * (size_t)n_host) / (1024.0 * 1024.0 * 1024.0),
-				  (double)budget / (1024.0 * 1024.0 * 1024.0));
-			return ERR_OUT_OF_MEMORY;
-		}
-		if (cfg->moe_stream) {
+	int pin_host = 0;
+	int lru_need = MAX(n_exp - n_dev, 0);
+	int lru_cap;
+	if (hcs_counts) {
+		lru_cap			= MAX(host_cap - host_pins, 1);
+		int host_budget = MAX(fit - host_pins, 0);
+		if (host_budget > 0 && lru_cap > host_budget)
+			lru_cap = host_budget;
+		if (lru_cap > n_exp)
+			lru_cap = n_exp;
+		if (lru_cap < 1)
+			lru_cap = 1;
+	} else {
+		int n_host		= MIN(host_cap, n_exp - n_dev);
+		int unassigned	= MAX(n_exp - n_dev - n_host, 0);
+		pin_host		= n_host;
+		int stream_need = unassigned;
+		if (tier_part >= 0) {
 			pin_host = 0;
-			lru_need += n_host;
+			stream_need += n_host;
+		} else if (n_host > fit) {
+			if (!cfg->moe_stream && !cfg->disable_failsafes) {
+				ERROR("MoE: %d host expert(s)/layer (%.1f GB) exceed the %.1f GB RAM budget and "
+					  "streaming is off -- enable --moe-stream or move experts to a device",
+					  n_host, (double)(layer_b * (size_t)n_host) / (1024.0 * 1024.0 * 1024.0),
+					  (double)budget / (1024.0 * 1024.0 * 1024.0));
+				return ERR_OUT_OF_MEMORY;
+			}
+			if (cfg->moe_stream) {
+				pin_host = 0;
+				stream_need += n_host;
+			}
 		}
+		int lru_budget = MAX(fit - pin_host, 0);
+		lru_cap		   = MIN(stream_need, lru_budget);
+		if (stream_need > 0 && lru_cap < m->moe.n_experts_used)
+			lru_cap = MIN(stream_need, m->moe.n_experts_used);
+		if (lru_cap < 1)
+			lru_cap = 1;
+		if (lru_cap > 1024)
+			lru_cap = 1024;
 	}
-
-	int lru_budget = MAX(fit - pin_host, 0);
-	int lru_cap	   = MIN(lru_need, lru_budget);
-	if (lru_need > 0 && lru_cap < m->moe.n_experts_used)
-		lru_cap = MIN(lru_need, m->moe.n_experts_used);
-	if (lru_cap < 1)
-		lru_cap = 1;
-	if (lru_cap > 1024)
-		lru_cap = 1024;
 
 	p->n_pinned = n_dev + pin_host;
 	p->lru_cap	= lru_cap;
@@ -825,15 +845,15 @@ static status_code moe_plan_hcs(const struct model *m, const config *cfg, moe_hc
 	for (int i = 0; i < m->n_expert_parts; i++) {
 		if (i == tier_part || !moe_backend_resident_capable(m->expert_parts[i].be))
 			continue;
-		int cnt = MIN(m->expert_parts[i].count, left);
+		int cnt = MIN(MAX(m->expert_parts[i].count - listed_len[i], 0), left);
 		for (int k = 0; k < cnt; k++)
 			p->pin_be[idx++] = m->expert_parts[i].be;
 		left -= cnt;
 	}
 
-	INFO("MoE placement per layer: %d on device, %d pinned in RAM, %d streamed via LRU "
-		 "(cap %d); RAM budget %.1f GB",
-		 n_dev, pin_host, lru_need, lru_need > 0 ? lru_cap : 0,
+	INFO("MoE caches/layer: host LRU=%d, device tier=%d, pinned device=%d, pinned host=%d, "
+		 "streamable=%d; RAM budget %.1f GB",
+		 lru_cap, p->tier_cap, n_dev, pin_host, lru_need,
 		 (double)budget / (1024.0 * 1024.0 * 1024.0));
 	if (p->tier_be)
 		INFO("MoE tiering: pool0 -> pool%d ('%s'), %d expert slot(s)/layer", p->tier_pool,
@@ -869,7 +889,8 @@ static bool moe_plan_pins(const struct model *m, const config *cfg, int tier_par
 			continue;
 		part_be[i] =
 			moe_backend_resident_capable(m->expert_parts[i].be) ? m->expert_parts[i].be : NULL;
-		share[i] = tier ? 0 : MIN(m->expert_parts[i].count, left);
+		int cap	 = MAX(m->expert_parts[i].count - listed_len[i], 0);
+		share[i] = tier ? 0 : MIN(cap, left);
 		if (!tier)
 			left -= share[i];
 	}
@@ -2881,6 +2902,193 @@ status_code moe_stream_preload_all(struct model *m) {
 
 	INFO("moe_stream: preloaded %d experts across %d layers", total_experts, total_layers);
 	return OK;
+}
+
+static int moe_prefill_copy_slots(struct model *m, moe_stream_cache *c, moe_expert_slot **slots,
+								  int *layers, int n, const char *label) {
+	if (n <= 0)
+		return 0;
+
+	int nw = MIN(4, PIN_COPY_MAX_WORKERS);
+	if (nw > n)
+		nw = n;
+
+	pin_copy_job job;
+	job.model	= m;
+	job.cache	= c;
+	job.slots	= slots;
+	job.layers	= layers;
+	job.n_total = n;
+	atomic_store(&job.next, 0);
+	atomic_store(&job.total_copied, (size_t)0);
+	atomic_store(&job.n_copied, 0);
+	atomic_store(&job.n_err, 0);
+	atomic_store(&job.first_err, OK);
+
+	uint64_t  t0 = time_us();
+	pthread_t th[PIN_COPY_MAX_WORKERS];
+	atomic_store(&job.workers_running, nw);
+	int started = 0;
+	for (; started < nw; started++) {
+		if (pthread_create(&th[started], NULL, pin_copy_worker, &job) != 0)
+			break;
+	}
+	atomic_fetch_sub(&job.workers_running, nw - started);
+	if (started == 0) {
+		atomic_store(&job.workers_running, 1);
+		pin_copy_worker(&job);
+	}
+
+	progress prog;
+	progress_start(&prog, label, (uint64_t)n);
+	while (atomic_load_explicit(&job.workers_running, memory_order_acquire) > 0) {
+		progress_update(&prog, (uint64_t)(atomic_load(&job.n_copied) + atomic_load(&job.n_err)));
+		usleep(20000);
+	}
+	progress_finish(&prog);
+	for (int i = 0; i < started; i++)
+		pthread_join(th[i], NULL);
+
+	uint64_t elapsed_us = time_us() - t0;
+	size_t	 copied		= atomic_load(&job.total_copied);
+	int		 n_copied	= atomic_load(&job.n_copied);
+	double	 mb			= (double)copied / (1024.0 * 1024.0);
+	double	 secs		= (double)elapsed_us / 1e6;
+	double	 mbps		= secs > 0 ? mb / secs : 0;
+	int		 n_err		= atomic_load(&job.n_err);
+	INFO("moe %s: %d experts, %.1f MB in %.1f s (%.0f MB/s)", label, n_copied, mb, secs, mbps);
+	if (n_err > 0)
+		WARN("moe %s: %d/%d experts failed (first error: %s)", label, n_err, n,
+			 status_str((status_code)atomic_load(&job.first_err)));
+	return n_err;
+}
+
+status_code moe_stream_prefill_caches(struct model *m) {
+	if (!m || !m->moe_cache)
+		return OK;
+	moe_stream_cache *c = m->moe_cache;
+	if (!m->moe_stream_enabled)
+		return moe_stream_preload_all(m);
+	int n_exp = m->moe.n_experts;
+	if (n_exp <= 0)
+		return OK;
+
+	moe_expert_slot **slots	  = NULL;
+	int				 *layers  = NULL;
+	int				 *want	  = NULL;
+	int				  n_slots = 0, cap_slots = 0, cap_layers = 0, cap_want = 0;
+	int				  tier_filled = 0;
+	int				  host_filled = 0;
+	uint64_t		  t0		  = time_us();
+
+	for (int li = 0; li < m->n_layers; li++) {
+		struct layer_weights	*Lw = &m->layers[li];
+		struct moe_stream_layer *L	= &c->layers[li];
+		if (!Lw->experts || !Lw->is_moe_layer)
+			continue;
+
+		char *used = xcalloc((size_t)n_exp, 1);
+		for (int pi = 0; pi < L->n_pinned; pi++)
+			if (L->pinned_slots[pi].eid >= 0)
+				used[L->pinned_slots[pi].eid] = 1;
+		for (int t = 0; t < L->tier_cap; t++)
+			if (L->tier_slots[t].eid >= 0)
+				used[L->tier_slots[t].eid] = 1;
+		for (int i = 0; i < L->n_lru; i++)
+			if (L->lru_slots[i].eid >= 0)
+				used[L->lru_slots[i].eid] = 1;
+
+		uint64_t now = tier_clock(c);
+		if (c->tier_be && L->tier_cap > 0) {
+			int next = 0;
+			for (int t = 0; t < L->tier_cap; t++) {
+				if (L->tier_slots[t].eid >= 0)
+					continue;
+				while (next < n_exp && used[next])
+					next++;
+				if (next >= n_exp)
+					break;
+				int eid	  = next++;
+				used[eid] = 1;
+
+				moe_expert_slot tmp;
+				slot_zero(&tmp);
+				slot_from_expert_desc(&tmp, eid, &Lw->experts[eid]);
+				tmp.pinned = 0;
+				if (moe_pin_copy_slot(m, c, li, &tmp, NULL, 0) != OK) {
+					used[eid] = 0;
+					xfree(tmp.heap_buf);
+					continue;
+				}
+				moe_expert_slot out;
+				slot_zero(&out);
+				slot_from_expert_desc(&out, eid, &Lw->experts[eid]);
+				moe_upload_item it	  = {.slot = &out, .be = c->tier_be, .layer = li, .tmp = tmp};
+				size_t			bytes = 0;
+				if (moe_upload_one(m, &it, &bytes)) {
+					out.last_used		= now;
+					out.pinned			= 0;
+					L->tier_slots[t]	= out;
+					L->eid_to_tier[eid] = t;
+					tier_note_move(L, eid);
+					tier_filled++;
+				} else {
+					used[eid] = 0;
+					moe_slot_free_dev_buffers(&out);
+				}
+				xfree(tmp.heap_buf);
+			}
+		}
+
+		for (int idx = L->n_lru; idx < L->lru_cap; idx++) {
+			int next = 0;
+			while (next < n_exp && used[next])
+				next++;
+			if (next >= n_exp)
+				break;
+			int eid	  = next++;
+			used[eid] = 1;
+
+			moe_expert_slot *s = &L->lru_slots[idx];
+			slot_zero(s);
+			slot_from_expert_desc(s, eid, &Lw->experts[eid]);
+			s->pinned	 = 0;
+			s->last_used = now;
+			atomic_store_explicit(&s->io_ready, 0, memory_order_relaxed);
+			L->eid_to_lru[eid] = idx;
+			L->lru_freq[idx]   = 1;
+			heap_push(L, idx, now);
+			L->n_lru = idx + 1;
+
+			arr_reserve((void **)&slots, n_slots, &cap_slots, sizeof(*slots));
+			arr_reserve((void **)&layers, n_slots, &cap_layers, sizeof(*layers));
+			arr_reserve((void **)&want, n_slots, &cap_want, sizeof(*want));
+			slots[n_slots]	= s;
+			layers[n_slots] = li;
+			want[n_slots]	= eid;
+			n_slots++;
+			host_filled++;
+		}
+		xfree(used);
+	}
+
+	int n_err = moe_prefill_copy_slots(m, c, slots, layers, n_slots, "Prefilling experts");
+	for (int i = 0; i < n_slots; i++) {
+		if (slots[i]->eid >= 0)
+			continue;
+		struct moe_stream_layer *L	 = &c->layers[layers[i]];
+		int						 idx = (int)(slots[i] - L->lru_slots);
+		if (idx >= 0 && idx < L->lru_cap && L->eid_to_lru[want[i]] == idx)
+			L->eid_to_lru[want[i]] = -1;
+	}
+	xfree(slots);
+	xfree(layers);
+	xfree(want);
+
+	double secs = (double)(time_us() - t0) / 1e6;
+	INFO("MoE prefill: %d host LRU slot(s), %d device tier slot(s), %d error(s) in %.1f s",
+		 host_filled, tier_filled, n_err, secs);
+	return n_err == 0 ? OK : ERR_IO;
 }
 
 void moe_stream_tier_maintain(struct model *m, int layer) {

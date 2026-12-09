@@ -142,6 +142,8 @@ static const field_desc ENGINE_FIELDS[] = {
 	S_BOOL("reasoning", "Reasoning", "allow model thinking", reasoning),
 	S_BOOL("flash_attn", "Flash attention", "flash attention kernels", flash_attn),
 	S_INT("ctx_size", "Context size", "0 = max trained limit", ctx_size, 0, INT_MAX),
+	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto",
+		  ngram_cache_mb, 0, INT_MAX),
 	S_BOOL("mmap", "mmap weights", "memory-map model weights", use_mmap),
 	S_MULTI("repack", "Repack", "select weight types to repack", repack, SC_TEXT_MAX,
 			repack_choices, true),
@@ -160,8 +162,8 @@ static const field_desc MTP_FIELDS[] = {
 static const field_desc MOE_FIELDS[] = {
 	S_BOOL("stream", "Expert streaming", "streaming expert cache for MoE models", moe_stream),
 	S_BOOL("preload", "Preload experts", "preload experts even with streaming on", moe_preload),
-	S_STR("pin_list", "Pin list", "comma-separated expert ids, e.g. 3,17,42", moe_pin_list,
-		  SC_PINLIST_MAX),
+	S_STR("pin_list", "Pin list", "comma-separated expert ids or ranges, e.g. 3,17-20",
+		  moe_pin_list, SC_PINLIST_MAX),
 };
 
 static const field_desc NGRAM_FIELDS[] = {
@@ -968,6 +970,8 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 
 	for (int t = 0; t < SCHEMA_TAB_COUNT; t++) {
 		const schema_tab *tab = &SCHEMA_TABS[t];
+		if (strcasecmp(tab->name, "ngram") == 0)
+			continue;
 		fprintf(fp, "[%s]\n", tab->name);
 		for (int i = 0; i < tab->n_fields; i++) {
 			const field_desc *f = &tab->fields[i];
@@ -995,6 +999,24 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 		snprintf(err, errlen, "cannot save '%s': %s", path, strerror(errno));
 		unlink(tmp);
 		return -1;
+	}
+
+	if (orig_name && orig_name[0]) {
+		char old_stem[SC_NAME_MAX];
+		sc_sanitize_name(orig_name, old_stem, sizeof(old_stem));
+		if (strcmp(old_stem, stem) != 0) {
+			char old_path[SC_PATH_MAX];
+			if (snprintf(old_path, sizeof(old_path), "%s/%s.conf", dir, old_stem) >=
+				(int)sizeof(old_path)) {
+				snprintf(err, errlen, "old config path too long");
+				return -1;
+			}
+			if (unlink(old_path) != 0 && errno != ENOENT) {
+				snprintf(err, errlen, "saved as '%s' but could not remove old config '%s': %s",
+						 stem, old_stem, strerror(errno));
+				return -1;
+			}
+		}
 	}
 	return 0;
 }
@@ -1027,8 +1049,9 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->mtp			= sc->mtp;
 	cfg->mtp_draft		= sc->mtp_draft;
 	cfg->mtp_min_prob	= sc->mtp_min_prob;
-	cfg->mtp_device		= sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
-	cfg->mtp_model		= sc->mtp_model[0] ? sc->mtp_model : NULL;
+	if (!cfg->mtp_device)
+		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
+	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;
 
 	a->system		  = sc->system;
 	a->temperature	  = sc->temperature;

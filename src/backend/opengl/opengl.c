@@ -1422,6 +1422,13 @@ static status_code gl_device_identity(int device_index, char *out, size_t cap) {
 	return gl_render_node_identity(node, out, cap);
 }
 
+static status_code gl_device_name(int device_index, char *out, size_t cap) {
+	int node = gl_render_node_at(device_index);
+	if (node < 0)
+		return ERR_INVALID_ARG;
+	return gl_render_node_name(node, out, cap);
+}
+
 static int gl_device_uma(int device_index) {
 	int node = gl_render_node_at(device_index);
 	return node >= 0 && gl_render_node_uma(node);
@@ -6845,6 +6852,7 @@ static status_code gl_ctor(backend *out) {
 	out->probe							 = gl_probe;
 	out->device_count					 = gl_device_count;
 	out->device_identity				 = gl_device_identity;
+	out->device_name					 = gl_device_name;
 	out->device_uma						 = gl_device_uma;
 	out->init							 = gl_init;
 	out->free							 = gl_free;

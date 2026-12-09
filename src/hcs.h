@@ -13,12 +13,13 @@
 
 #define HCS_TASK_PREFILL TPOOL_PHASE_PREFILL
 #define HCS_TASK_DECODE TPOOL_PHASE_DECODE
+#define HCS_TASK_MTP (1u << 2)
 #define HCS_TASKS_ALL TPOOL_PHASES_ALL
 
 #define HCS_COUNT_ALL (-1)
 #define HCS_COUNT_UNSET (-2)
 
-#define HCS_PINLIST_MAX 256
+#define HCS_PINLIST_MAX CONFIG_PIN_LIST_MAX
 
 typedef enum {
 	HCS_FIELD_LAYERS,
@@ -68,6 +69,7 @@ typedef struct {
 
 void hcs_defaults(hcs_config *h);
 void hcs_set_simple(hcs_config *h, const char *device);
+bool hcs_normalize_pools(hcs_config *h);
 
 int			hcs_parse_count(const char *text, int *out);
 const char *hcs_format_count(int value, char *buf, size_t cap);

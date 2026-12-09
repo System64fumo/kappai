@@ -569,6 +569,18 @@ status_code backend_device_identity(const char *spec, char *out, size_t cap) {
 	return probe.device_identity(device_index, out, cap);
 }
 
+status_code backend_device_name(const char *spec, char *out, size_t cap) {
+	char name[BACKEND_DEVICE_NAME_MAX];
+	int	 device_index = 0;
+	if (backend_parse_device(spec, name, sizeof(name), &device_index) != 0)
+		return ERR_INVALID_ARG;
+	backend_load();
+	backend probe;
+	if (registry_probe(name, &probe) != 0 || !probe.device_name)
+		return ERR_UNSUPPORTED;
+	return probe.device_name(device_index, out, cap);
+}
+
 void backend_device_label(const char *spec, char *out, size_t cap) {
 	char name[BACKEND_DEVICE_NAME_MAX];
 	int	 index = 0;
@@ -577,6 +589,11 @@ void backend_device_label(const char *spec, char *out, size_t cap) {
 		char desc[48];
 		cpu_cluster_describe(index, desc, sizeof(desc));
 		snprintf(out, cap, "%s (%s)", spec, desc);
+		return;
+	}
+	char device_name[128];
+	if (backend_device_name(spec, device_name, sizeof(device_name)) == OK && device_name[0]) {
+		snprintf(out, cap, "%s (%s)", spec, device_name);
 		return;
 	}
 	snprintf(out, cap, "%s", spec);
