@@ -128,9 +128,9 @@ typedef struct {
 } count_validate_ud;
 
 static const char EDITOR_HCS_ENABLE_HINT[] =
-	"Heterogeneous Compute Scheduler allows the use of advanced compute routing";
+	"advanced memory, device, and compute routing controls";
 static const char EDITOR_MODEL_DEVICE_HINT[] =
-	"compute device to run on; with HCS enabled it is set in the hcs tab";
+	"compute device to run on; with advanced controls enabled it is set in the Advanced tab";
 
 static const char EDITOR_HCS_MOE_LAYERS_HINT[] =
 	"non-expert layers held (attention, norms, shared weights), a number or '*' for the "
@@ -158,6 +158,31 @@ static int editor_tab_count(void) {
 
 static bool editor_tab_is_hcs(int tab) {
 	return tab == SCHEMA_TAB_COUNT;
+}
+
+static const char *editor_tab_title(int tab) {
+	if (editor_tab_is_hcs(tab))
+		return "Advanced";
+	const char *name = SCHEMA_TABS[tab].name;
+	if (strcmp(name, "main") == 0)
+		return "Main";
+	if (strcmp(name, "diffusion") == 0)
+		return "Diffusion";
+	if (strcmp(name, "tts") == 0)
+		return "TTS";
+	if (strcmp(name, "llm") == 0)
+		return "LLM";
+	if (strcmp(name, "mtp") == 0)
+		return "MTP";
+	if (strcmp(name, "moe") == 0)
+		return "MoE";
+	if (strcmp(name, "ngram") == 0)
+		return "N-Gram";
+	if (strcmp(name, "sampling") == 0)
+		return "Sampling";
+	if (strcmp(name, "server") == 0)
+		return "Server";
+	return name;
 }
 
 static const schema_tab *editor_schema_tab(int tab) {
@@ -418,7 +443,7 @@ static int editor_hcs_total_rows(const editor_state *st) {
 	int rows		= 2 + ctx + ngram + ((ctx || ngram) ? 1 : 0) + streams + device_rows +
 					  (editor_hcs_can_add(st) ? 1 : 0);
 	if (editor_pools_visible(st))
-		rows += st->n_pools * editor_hcs_pool_rows(st) + 2;
+		rows += st->n_pools * editor_hcs_pool_rows(st) + 1;
 	return rows + editor_hcs_tail_rows(st);
 }
 
@@ -483,9 +508,7 @@ static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
 		return (hcs_ref){HCS_REF_SPACER, -1};
 	if (r == 0)
 		return (hcs_ref){HCS_REF_SPACER, -1};
-	if (r == 1)
-		return (hcs_ref){HCS_REF_SEP, -1};
-	r -= 2;
+	r -= 1;
 	editor_hcs_caps caps	  = editor_hcs_main_caps(st);
 	int				pool_rows = editor_hcs_pool_rows(st);
 	for (int p = 0; p < st->n_pools; p++) {
@@ -559,7 +582,7 @@ static void editor_hcs_row_text(const editor_state *st, int row, char *label, si
 	label[0]			  = '\0';
 	val[0]				  = '\0';
 	if (ref.kind == HCS_REF_ENABLE) {
-		snprintf(label, label_cap, "Enable HCS");
+		snprintf(label, label_cap, "Advanced controls");
 		snprintf(val, val_cap, "%s", h->enabled ? "on" : "off");
 		return;
 	}
@@ -952,8 +975,7 @@ static void editor_draw_tabs(const editor_state *st) {
 		if (!editor_tab_visible(st, t))
 			continue;
 		char label[48];
-		snprintf(label, sizeof(label), " %s ",
-				 editor_tab_is_hcs(t) ? "hcs" : editor_schema_tab(t)->name);
+		snprintf(label, sizeof(label), " %s ", editor_tab_title(t));
 		int	   w	= (int)strlen(label);
 		chtype attr = (t == st->tab) ? (A_REVERSE | A_BOLD) : ui_attr(UI_DIM);
 		ui_putn(0, tx, label, w, attr);
@@ -988,15 +1010,6 @@ static void editor_draw_rows(const editor_state *st) {
 	for (int i = 0; i < shown; i++) {
 		int row = st->scroll + i;
 		int y	= top + i;
-		if (editor_tab_is_hcs(st->tab) && st->sc.hcs.enabled &&
-			editor_hcs_ref(st, row).kind == HCS_REF_SEP) {
-			int sep_right = editor_hcs_panel_visible(st) ? COLS - EDITOR_HCS_PANEL_W - 3 : COLS - 2;
-			attron(ui_attr(UI_DIM));
-			for (int x = 2; x < sep_right; x++)
-				mvaddch(y, x, ACS_HLINE);
-			attroff(ui_attr(UI_DIM));
-			continue;
-		}
 		if (editor_tab_is_hcs(st->tab) && st->sc.hcs.enabled) {
 			hcs_ref_kind kind = editor_hcs_ref(st, row).kind;
 			if (kind == HCS_REF_SECTION_MAIN || kind == HCS_REF_SECTION_MTP ||
@@ -1241,7 +1254,8 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 	int last = LINES - 3;
 
 	attron(ui_attr(UI_DIM));
-	for (int y = 2; y <= last; y++)
+	mvaddch(1, px - 2, ACS_TTEE);
+	for (int y = 2; y < LINES; y++)
 		mvaddch(y, px - 2, ACS_VLINE);
 	attroff(ui_attr(UI_DIM));
 
@@ -1408,25 +1422,28 @@ static void editor_draw(const editor_state *st) {
 	if (!line)
 		hint = editor_row_hint(st, hint_label, sizeof(hint_label), hint_value, sizeof(hint_value));
 
+	bool panel		  = editor_hcs_panel_visible(st);
+	int	 bottom_right = panel ? COLS - EDITOR_HCS_PANEL_W - 3 : COLS - 2;
+	int	 bottom_w	  = bottom_right - 2;
 	if (line)
-		ui_putn(LINES - 2, 2, line, COLS - 4, ui_attr(st->status_kind));
+		ui_putn(LINES - 2, 2, line, bottom_w, ui_attr(st->status_kind));
 	else if (hint && hint[0])
-		ui_putn(LINES - 2, 2, hint, COLS - 4, ui_attr(UI_DIM));
+		ui_putn(LINES - 2, 2, hint, bottom_w, ui_attr(UI_DIM));
 
 	if (st->dirty) {
 		static const char dirty[] = "* unsaved changes";
-		int				  dx	  = COLS - 2 - (int)strlen(dirty);
+		int				  dx	  = bottom_right - (int)strlen(dirty);
 		if (dx < 2)
 			dx = 2;
 		if (dx >= 2 + ui_disp_width(line ? line : (hint ? hint : "")))
-			ui_putn(LINES - 2, dx, dirty, COLS - 2 - dx, ui_attr(UI_DIM));
+			ui_putn(LINES - 2, dx, dirty, bottom_right - dx, ui_attr(UI_DIM));
 	}
 
 	static const char key_bar[]	  = "Enter: edit   Left/Right: section   S: save   Esc: back";
 	static const char hcs_bar[]	  = "Enter: edit   A: add device   X: remove device   Left/Right: "
 									"section   S: save   Esc: back";
 	bool			  use_hcs_bar = editor_tab_is_hcs(st->tab) && st->sc.hcs.enabled;
-	ui_putn(LINES - 1, 2, use_hcs_bar ? hcs_bar : key_bar, COLS - 4, ui_attr(UI_DIM));
+	ui_putn(LINES - 1, 2, use_hcs_bar ? hcs_bar : key_bar, bottom_w, ui_attr(UI_DIM));
 	refresh();
 }
 
@@ -1787,9 +1804,10 @@ static void editor_toggle_hcs(editor_state *st) {
 	hcs_config *h = &st->sc.hcs;
 	st->status[0] = '\0';
 	if (!h->enabled &&
-		!ui_confirm("Enable HCS?", "HCS (Heterogeneous Compute Scheduler) distributes model "
-								   "layers and experts across compute devices.\n\n"
-								   "Misconfiguration can prevent the model from loading."))
+		!ui_confirm("Enable advanced controls?",
+					"Advanced controls distribute model layers, experts, and memory pools "
+					"across compute devices.\n\n"
+					"Misconfiguration can prevent the model from loading."))
 		return;
 	h->enabled = !h->enabled;
 	if (!h->enabled || h->n_devices == 0)

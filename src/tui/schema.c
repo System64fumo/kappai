@@ -1000,6 +1000,24 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 		unlink(tmp);
 		return -1;
 	}
+
+	if (orig_name && orig_name[0]) {
+		char old_stem[SC_NAME_MAX];
+		sc_sanitize_name(orig_name, old_stem, sizeof(old_stem));
+		if (strcmp(old_stem, stem) != 0) {
+			char old_path[SC_PATH_MAX];
+			if (snprintf(old_path, sizeof(old_path), "%s/%s.conf", dir, old_stem) >=
+				(int)sizeof(old_path)) {
+				snprintf(err, errlen, "old config path too long");
+				return -1;
+			}
+			if (unlink(old_path) != 0 && errno != ENOENT) {
+				snprintf(err, errlen, "saved as '%s' but could not remove old config '%s': %s",
+						 stem, old_stem, strerror(errno));
+				return -1;
+			}
+		}
+	}
 	return 0;
 }
 

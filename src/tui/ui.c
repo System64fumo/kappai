@@ -246,6 +246,19 @@ void ui_cell(int y, int x, int w, const char *text, chtype attr) {
 void ui_box(int y, int x, int h, int w, const char *title, chtype title_attr) {
 	if (h < 2 || w < 4)
 		return;
+	for (int r = 0; r < LINES; r++) {
+		int x0 = 0, x1 = COLS;
+		if (r >= y && r < y + h) {
+			x0 = 0;
+			x1 = x;
+			for (int c = x0; c < x1; c++)
+				mvaddch(r, c, mvinch(r, c) | A_DIM);
+			x0 = x + w;
+			x1 = COLS;
+		}
+		for (int c = x0; c < x1; c++)
+			mvaddch(r, c, mvinch(r, c) | A_DIM);
+	}
 	ui_fill(y + 1, x + 1, h - 2, w - 2, 0);
 	for (int i = 1; i < w - 1; i++) {
 		mvaddch(y, x + i, ACS_HLINE);
