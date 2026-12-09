@@ -53,9 +53,12 @@ void sampler_init(sampler *s, uint64_t seed) {
 void sampler_clone(sampler *dst, const sampler *src) {
 	if (!src || !src->recent)
 		return;
-	sampler tmp = *src;
-	size_t	nb	= (size_t)src->recent_capacity * sizeof(int32_t);
-	tmp.recent	= xmalloc(nb);
+	sampler tmp	   = *src;
+	size_t	nb	   = (size_t)src->recent_capacity * sizeof(int32_t);
+	tmp.recent	   = xmalloc(nb);
+	tmp.pen_saved  = NULL;
+	tmp.pen_tokens = NULL;
+	tmp.pen_cap	   = 0;
 	memcpy(tmp.recent, src->recent, nb);
 	if (src->buf_vocab > 0) {
 		size_t sz	   = (size_t)src->buf_vocab * sizeof(float);
@@ -81,6 +84,8 @@ void sampler_clone(sampler *dst, const sampler *src) {
 void sampler_free(sampler *s) {
 	xfree(s->recent);
 	xfree(s->logits_buf);
+	xfree(s->pen_saved);
+	xfree(s->pen_tokens);
 	xfree(s->cand_buf);
 	xfree(s->heap_scores);
 	xfree(s->heap_idx);
@@ -203,17 +208,33 @@ static int top_all_desc(sampler *s, const float *logits, int vocab, sampler_top_
 	return top_k_sorted(s, logits, vocab, max_keep, out);
 }
 
-static void apply_repeat_penalty(sampler *s, float *mut, int vocab) {
+static void sampler_pen_ensure(sampler *s, int need) {
+	if (need <= s->pen_cap)
+		return;
+	s->pen_saved  = xrealloc(s->pen_saved, (size_t)need * sizeof(float));
+	s->pen_tokens = xrealloc(s->pen_tokens, (size_t)need * sizeof(int32_t));
+	s->pen_cap	  = need;
+}
+
+static int apply_repeat_penalty(sampler *s, float *mut, int vocab) {
 	int n = MIN(s->repeat_last_n, s->recent_count);
+	if (n <= 0)
+		return 0;
+	sampler_pen_ensure(s, n);
+	int touched = 0;
 	for (int i = s->recent_count - n; i < s->recent_count; i++) {
 		int32_t tok = s->recent[(s->recent_head + i) % s->recent_capacity];
 		if (tok < 0 || tok >= vocab)
 			continue;
+		s->pen_tokens[touched] = tok;
+		s->pen_saved[touched]  = mut[tok];
 		if (mut[tok] > 0)
 			mut[tok] /= s->repeat_penalty;
 		else
 			mut[tok] *= s->repeat_penalty;
+		touched++;
 	}
+	return touched;
 }
 
 static int collect_candidates(sampler *s, const float *logits, int vocab,
@@ -332,24 +353,21 @@ static int32_t sample_filtered(sampler *s, const float *logits, int vocab) {
 	return sample_from_candidates(arr, kept, &s->rng);
 }
 
-int32_t sampler_sample(sampler *s, const float *logits_in, int vocab) {
-	const float *logits	   = logits_in;
-	int			 penalized = s->repeat_penalty != 1.0f && s->recent_count > 0;
+int32_t sampler_sample(sampler *s, float *logits, int vocab) {
+	int penalized = s->repeat_penalty != 1.0f && s->recent_count > 0;
+	int touched	  = penalized ? apply_repeat_penalty(s, logits, vocab) : 0;
 
-	if (penalized) {
-		float *mut = s->logits_buf;
-		memcpy(mut, logits_in, (size_t)vocab * sizeof(float));
-		logits = mut;
-		apply_repeat_penalty(s, mut, vocab);
-	}
-
+	int32_t result;
 	if (s->temperature <= 0.0f || s->top_k == 1)
-		return sample_greedy(logits, vocab);
+		result = sample_greedy(logits, vocab);
+	else if ((s->top_k <= 0 || s->top_k >= vocab) && s->top_p >= 1.0f && s->min_p <= 0.0f)
+		result = sample_full_vocab(s, logits, vocab);
+	else
+		result = sample_filtered(s, logits, vocab);
 
-	if ((s->top_k <= 0 || s->top_k >= vocab) && s->top_p >= 1.0f && s->min_p <= 0.0f)
-		return sample_full_vocab(s, logits, vocab);
-
-	return sample_filtered(s, logits, vocab);
+	for (int i = touched - 1; i >= 0; i--)
+		logits[s->pen_tokens[i]] = s->pen_saved[i];
+	return result;
 }
 
 static bool sampler_is_greedy(const sampler *s) {

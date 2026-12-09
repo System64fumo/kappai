@@ -76,6 +76,7 @@ typedef struct mtp_state {
 	int				queue_pos0;
 	float		   *queue_hid;
 	int32_t		   *queue_tok;
+	float_buf		carry_buf;
 } mtp_state;
 
 int mtp_probe(const char *path);

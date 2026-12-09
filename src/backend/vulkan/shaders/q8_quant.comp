@@ -1,4 +1,9 @@
 #version 450
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #define WG 64
 
@@ -68,6 +73,37 @@ void main() {
 			bval = v[j];
 		}
 	}
+	uint b0 = lb * TPB;
+#ifdef USE_SUBGROUP
+#ifdef Q8K
+	float sg_max  = subgroupMax(best);
+	uint  sg_lane = subgroupMin((best == sg_max) ? gl_SubgroupInvocationID : 0xFFFFFFFFu);
+	float sg_val  = subgroupShuffle(bval, sg_lane);
+	if (gl_SubgroupInvocationID == 0u) {
+		s_abs[gl_SubgroupID] = sg_max;
+		s_val[gl_SubgroupID] = sg_val;
+	}
+	barrier();
+	float amax = s_abs[0];
+	float maxv = s_val[0];
+	for (uint g = 1u; g < gl_NumSubgroups; g++) {
+		if (s_abs[g] > amax) {
+			amax = s_abs[g];
+			maxv = s_val[g];
+		}
+	}
+#else
+	for (uint h = TPB / 2u; h > 0u; h >>= 1u) {
+		float ob = subgroupShuffleXor(best, h);
+		float ov = subgroupShuffleXor(bval, h);
+		if (ob > best) {
+			best = ob;
+			bval = ov;
+		}
+	}
+	float amax = best;
+#endif
+#else
 	s_abs[tid] = best;
 	s_val[tid] = bval;
 	barrier();
@@ -78,10 +114,12 @@ void main() {
 		}
 		barrier();
 	}
-	uint  b0   = lb * TPB;
 	float amax = s_abs[b0];
 #ifdef Q8K
-	float maxv	 = s_val[b0];
+	float maxv = s_val[b0];
+#endif
+#endif
+#ifdef Q8K
 	float iscale = amax > 0.0 ? div_exact(-127.0, maxv) : 0.0;
 	ivec4 q;
 	for (int j = 0; j < 4; j++)

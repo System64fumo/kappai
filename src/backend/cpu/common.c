@@ -2743,22 +2743,6 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 	}
 }
 
-static int cpu_matmul_col_block(size_t xq_row_bytes, int m) {
-	enum { MIN_COLS = 32, COL_TILE = 8 };
-	if (m <= MIN_COLS || xq_row_bytes == 0)
-		return m;
-	size_t cores  = g_cpu_cache.n_cpus > 0 ? (size_t)g_cpu_cache.n_cpus : 1;
-	size_t budget = (g_cpu_cache.l2_bytes + g_cpu_cache.l3_bytes / cores) / 4 * 3;
-	size_t fit	  = budget / xq_row_bytes;
-	if (fit >= (size_t)m)
-		return m;
-	int limit  = fit < MIN_COLS ? MIN_COLS : (int)fit;
-	int blocks = (m + limit - 1) / limit;
-	int even   = (m + blocks - 1) / blocks;
-	even	   = (even + COL_TILE - 1) / COL_TILE * COL_TILE;
-	return even < m ? even : m;
-}
-
 static void cpu_matmul_qonly_cols(const cpu_matmul_job *j, const matmul_kernel *entry,
 								  const void *W_sub, float *y_sub, int n_sub) {
 	const int block = cpu_matmul_col_block(j->xq_row_stride, j->m);

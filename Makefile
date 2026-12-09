@@ -280,6 +280,14 @@ $(call vk,matvec_iq4_xs_repacked_iq,matvec_repacked_iq,-DIQ4_XS -DREPACKED_GROUP
 $(call vk,matmul_f32_batch,matmul_dense,-DBATCHED -DW_F32)
 $(call vk,matmul_f16_batch,matmul_dense,-DBATCHED -DW_F16)
 $(call vk,matmul_bf16_batch,matmul_dense,-DBATCHED -DW_BF16)
+$(call vk,matmul_f32_sg_batch,matmul_dense,-DBATCHED -DW_F32 -DUSE_SUBGROUP)
+$(call vk,matmul_f16_sg_batch,matmul_dense,-DBATCHED -DW_F16 -DUSE_SUBGROUP)
+$(call vk,matmul_bf16_sg_batch,matmul_dense,-DBATCHED -DW_BF16 -DUSE_SUBGROUP)
+$(call vk,argmax_sg,argmax,-DUSE_SUBGROUP)
+$(call vk,argmax_reduce_sg,argmax_reduce,-DUSE_SUBGROUP)
+$(call vk,attn_merge_sg,attn_merge,-DUSE_SUBGROUP)
+$(call vk,q8_quant_sg,q8_quant,-DUSE_SUBGROUP)
+$(call vk,q8k_quant_sg,q8_quant,-DQ8K -DUSE_SUBGROUP)
 $(call vk,matmul_q4_0_dual_batch,matmul_legacy,-DQ4_0 -DNMAT_DUAL -DBATCHED)
 $(call vk,matmul_q4_k_dual_batch,matmul_legacy,-DQ4_K -DNMAT_DUAL -DBATCHED)
 $(call vk,matmul_q6_k_dual_batch,matmul_legacy,-DQ6_K -DNMAT_DUAL -DBATCHED)
@@ -500,7 +508,7 @@ $(BACKEND_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(CONFIG_FILE)
 A64_QUANT_FLAGS_base    := -march=armv8-a
 A64_QUANT_FLAGS_dotprod := -march=armv8.2-a+dotprod
 A64_QUANT_FLAGS_i8mm    := -march=armv8.2-a+dotprod+i8mm
-A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve
+A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve+dotprod
 
 define a64_quant_rule
 $(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \

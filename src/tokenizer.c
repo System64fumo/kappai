@@ -980,7 +980,13 @@ int tokenizer_bpe_encode(tokenizer *t, const char *text, size_t len, int32_t *ou
 	if (bpe_encode_uncached(t, text, len, tmp, TOK_CHUNK_CACHE_MAX_KEY + 1, &n) != 0)
 		return bpe_encode_uncached(t, text, len, out_ids, max_out, n_out);
 
-	if (n <= (int)ARRAY_LEN(tmp) && t->chunk_cache_used < TOK_CHUNK_CACHE_MAX_ENTRIES) {
+	if (n <= (int)ARRAY_LEN(tmp)) {
+		if (t->chunk_cache_used >= TOK_CHUNK_CACHE_MAX_ENTRIES) {
+			memset(t->chunk_cache, 0, (size_t)t->chunk_cache_cap * sizeof(tok_cache_entry));
+			str_arena_free(&t->chunk_cache_pool);
+			str_arena_init(&t->chunk_cache_pool);
+			t->chunk_cache_used = 0;
+		}
 		tok_cache_entry *slot =
 			chunk_cache_slot_for_insert(t->chunk_cache, t->chunk_cache_cap, text, len);
 		if (slot && slot->key == NULL) {
@@ -1254,9 +1260,27 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		DEBUG("tokenizer: %u byte-fallback pieces registered", t->n_byte_fallback);
 
 	t->token_id_to_byte = xmalloc(n_toks * sizeof(int16_t));
-	for (size_t i = 0; i < n_toks; i++)
+	t->token_char_len	= xmalloc(n_toks * sizeof(int32_t));
+	for (size_t i = 0; i < n_toks; i++) {
 		t->token_id_to_byte[i] =
 			(t->tokens[i].type == TOK_TYPE_BYTE) ? (int16_t)byte_token_value(&t->tokens[i]) : -1;
+		if (t->tokens[i].type == TOK_TYPE_BYTE && t->token_id_to_byte[i] >= 0) {
+			t->token_char_len[i] = 1;
+			continue;
+		}
+		int			n_chars	 = 0;
+		size_t		text_len = t->tokens[i].text_len;
+		const char *text	 = t->tokens[i].text;
+		for (size_t k = 0; k < text_len;) {
+			int cp;
+			int kl = utf8_to_cp(text + k, (int)(text_len - k), &cp);
+			if (kl <= 0)
+				break;
+			n_chars++;
+			k += (size_t)kl;
+		}
+		t->token_char_len[i] = n_chars;
+	}
 
 	t->token_decoded_len = xmalloc(n_toks * sizeof(int32_t));
 
@@ -1467,6 +1491,7 @@ void tokenizer_free(tokenizer *t) {
 	xfree(t->tokens);
 	xfree(t->token_id_to_byte);
 	xfree(t->token_decoded_len);
+	xfree(t->token_char_len);
 	xfree(t->decoded_off);
 	xfree(t->decoded_pool);
 	xfree((void *)t->hash);
@@ -1510,23 +1535,7 @@ int tokenizer_token_count_for_bytes(const tokenizer *t, const int32_t *ids, int 
 			break;
 		if (out >= max_bytes)
 			break;
-		size_t c;
-		if (t->tokens[id].type == TOK_TYPE_BYTE && t->token_id_to_byte[id] >= 0) {
-			c = 1;
-		} else {
-			c					 = 0;
-			size_t		k		 = 0;
-			size_t		text_len = t->tokens[id].text_len;
-			const char *text	 = t->tokens[id].text;
-			while (k < text_len) {
-				int cp;
-				int kl = utf8_to_cp(text + k, (int)(text_len - k), &cp);
-				if (kl <= 0)
-					break;
-				c++;
-				k += (size_t)kl;
-			}
-		}
+		size_t c	   = (size_t)t->token_char_len[id];
 		size_t can_add = max_bytes - out;
 		size_t add	   = c < can_add ? c : can_add;
 		out += add;

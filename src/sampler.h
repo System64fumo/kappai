@@ -27,6 +27,9 @@ typedef struct {
 	int					 recent_capacity;
 	int					 recent_head;
 	float				*logits_buf;
+	float				*pen_saved;
+	int32_t				*pen_tokens;
+	int					 pen_cap;
 	sampler_top_k_entry *cand_buf;
 	int					 buf_vocab;
 	int					 cand_vocab;
@@ -42,7 +45,7 @@ void	sampler_set_params(sampler *s, float temp, int top_k, float top_p, float mi
 						   float repeat_penalty, int repeat_last_n);
 void	sampler_set_vocab(sampler *s, int vocab_size);
 void	sampler_observe(sampler *s, int32_t token);
-int32_t sampler_sample(sampler *s, const float *logits, int vocab);
+int32_t sampler_sample(sampler *s, float *logits, int vocab);
 int32_t sampler_argmax(const float *logits, int vocab);
 bool	sampler_device_eligible(const sampler *s, const backend *b, int vocab);
 void	sampler_device_params(sampler *s, int vocab, int history_slot, device_sample_params *out);

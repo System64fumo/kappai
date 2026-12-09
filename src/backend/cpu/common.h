@@ -18,13 +18,31 @@ struct cpu_cache_info {
 
 extern cpu_cache_info g_cpu_cache;
 
+static inline int cpu_matmul_col_block(size_t xq_row_bytes, int m) {
+	enum { MIN_COLS = 32, COL_TILE = 8 };
+	if (m <= MIN_COLS || xq_row_bytes == 0)
+		return m;
+	size_t cores  = g_cpu_cache.n_cpus > 0 ? (size_t)g_cpu_cache.n_cpus : 1;
+	size_t budget = (g_cpu_cache.l2_bytes + g_cpu_cache.l3_bytes / cores) / 4 * 3;
+	size_t fit	  = budget / xq_row_bytes;
+	if (fit >= (size_t)m)
+		return m;
+	int limit  = fit < MIN_COLS ? MIN_COLS : (int)fit;
+	int blocks = (m + limit - 1) / limit;
+	int even   = (m + blocks - 1) / blocks;
+	even	   = (even + COL_TILE - 1) / COL_TILE * COL_TILE;
+	return even < m ? even : m;
+}
+
 typedef struct {
 	bool neon;
 	bool fma;
 	bool fp16;
+	bool fp16fml;
 	bool dotprod;
 	bool i8mm;
 	bool sve;
+	bool bf16;
 	bool avx2;
 	bool f16c;
 } cpu_features;
@@ -431,7 +449,7 @@ static inline float *cpu_grow_scores(cpu_priv *p, int tid, int need) {
 	if (*cap < (size_t)need) {
 		size_t want = (size_t)need > p->scores_want ? (size_t)need : p->scores_want;
 		xfree(*buf);
-		*buf = xmalloc(want * sizeof(float));
+		*buf = xmalloc_aligned(want * sizeof(float), 64);
 		*cap = want;
 	}
 	return *buf;

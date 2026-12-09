@@ -7,6 +7,7 @@
 #include "loader/gguf.h"
 #include "log.h"
 #include "moe/moe_stream.h"
+#include "profile.h"
 
 #if HAVE_MALLOC
 #include <malloc.h>
@@ -87,8 +88,12 @@ static void on_token_cb(int32_t id, const char *piece, int n, void *ud) {
 
 	if (n > 0) {
 		fwrite(piece, 1, n, stdout);
-		if (g_stdout_isatty)
+		static uint64_t last_flush_us;
+		uint64_t		now = time_us();
+		if (g_stdout_isatty && now - last_flush_us >= 10000) {
 			fflush(stdout);
+			last_flush_us = now;
+		}
 	}
 }
 

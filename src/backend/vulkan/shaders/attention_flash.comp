@@ -48,6 +48,7 @@ const int KSTRIDE	  = HEAD_DIM + 4;
 const int MAX_DPL	  = 16;
 const int PART_STRIDE = MAX_DPL + 2;
 
+shared float q_tile[HEADS_PER_WG * HEAD_DIM];
 shared float k_tile[TILE_T * KSTRIDE];
 shared float v_tile[TILE_T * HEAD_DIM];
 shared float s_tile[HEADS_PER_WG * TILE_T];
@@ -64,7 +65,8 @@ void main() {
 	const int n_groups	= params.n_heads / params.n_kv_heads;
 	const int wg_per_kv = n_groups / HEADS_PER_WG;
 	const int kvh		= int(gl_WorkGroupID.x) / wg_per_kv;
-	const int my_head = kvh * n_groups + (int(gl_WorkGroupID.x) % wg_per_kv) * HEADS_PER_WG + hslot;
+	const int wg_head	= kvh * n_groups + (int(gl_WorkGroupID.x) % wg_per_kv) * HEADS_PER_WG;
+	const int my_head	= wg_head + hslot;
 
 #ifdef BATCHED
 	const uint row		 = gl_WorkGroupID.y;
@@ -81,6 +83,13 @@ void main() {
 	const uint kv_base = params.layer_off + uint(kvh) * uint(params.n_ctx) * stride_head;
 	const uint q_base  = q_row_off + uint(my_head) * uint(HEAD_DIM);
 	const int  hs	   = hslot * TILE_T;
+
+	for (int idx = int(tid); idx < HEADS_PER_WG * HEAD_DIM; idx += LOCAL_SIZE_X) {
+		const int hh = idx / HEAD_DIM;
+		const int d	 = idx % HEAD_DIM;
+		q_tile[idx]	 = q[q_row_off + uint(wg_head + hh) * uint(HEAD_DIM) + uint(d)];
+	}
+	barrier();
 
 	precise float M = neg_max_float();
 	precise float S = 0.0;
@@ -150,9 +159,10 @@ void main() {
 		for (int t = slot; t < tile_len; t += T_SPLIT * LANES) {
 			precise float acc = 0.0;
 			const int	  kb  = t * KSTRIDE;
+			const int	  qb  = hslot * HEAD_DIM;
 			for (int d = 0; d < HEAD_DIM; d += 4)
-				acc += dot(vec4(q[q_base + uint(d)], q[q_base + uint(d + 1)],
-								q[q_base + uint(d + 2)], q[q_base + uint(d + 3)]),
+				acc += dot(vec4(q_tile[qb + d], q_tile[qb + d + 1], q_tile[qb + d + 2],
+								q_tile[qb + d + 3]),
 						   vec4(k_tile[kb + d], k_tile[kb + d + 1], k_tile[kb + d + 2],
 								k_tile[kb + d + 3]));
 			s_tile[hs + t] = acc * params.scale;

@@ -52,10 +52,10 @@ struct moe_stream_layer {
 
 	int				 tier_cap;
 	moe_expert_slot *tier_slots;
-	int				*eid_to_tier;
+	_Atomic int		*eid_to_tier;
 	moe_tier_state	*tstate;
-	uint64_t		 step;
-	uint64_t		 last_sweep;
+	_Atomic uint64_t step;
+	_Atomic uint64_t last_sweep;
 };
 
 struct moe_stream_cache {
@@ -141,15 +141,6 @@ typedef struct {
 	_Atomic int		 remaining;
 	_Atomic int		 finalized;
 } moe_miss_entry;
-
-typedef struct moe_fetch_job {
-	struct model	 *model;
-	moe_stream_cache *cache;
-	int				  layer;
-	moe_miss_entry	 *misses;
-	int				  n_misses;
-	_Atomic int		  next;
-} moe_fetch_job;
 
 typedef struct {
 	int chunk;
@@ -1950,11 +1941,12 @@ static uint64_t tier_clock(const moe_stream_cache *c) {
 }
 
 static float tier_score(const moe_stream_cache *c, const struct moe_stream_layer *L, int eid) {
-	return moe_tier_score_at(&c->tier_policy, &L->tstate[eid].score, L->step);
+	uint64_t step = atomic_load_explicit(&L->step, memory_order_relaxed);
+	return moe_tier_score_at(&c->tier_policy, &L->tstate[eid].score, step);
 }
 
 static void tier_note_move(struct moe_stream_layer *L, int eid) {
-	L->tstate[eid].last_move = L->step;
+	L->tstate[eid].last_move = atomic_load_explicit(&L->step, memory_order_relaxed);
 }
 
 static void tier_note_load(const moe_stream_cache *c, struct moe_stream_layer *L, int eid) {
@@ -1964,19 +1956,20 @@ static void tier_note_load(const moe_stream_cache *c, struct moe_stream_layer *L
 
 static void tier_score_requests(const moe_stream_cache *c, struct moe_stream_layer *L,
 								int n_experts, const int *expert_ids, int n_k) {
-	L->step++;
+	uint64_t step = atomic_fetch_add_explicit(&L->step, 1, memory_order_relaxed) + 1;
 	for (int k = 0; k < n_k; k++) {
 		int eid = expert_ids[k];
 		if (eid >= 0 && eid < n_experts)
-			moe_tier_score_hit(&c->tier_policy, &L->tstate[eid].score, L->step);
+			moe_tier_score_hit(&c->tier_policy, &L->tstate[eid].score, step);
 	}
 }
 
 static int tier_movable(const moe_stream_cache *c, const struct moe_stream_layer *L,
 						const moe_expert_slot *s) {
+	uint64_t step = atomic_load_explicit(&L->step, memory_order_relaxed);
 	return s->eid >= 0 && atomic_load_explicit(&s->io_ready, memory_order_acquire) &&
 		   atomic_load_explicit(&s->inuse, memory_order_acquire) == 0 &&
-		   moe_tier_may_move(&c->tier_policy, L->tstate[s->eid].last_move, L->step);
+		   moe_tier_may_move(&c->tier_policy, L->tstate[s->eid].last_move, step);
 }
 
 static void lru_slot_clear(moe_stream_cache *c, struct moe_stream_layer *L, int idx) {
@@ -2159,25 +2152,18 @@ static void tier_maintain(struct model *m, moe_stream_cache *c, int layer,
 						  struct moe_stream_layer *L) {
 	if (!c->tier_be || L->tier_cap <= 0)
 		return;
+	uint64_t step = atomic_load_explicit(&L->step, memory_order_relaxed);
+	uint64_t last = atomic_load_explicit(&L->last_sweep, memory_order_relaxed);
+	if (step - last < TIER_SWEEP_INTERVAL)
+		return;
 	pthread_mutex_lock(&L->mtx);
-	if (L->step - L->last_sweep >= TIER_SWEEP_INTERVAL) {
-		L->last_sweep = L->step;
+	step = atomic_load_explicit(&L->step, memory_order_relaxed);
+	last = atomic_load_explicit(&L->last_sweep, memory_order_relaxed);
+	if (step - last >= TIER_SWEEP_INTERVAL) {
+		atomic_store_explicit(&L->last_sweep, step, memory_order_relaxed);
 		tier_sweep(m, c, layer, L);
 	}
 	pthread_mutex_unlock(&L->mtx);
-}
-
-static void *moe_fetch_worker(void *arg) {
-	moe_fetch_job *j = (moe_fetch_job *)arg;
-	for (;;) {
-		int idx = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed);
-		if (idx >= j->n_misses)
-			break;
-		j->misses[idx].st = moe_pin_copy_slot(j->model, j->cache, j->layer, &j->misses[idx].tmp,
-											  j->misses[idx].reuse_buf, j->misses[idx].reuse_size);
-	}
-	moe_stream_thread_cleanup();
-	return NULL;
 }
 
 static void resolve_scan_hits(moe_stream_cache *c, struct moe_stream_layer *L, struct model *m,
@@ -2372,9 +2358,8 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 	if (n_misses > 0) {
 		tpool *pool = tpool_fetch_pool();
 
-		int got_pool = pool && pthread_mutex_trylock(&g_fetch_pool_mtx) == 0;
-
-		if (got_pool) {
+		if (pool) {
+			pthread_mutex_lock(&g_fetch_pool_mtx);
 			size_t			need_chunks = moe_miss_chunk_budget(m, layer, misses, n_misses);
 			moe_fill_chunk *chunks		= xmalloc(need_chunks * sizeof(moe_fill_chunk));
 			int				n_chunks	= 0;
@@ -2401,34 +2386,9 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 			}
 			pthread_mutex_unlock(&g_fetch_pool_mtx);
 		} else {
-			moe_fetch_job fjob = {
-				.model	  = m,
-				.cache	  = c,
-				.layer	  = layer,
-				.misses	  = misses,
-				.n_misses = n_misses,
-			};
-			atomic_store(&fjob.next, 0);
-
-			int n_workers = n_misses;
-			if (n_workers > 8)
-				n_workers = 8;
-			if (n_workers < 1)
-				n_workers = 1;
-
-			pthread_t threads[8];
-			for (int t = 1; t < n_workers; t++) {
-				if (pthread_create(&threads[t], NULL, moe_fetch_worker, &fjob) != 0) {
-					threads[t] = 0;
-					n_workers  = t;
-					break;
-				}
-			}
-			moe_fetch_worker(&fjob);
-			for (int t = 1; t < n_workers; t++) {
-				if (threads[t])
-					pthread_join(threads[t], NULL);
-			}
+			for (int i = 0; i < n_misses; i++)
+				misses[i].st = moe_pin_copy_slot(m, c, layer, &misses[i].tmp, misses[i].reuse_buf,
+												 misses[i].reuse_size);
 		}
 	}
 
@@ -2944,11 +2904,11 @@ backend *moe_stream_expert_owner(const struct model *m, int layer, int eid) {
 	}
 	if (!L->eid_to_tier)
 		return NULL;
-	backend *owner = NULL;
-	pthread_mutex_lock(&L->mtx);
-	const moe_expert_slot *live = layer_find_tier(L, eid);
-	if (live && live->dev_ready)
-		owner = live->dev_gate.owner;
-	pthread_mutex_unlock(&L->mtx);
-	return owner;
+	int ti = atomic_load_explicit(&L->eid_to_tier[eid], memory_order_acquire);
+	if (ti < 0 || ti >= L->tier_cap)
+		return NULL;
+	const moe_expert_slot *live = &L->tier_slots[ti];
+	if (live->eid != eid || !atomic_load_explicit(&live->dev_ready, memory_order_acquire))
+		return NULL;
+	return live->dev_gate.owner;
 }

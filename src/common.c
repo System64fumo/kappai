@@ -40,6 +40,8 @@ enum {
 };
 
 #define MEM_SHARDS 16
+#define MEM_TRACK_MIN_BYTES 256
+#define MEM_SHARD_KEEP_CAP 4096
 
 typedef struct {
 	mem_entry	   *entries;
@@ -49,9 +51,13 @@ typedef struct {
 	pthread_mutex_t mtx;
 } mem_shard;
 
-static mem_shard	  g_mem_shards[MEM_SHARDS];
-static _Atomic size_t g_mem_class_bytes[3];
-static _Atomic int	  g_mem_class = MEM_ALLOC_OTHER;
+typedef struct {
+	_Alignas(64) _Atomic size_t bytes;
+} mem_class_counter;
+
+static mem_shard		 g_mem_shards[MEM_SHARDS];
+static mem_class_counter g_mem_class_bytes[3];
+static _Atomic int		 g_mem_class = MEM_ALLOC_OTHER;
 
 __attribute__((constructor)) static void mem_shards_init(void) {
 	for (int i = 0; i < MEM_SHARDS; i++)
@@ -131,6 +137,24 @@ static size_t mem_alloc_size(void *p, size_t requested) {
 	return requested;
 }
 
+static bool mem_should_track(size_t bytes) {
+	return bytes >= MEM_TRACK_MIN_BYTES;
+}
+
+static bool mem_is_small(void *p) {
+#if HAVE_MALLOC
+	if (!p)
+		return false;
+	uintptr_t page = (uintptr_t)page_size_cached();
+	if (page > 1 && ((uintptr_t)p & (page - 1)) == 0)
+		return false;
+	return malloc_usable_size(p) < MEM_TRACK_MIN_BYTES;
+#else
+	(void)p;
+	return false;
+#endif
+}
+
 static size_t mem_hash(void *p, size_t cap) {
 	uint64_t x = (uint64_t)(uintptr_t)p;
 	x ^= x >> 33;
@@ -200,11 +224,12 @@ static void mem_insert_locked(mem_shard *shard, void *p, size_t size, uint8_t cl
 			if (tomb == SIZE_MAX)
 				tomb = idx;
 		} else if (e->ptr == p) {
-			atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls], e->size, memory_order_relaxed);
+			atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls].bytes, e->size,
+									  memory_order_relaxed);
 			e->size	  = size;
 			e->cls	  = cls;
 			e->mapped = mapped;
-			atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_mem_class_bytes[cls].bytes, size, memory_order_relaxed);
 			return;
 		}
 		idx = (idx + 1) & (shard->cap - 1);
@@ -223,7 +248,7 @@ static void mem_track_alloc_class(void *p, size_t requested, int cls) {
 	pthread_mutex_lock(&shard->mtx);
 	mem_insert_locked(shard, p, size, (uint8_t)cls, false);
 	pthread_mutex_unlock(&shard->mtx);
-	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+	atomic_fetch_add_explicit(&g_mem_class_bytes[cls].bytes, size, memory_order_relaxed);
 }
 
 static void mem_track_mmap(void *p, size_t size, int cls) {
@@ -231,7 +256,7 @@ static void mem_track_mmap(void *p, size_t size, int cls) {
 	pthread_mutex_lock(&shard->mtx);
 	mem_insert_locked(shard, p, size, (uint8_t)cls, true);
 	pthread_mutex_unlock(&shard->mtx);
-	atomic_fetch_add_explicit(&g_mem_class_bytes[cls], size, memory_order_relaxed);
+	atomic_fetch_add_explicit(&g_mem_class_bytes[cls].bytes, size, memory_order_relaxed);
 }
 
 static void mem_track_alloc(void *p, size_t requested) {
@@ -253,12 +278,17 @@ static bool mem_track_remove(void *p, uint8_t *cls, size_t *size, bool *mapped) 
 		e->state = MEM_ENTRY_TOMB;
 		shard->used--;
 		shard->tombs++;
-		atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls], e->size, memory_order_relaxed);
+		atomic_fetch_sub_explicit(&g_mem_class_bytes[e->cls].bytes, e->size, memory_order_relaxed);
 		if (shard->used == 0) {
-			free(shard->entries);
-			shard->entries = NULL;
-			shard->cap	   = 0;
-			shard->tombs   = 0;
+			if (shard->cap > MEM_SHARD_KEEP_CAP) {
+				free(shard->entries);
+				shard->entries = NULL;
+				shard->cap	   = 0;
+				shard->tombs   = 0;
+			} else {
+				memset(shard->entries, 0, shard->cap * sizeof(*shard->entries));
+				shard->tombs = 0;
+			}
 		}
 		found = true;
 	}
@@ -273,7 +303,7 @@ mem_alloc_class mem_account_set_class(mem_alloc_class cls) {
 size_t mem_account_bytes(mem_alloc_class cls) {
 	if (cls < MEM_ALLOC_OTHER || cls > MEM_ALLOC_KV)
 		return 0;
-	return atomic_load_explicit(&g_mem_class_bytes[cls], memory_order_relaxed);
+	return atomic_load_explicit(&g_mem_class_bytes[cls].bytes, memory_order_relaxed);
 }
 
 void *xmalloc(size_t n) {
@@ -282,7 +312,8 @@ void *xmalloc(size_t n) {
 	void *p = malloc(n);
 	if (!p)
 		oom_abort(n);
-	mem_track_alloc(p, n);
+	if (mem_should_track(n))
+		mem_track_alloc(p, n);
 	return p;
 }
 
@@ -292,7 +323,8 @@ void *xmalloc_aligned(size_t n, size_t align) {
 	void *p = NULL;
 	if (posix_memalign(&p, align, n) != 0)
 		oom_abort(n);
-	mem_track_alloc(p, n);
+	if (mem_should_track(n))
+		mem_track_alloc(p, n);
 	return p;
 }
 
@@ -334,7 +366,8 @@ void *xcalloc(size_t n, size_t sz) {
 	void *p = calloc(n, sz);
 	if (!p)
 		oom_abort(n * sz);
-	mem_track_alloc(p, n * sz);
+	if (mem_should_track(n * sz))
+		mem_track_alloc(p, n * sz);
 	return p;
 }
 
@@ -343,9 +376,17 @@ void *xrealloc(void *p, size_t n) {
 		xfree(p);
 		return NULL;
 	}
-	uint8_t cls	   = (uint8_t)atomic_load_explicit(&g_mem_class, memory_order_relaxed);
-	size_t	old	   = 0;
-	bool	mapped = false;
+	uint8_t cls = (uint8_t)atomic_load_explicit(&g_mem_class, memory_order_relaxed);
+	if (p && mem_is_small(p)) {
+		void *q = realloc(p, n);
+		if (!q)
+			oom_abort(n);
+		if (mem_should_track(n))
+			mem_track_alloc_class(q, n, cls);
+		return q;
+	}
+	size_t old	  = 0;
+	bool   mapped = false;
 	if (p)
 		mem_track_remove(p, &cls, &old, &mapped);
 	if (mapped) {
@@ -359,13 +400,18 @@ void *xrealloc(void *p, size_t n) {
 	void *q = realloc(p, n);
 	if (!q)
 		oom_abort(n);
-	mem_track_alloc_class(q, n, cls);
+	if (mem_should_track(n))
+		mem_track_alloc_class(q, n, cls);
 	return q;
 }
 
 void xfree(void *p) {
 	if (!p)
 		return;
+	if (mem_is_small(p)) {
+		free(p);
+		return;
+	}
 	uint8_t cls	   = MEM_ALLOC_OTHER;
 	size_t	size   = 0;
 	bool	mapped = false;
@@ -723,9 +769,16 @@ void rope_cs_row(float *cos_out, float *sin_out, int stride, int half, double po
 			sin_out[(size_t)j * stride] = 0.0f;
 			continue;
 		}
-		double angle				= base_freq * ff * pos;
-		cos_out[(size_t)j * stride] = (float)cos(angle);
-		sin_out[(size_t)j * stride] = (float)sin(angle);
+		double angle = base_freq * ff * pos;
+#if defined(__GLIBC__)
+		double c, s;
+		sincos(angle, &s, &c);
+#else
+		double c = cos(angle);
+		double s = sin(angle);
+#endif
+		cos_out[(size_t)j * stride] = (float)c;
+		sin_out[(size_t)j * stride] = (float)s;
 	}
 }
 

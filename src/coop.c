@@ -55,6 +55,7 @@ typedef struct coop_lane {
 	int				   valid;
 	double			   rate;
 	int				  *cursor;
+	int				   cursor_cap;
 	int				   idx;
 	int				   run_tokens;
 	uint64_t		   compute_us;
@@ -66,6 +67,13 @@ typedef struct coop_lane {
 	struct coop_board *board;
 	pthread_t		   thread;
 	status_code		   result;
+	pthread_mutex_t	   work_mtx;
+	pthread_cond_t	   work_cv;
+	bool			   work_init;
+	bool			   work_ready;
+	bool			   work_done;
+	bool			   worker_started;
+	bool			   worker_quit;
 } coop_lane;
 
 struct coop {
@@ -454,11 +462,30 @@ static status_code coop_lane_run(coop_board *b, coop_lane *lane) {
 	return st;
 }
 
-static void *coop_thread_main(void *arg) {
+static void *coop_worker_main(void *arg) {
 	coop_lane		 *lane = arg;
 	coop_thread_state state;
 	coop_lane_enter(lane->be, &state);
-	lane->result = coop_lane_run(lane->board, lane);
+	for (;;) {
+		pthread_mutex_lock(&lane->work_mtx);
+		while (!lane->work_ready && !lane->worker_quit)
+			pthread_cond_wait(&lane->work_cv, &lane->work_mtx);
+		if (lane->worker_quit) {
+			pthread_mutex_unlock(&lane->work_mtx);
+			break;
+		}
+		lane->work_ready = false;
+		coop_board *b	 = lane->board;
+		pthread_mutex_unlock(&lane->work_mtx);
+
+		lane->result = coop_lane_run(b, lane);
+
+		pthread_mutex_lock(&lane->work_mtx);
+		lane->work_done = true;
+		pthread_cond_broadcast(&lane->work_cv);
+		pthread_mutex_unlock(&lane->work_mtx);
+	}
+	coop_lane_leave(&state);
 	backend_release_thread(lane->be);
 	return NULL;
 }
@@ -487,8 +514,13 @@ static status_code coop_prepare_lanes(coop *k, coop_board *b, int rows) {
 		lane->busy_until_us = 0;
 		atomic_store(&lane->flight_rows, 0);
 		atomic_store(&lane->flight_layers, 0);
-		xfree(lane->cursor);
-		lane->cursor   = xcalloc((size_t)b->n_layers, sizeof(int));
+		if (lane->cursor_cap < b->n_layers) {
+			xfree(lane->cursor);
+			lane->cursor	 = xcalloc((size_t)b->n_layers, sizeof(int));
+			lane->cursor_cap = b->n_layers;
+		} else {
+			memset(lane->cursor, 0, (size_t)b->n_layers * sizeof(int));
+		}
 		status_code st = compute_scratch_ensure(lane->scratch, lane->m, lane->kv->n_ctx);
 		if (st != OK)
 			return st;
@@ -513,22 +545,47 @@ static void coop_release_worker_lanes(coop *k) {
 }
 
 static status_code coop_run_lanes(coop *k, coop_board *b) {
-	bool started[COOP_MAX_LANES] = {false};
-	coop_release_worker_lanes(k);
 	for (int i = 1; i < k->n_lanes; i++) {
-		if (pthread_create(&k->lanes[i].thread, NULL, coop_thread_main, &k->lanes[i]) != 0) {
-			coop_fail(b, ERR_COMPUTE_FAIL);
-			break;
+		coop_lane *lane = &k->lanes[i];
+		if (lane->worker_started)
+			continue;
+		if (!lane->work_init) {
+			pthread_mutex_init(&lane->work_mtx, NULL);
+			pthread_cond_init(&lane->work_cv, NULL);
+			lane->work_init = true;
 		}
-		started[i] = true;
+		if (pthread_create(&lane->thread, NULL, coop_worker_main, lane) != 0) {
+			coop_fail(b, ERR_COMPUTE_FAIL);
+			return (status_code)atomic_load(&b->failed);
+		}
+		lane->worker_started = true;
 	}
+	for (int i = 1; i < k->n_lanes; i++) {
+		coop_lane *lane = &k->lanes[i];
+		pthread_mutex_lock(&lane->work_mtx);
+		lane->board		 = b;
+		lane->result	 = OK;
+		lane->work_done	 = false;
+		lane->work_ready = true;
+		pthread_cond_broadcast(&lane->work_cv);
+		pthread_mutex_unlock(&lane->work_mtx);
+	}
+
 	coop_thread_state state;
 	coop_lane_enter(k->lanes[0].be, &state);
 	coop_lane_run(b, &k->lanes[0]);
 	coop_lane_leave(&state);
-	for (int i = 1; i < k->n_lanes; i++)
-		if (started[i])
-			pthread_join(k->lanes[i].thread, NULL);
+
+	for (int i = 1; i < k->n_lanes; i++) {
+		coop_lane *lane = &k->lanes[i];
+		pthread_mutex_lock(&lane->work_mtx);
+		while (!lane->work_done)
+			pthread_cond_wait(&lane->work_cv, &lane->work_mtx);
+		lane->work_done = false;
+		pthread_mutex_unlock(&lane->work_mtx);
+		if (lane->result != OK)
+			coop_fail(b, lane->result);
+	}
 	return (status_code)atomic_load(&b->failed);
 }
 
@@ -543,10 +600,6 @@ static void coop_release_board(coop *k, coop_board *b) {
 		xfree(b->ranges[i].left);
 	}
 	xfree(b->ranges);
-	for (int i = 0; i < k->n_lanes; i++) {
-		xfree(k->lanes[i].cursor);
-		k->lanes[i].cursor = NULL;
-	}
 	pthread_mutex_destroy(&b->mu);
 	pthread_cond_destroy(&b->cv);
 }
@@ -672,6 +725,10 @@ static void coop_lane_free(coop_lane *lane) {
 		kvcache_free(&lane->own_kv);
 		model_free(&lane->own_m);
 	}
+	if (lane->work_init) {
+		pthread_mutex_destroy(&lane->work_mtx);
+		pthread_cond_destroy(&lane->work_cv);
+	}
 	xfree(lane->ids);
 	xfree(lane->cursor);
 	memset(lane, 0, sizeof(*lane));
@@ -680,6 +737,17 @@ static void coop_lane_free(coop_lane *lane) {
 void coop_close(coop *k) {
 	if (!k)
 		return;
+	for (int i = 1; i < k->n_lanes; i++) {
+		coop_lane *lane = &k->lanes[i];
+		if (lane->worker_started) {
+			pthread_mutex_lock(&lane->work_mtx);
+			lane->worker_quit = true;
+			pthread_cond_broadcast(&lane->work_cv);
+			pthread_mutex_unlock(&lane->work_mtx);
+			pthread_join(lane->thread, NULL);
+			lane->worker_started = false;
+		}
+	}
 	for (int i = 0; i < k->n_lanes; i++)
 		coop_lane_free(&k->lanes[i]);
 	xfree(k);

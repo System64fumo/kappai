@@ -121,6 +121,7 @@ void batch_scratch_free(batch_scratch *bs) {
 	xfree(bs->arena_host.p);
 	xfree(bs->moe_pack);
 	xfree(bs->copy_tmp.p);
+	xfree(bs->op_scratch.p);
 	xfree(bs->moe_router_ids);
 	xfree(bs->moe_router_w);
 	xfree(bs->moe_union_ids);

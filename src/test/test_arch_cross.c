@@ -55,21 +55,21 @@ static void cross_build_lfm2(const char *path, const tsg_arch_spec *s) {
 
 static void cross_build_lfm2moe(const char *path, const tsg_arch_spec *s) {
 	static const uint8_t conv_pattern[6] = {1, 1, 0, 1, 0, 1};
-	tsg_lfm2_spec		 spec			 = {.dim			  = s->dim,
-											.n_heads	  = s->n_heads,
-											.n_kv_heads	  = s->n_kv_heads,
-											.head_dim	  = s->head_dim,
-											.n_layers	  = s->n_layers,
-											.intermediate = s->intermediate,
-											.conv_kernel  = 4,
-											.ctx		  = s->ctx,
-											.vocab		  = s->vocab,
-											.n_experts	  = 4,
+	tsg_lfm2_spec		 spec			 = {.dim			= s->dim,
+											.n_heads		= s->n_heads,
+											.n_kv_heads		= s->n_kv_heads,
+											.head_dim		= s->head_dim,
+											.n_layers		= s->n_layers,
+											.intermediate	= s->intermediate,
+											.conv_kernel	= 4,
+											.ctx			= s->ctx,
+											.vocab			= s->vocab,
+											.n_experts		= 4,
 											.n_experts_used = 2,
-											.moe_inter	  = s->intermediate / 2,
-											.dense_layers = 2,
-											.seed		  = s->seed,
-											.is_conv	  = conv_pattern};
+											.moe_inter		= s->intermediate / 2,
+											.dense_layers	= 2,
+											.seed			= s->seed,
+											.is_conv		= conv_pattern};
 	tsg_build_lfm2(path, &spec);
 }
 

@@ -224,8 +224,14 @@ status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t
 	if (type == GGML_TYPE_IQ2_XXS_REPACKED || type == GGML_TYPE_IQ2_S_REPACKED ||
 		type == GGML_TYPE_IQ3_XXS_REPACKED || type == GGML_TYPE_IQ3_S_REPACKED)
 		return repack_iq_row_f32(type, group, r, bpr, info->group_bytes, dst);
-	size_t	 row_bytes = (size_t)bpr * info->block_bytes;
-	uint8_t *rowbuf	   = xmalloc(row_bytes);
+	size_t						  row_bytes = (size_t)bpr * info->block_bytes;
+	static _Thread_local uint8_t *rowbuf;
+	static _Thread_local size_t	  rowbuf_cap;
+	if (!rowbuf || rowbuf_cap < row_bytes) {
+		rowbuf	   = xrealloc(rowbuf, row_bytes);
+		rowbuf_cap = row_bytes;
+		tlocal_register((void **)&rowbuf);
+	}
 	for (int bi = 0; bi < bpr; bi++) {
 		const uint8_t *g = group + (size_t)bi * info->group_bytes;
 		uint8_t		  *b = rowbuf + (size_t)bi * info->block_bytes;
@@ -292,13 +298,10 @@ status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t
 			break;
 		}
 		default:
-			xfree(rowbuf);
 			return ERR_UNSUPPORTED;
 		}
 	}
-	status_code s = dequant(ctx, info->base, rowbuf, k, dst);
-	xfree(rowbuf);
-	return s;
+	return dequant(ctx, info->base, rowbuf, k, dst);
 }
 
 static inline uint8_t iq3s_encode_val(uint8_t magnitude, int sign) {

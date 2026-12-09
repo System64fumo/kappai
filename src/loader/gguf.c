@@ -1225,21 +1225,73 @@ int gguf_tensor_is_eager(const gguf_tensor *t) {
 	return strstr(t->name, "attn_k_b") || strstr(t->name, "attn_v_b");
 }
 
-static int gguf_sparse_selected(const gguf_tensor *t, int layer) {
+static int gguf_tensor_bucket(const gguf_ctx *ctx, const gguf_tensor *t) {
 	if (gguf_tensor_name_is_expert(t->name))
-		return 0;
-	if (layer == GGUF_LAYER_EAGER)
-		return gguf_tensor_is_eager(t);
+		return -1;
 	if (gguf_tensor_is_eager(t))
-		return 0;
+		return ctx->max_layer_bucket + 2;
 	int idx = gguf_tensor_layer_index(t->name);
-	return layer == GGUF_LAYER_GLOBAL ? idx < 0 : idx == layer;
+	if (idx < 0)
+		return ctx->max_layer_bucket + 1;
+	return idx <= ctx->max_layer_bucket ? idx : -1;
 }
 
-static int gguf_sparse_wanted(const gguf_tensor *t, int layer, const gguf_tensor *only) {
-	if (!t->data || t->loaded)
-		return 0;
-	return only ? t == only : gguf_sparse_selected(t, layer);
+static status_code gguf_build_layer_buckets(gguf_ctx *ctx) {
+	if (ctx->layer_buckets_built)
+		return OK;
+	int max_layer = -1;
+	for (size_t i = 0; i < ctx->n_tensors; i++) {
+		int idx = gguf_tensor_layer_index(ctx->tensors[i].name);
+		if (idx > max_layer)
+			max_layer = idx;
+	}
+	ctx->max_layer_bucket = max_layer < 0 ? 0 : max_layer;
+	int	 n_buckets		  = ctx->max_layer_bucket + 3;
+	int *counts			  = xcalloc((size_t)n_buckets, sizeof(int));
+	for (size_t i = 0; i < ctx->n_tensors; i++) {
+		int b = gguf_tensor_bucket(ctx, &ctx->tensors[i]);
+		if (b >= 0)
+			counts[b]++;
+	}
+	int *offsets = xmalloc(((size_t)n_buckets + 1) * sizeof(int));
+	offsets[0]	 = 0;
+	for (int b = 0; b < n_buckets; b++)
+		offsets[b + 1] = offsets[b] + counts[b];
+	int *cursor = xmalloc((size_t)n_buckets * sizeof(int));
+	memcpy(cursor, offsets, (size_t)n_buckets * sizeof(int));
+	int *indices = xmalloc(ctx->n_tensors * sizeof(int));
+	for (size_t i = 0; i < ctx->n_tensors; i++) {
+		int b = gguf_tensor_bucket(ctx, &ctx->tensors[i]);
+		if (b >= 0)
+			indices[cursor[b]++] = (int)i;
+	}
+	xfree(counts);
+	xfree(cursor);
+	ctx->layer_bucket_offsets = offsets;
+	ctx->layer_bucket_indices = indices;
+	ctx->layer_buckets_built  = 1;
+	return OK;
+}
+
+status_code gguf_layer_tensor_list(gguf_ctx *ctx, int layer, const int **indices, size_t *count) {
+	status_code st = gguf_build_layer_buckets(ctx);
+	if (st != OK)
+		return st;
+	int bucket;
+	if (layer == GGUF_LAYER_EAGER)
+		bucket = ctx->max_layer_bucket + 2;
+	else if (layer == GGUF_LAYER_GLOBAL)
+		bucket = ctx->max_layer_bucket + 1;
+	else if (layer >= 0 && layer <= ctx->max_layer_bucket)
+		bucket = layer;
+	else {
+		*indices = NULL;
+		*count	 = 0;
+		return OK;
+	}
+	*indices = ctx->layer_bucket_indices + ctx->layer_bucket_offsets[bucket];
+	*count	 = (size_t)(ctx->layer_bucket_offsets[bucket + 1] - ctx->layer_bucket_offsets[bucket]);
+	return OK;
 }
 
 status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
@@ -1335,11 +1387,25 @@ static status_code gguf_sparse_read_matching(gguf_ctx *ctx, int layer, const ggu
 	if (align > 0)
 		chunk_bytes = MAX((chunk_bytes / align) * align, align);
 
+	const int *list	  = NULL;
+	size_t	   n_list = 0;
+	int		   one[1];
+	int		   only_index = only ? (int)(only - ctx->tensors) : -1;
+	if (only) {
+		one[0] = only_index;
+		list   = one;
+		n_list = 1;
+	} else {
+		status_code bst = gguf_layer_tensor_list(ctx, layer, &list, &n_list);
+		if (bst != OK)
+			return bst;
+	}
+
 	size_t n_sel		= 0;
 	size_t n_chunks_cap = 0;
-	for (size_t i = 0; i < ctx->n_tensors; i++) {
-		const gguf_tensor *t = &ctx->tensors[i];
-		if (!gguf_sparse_wanted(t, layer, only))
+	for (size_t i = 0; i < n_list; i++) {
+		const gguf_tensor *t = &ctx->tensors[list[i]];
+		if ((only && list[i] != only_index) || !t->data || t->loaded)
 			continue;
 		n_sel++;
 		n_chunks_cap += (t->byte_size / chunk_bytes) + 2;
@@ -1353,9 +1419,9 @@ static status_code gguf_sparse_read_matching(gguf_ctx *ctx, int layer, const ggu
 
 	gguf_load_chunk *chunks	  = xmalloc(n_chunks_cap * sizeof(*chunks));
 	size_t			 n_chunks = 0;
-	for (size_t i = 0; i < ctx->n_tensors; i++) {
-		gguf_tensor *t = &ctx->tensors[i];
-		if (!gguf_sparse_wanted(t, layer, only))
+	for (size_t i = 0; i < n_list; i++) {
+		gguf_tensor *t = &ctx->tensors[list[i]];
+		if ((only && list[i] != only_index) || !t->data || t->loaded)
 			continue;
 		gguf_chunk_tensor(chunks, &n_chunks, ctx, t, chunk_bytes, file_end);
 	}
@@ -1377,9 +1443,12 @@ static status_code gguf_sparse_read_matching(gguf_ctx *ctx, int layer, const ggu
 	status_code err = (status_code)atomic_load(&job.first_err);
 	if (err != OK)
 		return err;
-	for (size_t i = 0; i < ctx->n_tensors; i++)
-		if (gguf_sparse_wanted(&ctx->tensors[i], layer, only))
-			ctx->tensors[i].loaded = 1;
+	for (size_t i = 0; i < n_list; i++) {
+		gguf_tensor *t = &ctx->tensors[list[i]];
+		if ((only && list[i] != only_index) || !t->data || t->loaded)
+			continue;
+		t->loaded = 1;
+	}
 	return OK;
 }
 
@@ -1423,6 +1492,8 @@ void gguf_free(gguf_ctx *ctx) {
 	xfree(ctx->tensors);
 	xfree(ctx->tensor_hash);
 	xfree(ctx->kv_hash);
+	xfree(ctx->layer_bucket_offsets);
+	xfree(ctx->layer_bucket_indices);
 	if (ctx->map) {
 		if (ctx->map_is_heap)
 			xfree(ctx->map);
@@ -1490,6 +1561,11 @@ status_code gguf_rename_tensors(gguf_ctx *c,
 	c->tensor_hash = NULL;
 	strtab_build(&c->tensor_hash, &c->tensor_hash_cap, c->n_tensors, c->n_tensors * 2,
 				 tensor_name_at, c->tensors, "tensor name");
+	xfree(c->layer_bucket_offsets);
+	xfree(c->layer_bucket_indices);
+	c->layer_bucket_offsets = NULL;
+	c->layer_bucket_indices = NULL;
+	c->layer_buckets_built	= 0;
 	return OK;
 }
 

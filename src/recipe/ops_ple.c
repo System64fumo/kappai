@@ -313,6 +313,10 @@ int ple_table_host_only(const struct model *m) {
 }
 
 static status_code ple_host_decode_row(const ple_build_plan *p, int token, float *ple_row) {
+	if (!p->m->layer_dims.per_layer_tok_embd.host_ptr) {
+		ERROR("ple_build: PLE host table is unavailable");
+		return ERR_UNSUPPORTED;
+	}
 	size_t row_stride	= ggml_row_size(p->m->layer_dims.per_layer_tok_embd.type, p->total_ple);
 	const uint8_t *embd = (const uint8_t *)p->m->layer_dims.per_layer_tok_embd.host_ptr +
 						  ((size_t)token * row_stride);
@@ -323,8 +327,10 @@ static status_code ple_host_decode_row(const ple_build_plan *p, int token, float
 			mp->host = backend_host();
 		dq = mp->host;
 	}
-	if (!dq || !dq->dequant_row)
+	if (!dq || !dq->dequant_row) {
+		ERROR("ple_build: no backend available to dequantize the PLE host table");
 		return ERR_UNSUPPORTED;
+	}
 	status_code st =
 		dq->dequant_row(dq, p->m->layer_dims.per_layer_tok_embd.type, embd, p->total_ple, ple_row);
 	if (st != OK)

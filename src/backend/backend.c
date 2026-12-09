@@ -658,7 +658,7 @@ void backend_host_request(void) {
 }
 
 void backend_host_use(backend *b) {
-	if (!b || !backend_has_cap(b, BCAP_IS_HOST))
+	if (!b || !(backend_has_cap(b, BCAP_IS_HOST) || b->mem.access == BACKEND_MEM_HOST_PTR))
 		return;
 	atomic_store(&g_host_override, b);
 }

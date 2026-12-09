@@ -44,7 +44,7 @@ layout(push_constant) uniform Params {
 pc;
 
 shared vec2	 q2[MAX_HEAD_DIM / 2];
-shared float partial[WG * LANES];
+shared float partial[LANES * (WG + 1)];
 shared float e_tile[WG];
 shared float s_tile[WG];
 shared float m_part[WG / 4];
@@ -139,7 +139,7 @@ void main() {
 			float a	 = 0.0;
 			if (t0 + tl < t_end)
 				a = k_partial(kv_base + uint(t0 + tl) * row_stride, lane, pairs);
-			partial[tl * LANES + lane] = a;
+			partial[lane * (WG + 1) + tl] = a;
 		}
 		barrier();
 
@@ -148,7 +148,7 @@ void main() {
 		if (tok < t_end) {
 			precise float s = 0.0;
 			for (int l = 0; l < LANES; l++)
-				s += partial[int(tid) * LANES + l];
+				s += partial[l * (WG + 1) + int(tid)];
 			score = s * pc.scale;
 		}
 		s_tile[tid] = score;

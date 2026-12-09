@@ -423,6 +423,9 @@ void kvcache_free(kvcache *c) {
 	xfree(c->kv_native_buf);
 	c->kv_native_buf = NULL;
 	c->kv_native_cap = 0;
+	xfree(c->shift_tables.p);
+	c->shift_tables.p	= NULL;
+	c->shift_tables.cap = 0;
 	memset(c, 0, sizeof(*c));
 }
 
@@ -900,7 +903,7 @@ status_code kvcache_shift(kvcache *c, const model *m, const kv_shift_chunk *chun
 		if (is_global && (!m->rope_freqs || m->rope_freqs_count < head_dim / 2))
 			return ERR_UNSUPPORTED;
 		size_t tbl_floats = (size_t)n_chunks * (size_t)(head_dim / 2);
-		float *tables	  = xmalloc(2 * tbl_floats * sizeof(float));
+		float *tables	  = float_buf_ensure_nocopy(&c->shift_tables, 2 * tbl_floats, 64);
 		kvcache_shift_tables(m, is_global, head_dim, chunks, n_chunks, tables, tables + tbl_floats);
 		unsigned	mask = kvcache_slot_mask(c, li);
 		status_code st	 = OK;
@@ -920,7 +923,6 @@ status_code kvcache_shift(kvcache *c, const model *m, const kv_shift_chunk *chun
 			if (st == OK && be != c->backend)
 				ensure_sync(be);
 		}
-		xfree(tables);
 		if (st != OK)
 			return st;
 	}

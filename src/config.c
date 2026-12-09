@@ -49,16 +49,18 @@ config config_defaults(void) {
 	config c;
 	memset(&c, 0, sizeof(c));
 
-	c.device		 = "auto";
-	c.use_mmap		 = true;
-	c.flash_attn	 = true;
-	c.reasoning		 = true;
-	c.moe_stream	 = false;
-	c.moe_cache_cap	 = 0;
-	c.ngl			 = -1;
-	c.shared_weights = true;
-	c.mtp_draft		 = 2;
-	c.mtp_min_prob	 = 0.0f;
+	c.device			 = "auto";
+	c.use_mmap			 = true;
+	c.flash_attn		 = true;
+	c.reasoning			 = true;
+	c.moe_stream		 = false;
+	c.moe_cache_cap		 = 0;
+	c.ngl				 = -1;
+	c.shared_weights	 = true;
+	c.mtp_draft			 = 2;
+	c.mtp_min_prob		 = 0.0f;
+	c.tpool_spin_us		 = 20;
+	c.tpool_done_spin_us = 20;
 
 	return c;
 }
@@ -155,6 +157,10 @@ void config_usage(FILE *fp, bool is_server) {
 			"  --monitor [path]         enable monitoring socket (default: /tmp/kappai.monitor)\n"
 			"  --time                   print per-stage timing breakdown\n"
 			"  --debug-forward          print per-layer activation stats for first token\n"
+			"  --tpool-spin <us>        worker wake spin budget in microseconds (default: "
+			"20)\n"
+			"  --tpool-done-spin <us>   completion spin budget in microseconds (default: "
+			"20)\n"
 			"  --debug                  enable debug-level logging\n"
 			"  --disable-failsafes      skip memory guardrails (unsafe; debug only)\n"
 			"  -h, --help               show this help\n");
@@ -407,7 +413,9 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_REPEAT_PENALTY,
 		OPT_REPEAT_LAST_N,
 		OPT_MTP,
-		OPT_MTP_DRAFT
+		OPT_MTP_DRAFT,
+		OPT_TPOOL_SPIN,
+		OPT_TPOOL_DONE_SPIN
 	};
 
 	cli_option_desc opts[] = {
@@ -457,6 +465,8 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"repeat-last-n", OPT_REPEAT_LAST_N, CLI_OPT_INT, &a->repeat_last_n, 0, INT_MAX},
 		{"mtp", OPT_MTP, CLI_OPT_BOOL_FLAG, &cfg->mtp, 0, 0},
 		{"mtp-draft", OPT_MTP_DRAFT, CLI_OPT_INT, &cfg->mtp_draft, 1, 8},
+		{"tpool-spin", OPT_TPOOL_SPIN, CLI_OPT_INT, &cfg->tpool_spin_us, 1, 1000000},
+		{"tpool-done-spin", OPT_TPOOL_DONE_SPIN, CLI_OPT_INT, &cfg->tpool_done_spin_us, 1, 1000000},
 	};
 	size_t n_opts = sizeof(opts) / sizeof(opts[0]);
 
