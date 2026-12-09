@@ -1,4 +1,5 @@
 #include "config.h"
+#include "memory.h"
 #include "recipe/internal.h"
 
 typedef struct {
@@ -31,38 +32,11 @@ typedef struct {
 
 enum { PLE_BUILD_AUTO, PLE_BUILD_DEVICE, PLE_BUILD_HOST };
 
-static void qwen4_ngram_cache_init(model *m) {
-	model_ngram_params *p = &m->ngram;
-	if (p->cache_ready)
-		return;
-	p->cache_ready	= 1;
-	size_t avail	= backend_mem_available(backend_host());
-	size_t row_len	= (size_t)p->head_dim * sizeof(float);
-	int	   cache_mb = config_get()->ngram_cache_mb;
-	size_t cap =
-		row_len ? (cache_mb > 0 ? ((size_t)cache_mb << 20) / row_len : (avail / 32) / row_len) : 0;
-	if (cap < 1024)
-		cap = 1024;
-	if (cap > (size_t)1 << 20)
-		cap = (size_t)1 << 20;
-	if (p->total_rows && cap > p->total_rows)
-		cap = p->total_rows;
-	p->cache_keys = xmalloc(cap * sizeof(uint32_t));
-	p->cache_rows = xmalloc(cap * row_len);
-	if (!p->cache_keys || !p->cache_rows) {
-		xfree(p->cache_keys);
-		xfree(p->cache_rows);
-		p->cache_keys = NULL;
-		p->cache_rows = NULL;
-		return;
-	}
-	memset(p->cache_keys, 0xFF, cap * sizeof(uint32_t));
-	p->cache_cap = (uint32_t)cap;
-}
-
 static status_code qwen4_ngram_row(model *m, uint32_t row, float *dst) {
-	model_ngram_params *p = &m->ngram;
-	qwen4_ngram_cache_init(m);
+	model_ngram_params *p	 = &m->ngram;
+	status_code			init = model_ngram_cache_init(m);
+	if (init != OK)
+		return init;
 	if (p->cache_keys) {
 		uint32_t slot = row % p->cache_cap;
 		if (p->cache_keys[slot] == row) {

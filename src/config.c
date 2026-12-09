@@ -67,7 +67,14 @@ config config_defaults(void) {
 
 void config_init(const config *cfg) {
 	pthread_mutex_lock(&g_cfg_mtx);
-	g_cfg			  = cfg ? *cfg : config_defaults();
+	if (cfg) {
+		g_cfg = *cfg;
+		for (int i = 0; i < CONFIG_MAX_LAYER_DEVICES; i++)
+			if (g_cfg.expert_pins[i] == cfg->expert_pin_storage[i])
+				g_cfg.expert_pins[i] = g_cfg.expert_pin_storage[i];
+	} else {
+		g_cfg = config_defaults();
+	}
 	g_cfg_initialized = 1;
 	pthread_mutex_unlock(&g_cfg_mtx);
 

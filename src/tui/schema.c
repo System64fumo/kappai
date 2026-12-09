@@ -160,8 +160,8 @@ static const field_desc MTP_FIELDS[] = {
 static const field_desc MOE_FIELDS[] = {
 	S_BOOL("stream", "Expert streaming", "streaming expert cache for MoE models", moe_stream),
 	S_BOOL("preload", "Preload experts", "preload experts even with streaming on", moe_preload),
-	S_STR("pin_list", "Pin list", "comma-separated expert ids, e.g. 3,17,42", moe_pin_list,
-		  SC_PINLIST_MAX),
+	S_STR("pin_list", "Pin list", "comma-separated expert ids or ranges, e.g. 3,17-20",
+		  moe_pin_list, SC_PINLIST_MAX),
 };
 
 static const field_desc NGRAM_FIELDS[] = {

@@ -64,6 +64,9 @@ typedef enum {
 	HCS_REF_SEP,
 	HCS_REF_POOL_TITLE,
 	HCS_REF_POOL_PRIORITY,
+	HCS_REF_POOL_LAYERS,
+	HCS_REF_POOL_EXPERTS,
+	HCS_REF_POOL_PINS,
 	HCS_REF_STREAM,
 	HCS_REF_PRELOAD,
 	HCS_REF_SECTION_MAIN,
@@ -105,9 +108,9 @@ static const char *const HCS_FIELD_HINTS[HCS_REF_FIELD_COUNT] = {
 	"phases this device runs; only cpu devices can run a single phase, together they must cover "
 	"both",
 	"transformer layers held, a number or '*' for the remainder (one '*' per config)",
-	"experts of every layer cached (LRU) on this device, a number, '*' for the remainder (one '*' "
-	"per config) or empty for the default",
-	"comma-separated expert ids pinned in this device's cache, e.g. 3,17,42",
+	"expert cache capacity per layer on this device, including pins; a number, '*' for the "
+	"remainder (one '*' per config) or empty for the default",
+	"comma-separated expert ids or ranges pinned inside this memory pool's capacity, e.g. 3,17-20",
 };
 
 static const char EDITOR_HCS_POOL_HINT[] =
@@ -232,6 +235,8 @@ static int editor_header_lines(const editor_state *st, int tab) {
 
 static int editor_hcs_fields_per_device(const editor_state *st) {
 	editor_hcs_caps caps = editor_hcs_main_caps(st);
+	if (caps.pools)
+		return 1 + caps.tasks;
 	return 1 + caps.tasks + caps.layers + caps.experts + caps.pins;
 }
 
@@ -246,7 +251,9 @@ static bool editor_hcs_can_add(const editor_state *st) {
 
 static void editor_pools_build(editor_state *st) {
 	hcs_config *h = &st->sc.hcs;
-	st->n_pools	  = 0;
+	if (hcs_normalize_pools(h))
+		st->dirty = true;
+	st->n_pools = 0;
 	for (int i = 0; i < HCS_MAX_DEVICES; i++) {
 		st->pool_of[i]		   = -1;
 		st->pool_is_host[i]	   = false;
@@ -336,7 +343,7 @@ static void editor_pools_build(editor_state *st) {
 }
 
 static bool editor_pools_visible(const editor_state *st) {
-	return st->sc.hcs.enabled && editor_hcs_main_caps(st).pools && st->n_pools >= 2;
+	return st->sc.hcs.enabled && editor_hcs_main_caps(st).pools && st->n_pools >= 1;
 }
 
 static bool editor_hcs_mtp_section(const editor_state *st) {
@@ -367,7 +374,7 @@ static int editor_hcs_total_rows(const editor_state *st) {
 	int rows	= editor_hcs_base(st) + streams + st->sc.hcs.n_devices * stride +
 				  (editor_hcs_can_add(st) ? 1 : 0);
 	if (editor_pools_visible(st))
-		rows += st->n_pools * 3 + 2;
+		rows += st->n_pools * 6 + 2;
 	return rows + editor_hcs_tail_rows(st);
 }
 
@@ -441,8 +448,14 @@ static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
 		if (r == 1)
 			return (hcs_ref){HCS_REF_POOL_PRIORITY, p};
 		if (r == 2)
+			return (hcs_ref){HCS_REF_POOL_LAYERS, p};
+		if (r == 3)
+			return (hcs_ref){HCS_REF_POOL_EXPERTS, p};
+		if (r == 4)
+			return (hcs_ref){HCS_REF_POOL_PINS, p};
+		if (r == 5)
 			return (hcs_ref){HCS_REF_SPACER, -1};
-		r -= 3;
+		r -= 6;
 	}
 	return (hcs_ref){HCS_REF_SPACER, -1};
 }
@@ -576,6 +589,30 @@ static void editor_hcs_row_text(const editor_state *st, int row, char *label, si
 			snprintf(val, val_cap, "%d", rep->priority);
 		else
 			snprintf(val, val_cap, "auto");
+		break;
+	}
+	case HCS_REF_POOL_LAYERS: {
+		const hcs_device *rep = &st->sc.hcs.devices[st->pool_devices[ref.device][0]];
+		snprintf(label, label_cap, "  Layers");
+		snprintf(val, val_cap, "%s",
+				 rep->layers == HCS_COUNT_UNSET
+					 ? "(not set)"
+					 : hcs_format_count(rep->layers, count, sizeof(count)));
+		break;
+	}
+	case HCS_REF_POOL_EXPERTS: {
+		const hcs_device *rep = &st->sc.hcs.devices[st->pool_devices[ref.device][0]];
+		snprintf(label, label_cap, "  Experts");
+		snprintf(val, val_cap, "%s",
+				 rep->experts == HCS_COUNT_UNSET
+					 ? "(default)"
+					 : hcs_format_count(rep->experts, count, sizeof(count)));
+		break;
+	}
+	case HCS_REF_POOL_PINS: {
+		const hcs_device *rep = &st->sc.hcs.devices[st->pool_devices[ref.device][0]];
+		snprintf(label, label_cap, "  Pins");
+		snprintf(val, val_cap, "%s", rep->pins[0] ? rep->pins : "(none)");
 		break;
 	}
 	default:
@@ -1198,6 +1235,8 @@ static void editor_edit_count(editor_state *st, const char *title, int device, s
 	st->dirty = true;
 }
 
+static void editor_edit_pins(editor_state *st, hcs_device *d);
+
 static int editor_validate_priority(const char *value, char *err, size_t errlen, void *ud) {
 	(void)ud;
 	int parsed;
@@ -1235,6 +1274,40 @@ static void editor_edit_pool_priority(editor_state *st, int pool) {
 	st->dirty = true;
 }
 
+static void editor_edit_pool_count(editor_state *st, int pool, size_t field_offset,
+								   bool allow_unset, int total, const char *unit, const char *title,
+								   int peer_value) {
+	hcs_config *h	   = &st->sc.hcs;
+	int			rep	   = st->pool_devices[pool][0];
+	int		   *val	   = (int *)((char *)&h->devices[rep] + field_offset);
+	int			before = *val;
+	editor_edit_count(st, title, rep, field_offset, allow_unset, total, unit);
+	if (*val == before)
+		return;
+	for (int k = 1; k < st->pool_n[pool]; k++) {
+		hcs_device *peer					  = &h->devices[st->pool_devices[pool][k]];
+		*(int *)((char *)peer + field_offset) = peer_value;
+	}
+	hcs_normalize_pools(h);
+	editor_pools_build(st);
+	st->dirty = true;
+}
+
+static void editor_edit_pool_pins(editor_state *st, int pool) {
+	hcs_config *h	= &st->sc.hcs;
+	int			rep = st->pool_devices[pool][0];
+	char		before[HCS_PINLIST_MAX];
+	snprintf(before, sizeof(before), "%s", h->devices[rep].pins);
+	editor_edit_pins(st, &h->devices[rep]);
+	if (strcmp(before, h->devices[rep].pins) == 0)
+		return;
+	for (int k = 1; k < st->pool_n[pool]; k++)
+		h->devices[st->pool_devices[pool][k]].pins[0] = '\0';
+	hcs_normalize_pools(h);
+	editor_pools_build(st);
+	st->dirty = true;
+}
+
 static void editor_edit_tasks(editor_state *st, hcs_device *d) {
 	static const char *const choices[] = {"prefill", "decode"};
 	bool sel[]	  = {(d->tasks & HCS_TASK_PREFILL) != 0, (d->tasks & HCS_TASK_DECODE) != 0};
@@ -1257,7 +1330,7 @@ static int editor_validate_pinlist(const char *value, char *err, size_t errlen, 
 	int	 max_id = *(const int *)ud;
 	char canon[HCS_PINLIST_MAX];
 	if (hcs_parse_pinlist(value, canon, sizeof(canon)) != 0) {
-		snprintf(err, errlen, "expected a comma-separated expert id list, e.g. 3,17,42");
+		snprintf(err, errlen, "expected comma-separated expert ids or ranges, e.g. 3,17-20");
 		return -1;
 	}
 	long  ids[128];
@@ -1361,6 +1434,17 @@ static void editor_remove_hcs_device(editor_state *st) {
 		return;
 	}
 	int idx = ref.device;
+	if (st->pool_of[idx] >= 0 && st->pool_n[st->pool_of[idx]] > 1 &&
+		st->pool_devices[st->pool_of[idx]][0] == idx) {
+		int			next  = st->pool_devices[st->pool_of[idx]][1];
+		hcs_device *dst	  = &h->devices[next];
+		hcs_device *src	  = &h->devices[idx];
+		dst->layers		  = src->layers;
+		dst->experts	  = src->experts;
+		dst->has_priority = src->has_priority;
+		dst->priority	  = src->priority;
+		snprintf(dst->pins, sizeof(dst->pins), "%s", src->pins);
+	}
 	memmove(&h->devices[idx], &h->devices[idx + 1],
 			(size_t)(h->n_devices - idx - 1) * sizeof(h->devices[0]));
 	h->n_devices--;
@@ -1431,6 +1515,17 @@ static void editor_edit_hcs_row(editor_state *st, int row) {
 	case HCS_REF_POOL_PRIORITY:
 		editor_edit_pool_priority(st, ref.device);
 		return;
+	case HCS_REF_POOL_LAYERS:
+		editor_edit_pool_count(st, ref.device, offsetof(hcs_device, layers), false, st->n_layers,
+							   "layers", "Layers", 0);
+		return;
+	case HCS_REF_POOL_EXPERTS:
+		editor_edit_pool_count(st, ref.device, offsetof(hcs_device, experts), true, st->n_experts,
+							   "experts", "Experts", HCS_COUNT_UNSET);
+		return;
+	case HCS_REF_POOL_PINS:
+		editor_edit_pool_pins(st, ref.device);
+		return;
 	default:
 		return;
 	}
@@ -1487,10 +1582,15 @@ static const char *editor_row_hint(const editor_state *st, char *label_buf, size
 		case HCS_REF_PRELOAD:
 			return "load all expert weights at startup";
 		case HCS_REF_POOL_TITLE:
-			return "devices that share the same memory for expert streaming; they carry one "
-				   "priority together";
+			return "devices that share this memory pool; memory controls apply to the whole pool";
 		case HCS_REF_POOL_PRIORITY:
 			return EDITOR_HCS_POOL_HINT;
+		case HCS_REF_POOL_LAYERS:
+			return "layer count held by this memory pool";
+		case HCS_REF_POOL_EXPERTS:
+			return "expert cache capacity per layer for this memory pool, including pins";
+		case HCS_REF_POOL_PINS:
+			return "expert ids hard-pinned inside this memory pool's capacity";
 		case HCS_REF_SECTION_MAIN:
 			return "main model device layout";
 		case HCS_REF_SECTION_MTP:

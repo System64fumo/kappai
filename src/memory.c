@@ -415,6 +415,18 @@ static int moe_cache_cap(const model *m, const config *cfg) {
 	return cache_cap;
 }
 
+static int moe_pinned_count(const config *cfg) {
+	int n = MAX(cfg->moe_pin, 0);
+	if (cfg->moe_pin_list && cfg->moe_pin_list[0]) {
+		int listed = 1;
+		for (const char *p = cfg->moe_pin_list; *p; p++)
+			if (*p == ',')
+				listed++;
+		n = MAX(n, listed);
+	}
+	return n;
+}
+
 static non_expert_breakdown calc_non_expert_breakdown(const model *m) {
 	non_expert_breakdown b = {0};
 	if (m->full_sequence) {
@@ -495,42 +507,147 @@ static size_t model_total_weight_bytes(const model *m) {
 	return non_expert + total_expert;
 }
 
+static int hcs_expert_slots(const model *m, const config *cfg, int *primary_slots) {
+	int	 n_experts	  = m->moe.n_experts;
+	bool primary_host = cfg->device && backend_device_is_host(cfg->device);
+	int	 total		  = 0;
+	int	 on_primary	  = 0;
+	int	 assigned	  = 0;
+	for (int i = 0; i < cfg->n_expert_devices; i++) {
+		int cnt = MIN(MAX(cfg->expert_counts[i], 0), n_experts - assigned);
+		assigned += cnt;
+		total += cnt;
+		bool is_host = backend_device_is_host(cfg->expert_devices[i]);
+		if (is_host ? primary_host
+					: (cfg->device && strcmp(cfg->expert_devices[i], cfg->device) == 0))
+			on_primary += cnt;
+	}
+	if (primary_slots)
+		*primary_slots = on_primary;
+	return MIN(total, n_experts);
+}
+
 static size_t hcs_pending_expert_bytes(const model *m, const config *cfg) {
 	size_t per_expert	= model_cached_per_expert_size(m);
 	int	   n_layers		= moe_layer_count(m);
 	int	   n_experts	= m->moe.n_experts;
 	bool   primary_host = cfg->device && backend_device_is_host(cfg->device);
 	int	   on_primary	= 0;
-	int	   assigned		= 0;
-	for (int i = 0; i < cfg->n_expert_devices; i++) {
-		int cnt = MIN(cfg->expert_counts[i], n_experts - assigned);
-		assigned += cnt;
-		bool is_host = backend_device_is_host(cfg->expert_devices[i]);
-		if (is_host ? primary_host
-					: (cfg->device && strcmp(cfg->expert_devices[i], cfg->device) == 0))
-			on_primary += cnt;
+	hcs_expert_slots(m, cfg, &on_primary);
+	if (primary_host && on_primary <= 0) {
+		if (cfg->moe_stream)
+			on_primary = MIN(n_experts, MOE_DEFAULT_CACHE_CAP);
+		else
+			on_primary = n_experts;
 	}
-	if (primary_host) {
-		int host_experts = on_primary + (n_experts - assigned);
-		on_primary = cfg->moe_stream ? MIN(host_experts, MOE_DEFAULT_CACHE_CAP) : host_experts;
-	}
+	if (on_primary > n_experts)
+		on_primary = n_experts;
 	return per_expert * (size_t)on_primary * (size_t)n_layers;
 }
 
-size_t model_pending_weight_bytes(const model *m, const config *cfg) {
-	if (m->arch_info->is_moe && cfg->n_expert_devices > 0)
-		return hcs_pending_expert_bytes(m, cfg);
+static size_t moe_expert_report_bytes(const model *m, const config *cfg) {
 	if (!m->arch_info->is_moe)
-		return cfg->use_mmap ? model_device_weight_bytes(m, m->backend) : 0;
-	int full_resident = !cfg->use_mmap && cfg->moe_stream == 0;
-	if (full_resident)
-		return cfg->use_mmap ? model_total_weight_bytes(m) : 0;
-
+		return 0;
 	size_t per_expert = model_cached_per_expert_size(m);
 	int	   n_layers	  = moe_layer_count(m);
-	int	   cache_cap  = moe_cache_cap(m, cfg);
+	int	   n_experts  = m->moe.n_experts;
+	int	   slots;
+	if (cfg->n_expert_devices > 0)
+		slots = hcs_expert_slots(m, cfg, NULL);
+	else if (cfg->moe_stream)
+		slots = moe_cache_cap(m, cfg) + moe_pinned_count(cfg);
+	else
+		slots = n_experts;
+	if (slots > n_experts)
+		slots = n_experts;
+	if (slots < 0)
+		slots = 0;
+	return per_expert * (size_t)slots * (size_t)n_layers;
+}
 
-	return per_expert * (size_t)cache_cap * (size_t)n_layers;
+uint32_t model_ngram_cache_cap(const model *m, const config *cfg) {
+	if (!m || m->ngram.n_heads <= 0 || m->ngram.head_dim <= 0)
+		return 0;
+	size_t row_len = (size_t)m->ngram.head_dim * sizeof(float);
+	if (row_len == 0)
+		return 0;
+	int	   cache_mb = cfg ? cfg->ngram_cache_mb : 0;
+	size_t cap;
+	if (cache_mb > 0)
+		cap = ((size_t)cache_mb << 20) / row_len;
+	else
+		cap = (backend_mem_available(backend_host()) / 32) / row_len;
+	if (cap < 1024)
+		cap = 1024;
+	if (cap > (size_t)1 << 20)
+		cap = (size_t)1 << 20;
+	if (m->ngram.total_rows && cap > m->ngram.total_rows)
+		cap = m->ngram.total_rows;
+	return (uint32_t)cap;
+}
+
+size_t model_ngram_cache_bytes(const model *m, const config *cfg) {
+	if (!m || m->ngram.n_heads <= 0 || m->ngram.head_dim <= 0)
+		return 0;
+	uint32_t cap;
+	if (m->ngram.cache_ready) {
+		if (!m->ngram.cache_keys || !m->ngram.cache_rows)
+			return 0;
+		cap = m->ngram.cache_cap;
+	} else {
+		cap = model_ngram_cache_cap(m, cfg);
+	}
+	if (cap == 0)
+		return 0;
+	size_t row_len = (size_t)m->ngram.head_dim * sizeof(float);
+	return (size_t)cap * (sizeof(uint32_t) + row_len);
+}
+
+status_code model_ngram_cache_init(model *m) {
+	if (!m || m->ngram.n_heads <= 0 || m->ngram.cache_ready)
+		return OK;
+	size_t	 row_len = (size_t)m->ngram.head_dim * sizeof(float);
+	uint32_t cap	 = model_ngram_cache_cap(m, config_get());
+	if (cap == 0 || row_len == 0) {
+		m->ngram.cache_ready = 1;
+		return OK;
+	}
+	m->ngram.cache_keys = xmalloc((size_t)cap * sizeof(uint32_t));
+	m->ngram.cache_rows = xmalloc((size_t)cap * row_len);
+	if (!m->ngram.cache_keys || !m->ngram.cache_rows) {
+		xfree(m->ngram.cache_keys);
+		xfree(m->ngram.cache_rows);
+		m->ngram.cache_keys = NULL;
+		m->ngram.cache_rows = NULL;
+		m->ngram.cache_cap	= 0;
+		return ERR_OUT_OF_MEMORY;
+	}
+	memset(m->ngram.cache_keys, 0xFF, (size_t)cap * sizeof(uint32_t));
+	m->ngram.cache_cap	 = cap;
+	m->ngram.cache_ready = 1;
+	return OK;
+}
+
+size_t model_pending_weight_bytes(const model *m, const config *cfg) {
+	size_t total;
+	if (m->arch_info->is_moe && cfg->n_expert_devices > 0)
+		total = hcs_pending_expert_bytes(m, cfg);
+	else if (!m->arch_info->is_moe)
+		total = cfg->use_mmap ? model_device_weight_bytes(m, m->backend) : 0;
+	else {
+		int full_resident = !cfg->use_mmap && cfg->moe_stream == 0;
+		if (full_resident) {
+			total = cfg->use_mmap ? model_total_weight_bytes(m) : 0;
+		} else {
+			size_t per_expert = model_cached_per_expert_size(m);
+			int	   n_layers	  = moe_layer_count(m);
+			int	   cache_cap  = moe_cache_cap(m, cfg) + moe_pinned_count(cfg);
+			if (cache_cap > m->moe.n_experts)
+				cache_cap = m->moe.n_experts;
+			total = per_expert * (size_t)cache_cap * (size_t)n_layers;
+		}
+	}
+	return total + model_ngram_cache_bytes(m, cfg);
 }
 
 static void format_pool_users(const mem_pool *p, char *out, size_t cap) {
@@ -566,11 +683,10 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 	if (n_ctx <= 0 || n_ctx > m->n_ctx)
 		n_ctx = m->n_ctx;
 
-	non_expert_breakdown bd			= calc_non_expert_breakdown(m);
-	size_t				 per_expert = model_cached_per_expert_size(m);
-	size_t expert_total	 = per_expert * (size_t)m->moe.n_experts * (size_t)moe_layer_count(m);
-	size_t lane_weights	 = usage ? usage->lane_weights : 0;
-	size_t weights_total = bd.total + expert_total + lane_weights;
+	non_expert_breakdown bd			   = calc_non_expert_breakdown(m);
+	size_t				 expert_total  = moe_expert_report_bytes(m, config_get());
+	size_t				 lane_weights  = usage ? usage->lane_weights : 0;
+	size_t				 weights_total = bd.total + expert_total + lane_weights;
 	if (usage && usage->store.bytes + lane_weights > weights_total)
 		weights_total = usage->store.bytes + lane_weights;
 	size_t kv_cache = usage && usage->kv_cache
@@ -580,6 +696,7 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 	size_t other	= mem_account_bytes(MEM_ALLOC_OTHER);
 	if (usage && usage->scratch > other)
 		other = usage->scratch;
+	size_t ngram_cache	   = model_ngram_cache_bytes(m, config_get());
 	size_t categories	   = bd.embd + bd.attn + bd.dense_ffn + bd.shexp + bd.router;
 	size_t norm_misc	   = bd.total > categories ? bd.total - categories : 0;
 	size_t layout_base	   = bd.total + expert_total + lane_weights;
@@ -599,15 +716,16 @@ void report_memory(const model *m, const mem_topology *t, backend *kv_backend, i
 				  format_size(weights, sz, sizeof(sz)));
 	else if (moe) {
 		log_tag_c("\x1b[35m", "MEM", "Dense weights: %s", format_size(bd.total, sz, sizeof(sz)));
-		log_tag_c("\x1b[35m", "MEM", "Expert weights: %s",
-				  format_size(expert_total, sz, sizeof(sz)));
+		log_tag_c("\x1b[35m", "MEM", "Expert cache: %s", format_size(expert_total, sz, sizeof(sz)));
 	} else
 		log_tag_c("\x1b[35m", "MEM", "Model weights: %s", format_size(weights, sz, sizeof(sz)));
 
 	log_tag_c("\x1b[35m", "MEM", "KV cache: %s", format_size(kv_cache, sz, sizeof(sz)));
+	if (ngram_cache > 0)
+		log_tag_c("\x1b[35m", "MEM", "N-gram cache: %s", format_size(ngram_cache, sz, sizeof(sz)));
 	log_tag_c("\x1b[35m", "MEM", "Other: %s", format_size(other, sz, sizeof(sz)));
 	log_tag_c("\x1b[35m", "MEM", "Total: %s",
-			  format_size(weights + kv_cache + other, sz, sizeof(sz)));
+			  format_size(weights + kv_cache + ngram_cache + other, sz, sizeof(sz)));
 
 	if (LOG_DEBUG >= log_get_level()) {
 		if (bd.embd > 0)

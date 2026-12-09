@@ -71,6 +71,9 @@ size_t model_kv_slot_bytes(const model *m, int n_ctx, kv_quant_type kv_quant, in
 						   int slot);
 size_t model_device_weight_bytes(const model *m, const backend *b);
 size_t model_pending_weight_bytes(const model *m, const config *cfg);
+uint32_t	model_ngram_cache_cap(const model *m, const config *cfg);
+size_t		model_ngram_cache_bytes(const model *m, const config *cfg);
+status_code model_ngram_cache_init(model *m);
 
 void model_mem_estimates_ensure(model *m);
 

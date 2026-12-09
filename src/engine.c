@@ -392,7 +392,8 @@ static int engine_load(context *ctx, cli_args *a) {
 
 	if (ec->moe_preload && ctx->m.arch_info->is_moe) {
 		uint64_t pl_t0 = time_ms();
-		moe_stream_preload_all(&ctx->m);
+		if (moe_stream_prefill_caches(&ctx->m) != OK)
+			WARN("MoE expert prefill failed; caches will fill on demand");
 		INFO("MoE preload completed in %llu ms", (unsigned long long)(time_ms() - pl_t0));
 	}
 
