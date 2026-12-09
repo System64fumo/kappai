@@ -292,6 +292,7 @@ struct backend {
 	status_code (*probe)(void);
 	int (*device_count)(void);
 	status_code (*device_identity)(int device_index, char *out, size_t cap);
+	status_code (*device_name)(int device_index, char *out, size_t cap);
 	int (*device_uma)(int device_index);
 	status_code (*init)(backend *self, int device_index);
 	void (*free)(backend *self);
@@ -662,6 +663,7 @@ int			backend_enum_devices(char (*out)[BACKEND_DEVICE_NAME_MAX], int max);
 bool		backend_device_is_host(const char *spec);
 bool		backend_device_uma(const char *spec);
 status_code backend_device_identity(const char *spec, char *out, size_t cap);
+status_code backend_device_name(const char *spec, char *out, size_t cap);
 status_code backend_identity(const backend *b, char *out, size_t cap);
 void		backend_device_label(const char *spec, char *out, size_t cap);
 int			backend_best_device(char *out, size_t out_cap);

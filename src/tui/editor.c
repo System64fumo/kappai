@@ -1486,7 +1486,7 @@ static void editor_edit_select(editor_state *st, const field_desc *f) {
 
 static void editor_edit_device(editor_state *st, const char *title, char *cur, size_t cap) {
 	char		specs[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX];
-	char		labels[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX + 48];
+	char		labels[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX + 80];
 	const char *choices[EDITOR_DEV_MAX + 2];
 	int			n	  = backend_enum_devices(specs, EDITOR_DEV_MAX);
 	int			extra = 0;
