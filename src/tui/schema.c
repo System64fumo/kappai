@@ -1031,8 +1031,9 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->mtp			= sc->mtp;
 	cfg->mtp_draft		= sc->mtp_draft;
 	cfg->mtp_min_prob	= sc->mtp_min_prob;
-	cfg->mtp_device		= sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
-	cfg->mtp_model		= sc->mtp_model[0] ? sc->mtp_model : NULL;
+	if (!cfg->mtp_device)
+		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
+	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;
 
 	a->system		  = sc->system;
 	a->temperature	  = sc->temperature;

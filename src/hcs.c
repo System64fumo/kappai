@@ -142,6 +142,8 @@ int hcs_parse_tasks(const char *text, unsigned *out) {
 			mask |= HCS_TASK_PREFILL;
 		else if (strcasecmp(tok, "decode") == 0)
 			mask |= HCS_TASK_DECODE;
+		else if (strcasecmp(tok, "mtp") == 0)
+			mask |= HCS_TASK_MTP;
 		else
 			return -1;
 	}
@@ -150,8 +152,21 @@ int hcs_parse_tasks(const char *text, unsigned *out) {
 }
 
 void hcs_format_tasks(unsigned tasks, char *buf, size_t cap) {
-	snprintf(buf, cap, "%s%s%s", (tasks & HCS_TASK_PREFILL) ? "prefill" : "",
-			 tasks == HCS_TASKS_ALL ? ", " : "", (tasks & HCS_TASK_DECODE) ? "decode" : "");
+	size_t used = 0;
+	buf[0]		= '\0';
+#define APPEND_TASK(bit, name)                                                                     \
+	do {                                                                                           \
+		if (!(tasks & (bit)))                                                                      \
+			break;                                                                                 \
+		int _n = snprintf(buf + used, cap - used, "%s%s", used ? ", " : "", name);                 \
+		if (_n < 0 || (size_t)_n >= cap - used)                                                    \
+			return;                                                                                \
+		used += (size_t)_n;                                                                        \
+	} while (0)
+	APPEND_TASK(HCS_TASK_PREFILL, "prefill");
+	APPEND_TASK(HCS_TASK_DECODE, "decode");
+	APPEND_TASK(HCS_TASK_MTP, "mtp");
+#undef APPEND_TASK
 }
 
 void hcs_format_devices_subset(const hcs_config *h, const int *idx, int n, char *buf, size_t cap) {
@@ -442,7 +457,7 @@ static int set_section_key(hcs_section *s, const char *key, const char *value, c
 	}
 	if (rc < 0) {
 		if (bit == SEEN_TASKS)
-			snprintf(err, errlen, "'tasks' expects a comma list of prefill, decode, got '%s'",
+			snprintf(err, errlen, "'tasks' expects a comma list of prefill, decode, mtp, got '%s'",
 					 value);
 		else if (bit == SEEN_PRIORITY)
 			snprintf(err, errlen, "'priority' expects a non-negative integer, got '%s'", value);
@@ -613,14 +628,17 @@ static void check_device_name(violations *v, const hcs_config *h, int idx,
 }
 
 static void check_device_fields(violations *v, const hcs_config *h, int idx, int *star_owner) {
-	const hcs_device *d = &h->devices[idx];
+	const hcs_device *d		  = &h->devices[idx];
+	unsigned		  regular = d->tasks & HCS_TASKS_ALL;
 	if (!d->tasks)
-		add_violation(v, d->name, "tasks", "no tasks listed; use prefill, decode or both");
-	else if (d->tasks != HCS_TASKS_ALL && !backend_device_is_host(d->name) &&
-			 !(d->tasks == HCS_TASK_PREFILL && backend_device_uma(d->name)))
+		add_violation(v, d->name, "tasks",
+					  "no tasks listed; use prefill, decode, mtp or a "
+					  "combination");
+	else if (regular && regular != HCS_TASKS_ALL && !backend_device_is_host(d->name) &&
+			 !(regular == HCS_TASK_PREFILL && backend_device_uma(d->name)))
 		add_violation(v, d->name, "tasks",
 					  "only cpu devices, or a unified-memory device running 'prefill' alone, can "
-					  "run a single task; this device must run both prefill and decode "
+					  "run a single regular task; this device must run both prefill and decode "
 					  "('tasks = prefill, decode')");
 	if (d->layers == HCS_COUNT_UNSET)
 		add_violation(v, d->name, "layers", "not set; use a layer count or '*'");
@@ -942,7 +960,10 @@ static void materialize_cpu_tasks(const hcs_config *eff, config *cfg) {
 			backend_parse_device(eff->devices[d].name, name, sizeof(name), &cluster) != 0 ||
 			cluster >= CONFIG_MAX_CPU_CLUSTERS)
 			continue;
-		cfg->cpu_cluster_tasks[cluster] |= eff->devices[d].tasks;
+		unsigned tasks = eff->devices[d].tasks;
+		if (tasks & HCS_TASK_MTP)
+			tasks |= HCS_TASKS_ALL;
+		cfg->cpu_cluster_tasks[cluster] |= tasks & HCS_TASKS_ALL;
 	}
 }
 
@@ -952,6 +973,12 @@ void hcs_materialize(const hcs_config *h, const char *model_path, config *cfg) {
 	cfg->ngl	= -1;
 	cfg->device = h->devices[0].name;
 	materialize_cpu_tasks(&eff, cfg);
+	cfg->mtp_device = NULL;
+	for (int d = 0; d < h->n_devices; d++)
+		if (h->devices[d].tasks & HCS_TASK_MTP) {
+			cfg->mtp_device = h->devices[d].name;
+			break;
+		}
 
 	int	 n_layers = 0, n_experts = 0, n_kv_layers = 0;
 	bool probed = hcs_probe_model(model_path, &n_layers, &n_experts, &n_kv_layers) == 0;
