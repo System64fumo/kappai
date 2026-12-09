@@ -86,6 +86,6 @@ status_code moe_expert_exec(moe_expert_ctx *cx, const moe_expert_slot *es, const
 			y_h[d] *= ds;
 	}
 	for (int d = 0; d < cx->dim; d++)
-		cx->out[d] += weight * y_h[d];
+		cx->out[d] = weight * y_h[d];
 	return OK;
 }

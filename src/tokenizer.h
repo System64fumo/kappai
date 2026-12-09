@@ -45,6 +45,7 @@ typedef struct {
 	struct tok_hash_entry *merge_hash;
 	int32_t				  *merge_token_ids;
 	int32_t				  *token_decoded_len;
+	int32_t				  *token_char_len;
 	int32_t				  *special_ids;
 	int32_t				  *special_by_first_byte;
 	int32_t				  *decoded_off;

@@ -1,5 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 layout(local_size_x_id = 0) in;
 
@@ -161,6 +166,15 @@ void main() {
 	}
 
 	if (LANES_PER_ROW > 1) {
+#ifdef USE_SUBGROUP
+		for (int s = LANES_PER_ROW / 2; s > 0; s >>= 1) {
+			for (int mr = 0; mr < M_PER_WG; ++mr)
+				for (int r = 0; r < ROWS_PER_THREAD; ++r)
+					acc[mr][r] += subgroupShuffleXor(acc[mr][r], s);
+		}
+		if (lane != 0)
+			return;
+#else
 		const int rb = (sub * LANES_PER_ROW + lane) * (M_PER_WG * ROWS_PER_THREAD);
 		for (int mr = 0; mr < M_PER_WG; ++mr)
 			for (int r = 0; r < ROWS_PER_THREAD; ++r)
@@ -180,6 +194,7 @@ void main() {
 		for (int mr = 0; mr < M_PER_WG; ++mr)
 			for (int r = 0; r < ROWS_PER_THREAD; ++r)
 				acc[mr][r] = red[rb + mr * ROWS_PER_THREAD + r];
+#endif
 	}
 
 	for (int mr = 0; mr < rows_here; ++mr) {

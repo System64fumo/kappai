@@ -121,6 +121,10 @@ typedef struct gguf_ctx {
 	int				   sparse_fd;
 	int				   sparse_direct_fd;
 	size_t			   sparse_align;
+	int				  *layer_bucket_offsets;
+	int				  *layer_bucket_indices;
+	int				   max_layer_bucket;
+	int				   layer_buckets_built;
 } gguf_ctx;
 
 const char *ggml_type_name(uint32_t t);
@@ -165,6 +169,8 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path);
 status_code gguf_sparse_read_tensors(gguf_ctx *ctx, int layer);
 
 status_code gguf_sparse_read_tensor(gguf_ctx *ctx, gguf_tensor *t);
+
+status_code gguf_layer_tensor_list(gguf_ctx *ctx, int layer, const int **indices, size_t *count);
 
 int gguf_tensor_is_eager(const gguf_tensor *t);
 

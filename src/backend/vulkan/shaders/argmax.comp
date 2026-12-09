@@ -1,4 +1,8 @@
 #version 450
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer LogitsBuf {
@@ -37,6 +41,27 @@ void main() {
 		}
 	}
 
+#ifdef USE_SUBGROUP
+	float sg_max = subgroupMax(my_val);
+	uint  sg_idx = subgroupMin((my_val == sg_max) ? my_idx : 0xFFFFFFFFu);
+	if (gl_SubgroupInvocationID == 0u) {
+		s_val[gl_SubgroupID] = sg_max;
+		s_idx[gl_SubgroupID] = sg_idx;
+	}
+	barrier();
+
+	if (tid == 0u) {
+		float best_val = s_val[0];
+		uint  best_idx = s_idx[0];
+		for (uint s = 1u; s < gl_NumSubgroups; s++) {
+			if (s_val[s] > best_val || (s_val[s] == best_val && s_idx[s] < best_idx)) {
+				best_val = s_val[s];
+				best_idx = s_idx[s];
+			}
+		}
+		partials[gl_WorkGroupID.x] = uvec2(floatBitsToUint(best_val), best_idx);
+	}
+#else
 	s_val[tid] = my_val;
 	s_idx[tid] = my_idx;
 	barrier();
@@ -56,4 +81,5 @@ void main() {
 	if (tid == 0u) {
 		partials[gl_WorkGroupID.x] = uvec2(floatBitsToUint(s_val[0]), s_idx[0]);
 	}
+#endif
 }

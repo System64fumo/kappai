@@ -414,18 +414,15 @@ status_code moe_router_batch(exec_ctx *ctx) {
 	}
 
 	buffer *router_inp_buf = &ctx->bs->moe_router_inp_dev;
-	st = buffer_ensure_scratch(a, router_inp_buf,
-							   (size_t)ctx->rows.n_rows * router_dim * sizeof(float));
+	st = buffer_ensure_scratch(a, router_inp_buf, (size_t)n_rows * router_dim * sizeof(float));
 	if (st != OK)
 		return st;
-
-	st = a->buffer_write_f32(a, router_inp_buf, ctx->bs->moe_router_inp.p,
-							 ctx->rows.n_rows * router_dim);
+	st = a->buffer_write_f32(a, router_inp_buf, ctx->bs->moe_router_inp.p, n_rows * router_dim);
 	if (st != OK)
 		return st;
 
 	buffer *router_logits_buf = &ctx->bs->moe_router_logits_dev;
-	st = buffer_ensure_scratch(a, router_logits_buf, (size_t)ctx->rows.n_rows * E * sizeof(float));
+	st = buffer_ensure_scratch(a, router_logits_buf, (size_t)n_rows * E * sizeof(float));
 	if (st != OK)
 		return st;
 
@@ -604,8 +601,6 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 	float_buf_ensure(&bs->moe_gather_x, (size_t)n_rows * dim);
 	float_buf_ensure(&bs->moe_exp_act, (size_t)n_rows * I);
 	float_buf_ensure(&bs->moe_exp_y, (size_t)n_rows * dim);
-	float *contrib = float_buf_ensure(&bs->moe_expert_out, (size_t)n_rows * K * dim);
-	memset(contrib, 0, (size_t)n_rows * K * dim * sizeof(float));
 
 	for (int i = 0; i < n_union; i++) {
 		int				 u	  = bs->moe_union_order[i];
@@ -653,22 +648,14 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 		for (int c = 0; c < cnt; c++) {
 			float		 w = bs->moe_router_w[(size_t)rows[c] * K + kidx[c]];
 			const float *y = Y + (size_t)c * dim;
-			float		*o = contrib + ((size_t)rows[c] * K + kidx[c]) * dim;
+			float		*o = out + (size_t)rows[c] * dim;
 			if (ds == 1.0f) {
 				for (int d = 0; d < dim; d++)
-					o[d] = w * y[d];
+					o[d] += w * y[d];
 			} else {
 				for (int d = 0; d < dim; d++)
-					o[d] = w * (ds * y[d]);
+					o[d] += w * (ds * y[d]);
 			}
-		}
-	}
-	for (int row = 0; row < n_rows; row++) {
-		float *o = out + (size_t)row * dim;
-		for (int k = 0; k < K; k++) {
-			const float *c = contrib + ((size_t)row * K + k) * dim;
-			for (int d = 0; d < dim; d++)
-				o[d] += c[d];
 		}
 	}
 	return OK;
@@ -756,7 +743,8 @@ static status_code moe_experts_resident_grouped(exec_ctx *ctx, backend *a, int d
 	if (st == OK)
 		st = a->moe_experts_batch(a, xb_dev, out_b, n_rows, dim, I, use_gelu, n_union, experts,
 								  counts, rows_packed, weights_packed);
-
+	if (st == OK && n_rows == 1)
+		ensure_sync(a);
 	return st;
 }
 
@@ -932,17 +920,19 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 										 ctx->bs->moe_union_slots[i].pinned);
 	}
 
-	for (int row = 0; row < ctx->rows.n_rows; row++) {
-		const int	*row_ids = ctx->bs->moe_router_ids + (size_t)row * K;
-		const float *row_w	 = ctx->bs->moe_router_w + (size_t)row * K;
-		monitor_emit_moe_experts(g_monitor, ctx->li, -1, row_ids, row_w, K);
+	if (monitor_active(g_monitor)) {
+		for (int row = 0; row < ctx->rows.n_rows; row++) {
+			const int	*row_ids = ctx->bs->moe_router_ids + (size_t)row * K;
+			const float *row_w	 = ctx->bs->moe_router_w + (size_t)row * K;
+			monitor_emit_moe_experts(g_monitor, ctx->li, -1, row_ids, row_w, K);
+		}
 	}
 
 	float_buf_ensure(&ctx->bs->moe_out, (size_t)ctx->rows.n_rows * dim);
 	memset(ctx->bs->moe_out.p, 0, ctx->rows.n_rows * dim * sizeof(float));
 
 	status_code st = OK;
-	if (ctx->rows.n_rows > 1 && a->matmul_batch) {
+	if (a->matmul_batch) {
 		if (backend_has_cap(a, BCAP_MOE_EXPERT_RESIDENT) && a->moe_experts_batch &&
 			ctx->m->layers[ctx->li].experts_resident) {
 			st = moe_experts_resident_grouped(ctx, a, dim, K, I, use_gelu);
@@ -953,7 +943,7 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 			if (st != ERR_UNSUPPORTED)
 				WARN("moe resident expert batch failed (st=%d) -- falling back to cpu", (int)st);
 		}
-		if (ctx->m->layers[ctx->li].experts_resident) {
+		if (ctx->rows.n_rows > 1 && ctx->m->layers[ctx->li].experts_resident) {
 			moe_experts_batch_split(ctx, a, dim, K, I, use_gelu);
 			moe_experts_grouped(ctx, a, dim, K, I, use_gelu);
 			goto finish;
@@ -977,7 +967,6 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 			float_buf_ensure(&ctx->s->moe.all_scratch, (size_t)n_threads * per_thread_scratch);
 		float *all_outs =
 			float_buf_ensure(&ctx->s->moe.all_outs, (size_t)total_experts * per_expert_out);
-		memset(all_outs, 0, (size_t)total_experts * per_expert_out * sizeof(float));
 
 		moe_batch_job job;
 		job.m		 = ctx->m;
@@ -1105,6 +1094,26 @@ static int moe_shared_plan_fill(moe_shared_plan *p, struct model *m, int li) {
 	return 1;
 }
 
+static status_code moe_shared_activate_device(backend *a, const buffer *gate, const buffer *up,
+											  buffer *out, int rows, int n, int fused,
+											  int use_gelu) {
+	if (!a->moe_activate)
+		return ERR_UNSUPPORTED;
+	size_t row_bytes = (size_t)n * sizeof(float);
+	for (int row = 0; row < rows; row++) {
+		size_t base = (size_t)row * row_bytes;
+		buffer g =
+			fused ? buffer_slice(gate, base * 2, row_bytes) : buffer_slice(gate, base, row_bytes);
+		buffer		u  = fused ? buffer_slice(gate, base * 2 + row_bytes, row_bytes)
+							   : buffer_slice(up, base, row_bytes);
+		buffer		o  = buffer_slice(out, base, row_bytes);
+		status_code st = a->moe_activate(a, &g, &u, &o, n, 1.0f, 1.0f, use_gelu);
+		if (st != OK)
+			return st;
+	}
+	return OK;
+}
+
 status_code moe_shared_batch(exec_ctx *ctx) {
 
 	backend		   *a	 = exec_layer_backend(ctx);
@@ -1160,6 +1169,16 @@ status_code moe_shared_batch(exec_ctx *ctx) {
 			if (ast != ERR_UNSUPPORTED)
 				return ast;
 		}
+		bs_ensure_slot(ctx->bs, a, RECIPE_SLOT_FFN_ACT, (size_t)n_rows * sh_inter);
+		if (a->moe_activate && !backend_has_cap(a, BCAP_IS_HOST)) {
+			st = moe_shared_activate_device(a, &ctx->bs->pair[RECIPE_SLOT_FFN_GATE_UP].b, NULL,
+											&ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b, n_rows, sh_inter,
+											1, use_gelu);
+			if (st == OK)
+				goto down_batch;
+			if (st != ERR_UNSUPPORTED)
+				return st;
+		}
 		float *gu_host	= float_buf_ensure(&ctx->bs->moe_exp_gu, (size_t)n_rows * 2 * sh_inter);
 		float *act_host = float_buf_ensure(&ctx->bs->moe_exp_act, (size_t)n_rows * sh_inter);
 		st				= a->buffer_read_f32(a, &ctx->bs->pair[RECIPE_SLOT_FFN_GATE_UP].b, gu_host,
@@ -1211,8 +1230,19 @@ status_code moe_shared_batch(exec_ctx *ctx) {
 				return ast;
 		}
 
+		int n_rows2 = ctx->rows.n_rows;
+		bs_ensure_slot(ctx->bs, a, RECIPE_SLOT_FFN_ACT, (size_t)n_rows2 * sh_inter);
+		if (a->moe_activate && !backend_has_cap(a, BCAP_IS_HOST)) {
+			st = moe_shared_activate_device(
+				a, &ctx->bs->pair[RECIPE_SLOT_FFN_GATE].b, &ctx->bs->pair[RECIPE_SLOT_FFN_UP].b,
+				&ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b, n_rows2, sh_inter, 0, plan.use_gelu);
+			if (st == OK)
+				goto down_batch;
+			if (st != ERR_UNSUPPORTED)
+				return st;
+		}
+
 		int	   use_gelu = plan.use_gelu;
-		int	   n_rows2	= ctx->rows.n_rows;
 		float *g_host	= float_buf_ensure(&ctx->bs->moe_exp_gu, (size_t)n_rows2 * sh_inter);
 		float *u_host	= float_buf_ensure(&ctx->bs->moe_up_scratch, (size_t)n_rows2 * sh_inter);
 		float *act_host = float_buf_ensure(&ctx->bs->moe_exp_act, (size_t)n_rows2 * sh_inter);
@@ -1318,12 +1348,15 @@ static void moe_batch_expert_chunk(int begin, int end, int tid, void *ctx) {
 		int k	= idx % j->top_k;
 
 		moe_expert_slot *es = &j->slot_buf[(size_t)row * j->top_k + k];
-		if (es->eid < 0 || !es->gate_w)
+		cx.out				= j->all_outs + (size_t)idx * j->per_expert_out;
+		if (es->eid < 0 || !es->gate_w) {
+			memset(cx.out, 0, (size_t)j->dim * sizeof(float));
 			continue;
+		}
 
 		const float *xb_row = j->xb_base + (size_t)row * j->dim;
 		float		*w		= &j->bs->moe_router_w[(size_t)row * j->top_k + k];
-		cx.out				= j->all_outs + (size_t)idx * j->per_expert_out;
-		(void)moe_expert_exec(&cx, es, xb_row, *w, tid);
+		if (moe_expert_exec(&cx, es, xb_row, *w, tid) != OK)
+			memset(cx.out, 0, (size_t)j->dim * sizeof(float));
 	}
 }

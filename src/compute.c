@@ -15,7 +15,13 @@ typedef struct {
 	double theta_scale;
 } rope_table_job;
 
-static pthread_mutex_t rope_cache_mtx = PTHREAD_MUTEX_INITIALIZER;
+#define ROPE_CACHE_SHARDS 8
+
+static pthread_mutex_t rope_cache_mtx[ROPE_CACHE_SHARDS] = {
+	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
 
 void compute_scratch_init(compute_scratch *s) {
 	memset(s, 0, sizeof(*s));
@@ -76,49 +82,62 @@ typedef struct rope_entry {
 	int				   refs;
 } rope_entry;
 
-static rope_entry *rope_cache;
+static rope_entry *rope_cache[ROPE_CACHE_SHARDS];
+
+static unsigned rope_shard(int head_dim, float theta) {
+	uint32_t tb;
+	memcpy(&tb, &theta, sizeof(tb));
+	uint32_t h = (uint32_t)head_dim * 2654435761u ^ tb * 2246822519u;
+	return h & (ROPE_CACHE_SHARDS - 1);
+}
 
 static void rope_table_acquire(int head_dim, float theta, int n_ctx, float **cos_out,
 							   float **sin_out) {
-	pthread_mutex_lock(&rope_cache_mtx);
-	rope_entry *e = rope_cache;
+	unsigned shard = rope_shard(head_dim, theta);
+	pthread_mutex_lock(&rope_cache_mtx[shard]);
+	rope_entry *e = rope_cache[shard];
 	while (e && !(e->head_dim == head_dim && e->theta == theta && e->n_ctx >= n_ctx))
 		e = e->next;
 	if (!e) {
 		const size_t n = (size_t)n_ctx * (size_t)(head_dim / 2);
 		e			   = xcalloc(1, sizeof(*e));
-		e->cos_table   = xmalloc(n * sizeof(float));
-		e->sin_table   = xmalloc(n * sizeof(float));
+		e->cos_table   = xmalloc_huge(n * sizeof(float));
+		e->sin_table   = xmalloc_huge(n * sizeof(float));
 		e->theta	   = theta;
 		e->head_dim	   = head_dim;
 		e->n_ctx	   = n_ctx;
 		build_rope_table(e->cos_table, e->sin_table, n_ctx, head_dim, theta);
-		e->next	   = rope_cache;
-		rope_cache = e;
+		e->next			  = rope_cache[shard];
+		rope_cache[shard] = e;
 	}
 	e->refs++;
 	*cos_out = e->cos_table;
 	*sin_out = e->sin_table;
-	pthread_mutex_unlock(&rope_cache_mtx);
+	pthread_mutex_unlock(&rope_cache_mtx[shard]);
 }
 
 static void rope_table_release(float **cos_table, float **sin_table) {
 	if (!*cos_table)
 		return;
-	pthread_mutex_lock(&rope_cache_mtx);
-	for (rope_entry **link = &rope_cache; *link; link = &(*link)->next) {
-		rope_entry *e = *link;
-		if (e->cos_table != *cos_table)
-			continue;
-		if (--e->refs == 0) {
-			*link = e->next;
-			xfree(e->cos_table);
-			xfree(e->sin_table);
-			xfree(e);
+	for (unsigned shard = 0; shard < ROPE_CACHE_SHARDS; shard++) {
+		pthread_mutex_lock(&rope_cache_mtx[shard]);
+		for (rope_entry **link = &rope_cache[shard]; *link; link = &(*link)->next) {
+			rope_entry *e = *link;
+			if (e->cos_table != *cos_table)
+				continue;
+			if (--e->refs == 0) {
+				*link = e->next;
+				xfree(e->cos_table);
+				xfree(e->sin_table);
+				xfree(e);
+			}
+			pthread_mutex_unlock(&rope_cache_mtx[shard]);
+			*cos_table = NULL;
+			*sin_table = NULL;
+			return;
 		}
-		break;
+		pthread_mutex_unlock(&rope_cache_mtx[shard]);
 	}
-	pthread_mutex_unlock(&rope_cache_mtx);
 	*cos_table = NULL;
 	*sin_table = NULL;
 }
@@ -240,14 +259,21 @@ status_code compute_scratch_ensure(compute_scratch *s, const model *m, int n_ctx
 	if (s->model.last_model == m && s->model.allocated_n_ctx >= n_ctx)
 		return OK;
 
-	scratch_free_device_buffers(s);
-	scratch_free_host_buffers(s);
-
+	if (s->model.last_model == m) {
+		rope_table_release(&s->model.rope_cos_swa, &s->model.rope_sin_swa);
+		rope_table_release(&s->model.rope_cos, &s->model.rope_sin);
+		xfree(s->run.scale_tmp.p);
+		s->run.scale_tmp = (float_buf){0};
+	} else {
+		scratch_free_device_buffers(s);
+		scratch_free_host_buffers(s);
+	}
 	s->model.backend = m->backend;
 
-	s->logits_host = xmalloc((size_t)model_output_size(m) * sizeof(float));
+	if (!s->logits_host)
+		s->logits_host = xmalloc_huge((size_t)model_output_size(m) * sizeof(float));
 
-	if (m->arch_info->is_moe)
+	if (m->arch_info->is_moe && !s->moe.slot_buf)
 		s->moe.slot_buf = xcalloc(MOE_MAX_TOPK, sizeof(*s->moe.slot_buf));
 
 	if (m->arch_info->has_variable_layer_dims) {

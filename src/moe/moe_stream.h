@@ -30,7 +30,7 @@ typedef struct {
 	buffer			 dev_gate;
 	buffer			 dev_up;
 	buffer			 dev_down;
-	int				 dev_ready;
+	_Atomic int		 dev_ready;
 	int				 eid;
 	int				 gate_up_fused;
 	float			 gate_scale;

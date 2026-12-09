@@ -61,23 +61,39 @@ static long read_cpu_sysfs(int cpu, const char *file) {
 #endif
 }
 
-static long read_domain_capacity(int cpu) {
+static long read_domain_capacity(int cpu, long *cache, int cache_cap) {
 #if defined(__linux__)
+	if (cpu >= 0 && cpu < cache_cap && cache[cpu] >= 0)
+		return cache[cpu];
+	long best = read_cpu_sysfs(cpu, "cpu_capacity");
+	int	 siblings[CPU_TOPOLOGY_MAX_CPUS];
+	int	 n_siblings = 0;
 	char path[96];
 	snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/related_cpus", cpu);
 	FILE *f = fopen(path, "r");
-	if (!f)
-		return read_cpu_sysfs(cpu, "cpu_capacity");
-	long best = read_cpu_sysfs(cpu, "cpu_capacity");
-	int	 sibling;
-	while (fscanf(f, "%d", &sibling) == 1) {
-		long capacity = read_cpu_sysfs(sibling, "cpu_capacity");
+	if (f) {
+		int sibling;
+		while (n_siblings < CPU_TOPOLOGY_MAX_CPUS && fscanf(f, "%d", &sibling) == 1)
+			siblings[n_siblings++] = sibling;
+		fclose(f);
+	}
+	for (int i = 0; i < n_siblings; i++) {
+		int	 sibling  = siblings[i];
+		long capacity = sibling >= 0 && sibling < cache_cap && cache[sibling] >= 0
+							? cache[sibling]
+							: read_cpu_sysfs(sibling, "cpu_capacity");
 		if (capacity > best)
 			best = capacity;
 	}
-	fclose(f);
+	if (cpu >= 0 && cpu < cache_cap)
+		cache[cpu] = best;
+	for (int i = 0; i < n_siblings; i++)
+		if (siblings[i] >= 0 && siblings[i] < cache_cap)
+			cache[siblings[i]] = best;
 	return best;
 #else
+	(void)cache;
+	(void)cache_cap;
 	return read_cpu_sysfs(cpu, "cpu_capacity");
 #endif
 }
@@ -102,9 +118,12 @@ static void build_topology(void) {
 	int		   n			= collect_allowed_cpus(cpus, CPU_TOPOLOGY_MAX_CPUS);
 	bool	   use_capacity = true;
 	bool	   use_khz		= true;
+	long	   capacity_cache[CPU_TOPOLOGY_MAX_CPUS];
+	for (int i = 0; i < CPU_TOPOLOGY_MAX_CPUS; i++)
+		capacity_cache[i] = -1;
 	for (int i = 0; i < n; i++) {
 		samples[i].cpu		= cpus[i];
-		samples[i].capacity = read_domain_capacity(cpus[i]);
+		samples[i].capacity = read_domain_capacity(cpus[i], capacity_cache, CPU_TOPOLOGY_MAX_CPUS);
 		samples[i].khz		= read_cpu_sysfs(cpus[i], "cpufreq/cpuinfo_max_freq");
 		use_capacity &= samples[i].capacity > 0;
 		use_khz &= samples[i].khz > 0;

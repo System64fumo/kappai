@@ -1,4 +1,8 @@
 #version 450
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #include "common.glsl"
 
@@ -30,7 +34,21 @@ void main() {
 	float neg_inf	= uintBitsToFloat(0xFF800000u);
 	bool  has_split = int(tid) < pc.n_splits;
 
-	float m_s  = has_split ? part[base + tid * stride] : neg_inf;
+	float m_s = has_split ? part[base + tid * stride] : neg_inf;
+#ifdef USE_SUBGROUP
+	float sg_max = subgroupMax(m_s);
+	if (gl_SubgroupInvocationID == 0u)
+		s_red[gl_SubgroupID] = sg_max;
+	barrier();
+	if (tid == 0u) {
+		float mm = s_red[0];
+		for (uint s = 1u; s < gl_NumSubgroups; s++)
+			mm = max(mm, s_red[s]);
+		s_red[0] = mm;
+	}
+	barrier();
+	float m_max = s_red[0];
+#else
 	s_red[tid] = m_s;
 	barrier();
 	for (uint r = WG / 2u; r > 0u; r >>= 1u) {
@@ -40,17 +58,34 @@ void main() {
 	}
 	float m_max = s_red[0];
 	barrier();
+#endif
 
 	precise float w = (m_s == neg_inf || m_max == neg_inf) ? 0.0 : num_exp(m_s - m_max);
 	w_split[tid]	= w;
-	s_red[tid]		= has_split ? w * part[base + tid * stride + 1u] : 0.0;
+#ifdef USE_SUBGROUP
+	float my_sum = has_split ? w * part[base + tid * stride + 1u] : 0.0;
+	float sg_sum = subgroupAdd(my_sum);
+	if (gl_SubgroupInvocationID == 0u)
+		s_red[gl_SubgroupID] = sg_sum;
+	barrier();
+	if (tid == 0u) {
+		float ss = 0.0;
+		for (uint s = 0u; s < gl_NumSubgroups; s++)
+			ss += s_red[s];
+		s_red[0] = ss;
+	}
+	barrier();
+	float l = s_red[0];
+#else
+	s_red[tid] = has_split ? w * part[base + tid * stride + 1u] : 0.0;
 	barrier();
 	for (uint r = WG / 2u; r > 0u; r >>= 1u) {
 		if (tid < r)
 			s_red[tid] += s_red[tid + r];
 		barrier();
 	}
-	float l		= s_red[0];
+	float l = s_red[0];
+#endif
 	float inv_l = l > 0.0 ? div_exact(1.0, l) : 0.0;
 
 	for (uint e = tid; e < uint(pc.head_dim); e += WG) {

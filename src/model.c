@@ -1411,14 +1411,15 @@ static status_code upload_layer_one_repack(model *m, backend *target, weight_ref
 
 static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	status_code	   s;
-	layer_weights *L		= &m->layers[i];
-	backend		  *layer_be = model_layer_backend(m, i);
-	backend		  *hc_be =
-		m->arch == ARCH_QWEN4 ? backend_host() : (layer_be->hc_pre ? layer_be : backend_host());
-	backend *ple_be		= backend_host();
-	backend *kda_be		= layer_be->kda ? layer_be : backend_host();
-	backend *mla_abs_be = layer_be->mla_absorbed ? layer_be : backend_host();
-	backend *mla_be		= m->arch_info->is_kda ? mla_abs_be : layer_be;
+	layer_weights *L			 = &m->layers[i];
+	backend		  *layer_be		 = model_layer_backend(m, i);
+	int			   layer_is_host = backend_has_cap(layer_be, BCAP_IS_HOST) ||
+								   (layer_be && layer_be->mem.access == BACKEND_MEM_HOST_PTR);
+	backend *hc_be = layer_is_host || (m->arch != ARCH_QWEN4 && layer_be->hc_pre) ? layer_be : NULL;
+	backend *ple_be		= layer_is_host ? layer_be : NULL;
+	backend *kda_be		= layer_is_host || layer_be->kda ? layer_be : NULL;
+	backend *mla_abs_be = layer_is_host || layer_be->mla_absorbed ? layer_be : NULL;
+	backend *mla_be		= layer_is_host ? layer_be : NULL;
 
 	int q_out		  = m->n_heads * model_layer_head_dim(m, i);
 	int q_weight_out  = m->arch_info->has_attn_output_gate ? 2 * q_out : q_out;
@@ -1461,6 +1462,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	UPLOAD(&L->attn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
 
 	if (m->arch_info->has_hyper_connections) {
+		if (!hc_be)
+			hc_be = backend_host();
 		if (m->arch == ARCH_QWEN4) {
 			const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
 			const uint64_t hc_lr  = (uint64_t)m->kda.hc_low_rank;
@@ -1508,6 +1511,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 		UPLOAD(&L->ssm_norm_w, GGML_TYPE_F32, 1, m->hybrid.value_head_dim, 0, WCLASS_NORM);
 		UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
 	} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
+		if (!kda_be)
+			kda_be = backend_host();
 		const uint64_t d_inner = (uint64_t)m->hybrid.value_dim;
 		const uint64_t hd	   = (uint64_t)m->kda.head_dim;
 		const uint64_t conv_k  = (uint64_t)m->hybrid.conv_kernel;
@@ -1544,6 +1549,9 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 			UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
 		}
 	} else if (is_mla_layer) {
+		if (m->arch_info->is_kda && !mla_abs_be)
+			mla_abs_be = backend_host();
+		mla_be		  = m->arch_info->is_kda ? mla_abs_be : layer_be;
 		int q_lora	  = m->mla.q_lora;
 		int kv_lora	  = m->mla.kv_lora;
 		int kv_a_rows = kv_lora + m->mla.qk_rope;
@@ -1670,6 +1678,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 			   WCLASS_MATMUL);
 	}
 	if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
+		if (!ple_be)
+			ple_be = backend_host();
 		const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
 		UPLOAD_ON(ple_be, &L->ple_key_w, L->ple_key_w.type, 2, m->dim, hc_dim, WCLASS_MATMUL);
 		UPLOAD_ON(ple_be, &L->ple_value_w, L->ple_value_w.type, 2, m->dim, m->dim, WCLASS_MATMUL);
@@ -1823,17 +1833,19 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	return OK;
 }
 
-static void prefetch_layer_pages(const model *m, int layer) {
-	const gguf_ctx *g = &m->gctx;
+static void prefetch_layer_pages(model *m, int layer) {
+	gguf_ctx *g = &m->gctx;
 	if (g->fd < 0 || !g->map || g->map_is_heap)
+		return;
+	const int *list = NULL;
+	size_t	   n	= 0;
+	if (gguf_layer_tensor_list(g, layer, &list, &n) != OK)
 		return;
 	size_t	  ps   = (size_t)page_size_cached();
 	uintptr_t base = (uintptr_t)g->map;
-	for (size_t ti = 0; ti < g->n_tensors; ti++) {
-		const gguf_tensor *gt = &g->tensors[ti];
-		if (gguf_tensor_layer_index(gt->name) != layer || gguf_tensor_name_is_expert(gt->name))
-			continue;
-		page_span r = page_span_for(gt->data, gt->byte_size, ps);
+	for (size_t li = 0; li < n; li++) {
+		const gguf_tensor *gt = &g->tensors[list[li]];
+		page_span		   r  = page_span_for(gt->data, gt->byte_size, ps);
 		if (!page_span_clamp(&r, base, g->map_size) || r.len == 0)
 			continue;
 #if defined(__linux__)

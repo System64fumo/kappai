@@ -9,9 +9,11 @@ layout(set = 0, binding = 1) writeonly buffer OutBuf {
 };
 
 layout(push_constant) uniform Params {
-	int n;
-	int activation;
-	int m;
+	int	  n;
+	int	  activation;
+	int	  m;
+	float gs;
+	float us;
 }
 params;
 
@@ -26,8 +28,8 @@ void main() {
 		return;
 	uint  n			  = uint(params.n);
 	uint  row_off	  = row * n * 2u;
-	float g			  = fused[row_off + i];
-	float u			  = fused[row_off + n + i];
+	float g			  = fused[row_off + i] * params.gs;
+	float u			  = fused[row_off + n + i] * params.us;
 	float activated	  = params.activation == 1 ? gelu_tanh(g) : silu(g);
 	out_[row * n + i] = activated * u;
 }

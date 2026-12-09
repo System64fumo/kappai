@@ -668,7 +668,7 @@ static void mtp_emit(context *c, int32_t tok, int index,
 		monitor_emit_token(&c->monitor, index, tok, c->kv.n_pos, piece, pn);
 }
 
-static int32_t mtp_sample_row(context *c, const float *row) {
+static int32_t mtp_sample_row(context *c, float *row) {
 	int32_t t = sampler_sample(&c->samp, row, c->m.vocab_size);
 	sampler_observe(&c->samp, t);
 	return t;
