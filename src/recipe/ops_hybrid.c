@@ -128,6 +128,7 @@ status_code op_gated_delta_net(exec_ctx *ctx) {
 		.state_size		= p->state_size,
 		.value_head_dim = p->value_head_dim,
 		.value_dim		= p->value_dim,
+		.sigmoid_gate	= ctx->m->arch_info->uses_gdn_sigmoid_gate,
 		.eps			= ctx->m->norm_eps,
 		.conv_w			= &L->ssm_conv1d_w.buf,
 		.dt				= &L->ssm_dt_b.buf,
@@ -530,6 +531,143 @@ status_code op_hc_post(exec_ctx *ctx) {
 		}
 	}
 	return st;
+}
+
+static const void *qwen4_weight_ptr(const weight_ref *w) {
+	if (!w->buf.handle)
+		return w->host_ptr;
+	return (const char *)w->buf.handle + w->buf.offset;
+}
+
+void qwen4_host_matmul(const void *w, uint32_t type, const float *x, float *y, int n, int k,
+					   int m) {
+	backend *h = backend_host();
+	if (h->matmul_batch) {
+		buffer wb = buffer_host_view(h, (void *)w, ggml_row_size(type, (size_t)k) * (size_t)n);
+		buffer xb = buffer_host_view(h, (void *)x, (size_t)m * (size_t)k * sizeof(float));
+		buffer yb = buffer_host_view(h, y, (size_t)m * (size_t)n * sizeof(float));
+		if (h->matmul_batch(h, &wb, type, &xb, &yb, n, k, m) == OK)
+			return;
+	}
+	for (int r = 0; r < m; r++)
+		host_matmul_generic(w, type, x + (size_t)r * k, y + (size_t)r * n, n, k);
+}
+
+void qwen4_group_rms(float *dst, const float *src, const float *w, int hc, int dim, float eps) {
+	for (int s = 0; s < hc; s++) {
+		const float *x	= src + (size_t)s * dim;
+		float		 ss = 0.0f;
+		for (int i = 0; i < dim; i++)
+			ss += x[i] * x[i];
+		float inv = 1.0f / sqrtf(ss / (float)dim + eps);
+		for (int i = 0; i < dim; i++)
+			dst[(size_t)s * dim + i] = x[i] * inv * w[(size_t)s * dim + i];
+	}
+}
+
+static status_code qwen4_hc_mix(exec_ctx *ctx, const weight_ref *norm, const weight_ref *down,
+								const weight_ref *up, int with_inject) {
+	model		*m	  = ctx->m;
+	const int	 hc	  = m->kda.hc_count;
+	const int	 dim  = m->dim;
+	const int	 hcd  = hc * dim;
+	const int	 hclr = m->kda.hc_low_rank;
+	const int	 n	  = ctx->rows.n_rows;
+	const int	 csz  = hc * (hc + 1);
+	const float *stream =
+		recipe_slot_read_f32(ctx, ctx->op->in[0], &ctx->s->hybrid.host, (size_t)n * hcd);
+	float *x = recipe_slot_write_stage(ctx, ctx->op->out, &ctx->s->hybrid.host2, (size_t)n * dim);
+	float *coef = NULL;
+	if (with_inject) {
+		coef =
+			recipe_slot_write_stage(ctx, ctx->op->out1, &ctx->s->hybrid.gdn_out, (size_t)n * csz);
+	}
+	const void *wn = qwen4_weight_ptr(norm);
+	const void *wd = qwen4_weight_ptr(down);
+	const void *wu = qwen4_weight_ptr(up);
+	if (!stream || !x || !wn || !wd || !wu || (with_inject && !coef))
+		return ERR_INVALID_ARG;
+
+	float	   *xn	  = xmalloc((size_t)hcd * sizeof(float));
+	float	   *lo	  = xmalloc((size_t)(hclr + hc) * sizeof(float));
+	float	   *gate  = xmalloc((size_t)hcd * sizeof(float));
+	float	   *mixed = xmalloc((size_t)dim * sizeof(float));
+	status_code st	  = OK;
+	if (!xn || !lo || !gate || !mixed)
+		st = ERR_OUT_OF_MEMORY;
+	for (int r = 0; r < n && st == OK; r++) {
+		const float *srow = stream + (size_t)r * hcd;
+		qwen4_group_rms(xn, srow, wn, hc, dim, m->norm_eps);
+		qwen4_host_matmul(wd, down->type, xn, lo, hclr + hc, hcd, 1);
+		for (int i = 0; i < hclr + hc; i++)
+			lo[i] = lo[i] / (float)hc;
+		for (int i = 0; i < hclr; i++)
+			lo[i] = lo[i] / (1.0f + expf(-lo[i]));
+		qwen4_host_matmul(wu, up->type, lo, gate, hcd, hclr, 1);
+		for (int i = 0; i < dim; i++)
+			mixed[i] = 0.0f;
+		for (int s = 0; s < hc; s++) {
+			for (int i = 0; i < dim; i++) {
+				float v =
+					xn[(size_t)s * dim + i] * (1.0f / (1.0f + expf(-gate[(size_t)s * dim + i])));
+				mixed[i] += v;
+			}
+		}
+		for (int i = 0; i < dim; i++)
+			x[(size_t)r * dim + i] = mixed[i] / (float)hc;
+		if (with_inject)
+			for (int s = 0; s < hc; s++)
+				coef[(size_t)r * csz + s] = 2.0f / (1.0f + expf(-lo[hclr + s]));
+	}
+	xfree(xn);
+	xfree(lo);
+	xfree(gate);
+	xfree(mixed);
+	if (st != OK)
+		return st;
+	st = recipe_slot_write_commit(ctx, ctx->op->out, x, (size_t)n * dim);
+	if (st == OK && with_inject)
+		st = recipe_slot_write_commit(ctx, ctx->op->out1, coef, (size_t)n * csz);
+	return st;
+}
+
+status_code op_hc_qwen4_mix(exec_ctx *ctx) {
+	const layer_weights *L	  = &ctx->m->layers[ctx->li];
+	const bool			 attn = ctx->op->w_idx == WIDX_HC_ATTN_FN;
+	const weight_ref	*norm = attn ? &L->hc_attn_norm_w : &L->hc_ffn_norm_w;
+	const weight_ref	*down = attn ? &L->hc_attn_down_inject_w : &L->hc_ffn_down_inject_w;
+	const weight_ref	*up	  = attn ? &L->hc_attn_up_w : &L->hc_ffn_up_w;
+	return qwen4_hc_mix(ctx, norm, down, up, 1);
+}
+
+status_code op_hc_qwen4_post(exec_ctx *ctx) {
+	model	 *m	  = ctx->m;
+	const int hc  = m->kda.hc_count;
+	const int dim = m->dim;
+	const int n	  = ctx->rows.n_rows;
+	const int csz = hc * (hc + 1);
+	float	 *stream =
+		recipe_slot_write_stage(ctx, ctx->op->out, &ctx->s->hybrid.host, (size_t)n * hc * dim);
+	const float *sub =
+		recipe_slot_read_f32(ctx, ctx->op->in[0], &ctx->s->hybrid.gdn_out, (size_t)n * dim);
+	const float *coef =
+		recipe_slot_read_f32(ctx, ctx->op->in[1], &ctx->s->hybrid.gdn_alpha, (size_t)n * csz);
+	if (!stream || !sub || !coef)
+		return ERR_INVALID_ARG;
+	for (int r = 0; r < n; r++) {
+		float *h = stream + (size_t)r * hc * dim;
+		for (int s = 0; s < hc; s++) {
+			float c = coef[(size_t)r * csz + s];
+			for (int i = 0; i < dim; i++)
+				h[(size_t)s * dim + i] += sub[(size_t)r * dim + i] * c;
+		}
+	}
+	return recipe_slot_write_commit(ctx, ctx->op->out, stream, (size_t)n * hc * dim);
+}
+
+status_code op_hc_qwen4_head(exec_ctx *ctx) {
+	return qwen4_hc_mix(ctx, &ctx->m->hc_head_norm_w, &ctx->m->hc_head_down_w,
+						&ctx->m->hc_head_up_w, 0);
 }
 
 status_code op_kda(exec_ctx *ctx) {

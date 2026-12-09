@@ -2966,7 +2966,7 @@ static status_code vk_init(backend *self, int device_index) {
 	VK_PIPE(mla_kv_put, shader_mla_kv_put, 3, 20);
 	VK_PIPE(mla_attention, shader_mla_attention, 7, 40);
 	VK_PIPE(gdn_conv, shader_gdn_conv, 4, 16);
-	VK_PIPE(gdn_heads, shader_gdn_heads, 9, 40);
+	VK_PIPE(gdn_heads, shader_gdn_heads, 9, 44);
 	VK_PIPE(shortconv, shader_shortconv, 4, 24);
 	VK_PIPE(kv_shift_gather, shader_kv_shift_gather, 6, 44);
 	VK_PIPE(embd_lookup, shader_embd_lookup, 4, 16);
@@ -8614,8 +8614,10 @@ static status_code vk_gated_delta_net(backend *self, const gdn_desc *d) {
 	struct {
 		int32_t n_tokens, n_value_heads, n_key_heads, key_dim, kd, vd, value_dim, conv_dim, reset;
 		float	eps;
+		int32_t sigmoid_gate;
 	} heads_push = {d->n_tokens,	   d->n_value_heads, d->n_key_heads, d->key_dim, d->state_size,
-					d->value_head_dim, d->value_dim,	 d->conv_dim,	 d->reset,	 d->eps};
+					d->value_head_dim, d->value_dim,	 d->conv_dim,	 d->reset,	 d->eps,
+					d->sigmoid_gate};
 	vk_buf		*heads_bufs[9] = {as_vkbuf(&sc.conv_out), as_vkbuf(d->z),	  as_vkbuf(d->alpha),
 								  as_vkbuf(d->beta),	  as_vkbuf(d->dt),	  as_vkbuf(d->a_vec),
 								  as_vkbuf(d->norm_w),	  as_vkbuf(d->state), as_vkbuf(d->out)};

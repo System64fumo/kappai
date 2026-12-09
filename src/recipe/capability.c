@@ -25,6 +25,11 @@ cap_resolution cap_resolve(backend *be, const struct model *m, op_kind kind, con
 				   ? (cap_resolution){.impl = CAP_NATIVE}
 				   : host_resolution(host_only);
 	if (kind == OP_PLE_BUILD) {
+		if (m && m->ngram.n_heads > 0) {
+			cap_resolution res = host_resolution("ple_build");
+			res.by_design	   = 1;
+			return res;
+		}
 		if (ple_build_dev_path_ok(be, m, batched))
 			return (cap_resolution){.impl = CAP_NATIVE};
 		cap_resolution res = host_resolution("ple_build");

@@ -42,6 +42,7 @@ layout(push_constant) uniform Params {
 	int	  conv_dim;
 	int	  reset;
 	float eps;
+	int	  sigmoid_gate;
 }
 params;
 
@@ -139,7 +140,8 @@ void main() {
 			if (j >= vd)
 				continue;
 			float zv			  = z[zbase + uint(j)];
-			out_[obase + uint(j)] = y[jj] * inv_rms * norm_w[j] * num_silu(zv);
+			float zg			  = params.sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
+			out_[obase + uint(j)] = y[jj] * inv_rms * norm_w[j] * zg;
 		}
 	}
 }

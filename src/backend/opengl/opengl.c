@@ -6819,6 +6819,7 @@ static status_code gl_gated_delta_net(backend *self, const gdn_desc *d) {
 	gl_pu(heads, "u_value_dim", d->value_dim);
 	gl_pu(heads, "u_conv_dim", d->conv_dim);
 	gl_pu(heads, "u_reset", d->reset);
+	gl_pu(heads, "u_sigmoid_gate", d->sigmoid_gate);
 	gl_puf(heads, "u_eps", d->eps);
 	gl_launch(p, (GLuint)d->n_value_heads, 1, 1);
 	as_glbuf(d->conv_state)->device_dirty = 1;

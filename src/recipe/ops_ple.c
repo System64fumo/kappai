@@ -1,3 +1,4 @@
+#include "config.h"
 #include "recipe/internal.h"
 
 typedef struct {
@@ -29,6 +30,223 @@ typedef struct {
 } ple_inject_plan;
 
 enum { PLE_BUILD_AUTO, PLE_BUILD_DEVICE, PLE_BUILD_HOST };
+
+static void qwen4_ngram_cache_init(model *m) {
+	model_ngram_params *p = &m->ngram;
+	if (p->cache_ready)
+		return;
+	p->cache_ready	= 1;
+	size_t avail	= backend_mem_available(backend_host());
+	size_t row_len	= (size_t)p->head_dim * sizeof(float);
+	int	   cache_mb = config_get()->ngram_cache_mb;
+	size_t cap =
+		row_len ? (cache_mb > 0 ? ((size_t)cache_mb << 20) / row_len : (avail / 32) / row_len) : 0;
+	if (cap < 1024)
+		cap = 1024;
+	if (cap > (size_t)1 << 20)
+		cap = (size_t)1 << 20;
+	if (p->total_rows && cap > p->total_rows)
+		cap = p->total_rows;
+	p->cache_keys = xmalloc(cap * sizeof(uint32_t));
+	p->cache_rows = xmalloc(cap * row_len);
+	if (!p->cache_keys || !p->cache_rows) {
+		xfree(p->cache_keys);
+		xfree(p->cache_rows);
+		p->cache_keys = NULL;
+		p->cache_rows = NULL;
+		return;
+	}
+	memset(p->cache_keys, 0xFF, cap * sizeof(uint32_t));
+	p->cache_cap = (uint32_t)cap;
+}
+
+static status_code qwen4_ngram_row(model *m, uint32_t row, float *dst) {
+	model_ngram_params *p = &m->ngram;
+	qwen4_ngram_cache_init(m);
+	if (p->cache_keys) {
+		uint32_t slot = row % p->cache_cap;
+		if (p->cache_keys[slot] == row) {
+			memcpy(dst, p->cache_rows + (size_t)slot * p->head_dim,
+				   (size_t)p->head_dim * sizeof(float));
+			return OK;
+		}
+	}
+	const gguf_tensor *t = gguf_find_tensor(&m->gctx, "per_layer_token_embd.weight");
+	if (!t)
+		return ERR_FORMAT;
+	size_t		row_bytes = ggml_row_size(t->type, (size_t)p->head_dim);
+	uint8_t	   *raw		  = xmalloc(row_bytes);
+	status_code st =
+		raw ? gguf_tensor_read_rows(&m->gctx, t, row, row_bytes, 1, raw) : ERR_OUT_OF_MEMORY;
+	if (st == OK) {
+		backend *host = backend_host();
+		st			  = host->dequant_row(host, t->type, raw, p->head_dim, dst);
+	}
+	xfree(raw);
+	if (st != OK)
+		return st;
+	if (p->cache_keys) {
+		uint32_t slot		= row % p->cache_cap;
+		p->cache_keys[slot] = row;
+		memcpy(p->cache_rows + (size_t)slot * p->head_dim, dst,
+			   (size_t)p->head_dim * sizeof(float));
+	}
+	return OK;
+}
+
+static status_code qwen4_ple_build(exec_ctx *ctx) {
+	model					 *m	   = ctx->m;
+	const model_ngram_params *p	   = &m->ngram;
+	backend					 *a	   = exec_layer_backend(ctx);
+	const int				  n	   = ctx->rows.n_rows;
+	const int				  cols = p->n_heads * p->head_dim;
+	status_code st = buffer_ensure_scratch(a, &ctx->bs->ple_all, (size_t)n * cols * sizeof(float));
+	if (st != OK)
+		return st;
+	float *emb = xmalloc((size_t)n * cols * sizeof(float));
+	if (!emb)
+		return ERR_OUT_OF_MEMORY;
+	int32_t idx[64];
+	for (int r = 0; r < n && st == OK; r++) {
+		int32_t tok = ctx->bs->tokens ? ctx->bs->tokens[r] : 0;
+		int		pos = exec_row_pos(ctx, r);
+		if (pos >= 0 && pos < p->history_cap)
+			p->history[pos] = tok;
+		int64_t nctx[8];
+		nctx[0] = tok;
+		int cut = 0;
+		for (int s = 1; s < p->ngram_size; s++) {
+			int32_t prev = (pos - s >= 0 && pos - s < p->history_cap) ? p->history[pos - s] : -1;
+			cut			 = cut || prev < 0 || prev == p->eos_token_id;
+			nctx[s]		 = cut ? p->eos_token_id : prev;
+		}
+		for (int ng = 2; ng <= p->ngram_size; ng++) {
+			uint64_t mixed = (uint64_t)nctx[0] * p->layer_multipliers[0];
+			for (int j = 1; j < ng; j++)
+				mixed ^= (uint64_t)nctx[j] * p->layer_multipliers[j];
+			int base = (ng - 2) * p->heads_per_ngram;
+			for (int g = 0; g < p->heads_per_ngram; g++) {
+				int h  = base + g;
+				idx[h] = (int32_t)(mixed % p->head_vocab_sizes[h] + p->head_offsets[h]);
+			}
+		}
+		for (int h = 0; h < p->n_heads; h++) {
+			st = qwen4_ngram_row(m, (uint32_t)idx[h],
+								 emb + ((size_t)r * p->n_heads + h) * p->head_dim);
+			if (st != OK)
+				break;
+		}
+	}
+	if (st == OK)
+		st = a->buffer_write_f32(a, &ctx->bs->ple_all, emb, n * cols);
+	xfree(emb);
+	return st;
+}
+
+static const void *ple_weight_ptr(const weight_ref *w) {
+	if (!w->buf.handle)
+		return w->host_ptr;
+	return (const char *)w->buf.handle + w->buf.offset;
+}
+
+status_code op_ple_ngram(exec_ctx *ctx) {
+	model					 *m	  = ctx->m;
+	layer_weights			 *L	  = &m->layers[ctx->li];
+	const model_ngram_params *p	  = &m->ngram;
+	const int				  hc  = m->kda.hc_count;
+	const int				  dim = m->dim;
+	const int				  hcd = hc * dim;
+	const int				  n	  = ctx->rows.n_rows;
+	float  *x = recipe_slot_write_stage(ctx, ctx->op->out, &ctx->s->hybrid.host, (size_t)n * hcd);
+	buffer *emb_b = &ctx->bs->ple_all;
+	float  *emb	  = buffer_is_host_resident(emb_b)
+						? buffer_f32(emb_b)
+						: float_buf_ensure(&ctx->s->ple.inpL_host, (size_t)n * dim);
+	const float *xsrc =
+		recipe_slot_read_f32(ctx, ctx->op->in[0], &ctx->s->hybrid.host2, (size_t)n * hcd);
+	if (!x || !emb || !xsrc)
+		return ERR_INVALID_ARG;
+	if (xsrc != x)
+		memcpy(x, xsrc, (size_t)n * hcd * sizeof(float));
+	if (!buffer_is_host_resident(emb_b) &&
+		emb_b->owner->buffer_read_f32(emb_b->owner, emb_b, emb, n * dim) != OK)
+		return ERR_INVALID_ARG;
+	kvcache_hybrid *hc_state = ctx->rows.cache ? ctx->rows.cache->hybrid : NULL;
+	if (!hc_state || !hc_state->ple_state || !hc_state->ple_state_stride)
+		return ERR_INVALID_ARG;
+
+	const void *wk	= ple_weight_ptr(&L->ple_key_w);
+	const void *wv	= ple_weight_ptr(&L->ple_value_w);
+	const void *wnk = ple_weight_ptr(&L->ple_norm_key_w);
+	const void *wnq = ple_weight_ptr(&L->ple_norm_query_w);
+	const void *wnc = ple_weight_ptr(&L->ple_norm_conv_w);
+	const void *wcv = ple_weight_ptr(&L->ple_conv1d_w);
+	if (!wk || !wv || !wnk || !wnq || !wnc || !wcv)
+		return ERR_INVALID_ARG;
+	const int	kern  = p->conv_kernel;
+	const int	dil	  = p->ngram_size;
+	const int	hist  = (kern - 1) * dil;
+	float	   *cw	  = xmalloc((size_t)kern * hcd * sizeof(float));
+	float	   *key	  = xmalloc((size_t)hcd * sizeof(float));
+	float	   *val	  = xmalloc((size_t)dim * sizeof(float));
+	float	   *qry	  = xmalloc((size_t)hcd * sizeof(float));
+	float	   *gated = xmalloc((size_t)hcd * sizeof(float));
+	float	   *normd = xmalloc((size_t)hcd * sizeof(float));
+	status_code st	  = OK;
+	if (!cw || !key || !val || !qry || !gated || !normd) {
+		st = ERR_OUT_OF_MEMORY;
+	} else {
+		backend *host = backend_host();
+		st			  = host->dequant_row(host, L->ple_conv1d_w.type, wcv, kern * hcd, cw);
+	}
+	for (int r = 0; r < n && st == OK; r++) {
+		const float *er = emb + (size_t)r * dim;
+		float		*xr = x + (size_t)r * hcd;
+		qwen4_host_matmul(wk, L->ple_key_w.type, er, key, hcd, dim, 1);
+		qwen4_host_matmul(wv, L->ple_value_w.type, er, val, dim, dim, 1);
+		qwen4_group_rms(qry, xr, wnq, hc, dim, m->norm_eps);
+		qwen4_group_rms(key, key, wnk, hc, dim, m->norm_eps);
+		float gate[8];
+		for (int s = 0; s < hc; s++) {
+			float sum = 0.0f;
+			for (int i = 0; i < dim; i++)
+				sum += key[(size_t)s * dim + i] * qry[(size_t)s * dim + i];
+			sum /= sqrtf((float)dim);
+			float mag = sqrtf(fmaxf(fabsf(sum), 1e-6f));
+			gate[s]	  = 1.0f / (1.0f + expf(-(sum < 0.0f ? -mag : mag)));
+		}
+		for (int s = 0; s < hc; s++)
+			for (int i = 0; i < dim; i++)
+				gated[(size_t)s * dim + i] = val[i] * gate[s];
+		qwen4_group_rms(normd, gated, wnc, hc, dim, m->norm_eps);
+		for (int c = 0; c < hcd; c++) {
+			float acc = 0.0f;
+			for (int k = 0; k < kern; k++) {
+				float srcv =
+					(k == kern - 1) ? normd[c] : hc_state->ple_state[(size_t)k * dil * hcd + c];
+				acc += cw[(size_t)c * kern + k] * srcv;
+			}
+			key[c] = acc / (1.0f + expf(-acc));
+		}
+		if (hist > 0) {
+			memmove(hc_state->ple_state, hc_state->ple_state + hcd,
+					(size_t)(hist - 1) * hcd * sizeof(float));
+			memcpy(hc_state->ple_state + (size_t)(hist - 1) * hcd, normd,
+				   (size_t)hcd * sizeof(float));
+		}
+		for (int i = 0; i < hcd; i++)
+			xr[i] += gated[i] + key[i];
+	}
+	xfree(cw);
+	xfree(key);
+	xfree(val);
+	xfree(qry);
+	xfree(gated);
+	xfree(normd);
+	if (st != OK)
+		return st;
+	return recipe_slot_write_commit(ctx, ctx->op->out, x, (size_t)n * hcd);
+}
 
 static status_code ple_ensure_norm_w(backend *a, compute_scratch *s, model *m,
 									 int n_embd_per_layer) {
@@ -192,6 +410,8 @@ static status_code ple_device_project(exec_ctx *ctx, const ple_build_plan *p, ba
 
 static status_code ple_build_run(exec_ctx *ctx, int mode) {
 
+	if (ctx->m->ngram.n_heads > 0)
+		return qwen4_ple_build(ctx);
 	if (!ctx->m->has_per_layer_embeddings)
 		return OK;
 	struct model  *m = ctx->m;

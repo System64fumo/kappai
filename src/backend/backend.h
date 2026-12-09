@@ -169,6 +169,7 @@ typedef struct {
 	int			  n_tokens, n_value_heads, n_key_heads;
 	int			  conv_dim, conv_kernel, key_dim, state_size, value_head_dim, value_dim;
 	int			  reset;
+	int			  sigmoid_gate;
 	float		  eps;
 	const buffer *mixed, *z, *alpha, *beta;
 	const buffer *conv_w, *dt, *a_vec, *norm_w;
@@ -453,6 +454,10 @@ struct backend {
 	status_code (*attention_full_batch)(struct backend *self, const buffer *q, const buffer *k,
 										const buffer *v, buffer *out, int n_heads, int n_kv_heads,
 										int head_dim, int n_rows, int flash_attn, float scale);
+	status_code (*attention_selected_batch)(backend *self, const buffer *q, const buffer *k,
+											const buffer *v, buffer *out, int n_heads,
+											int n_kv_heads, int head_dim, int n_keys, int n_q,
+											int flash_attn, float scale);
 	status_code (*attention_batch)(backend *self, const buffer *q, const buffer *k_cache,
 								   const buffer *v_cache, buffer *out, int layer, int pos_start,
 								   int n_heads, int n_kv_heads, int head_dim, int n_ctx,

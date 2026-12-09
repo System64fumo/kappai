@@ -37,6 +37,7 @@
 | `lfm-d1`      | LFM 2.5 D1                   |
 | `lfm-d1-omni` | LFM 2 D1 Omni                |
 | `qwen35`      | Qwen 3.5, Qwen 3.6, Qwen 3.8 |
+| `qwen4exp`    | Qwen 4 35B-A3B               |
 | `glm-dsa`     | GLM 5.2, GLM 5.3             |
 | `glm5-next`   | GLM 5.3 Flash                |
 | `qwen-image`  | Qwen Image 2.1               |

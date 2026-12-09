@@ -93,6 +93,15 @@ typedef struct layer_weights {
 
 	weight_ref shexp_gate_w, shexp_up_w, shexp_down_w;
 
+	weight_ref hc_attn_norm_w, hc_attn_up_w, hc_attn_down_inject_w;
+	weight_ref hc_ffn_norm_w, hc_ffn_up_w, hc_ffn_down_inject_w;
+
+	weight_ref ple_key_w, ple_value_w;
+	weight_ref ple_norm_key_w, ple_norm_query_w, ple_norm_conv_w, ple_conv1d_w;
+
+	weight_ref indexer_q_proj_w, indexer_k_proj_w;
+	weight_ref indexer_q_norm_w, indexer_k_norm_w;
+
 	weight_ref ffn_pre_norm_2_w;
 	weight_ref ffn_post_norm_1_w;
 	weight_ref ffn_post_norm_2_w;
@@ -135,6 +144,7 @@ typedef struct model_mla_params {
 typedef struct model_kda_params {
 	int32_t head_dim;
 	int32_t hc_count;
+	int32_t hc_low_rank;
 	int32_t hc_sinkhorn_iters;
 	float	gate_lower_bound;
 	float	hc_eps;
@@ -176,6 +186,13 @@ typedef struct model_layer_dims_params {
 	weight_ref per_layer_proj_norm_w;
 } model_layer_dims_params;
 
+typedef struct model_qsa_params {
+	int32_t n_heads;
+	int32_t head_dim;
+	int32_t top_k;
+	int32_t kpool;
+} model_qsa_params;
+
 typedef struct model_hybrid_params {
 	int32_t conv_kernel;
 	int32_t inner_size;
@@ -192,6 +209,28 @@ typedef struct model_hybrid_params {
 	uint8_t *recurrent_layers;
 } model_hybrid_params;
 
+typedef struct model_ngram_params {
+	int32_t	  ngram_size;
+	int32_t	  heads_per_ngram;
+	int32_t	  conv_kernel;
+	int32_t	  head_dim;
+	int32_t	  n_heads;
+	int32_t	  eos_token_id;
+	int32_t	  image_token_id;
+	int32_t	 *layers;
+	int32_t	  n_layers;
+	uint64_t *layer_multipliers;
+	uint64_t *head_offsets;
+	uint64_t *head_vocab_sizes;
+	uint64_t  total_rows;
+	int32_t	 *history;
+	int32_t	  history_cap;
+	uint32_t *cache_keys;
+	float	 *cache_rows;
+	uint32_t  cache_cap;
+	int		  cache_ready;
+} model_ngram_params;
+
 typedef struct model_tensor_slot {
 	const void *data;
 	size_t		tensor_idx;
@@ -202,6 +241,7 @@ typedef struct model {
 	const float				*rope_freqs;
 	weight_ref				 rope_freqs_w;
 	weight_ref				 tok_embd, output_norm_w, output_w;
+	weight_ref				 hc_head_norm_w, hc_head_down_w, hc_head_up_w;
 	layer_weights			*layers;
 	struct moe_stream_cache *moe_cache;
 	backend					*backend;
@@ -226,9 +266,11 @@ typedef struct model {
 	model_hybrid_params		hybrid;
 	gguf_ctx				gctx;
 
-	model_mla_params mla;
-	model_kda_params kda;
-	model_moe_params moe;
+	model_mla_params   mla;
+	model_kda_params   kda;
+	model_moe_params   moe;
+	model_ngram_params ngram;
+	model_qsa_params   qsa;
 
 	model_arch arch;
 	int32_t	   n_layers, n_ctx, dim, n_heads, n_kv_heads, head_dim;

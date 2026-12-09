@@ -409,7 +409,7 @@ status_code moe_router_batch(exec_ctx *ctx) {
 		float		*router_input	  = ctx->bs->moe_router_inp.p + (size_t)row * router_dim;
 		memcpy(router_input, router_input_src, (size_t)router_dim * sizeof(float));
 
-		if (uses_softmax)
+		if (uses_softmax && !ctx->m->arch_info->uses_moe_raw_router)
 			moe_router_normalize_input(ctx->m, L, router_dim, router_input);
 	}
 
@@ -1247,6 +1247,34 @@ down_batch:
 	size_t out_bytes = (size_t)ctx->rows.n_rows * dim * sizeof(float);
 	if (ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size < out_bytes)
 		ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b.size = out_bytes;
+	if (ctx->m->arch == ARCH_QWEN4) {
+		const layer_weights *L	= &ctx->m->layers[ctx->li];
+		const float			*gw = L->router_scale_w.buf.handle ? buffer_f32(&L->router_scale_w.buf)
+															   : L->router_scale_w.host_ptr;
+		if (!gw)
+			return ERR_FORMAT;
+		int	   rows = ctx->rows.n_rows;
+		float *xh	= float_buf_ensure(&ctx->bs->moe_xb_f, (size_t)rows * dim);
+		float *oh	= float_buf_ensure(&ctx->bs->moe_exp_act, (size_t)rows * dim);
+		if (!xh || !oh)
+			return ERR_OUT_OF_MEMORY;
+		status_code rst = a->buffer_read_f32(a, xb, xh, rows * dim);
+		if (rst == OK)
+			rst = a->buffer_read_f32(a, &ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b, oh, rows * dim);
+		if (rst != OK)
+			return rst;
+		for (int r = 0; r < rows; r++) {
+			const float *xr	 = xh + (size_t)r * dim;
+			float		*g	 = oh + (size_t)r * dim;
+			float		 dot = 0.0f;
+			for (int i = 0; i < dim; i++)
+				dot += xr[i] * gw[i];
+			float gs = 1.0f / (1.0f + expf(-dot));
+			for (int i = 0; i < dim; i++)
+				g[i] *= gs;
+		}
+		return a->buffer_write_f32(a, &ctx->bs->pair[RECIPE_SLOT_FFN_ACT].b, oh, rows * dim);
+	}
 	return OK;
 }
 

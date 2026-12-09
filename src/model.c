@@ -277,8 +277,49 @@ static int validate_kda_layer(const model *m, const gguf_ctx *g, int i, char *tn
 	return 0;
 }
 
+static int validate_qwen4_dims(const model *m, const gguf_ctx *g) {
+	char	 tname[128];
+	uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
+	if (require_dims_2d(g, "token_embd.weight", m->dim, m->vocab_size) ||
+		require_dims_1d(g, "output_hc_norm.weight", hc_dim) ||
+		require_dims_2d(g, "per_layer_token_embd.weight", m->ngram.head_dim, m->ngram.total_rows))
+		return -1;
+	for (int i = 0; i < m->n_layers; i++) {
+		if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.hc_attn_norm.weight", i,
+								  hc_dim) ||
+			require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.hc_ffn_norm.weight", i, hc_dim))
+			return -1;
+		if (model_layer_is_recurrent(m, i)) {
+			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_qkv_gate.weight", i,
+									  m->dim, (uint64_t)m->hybrid.conv_dim + m->hybrid.value_dim))
+				return -1;
+		} else if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_q.weight", i, m->dim,
+										 (uint64_t)2 * m->n_heads * m->head_dim) ||
+				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_k.weight", i, m->dim,
+										 (uint64_t)m->n_kv_heads * m->head_dim) ||
+				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_v.weight", i, m->dim,
+										 (uint64_t)m->n_kv_heads * m->head_dim) ||
+				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_output.weight", i,
+										 (uint64_t)m->n_heads * m->head_dim, m->dim))
+			return -1;
+	}
+	if (m->ngram.n_layers != 1)
+		return -1;
+	int ple = m->ngram.layers[0];
+	if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_key.weight", ple, m->dim,
+							  hc_dim) ||
+		require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_value.weight", ple, m->dim,
+							  m->dim) ||
+		require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_conv1d.weight", ple,
+							  m->ngram.conv_kernel, hc_dim))
+		return -1;
+	return 0;
+}
+
 static int validate_model_dims(const model *m, const gguf_ctx *g) {
 	char tname[128];
+	if (m->arch == ARCH_QWEN4)
+		return validate_qwen4_dims(m, g);
 
 	if (require_dims_2d(g, "token_embd.weight", m->dim, m->vocab_size))
 		return -1;
@@ -1277,10 +1318,27 @@ static status_code upload_embeddings(model *m, progress *prog) {
 		madvise_access_pattern(m->gctx.map, m->gctx.map_size, m->tok_embd.host_ptr, embd_bytes,
 							   MADV_RANDOM);
 	}
-	s = upload_one_to(m, &m->output_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM, m->backend);
-	if (s != OK) {
-		ERROR("model_upload: output_norm upload failed (%d)", s);
-		return s;
+	if (m->arch == ARCH_QWEN4) {
+		const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
+		s = upload_one_to(m, &m->hc_head_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM,
+						  backend_host());
+		if (s == OK)
+			s = upload_one_to(m, &m->hc_head_down_w, m->hc_head_down_w.type, 2, hc_dim,
+							  (uint64_t)m->kda.hc_low_rank, WCLASS_MATMUL, backend_host());
+		if (s == OK)
+			s = upload_one_to(m, &m->hc_head_up_w, m->hc_head_up_w.type, 2,
+							  (uint64_t)m->kda.hc_low_rank, hc_dim, WCLASS_MATMUL, backend_host());
+		if (s != OK) {
+			ERROR("model_upload: qwen4 output hyper-connection upload failed (%d)", s);
+			return s;
+		}
+	} else {
+		s = upload_one_to(m, &m->output_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM,
+						  m->backend);
+		if (s != OK) {
+			ERROR("model_upload: output_norm upload failed (%d)", s);
+			return s;
+		}
 	}
 	progress_step(prog);
 
@@ -1354,12 +1412,14 @@ static status_code upload_layer_one_repack(model *m, backend *target, weight_ref
 
 static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	status_code	   s;
-	layer_weights *L		  = &m->layers[i];
-	backend		  *layer_be	  = model_layer_backend(m, i);
-	backend		  *hc_be	  = layer_be->hc_pre ? layer_be : backend_host();
-	backend		  *kda_be	  = layer_be->kda ? layer_be : backend_host();
-	backend		  *mla_abs_be = layer_be->mla_absorbed ? layer_be : backend_host();
-	backend		  *mla_be	  = m->arch_info->is_kda ? mla_abs_be : layer_be;
+	layer_weights *L		= &m->layers[i];
+	backend		  *layer_be = model_layer_backend(m, i);
+	backend		  *hc_be =
+		m->arch == ARCH_QWEN4 ? backend_host() : (layer_be->hc_pre ? layer_be : backend_host());
+	backend *ple_be		= backend_host();
+	backend *kda_be		= layer_be->kda ? layer_be : backend_host();
+	backend *mla_abs_be = layer_be->mla_absorbed ? layer_be : backend_host();
+	backend *mla_be		= m->arch_info->is_kda ? mla_abs_be : layer_be;
 
 	int q_out		  = m->n_heads * model_layer_head_dim(m, i);
 	int q_weight_out  = m->arch_info->has_attn_output_gate ? 2 * q_out : q_out;
@@ -1402,19 +1462,53 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	UPLOAD(&L->attn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
 
 	if (m->arch_info->has_hyper_connections) {
-		UPLOAD_REP_ON(hc_be, &L->hc_attn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
-					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
-		UPLOAD_REP_ON(hc_be, &L->hc_ffn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
-					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
-		UPLOAD_ON(hc_be, &L->hc_attn_base_w, GGML_TYPE_F32, 1,
-				  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
-		UPLOAD_ON(hc_be, &L->hc_ffn_base_w, GGML_TYPE_F32, 1,
-				  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
-		UPLOAD_ON(hc_be, &L->hc_attn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
-		UPLOAD_ON(hc_be, &L->hc_ffn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
+		if (m->arch == ARCH_QWEN4) {
+			const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
+			const uint64_t hc_lr  = (uint64_t)m->kda.hc_low_rank;
+			UPLOAD_ON(hc_be, &L->hc_attn_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
+			UPLOAD_ON(hc_be, &L->hc_attn_up_w, L->hc_attn_up_w.type, 2, hc_lr, hc_dim,
+					  WCLASS_MATMUL);
+			UPLOAD_ON(hc_be, &L->hc_attn_down_inject_w, L->hc_attn_down_inject_w.type, 2, hc_dim,
+					  hc_lr + (uint64_t)m->kda.hc_count, WCLASS_MATMUL);
+			UPLOAD_ON(hc_be, &L->hc_ffn_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
+			UPLOAD_ON(hc_be, &L->hc_ffn_up_w, L->hc_ffn_up_w.type, 2, hc_lr, hc_dim, WCLASS_MATMUL);
+			UPLOAD_ON(hc_be, &L->hc_ffn_down_inject_w, L->hc_ffn_down_inject_w.type, 2, hc_dim,
+					  hc_lr + (uint64_t)m->kda.hc_count, WCLASS_MATMUL);
+		} else {
+			UPLOAD_REP_ON(hc_be, &L->hc_attn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
+						  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
+			UPLOAD_REP_ON(hc_be, &L->hc_ffn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
+						  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
+			UPLOAD_ON(hc_be, &L->hc_attn_base_w, GGML_TYPE_F32, 1,
+					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
+			UPLOAD_ON(hc_be, &L->hc_ffn_base_w, GGML_TYPE_F32, 1,
+					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
+			UPLOAD_ON(hc_be, &L->hc_attn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
+			UPLOAD_ON(hc_be, &L->hc_ffn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
+		}
 	}
 
-	if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
+	if (m->arch == ARCH_QWEN4 && model_layer_is_recurrent(m, i)) {
+		const uint64_t conv_dim	 = (uint64_t)m->hybrid.conv_dim;
+		const uint64_t value_dim = (uint64_t)m->hybrid.value_dim;
+		const uint64_t n_beta	 = (uint64_t)m->hybrid.n_value_heads;
+		UPLOAD_REP(&L->attn_qkv_w, 2, m->dim, conv_dim + value_dim, WCLASS_MATMUL);
+		size_t qkv_row	   = ggml_row_size(L->attn_qkv_w.type, (size_t)m->dim);
+		L->attn_gate_w	   = L->attn_qkv_w;
+		L->attn_gate_w.buf = buffer_slice(&L->attn_qkv_w.buf, (size_t)conv_dim * qkv_row,
+										  (size_t)value_dim * qkv_row);
+		UPLOAD_REP(&L->ssm_beta_w, 2, m->dim, 2 * n_beta, WCLASS_MATMUL);
+		size_t ba_row  = ggml_row_size(L->ssm_beta_w.type, (size_t)m->dim);
+		L->ssm_alpha_w = L->ssm_beta_w;
+		L->ssm_alpha_w.buf =
+			buffer_slice(&L->ssm_beta_w.buf, (size_t)n_beta * ba_row, (size_t)n_beta * ba_row);
+		UPLOAD(&L->ssm_conv1d_w, GGML_TYPE_F32, 2, m->hybrid.conv_kernel, m->hybrid.conv_dim,
+			   WCLASS_GATED_DELTA_NET);
+		UPLOAD(&L->ssm_dt_b, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
+		UPLOAD(&L->ssm_a, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
+		UPLOAD(&L->ssm_norm_w, GGML_TYPE_F32, 1, m->hybrid.value_head_dim, 0, WCLASS_NORM);
+		UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
+	} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
 		const uint64_t d_inner = (uint64_t)m->hybrid.value_dim;
 		const uint64_t hd	   = (uint64_t)m->kda.head_dim;
 		const uint64_t conv_k  = (uint64_t)m->hybrid.conv_kernel;
@@ -1559,12 +1653,32 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 		if (model_layer_has_kv(m, i))
 			UPLOAD(&L->attn_k_norm_w, GGML_TYPE_F32, 1, L->head_dim, 0, WCLASS_NORM);
 	}
+	if (m->arch == ARCH_QWEN4 && !model_layer_is_recurrent(m, i)) {
+		UPLOAD_ON(backend_host(), &L->indexer_q_proj_w, L->indexer_q_proj_w.type, 2, m->dim,
+				  (uint64_t)m->qsa.n_heads * m->qsa.head_dim, WCLASS_MATMUL);
+		UPLOAD_ON(backend_host(), &L->indexer_k_proj_w, L->indexer_k_proj_w.type, 2, m->dim,
+				  (uint64_t)m->qsa.head_dim, WCLASS_MATMUL);
+		UPLOAD_ON(backend_host(), &L->indexer_q_norm_w, GGML_TYPE_F32, 1, m->qsa.head_dim, 0,
+				  WCLASS_NORM);
+		UPLOAD_ON(backend_host(), &L->indexer_k_norm_w, GGML_TYPE_F32, 1, m->qsa.head_dim, 0,
+				  WCLASS_NORM);
+	}
 	if (m->has_per_layer_embeddings) {
 		UPLOAD(&L->ple_post_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
 		UPLOAD(&L->ple_inp_gate_w, L->ple_inp_gate_w.type, 2, m->dim,
 			   m->layer_dims.n_embd_per_layer, WCLASS_MATMUL);
 		UPLOAD(&L->ple_proj_w, L->ple_proj_w.type, 2, m->layer_dims.n_embd_per_layer, m->dim,
 			   WCLASS_MATMUL);
+	}
+	if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
+		const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
+		UPLOAD_ON(ple_be, &L->ple_key_w, L->ple_key_w.type, 2, m->dim, hc_dim, WCLASS_MATMUL);
+		UPLOAD_ON(ple_be, &L->ple_value_w, L->ple_value_w.type, 2, m->dim, m->dim, WCLASS_MATMUL);
+		UPLOAD_ON(ple_be, &L->ple_norm_key_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
+		UPLOAD_ON(ple_be, &L->ple_norm_query_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
+		UPLOAD_ON(ple_be, &L->ple_norm_conv_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
+		UPLOAD_ON(ple_be, &L->ple_conv1d_w, L->ple_conv1d_w.type, 2, m->ngram.conv_kernel, hc_dim,
+				  WCLASS_MISC);
 	}
 	if (m->arch_info->has_layer_output_scale) {
 		UPLOAD(&L->layer_out_scale_w, GGML_TYPE_F32, 1, 1, 0, WCLASS_MISC);
@@ -1635,7 +1749,11 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 			UPLOAD_REP(&L->shexp_down_w, 2, sh_inter, m->dim, WCLASS_MATMUL);
 		}
 		if (L->router_scale_w.host_ptr) {
-			UPLOAD(&L->router_scale_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_MISC);
+			if (m->arch == ARCH_QWEN4)
+				UPLOAD_ON(backend_host(), &L->router_scale_w, GGML_TYPE_F32, 1, m->dim, 0,
+						  WCLASS_MISC);
+			else
+				UPLOAD(&L->router_scale_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_MISC);
 		} else {
 			memset(&L->router_scale_w.buf, 0, sizeof(L->router_scale_w.buf));
 		}
@@ -2322,6 +2440,125 @@ static status_code load_hybrid_metadata(model *m, const gguf_ctx *g, const char 
 	return OK;
 }
 
+static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *prefix) {
+	if (req_i32(g, prefix, "hyper_connection.count", &m->kda.hc_count) != OK ||
+		req_i32(g, prefix, "hyper_connection.low_rank", &m->kda.hc_low_rank) != OK)
+		return ERR_FORMAT;
+	if (m->kda.hc_count < 2 || m->kda.hc_count > 8 || m->kda.hc_low_rank < 1) {
+		ERROR("%s: invalid hyper-connection configuration (count=%d low_rank=%d)",
+			  m->arch_info->gguf_name, m->kda.hc_count, m->kda.hc_low_rank);
+		return ERR_FORMAT;
+	}
+
+	model_ngram_params *p = &m->ngram;
+	const int32_t	   *layers;
+	size_t				layer_count = 0;
+	if (gguf_get_arr_i32(g, "qwen4exp.ple.layers", &layers, &layer_count) != OK ||
+		layer_count != 1) {
+		ERROR("qwen4exp: exactly one PLE layer is required");
+		return ERR_FORMAT;
+	}
+	if (layers[0] < 0 || layers[0] >= m->n_layers) {
+		ERROR("qwen4exp: PLE layer %d is out of range", layers[0]);
+		return ERR_FORMAT;
+	}
+	if (req_i32(g, prefix, "ple.ngram_size", &p->ngram_size) != OK ||
+		req_i32(g, prefix, "ple.heads_per_ngram", &p->heads_per_ngram) != OK ||
+		req_i32(g, prefix, "ple.conv_kernel", &p->conv_kernel) != OK ||
+		req_i32(g, prefix, "ple.eos_token_id", &p->eos_token_id) != OK ||
+		req_i32(g, prefix, "embedding_length_per_layer_input", &p->head_dim) != OK)
+		return ERR_FORMAT;
+	p->image_token_id = p->eos_token_id;
+	akey_i32(g, prefix, "ple.image_token_id", &p->image_token_id);
+	p->n_heads = (p->ngram_size > 1) ? (p->ngram_size - 1) * p->heads_per_ngram : 0;
+	if (p->ngram_size < 2 || p->ngram_size > 8 || p->heads_per_ngram < 1 || p->conv_kernel < 1 ||
+		p->head_dim < 1 || p->n_heads < 1 || p->n_heads > 64) {
+		ERROR("qwen4exp: invalid PLE configuration (ngram=%d heads/gram=%d conv=%d dim=%d)",
+			  p->ngram_size, p->heads_per_ngram, p->conv_kernel, p->head_dim);
+		return ERR_FORMAT;
+	}
+	p->layers	 = xmalloc(sizeof(int32_t));
+	p->layers[0] = layers[0];
+	p->n_layers	 = 1;
+
+	const uint64_t *u64 = NULL;
+	size_t			n	= 0;
+	if (gguf_get_arr_u64(g, "qwen4exp.ple.layer_multipliers", &u64, &n) != OK ||
+		n < (size_t)p->ngram_size) {
+		ERROR("qwen4exp: missing or short ple.layer_multipliers");
+		return ERR_FORMAT;
+	}
+	p->layer_multipliers = xmalloc((size_t)p->ngram_size * sizeof(uint64_t));
+	memcpy(p->layer_multipliers, u64, (size_t)p->ngram_size * sizeof(uint64_t));
+
+	if (gguf_get_arr_u64(g, "qwen4exp.ple.head_offsets", &u64, &n) != OK ||
+		n < (size_t)p->n_heads) {
+		ERROR("qwen4exp: missing or short ple.head_offsets");
+		return ERR_FORMAT;
+	}
+	p->head_offsets = xmalloc((size_t)p->n_heads * sizeof(uint64_t));
+	memcpy(p->head_offsets, u64, (size_t)p->n_heads * sizeof(uint64_t));
+
+	if (gguf_get_arr_u64(g, "qwen4exp.ple.head_vocab_sizes", &u64, &n) != OK ||
+		n < (size_t)p->n_heads) {
+		ERROR("qwen4exp: missing or short ple.head_vocab_sizes");
+		return ERR_FORMAT;
+	}
+	p->head_vocab_sizes = xmalloc((size_t)p->n_heads * sizeof(uint64_t));
+	memcpy(p->head_vocab_sizes, u64, (size_t)p->n_heads * sizeof(uint64_t));
+	for (int h = 0; h < p->n_heads; h++) {
+		if (p->head_vocab_sizes[h] == 0 ||
+			p->head_offsets[h] + p->head_vocab_sizes[h] < p->head_offsets[h]) {
+			ERROR("qwen4exp: invalid PLE head %d range", h);
+			return ERR_FORMAT;
+		}
+		uint64_t end = p->head_offsets[h] + p->head_vocab_sizes[h];
+		if (end > p->total_rows)
+			p->total_rows = end;
+	}
+
+	if (req_i32(g, prefix, "attention.indexer.head_count", &m->qsa.n_heads) != OK ||
+		req_i32(g, prefix, "attention.indexer.key_length", &m->qsa.head_dim) != OK ||
+		req_i32(g, prefix, "attention.indexer.top_k", &m->qsa.top_k) != OK)
+		return ERR_FORMAT;
+	const int32_t *ratios;
+	size_t		   n_ratios = 0;
+	if (gguf_get_arr_i32(g, "qwen4exp.attention.compress_ratios", &ratios, &n_ratios) != OK ||
+		n_ratios < (size_t)m->n_layers) {
+		ERROR("qwen4exp: missing attention.compress_ratios");
+		return ERR_FORMAT;
+	}
+	m->qsa.kpool = 0;
+	for (size_t i = 0; i < (size_t)m->n_layers; i++) {
+		if (ratios[i] == 0)
+			continue;
+		if (m->qsa.kpool && m->qsa.kpool != ratios[i]) {
+			ERROR("qwen4exp: QSA layers disagree on compress ratio");
+			return ERR_FORMAT;
+		}
+		m->qsa.kpool = ratios[i];
+	}
+	if (m->qsa.n_heads < 1 || m->qsa.head_dim < 1 || m->qsa.top_k < 1 || m->qsa.kpool < 2 ||
+		m->qsa.top_k % m->qsa.kpool != 0) {
+		ERROR("qwen4exp: invalid QSA configuration");
+		return ERR_FORMAT;
+	}
+
+	p->history_cap = m->n_ctx > 0 ? m->n_ctx : 1;
+	p->history	   = xmalloc((size_t)p->history_cap * sizeof(int32_t));
+	for (int i = 0; i < p->history_cap; i++)
+		p->history[i] = -1;
+
+	xfree(m->layer_dims.n_kv_heads_per_layer);
+	m->layer_dims.n_kv_heads_per_layer = xcalloc((size_t)m->n_layers, sizeof(int32_t));
+
+	int32_t indexer = 0;
+	akey_i32(g, prefix, "attention.indexer.head_count", &indexer);
+	DEBUG("qwen4exp: HC count=%d rank=%d PLE ngram=%d heads=%d dim=%d layer=%d", m->kda.hc_count,
+		  m->kda.hc_low_rank, p->ngram_size, p->n_heads, p->head_dim, p->layers[0]);
+	return OK;
+}
+
 static status_code load_kda_metadata(model *m, const gguf_ctx *g, const char *prefix) {
 	int32_t				 v32;
 	float				 vf;
@@ -2489,23 +2726,34 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 		const int32_t *ffn_arr;
 		size_t		   ffn_n;
 		char		   ffn_key[64];
+		int			   qwen4_ffn = 0;
 		snprintf(ffn_key, sizeof(ffn_key), "%s.feed_forward_length", prefix);
-		if (gguf_get_arr_i32(g, ffn_key, &ffn_arr, &ffn_n) == OK && ffn_n > 0) {
-			if (ffn_n < (size_t)m->n_layers)
-				return ERR_FORMAT;
-			m->intermediate = ffn_arr[0];
-			if (!m->arch_info->has_variable_layer_dims) {
-				m->layer_dims.ffn_lengths = xmalloc((size_t)m->n_layers * sizeof(int32_t));
-				memcpy(m->layer_dims.ffn_lengths, ffn_arr, (size_t)m->n_layers * sizeof(int32_t));
+		if (m->arch == ARCH_QWEN4) {
+			if (akey_i32(g, prefix, "expert_shared_feed_forward_length", &v32) == OK ||
+				akey_i32(g, prefix, "expert_feed_forward_length", &v32) == OK) {
+				m->intermediate = v32;
+				qwen4_ffn		= 1;
 			}
-		} else if (akey_i32(g, prefix, "feed_forward_length", &v32) == OK) {
-			m->intermediate = v32;
-			DEBUG("ffn_intermediate = %d (uniform)", v32);
-		} else {
-			ERROR("model_load: missing required metadata key '%s' "
-				  "(neither array nor scalar form found)",
-				  ffn_key);
-			return ERR_FORMAT;
+		}
+		if (!qwen4_ffn) {
+			if (gguf_get_arr_i32(g, ffn_key, &ffn_arr, &ffn_n) == OK && ffn_n > 0) {
+				if (ffn_n < (size_t)m->n_layers)
+					return ERR_FORMAT;
+				m->intermediate = ffn_arr[0];
+				if (!m->arch_info->has_variable_layer_dims) {
+					m->layer_dims.ffn_lengths = xmalloc((size_t)m->n_layers * sizeof(int32_t));
+					memcpy(m->layer_dims.ffn_lengths, ffn_arr,
+						   (size_t)m->n_layers * sizeof(int32_t));
+				}
+			} else if (akey_i32(g, prefix, "feed_forward_length", &v32) == OK) {
+				m->intermediate = v32;
+				DEBUG("ffn_intermediate = %d (uniform)", v32);
+			} else {
+				ERROR("model_load: missing required metadata key '%s' "
+					  "(neither array nor scalar form found)",
+					  ffn_key);
+				return ERR_FORMAT;
+			}
 		}
 	} else {
 		if (req_i32(g, prefix, "feed_forward_length", &v32) != OK) {
@@ -2674,6 +2922,8 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 		} else if (load_hybrid_metadata(m, g, prefix) != OK) {
 			return ERR_FORMAT;
 		}
+		if (m->arch == ARCH_QWEN4 && load_qwen4_metadata(m, g, prefix) != OK)
+			return ERR_FORMAT;
 	}
 
 	return OK;
@@ -2707,7 +2957,33 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 		m->tok_embd.type	 = t->type;
 		DEBUG("token_embd type=%u (%s)", t->type, ggml_type_name(t->type));
 	}
-	{
+	if (m->ngram.n_heads > 0) {
+		const gguf_tensor *t = gguf_find_tensor(g, "per_layer_token_embd.weight");
+		if (!t || t->n_dims != 2 || t->dims[0] != (uint64_t)m->ngram.head_dim) {
+			ERROR("model_load: missing or invalid per_layer_token_embd.weight");
+			return ERR_FORMAT;
+		}
+		if (t->dims[1] > m->ngram.total_rows)
+			m->ngram.total_rows = t->dims[1];
+		m->layer_dims.per_layer_tok_embd.host_ptr = t->data;
+		m->layer_dims.per_layer_tok_embd.type	  = t->type;
+		DEBUG("qwen4 PLE table: %llu rows, type=%u (%s)", (unsigned long long)t->dims[1], t->type,
+			  ggml_type_name(t->type));
+	}
+	if (m->arch == ARCH_QWEN4) {
+		const gguf_tensor *tn = gguf_find_tensor(g, "output_hc_norm.weight");
+		const gguf_tensor *td = gguf_find_tensor(g, "output_hc_down.weight");
+		const gguf_tensor *tu = gguf_find_tensor(g, "output_hc_up.weight");
+		if (!tn || !td || !tu) {
+			ERROR("model_load: missing qwen4 output hyper-connection tensors");
+			return ERR_FORMAT;
+		}
+		m->hc_head_norm_w.host_ptr = tn->data;
+		m->hc_head_down_w.host_ptr = td->data;
+		m->hc_head_down_w.type	   = td->type;
+		m->hc_head_up_w.host_ptr   = tu->data;
+		m->hc_head_up_w.type	   = tu->type;
+	} else {
 		const gguf_tensor *t = gguf_find_tensor(g, "output_norm.weight");
 		if (!t)
 			t = gguf_find_tensor(g, "token_embd_norm.weight");
@@ -2795,27 +3071,61 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 				return st;
 		}
 
-		if (load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_norm_w,
-							  "blk.%d.attn_norm.weight", 0) != OK)
+		if (m->arch != ARCH_QWEN4 && load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_norm_w,
+													   "blk.%d.attn_norm.weight", 0) != OK)
 			return ERR_FORMAT;
 
 		if (m->arch_info->has_hyper_connections) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_fn_w,
-								  "blk.%d.hc_attn_fn.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_base_w,
-								  "blk.%d.hc_attn_base.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_scale_w,
-								  "blk.%d.hc_attn_scale.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_fn_w,
-								  "blk.%d.hc_ffn_fn.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_base_w,
-								  "blk.%d.hc_ffn_base.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_scale_w,
-								  "blk.%d.hc_ffn_scale.weight", 0) != OK)
+			if (m->arch == ARCH_QWEN4) {
+				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_norm_w,
+									  "blk.%d.hc_attn_norm.weight", 0) != OK ||
+					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_up_w,
+									  "blk.%d.hc_attn_up.weight", 1) != OK ||
+					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_down_inject_w,
+									  "blk.%d.hc_attn_down_inject.weight", 1) != OK ||
+					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_norm_w,
+									  "blk.%d.hc_ffn_norm.weight", 0) != OK ||
+					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_up_w,
+									  "blk.%d.hc_ffn_up.weight", 1) != OK ||
+					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_down_inject_w,
+									  "blk.%d.hc_ffn_down_inject.weight", 1) != OK)
+					return ERR_FORMAT;
+			} else if (load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_fn_w,
+										 "blk.%d.hc_attn_fn.weight", 0) != OK ||
+					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_base_w,
+										 "blk.%d.hc_attn_base.weight", 0) != OK ||
+					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_scale_w,
+										 "blk.%d.hc_attn_scale.weight", 0) != OK ||
+					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_fn_w,
+										 "blk.%d.hc_ffn_fn.weight", 0) != OK ||
+					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_base_w,
+										 "blk.%d.hc_ffn_base.weight", 0) != OK ||
+					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_scale_w,
+										 "blk.%d.hc_ffn_scale.weight", 0) != OK)
 				return ERR_FORMAT;
 		}
 
-		if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
+		if (m->arch == ARCH_QWEN4 && model_layer_is_recurrent(m, i)) {
+			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_qkv_w,
+								  "blk.%d.attn_qkv_gate.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_beta_w,
+								  "blk.%d.ssm_beta_alpha.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_conv1d_w,
+								  "blk.%d.ssm_conv1d.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_dt_b, "blk.%d.ssm_dt.bias",
+								  0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_a, "blk.%d.ssm_a", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_norm_w,
+								  "blk.%d.ssm_norm.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_out_w,
+								  "blk.%d.ssm_out.weight", 1) != OK)
+				return ERR_FORMAT;
+			L->wq		 = (weight_ref){0};
+			L->wk		 = (weight_ref){0};
+			L->wv		 = (weight_ref){0};
+			L->wo		 = (weight_ref){0};
+			L->has_own_v = 0;
+		} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
 			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->wq, "blk.%d.attn_q.weight", 1) !=
 					OK ||
 				load_layer_tensor(g, tname, sizeof(tname), i, &L->wk, "blk.%d.attn_k.weight", 1) !=
@@ -2987,7 +3297,22 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 								  1) != OK)
 				return ERR_FORMAT;
 		}
-		if (!m->arch_info->uses_post_attn_norm_for_ffn) {
+		if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
+			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_key_w,
+								  "blk.%d.ple_key.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_value_w,
+								  "blk.%d.ple_value.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_key_w,
+								  "blk.%d.ple_norm_key.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_query_w,
+								  "blk.%d.ple_norm_query.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_conv_w,
+								  "blk.%d.ple_norm_conv.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_conv1d_w,
+								  "blk.%d.ple_conv1d.weight", 0) != OK)
+				return ERR_FORMAT;
+		}
+		if (!m->arch_info->uses_post_attn_norm_for_ffn && m->arch != ARCH_QWEN4) {
 			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->ffn_norm_w,
 								  "blk.%d.ffn_norm.weight", 0) != OK)
 				return ERR_FORMAT;
@@ -3024,7 +3349,16 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 					}
 					L->router_bias.host_ptr = bt ? bt->data : NULL;
 				}
-				if (m->arch_info->uses_moe_softmax_router) {
+				if (m->arch == ARCH_QWEN4) {
+					char sname[128];
+					snprintf(sname, sizeof(sname), "blk.%d.ffn_gate_inp_shexp.weight", i);
+					const gguf_tensor *st	   = gguf_find_tensor(g, sname);
+					L->router_scale_w.host_ptr = st ? st->data : NULL;
+					if (!st) {
+						ERROR("model_load: missing shared-expert gate '%s'", sname);
+						return ERR_FORMAT;
+					}
+				} else if (m->arch_info->uses_moe_softmax_router) {
 					char sname[128];
 					snprintf(sname, sizeof(sname), "blk.%d.ffn_gate_inp.scale", i);
 					const gguf_tensor *st	   = gguf_find_tensor(g, sname);
@@ -3286,6 +3620,17 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 			L->post_ffn_norm_w.host_ptr = t->data;
 		}
 
+		if (m->arch == ARCH_QWEN4 && !model_layer_is_recurrent(m, i)) {
+			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_q_proj_w,
+								  "blk.%d.indexer.q_proj.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_k_proj_w,
+								  "blk.%d.indexer.k_proj.weight", 1) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_q_norm_w,
+								  "blk.%d.indexer.q_norm.weight", 0) != OK ||
+				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_k_norm_w,
+								  "blk.%d.indexer.k_norm.weight", 0) != OK)
+				return ERR_FORMAT;
+		}
 		if (m->arch_info->has_qk_norm && !model_layer_is_recurrent(m, i)) {
 			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.attn_q_norm.weight", i);
 			if (!t) {
@@ -3702,11 +4047,20 @@ void model_free(model *m) {
 				memset(&L->shexp_up_w.buf, 0, sizeof(L->shexp_up_w.buf));
 			if (m->wrefs_by_layer) {
 				weight_ref **row = &m->wrefs_by_layer[(size_t)i * WIDX_COUNT];
+				void		*seen[WIDX_COUNT];
+				int			 n_seen = 0;
 				for (int w = 0; w < WIDX_COUNT; w++) {
-					if (widx_is_model_global((weight_idx)w))
+					if (widx_is_model_global((weight_idx)w) || !row[w])
 						continue;
-					if (row[w])
-						free_weight_buf(&row[w]->buf);
+					void *handle = row[w]->buf.handle;
+					int	  dup	 = 0;
+					for (int k = 0; handle && k < n_seen; k++)
+						dup |= seen[k] == handle;
+					if (dup)
+						continue;
+					free_weight_buf(&row[w]->buf);
+					if (handle)
+						seen[n_seen++] = handle;
 				}
 			}
 			free_weight_buf(&L->qkv_w.buf);
@@ -3730,12 +4084,25 @@ void model_free(model *m) {
 			L->experts = NULL;
 			xfree(L->gate_up_fused_host);
 			L->gate_up_fused_host = NULL;
+			weight_ref *extra[]	  = {
+				&L->hc_attn_norm_w,	  &L->hc_attn_up_w,		&L->hc_attn_down_inject_w,
+				&L->hc_ffn_norm_w,	  &L->hc_ffn_up_w,		&L->hc_ffn_down_inject_w,
+				&L->ple_key_w,		  &L->ple_value_w,		&L->ple_norm_key_w,
+				&L->ple_norm_query_w, &L->ple_norm_conv_w,	&L->ple_conv1d_w,
+				&L->indexer_q_proj_w, &L->indexer_k_proj_w, &L->indexer_q_norm_w,
+				&L->indexer_k_norm_w,
+			};
+			for (size_t w = 0; w < ARRAY_LEN(extra); w++)
+				free_weight_buf(&extra[w]->buf);
 		}
 		bool output_shares_embd = m->output_w.buf.handle == m->tok_embd.buf.handle;
 		free_weight_buf(&m->tok_embd.buf);
 		free_weight_buf(&m->output_norm_w.buf);
 		if (!output_shares_embd)
 			free_weight_buf(&m->output_w.buf);
+		free_weight_buf(&m->hc_head_norm_w.buf);
+		free_weight_buf(&m->hc_head_down_w.buf);
+		free_weight_buf(&m->hc_head_up_w.buf);
 		free_weight_buf(&m->layer_dims.per_layer_tok_embd.buf);
 		free_weight_buf(&m->layer_dims.per_layer_model_proj.buf);
 		free_weight_buf(&m->layer_dims.per_layer_proj_norm_w.buf);
@@ -3754,6 +4121,14 @@ void model_free(model *m) {
 	xfree(m->layer_dims.n_kv_heads_per_layer);
 	xfree(m->hybrid.recurrent_layers);
 	m->hybrid.recurrent_layers = NULL;
+	xfree(m->ngram.layers);
+	xfree(m->ngram.layer_multipliers);
+	xfree(m->ngram.head_offsets);
+	xfree(m->ngram.head_vocab_sizes);
+	xfree(m->ngram.history);
+	xfree(m->ngram.cache_keys);
+	xfree(m->ngram.cache_rows);
+	memset(&m->ngram, 0, sizeof(m->ngram));
 	gguf_free(&m->gctx);
 	xfree(m->model_path);
 	m->model_path = NULL;

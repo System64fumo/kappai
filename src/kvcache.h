@@ -13,12 +13,36 @@ typedef struct kvcache_hybrid {
 	size_t	conv_total;
 	size_t	recurrent_total;
 	size_t	mla_latent_stride;
+	float  *ple_state;
+	size_t	ple_state_stride;
 	int		n_layers;
 	int		owns_all_kv;
 	buffer *conv_buf;
 	buffer *state_buf;
 	buffer *latent_buf;
 } kvcache_hybrid;
+
+typedef struct kvcache_qsa {
+	int		n_layers;
+	int		n_ctx;
+	int		n_pool;
+	int		n_kv_heads;
+	int		head_dim;
+	int		idx_heads;
+	int		idx_dim;
+	int		kpool;
+	float **k;
+	float **v;
+	float **pool;
+	float **acc;
+	int		max_sel;
+	int		top_blocks;
+	float  *sel_k;
+	float  *sel_v;
+	int	   *sel_pos;
+	float  *heap_score;
+	int	   *heap_idx;
+} kvcache_qsa;
 
 #define KV_MAX_MIRRORS 7
 
@@ -53,6 +77,7 @@ typedef struct kvcache {
 	int n_kv_heads_max;
 
 	kvcache_hybrid *hybrid;
+	kvcache_qsa	   *qsa;
 } kvcache;
 
 status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv_quant);

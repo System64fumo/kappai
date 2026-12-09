@@ -2028,6 +2028,43 @@ static jinja_value *filter_dictsort(eval_ctx *ctx, jinja_value *base, expr_arg *
 	return dictsort_value(base);
 }
 
+static const jinja_value *sort_key(const jinja_value *v, const char *attr) {
+	if (attr && attr[0] && v && v->type == JV_DICT)
+		return dict_get(v, attr);
+	return v;
+}
+
+static int sort_key_cmp(const jinja_value *a, const jinja_value *b, const char *attr) {
+	a = sort_key(a, attr);
+	b = sort_key(b, attr);
+	if (a && b && a->type == JV_INT && b->type == JV_INT)
+		return (a->as.integer.value > b->as.integer.value) -
+			   (a->as.integer.value < b->as.integer.value);
+	if (a && b && a->type == JV_FLOAT && b->type == JV_FLOAT)
+		return (a->as.floating.value > b->as.floating.value) -
+			   (a->as.floating.value < b->as.floating.value);
+	return strcmp(value_as_cstr(a), value_as_cstr(b));
+}
+
+static jinja_value *filter_sort(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
+	const char *attr = "";
+	for (expr_arg *a = args; a; a = a->next)
+		if (a->name && !strcmp(a->name, "attribute"))
+			attr = value_as_cstr(eval_expr(ctx, a->val));
+	if (!base || base->type != JV_LIST)
+		return base;
+	for (size_t i = 1; i < base->as.list.n; i++) {
+		jinja_value *item = base->as.list.items[i];
+		size_t		 j	  = i;
+		while (j > 0 && sort_key_cmp(base->as.list.items[j - 1], item, attr) > 0) {
+			base->as.list.items[j] = base->as.list.items[j - 1];
+			j--;
+		}
+		base->as.list.items[j] = item;
+	}
+	return base;
+}
+
 static jinja_value *filter_int(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
 	(void)ctx;
 	(void)args;
@@ -2124,23 +2161,12 @@ static const struct {
 	const char	   *name;
 	jinja_filter_fn fn;
 } k_filter_table[] = {
-	{"trim", filter_trim},
-	{"default", filter_default},
-	{"length", filter_length},
-	{"upper", filter_upper},
-	{"capitalize", filter_capitalize},
-	{"replace", filter_replace},
-	{"lower", filter_lower},
-	{"dictsort", filter_dictsort},
-	{"int", filter_int},
-	{"first", filter_first},
-	{"last", filter_last},
-	{"join", filter_join},
-	{"tojson", filter_tojson},
-	{"list", filter_passthrough},
-	{"safe", filter_passthrough},
-	{"string", filter_string},
-	{"items", filter_items},
+	{"trim", filter_trim},		  {"default", filter_default},		 {"length", filter_length},
+	{"upper", filter_upper},	  {"capitalize", filter_capitalize}, {"replace", filter_replace},
+	{"lower", filter_lower},	  {"dictsort", filter_dictsort},	 {"sort", filter_sort},
+	{"int", filter_int},		  {"first", filter_first},			 {"last", filter_last},
+	{"join", filter_join},		  {"tojson", filter_tojson},		 {"list", filter_passthrough},
+	{"safe", filter_passthrough}, {"string", filter_string},		 {"items", filter_items},
 	{"map", filter_map},
 };
 
@@ -2313,6 +2339,14 @@ static jinja_value *eval_binop(eval_ctx *ctx, expr_node *e) {
 					return jinja_int(sum);
 			}
 			return jinja_float((double)(numeric_value(a) + numeric_value(b)));
+		}
+		if (a && b && a->type == JV_LIST && b->type == JV_LIST) {
+			jinja_value *out = jinja_list();
+			for (size_t i = 0; i < a->as.list.n; i++)
+				jinja_list_append(out, a->as.list.items[i]);
+			for (size_t i = 0; i < b->as.list.n; i++)
+				jinja_list_append(out, b->as.list.items[i]);
+			return out;
 		}
 		str_builder sb;
 		sb_init(&sb);

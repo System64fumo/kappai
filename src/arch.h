@@ -16,6 +16,7 @@ typedef enum {
 	ARCH_GLM5_NEXT,
 	ARCH_QWEN3VL,
 	ARCH_QWEN3,
+	ARCH_QWEN4,
 } model_arch;
 
 typedef struct {
@@ -49,6 +50,9 @@ typedef struct {
 	bool has_attn_output_gate;
 	bool uses_post_attn_norm_for_ffn;
 	bool uses_moe_norm_topk_prob;
+	bool uses_moe_raw_router;
+	bool has_ngram_ple;
+	bool uses_gdn_sigmoid_gate;
 } arch_info;
 
 const arch_info *arch_lookup(model_arch a);

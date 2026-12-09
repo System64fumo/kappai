@@ -28,6 +28,7 @@ typedef struct config {
 	int			ctx_size;
 	int			kv_quant;
 	int			moe_cache_cap;
+	int			ngram_cache_mb;
 	int			moe_pin;
 	int			ngl;
 	int			mtp_draft;
