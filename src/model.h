@@ -315,6 +315,9 @@ status_code model_load_parse_view(model *m, const char *path, backend *bk, int u
 								  const char *repack_config, gguf_ctx *preparsed,
 								  model_gguf_view_fn view, void *view_ud);
 status_code model_probe_shape(const char *path, int *n_layers, int *n_experts, int *n_kv_layers);
+status_code model_probe_shape_gguf(const gguf_ctx *g, int *n_layers, int *n_experts,
+								   int *n_kv_layers);
+bool		model_probe_ngram(const char *path);
 status_code model_upload_weights(model *m);
 status_code model_attach_weights(model *dst, const model *src, mem_role role);
 status_code model_build_recipe(model *m);

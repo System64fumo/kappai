@@ -5,12 +5,16 @@
 #include "dialog.h"
 #include "diffusion/diffusion.h"
 #include "hcs.h"
+#include "loader/loader.h"
+#include "log.h"
+#include "model.h"
 #include "model_picker.h"
 #include "settings.h"
 #include "tts/tts.h"
 #include "ui.h"
 
 #include <string.h>
+#include <sys/stat.h>
 
 #define EDITOR_LABEL_W 18
 #define EDITOR_NAME_LABEL "Name"
@@ -21,7 +25,7 @@
 
 #define EDITOR_MULTI_MAX 32
 
-int mtp_probe(const char *path);
+int mtp_probe_gguf(const struct gguf_ctx *g);
 
 typedef struct {
 	saved_config sc;
@@ -37,6 +41,7 @@ typedef struct {
 	bool		 probe_diffusion;
 	bool		 probe_tts;
 	bool		 probe_mtp;
+	bool		 probe_ngram;
 	int			 n_layers;
 	int			 n_experts;
 	int			 n_kv_layers;
@@ -164,8 +169,11 @@ static editor_hcs_caps editor_hcs_main_caps(const editor_state *st) {
 static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 								 const field_desc *f) {
 	const char *name = tab->name;
-	if (strcmp(name, "llm") == 0)
+	if (strcmp(name, "llm") == 0) {
+		if (strcmp(f->key, "ngram_cache_mb") == 0)
+			return st->probe_ok && st->probe_ngram && !st->probe_diffusion && !st->probe_tts;
 		return !st->probe_diffusion && !st->probe_tts;
+	}
 	if (strcmp(name, "main") == 0) {
 		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitor") == 0)
 			return true;
@@ -205,6 +213,8 @@ static bool editor_tab_visible(const editor_state *st, int tab) {
 		return st->probe_diffusion;
 	if (strcmp(name, "tts") == 0)
 		return st->probe_tts;
+	if (strcmp(name, "ngram") == 0)
+		return false;
 	if (strcmp(name, "llm") == 0 || strcmp(name, "mtp") == 0)
 		return known && !st->probe_diffusion && !st->probe_tts;
 	if (strcmp(name, "sampling") == 0)
@@ -638,17 +648,82 @@ static int editor_rows(const editor_state *st, int tab) {
 	return rows;
 }
 
+typedef struct {
+	bool   valid;
+	bool   probe_ok;
+	bool   diffusion;
+	bool   tts;
+	bool   mtp;
+	bool   ngram;
+	int	   n_layers;
+	int	   n_experts;
+	int	   n_kv_layers;
+	char   path[SC_PATH_MAX];
+	off_t  size;
+	time_t mtime;
+} editor_probe_cache;
+
+static editor_probe_cache g_probe_cache;
+
+static void editor_probe_metadata(editor_state *st, const char *model) {
+	gguf_ctx g;
+	log_mute_push();
+	status_code s		= loader_load_metadata(&g, model);
+	st->probe_ok		= false;
+	st->probe_diffusion = false;
+	st->probe_tts		= false;
+	st->probe_mtp		= false;
+	st->probe_ngram		= false;
+	if (s == OK) {
+		st->probe_ok =
+			model_probe_shape_gguf(&g, &st->n_layers, &st->n_experts, &st->n_kv_layers) == OK;
+		st->probe_diffusion = diffusion_probe_gguf(&g);
+		st->probe_tts		= tts_probe_gguf(&g);
+		st->probe_mtp		= mtp_probe_gguf(&g) >= 0;
+		st->probe_ngram		= !st->probe_diffusion && !st->probe_tts &&
+							  gguf_find_tensor(&g, "per_layer_token_embd.weight") != NULL;
+		gguf_free(&g);
+	}
+	log_mute_pop();
+}
+
 static void editor_refresh_probe(editor_state *st) {
-	char model[SC_PATH_MAX];
+	char		model[SC_PATH_MAX];
+	struct stat sb;
 	tui_resolve_path(st->sc.model, model, sizeof(model));
 	if (st->probed && strcmp(st->probe_path, model) == 0)
 		return;
 	snprintf(st->probe_path, sizeof(st->probe_path), "%s", model);
-	st->probed	 = true;
-	st->probe_ok = hcs_probe_model(model, &st->n_layers, &st->n_experts, &st->n_kv_layers) == 0;
-	st->probe_diffusion = diffusion_probe(model);
-	st->probe_tts		= tts_probe(model);
-	st->probe_mtp		= mtp_probe(model) >= 0;
+	st->probed = true;
+
+	bool stat_ok = stat(model, &sb) == 0;
+	if (stat_ok && g_probe_cache.valid && strcmp(g_probe_cache.path, model) == 0 &&
+		g_probe_cache.mtime == sb.st_mtime && g_probe_cache.size == sb.st_size) {
+		st->probe_ok		= g_probe_cache.probe_ok;
+		st->probe_diffusion = g_probe_cache.diffusion;
+		st->probe_tts		= g_probe_cache.tts;
+		st->probe_mtp		= g_probe_cache.mtp;
+		st->probe_ngram		= g_probe_cache.ngram;
+		st->n_layers		= g_probe_cache.n_layers;
+		st->n_experts		= g_probe_cache.n_experts;
+		st->n_kv_layers		= g_probe_cache.n_kv_layers;
+	} else {
+		editor_probe_metadata(st, model);
+		if (stat_ok) {
+			g_probe_cache = (editor_probe_cache){.valid		  = true,
+												 .probe_ok	  = st->probe_ok,
+												 .diffusion	  = st->probe_diffusion,
+												 .tts		  = st->probe_tts,
+												 .mtp		  = st->probe_mtp,
+												 .ngram		  = st->probe_ngram,
+												 .n_layers	  = st->n_layers,
+												 .n_experts	  = st->n_experts,
+												 .n_kv_layers = st->n_kv_layers,
+												 .size		  = sb.st_size,
+												 .mtime		  = sb.st_mtime};
+			snprintf(g_probe_cache.path, sizeof(g_probe_cache.path), "%s", model);
+		}
+	}
 	editor_pools_build(st);
 	if (!editor_model_is_dense(st))
 		return;

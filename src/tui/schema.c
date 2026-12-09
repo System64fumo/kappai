@@ -142,6 +142,8 @@ static const field_desc ENGINE_FIELDS[] = {
 	S_BOOL("reasoning", "Reasoning", "allow model thinking", reasoning),
 	S_BOOL("flash_attn", "Flash attention", "flash attention kernels", flash_attn),
 	S_INT("ctx_size", "Context size", "0 = max trained limit", ctx_size, 0, INT_MAX),
+	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto",
+		  ngram_cache_mb, 0, INT_MAX),
 	S_BOOL("mmap", "mmap weights", "memory-map model weights", use_mmap),
 	S_MULTI("repack", "Repack", "select weight types to repack", repack, SC_TEXT_MAX,
 			repack_choices, true),
@@ -968,6 +970,8 @@ int sc_save(const saved_config *sc, const char *orig_name, char *err, size_t err
 
 	for (int t = 0; t < SCHEMA_TAB_COUNT; t++) {
 		const schema_tab *tab = &SCHEMA_TABS[t];
+		if (strcasecmp(tab->name, "ngram") == 0)
+			continue;
 		fprintf(fp, "[%s]\n", tab->name);
 		for (int i = 0; i < tab->n_fields; i++) {
 			const field_desc *f = &tab->fields[i];

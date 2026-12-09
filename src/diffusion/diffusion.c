@@ -28,6 +28,10 @@ static const diffusion_ops *diffusion_find_ops(const gguf_ctx *dit) {
 	return NULL;
 }
 
+bool diffusion_probe_gguf(const gguf_ctx *g) {
+	return g && diffusion_find_ops(g) != NULL;
+}
+
 static bool diffusion_probe_file(const char *path) {
 	gguf_ctx  dit;
 	log_level saved = log_get_level();
