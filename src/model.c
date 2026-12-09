@@ -689,8 +689,7 @@ static int weight_retains_host_copy(const model *m, const gguf_tensor *t) {
 	int is_ple_host = t->data == m->layer_dims.per_layer_tok_embd.host_ptr ||
 					  t->data == m->layer_dims.per_layer_model_proj.host_ptr ||
 					  t->data == m->layer_dims.per_layer_proj_norm_w.host_ptr;
-	int host_needed = !ple_device_path_possible(m) || !m->backend || !m->backend->embd_lookup;
-	return is_ple_host && host_needed;
+	return is_ple_host;
 }
 
 static status_code ensure_tensor_loaded(model *m, const void *host_ptr) {

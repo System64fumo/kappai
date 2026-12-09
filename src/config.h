@@ -42,6 +42,8 @@ typedef struct config {
 	int			expert_priorities[CONFIG_MAX_LAYER_DEVICES];
 	const char *expert_pins[CONFIG_MAX_LAYER_DEVICES];
 	int			host_priority;
+	int			tpool_spin_us;
+	int			tpool_done_spin_us;
 	unsigned	cpu_cluster_tasks[CONFIG_MAX_CPU_CLUSTERS];
 	int			n_prefill_devices;
 	char		prefill_devices[CONFIG_MAX_LAYER_DEVICES][64];

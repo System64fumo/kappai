@@ -8,6 +8,7 @@
 #include "threadpool.h"
 #include "backend/cpu/common.h"
 #include "common.h"
+#include "config.h"
 #include "log.h"
 #include "profile.h"
 
@@ -48,7 +49,8 @@ typedef struct {
 	_Atomic uint64_t total_parked_ns;
 	_Atomic uint32_t wake_seq;
 	_Atomic int		 executed;
-	char			 _pad[64];
+	_Atomic int		 parked;
+	char			 _pad[56];
 } tpool_slot;
 
 typedef struct {
@@ -81,10 +83,10 @@ typedef struct {
 	_Atomic int		 shutdown;
 	_Atomic int		 pub_gate;
 	_Atomic int		 pub_busy;
-	_Atomic int		 active_workers;
 	_Atomic int		 in_job;
 	_Atomic int		 done_waiting;
 	_Atomic uint32_t done_seq;
+	_Alignas(64) _Atomic int active_workers;
 } tpool_sync_block;
 
 struct tpool {
@@ -103,6 +105,8 @@ struct tpool {
 	int				member_cpu[TPOOL_MAX_THREADS];
 	int				n_threads;
 	int				stats_enabled;
+	int				spin_budget_ns;
+	int				done_spin_ns;
 };
 
 static _Thread_local int tpool_cur_tid	  = -1;
@@ -256,8 +260,12 @@ static int tpool_retired_pred(void *ud) {
 }
 
 static void tpool_pub_lock(tpool *pool) {
-	while (atomic_exchange_explicit(&pool->sync.pub_busy, 1, memory_order_acquire))
+	for (;;) {
+		if (!atomic_load_explicit(&pool->sync.pub_busy, memory_order_relaxed) &&
+			!atomic_exchange_explicit(&pool->sync.pub_busy, 1, memory_order_acquire))
+			return;
 		cpu_relax();
+	}
 }
 
 static void tpool_pub_unlock(tpool *pool) {
@@ -265,13 +273,14 @@ static void tpool_pub_unlock(tpool *pool) {
 }
 
 static void tpool_wake_workers(tpool *pool, uint32_t seq) {
-	atomic_store_explicit(&pool->sync.epoch, (int)seq, memory_order_release);
 #if defined(__linux__)
 	for (int i = 1; i < pool->n_threads; i++) {
 		atomic_store_explicit(&pool->slot[i].wake_seq, seq, memory_order_release);
-		syscall(SYS_futex, &pool->slot[i].wake_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+		if (atomic_load_explicit(&pool->slot[i].parked, memory_order_acquire))
+			syscall(SYS_futex, &pool->slot[i].wake_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 	}
 #else
+	atomic_store_explicit(&pool->sync.epoch, (int)seq, memory_order_release);
 	pthread_mutex_lock(&pool->wake_mtx);
 	pthread_cond_broadcast(&pool->wake_cv);
 	pthread_mutex_unlock(&pool->wake_mtx);
@@ -282,7 +291,8 @@ static uint32_t tpool_wait_wake(tpool *pool, uint32_t last_seen, int tid) {
 	uint64_t t_wait_start = time_ns();
 	uint64_t t_spin_start = t_wait_start;
 	int		 spins		  = 0;
-	int		 budget_ns	  = TPOOL_WAIT_EPOCH_SPIN_BUDGET_NS;
+	int		 budget_ns =
+		pool->spin_budget_ns > 0 ? pool->spin_budget_ns : TPOOL_WAIT_EPOCH_SPIN_BUDGET_NS;
 #if defined(__linux__)
 	_Atomic uint32_t *word = &pool->slot[tid].wake_seq;
 	for (;;) {
@@ -304,6 +314,7 @@ static uint32_t tpool_wait_wake(tpool *pool, uint32_t last_seen, int tid) {
 
 	uint64_t t_park_start = time_ns();
 	atomic_fetch_add_explicit(&pool->sync.parked_workers, 1, memory_order_relaxed);
+	atomic_store_explicit(&pool->slot[tid].parked, 1, memory_order_release);
 	for (;;) {
 		uint32_t seq = atomic_load_explicit(word, memory_order_acquire);
 		if (seq != last_seen)
@@ -314,6 +325,7 @@ static uint32_t tpool_wait_wake(tpool *pool, uint32_t last_seen, int tid) {
 		if (rc != 0 && errno != EINTR && errno != EAGAIN)
 			sched_yield();
 	}
+	atomic_store_explicit(&pool->slot[tid].parked, 0, memory_order_release);
 	atomic_fetch_sub_explicit(&pool->sync.parked_workers, 1, memory_order_relaxed);
 
 	uint64_t now = time_ns();
@@ -378,26 +390,35 @@ static void tpool_signal_done(tpool *pool) {
 #endif
 }
 
-static int tpool_executed_total(const tpool *pool) {
-	int total = 0;
-	for (int i = 0; i < pool->n_threads; i++)
-		total += atomic_load_explicit(&pool->slot[i].executed, memory_order_acquire);
+static bool tpool_slot_participates(const tpool *pool, int tid, int roster_idx, int n_workers) {
+	if (tid == 0)
+		return true;
+	int rank = pool->roster[roster_idx].rank[tid];
+	return rank >= 1 && rank <= n_workers;
+}
+
+static int tpool_executed_total(const tpool *pool, int roster_idx, int n_workers) {
+	int total = atomic_load_explicit(&pool->slot[0].executed, memory_order_acquire);
+	for (int i = 1; i < pool->n_threads; i++)
+		if (tpool_slot_participates(pool, i, roster_idx, n_workers))
+			total += atomic_load_explicit(&pool->slot[i].executed, memory_order_acquire);
 	return total;
 }
 
-static void tpool_wait_done(tpool *pool, int n_items) {
-	uint64_t t_start = time_ns();
+static void tpool_wait_done(tpool *pool, int n_items, int roster_idx, int n_workers) {
+	uint64_t  t_start = time_ns();
+	const int spin_ns = pool->done_spin_ns > 0 ? pool->done_spin_ns : TPOOL_COMPLETION_SPIN_NS;
 #if defined(__linux__)
 	for (;;) {
-		if (tpool_executed_total(pool) >= n_items)
+		if (tpool_executed_total(pool, roster_idx, n_workers) >= n_items)
 			return;
-		if (time_ns() - t_start < TPOOL_COMPLETION_SPIN_NS) {
+		if (time_ns() - t_start < (uint64_t)spin_ns) {
 			cpu_relax();
 			continue;
 		}
 		atomic_store_explicit(&pool->sync.done_waiting, 1, memory_order_seq_cst);
 		uint32_t seen = atomic_load_explicit(&pool->sync.done_seq, memory_order_acquire);
-		if (tpool_executed_total(pool) >= n_items) {
+		if (tpool_executed_total(pool, roster_idx, n_workers) >= n_items) {
 			atomic_store_explicit(&pool->sync.done_waiting, 0, memory_order_relaxed);
 			return;
 		}
@@ -409,19 +430,19 @@ static void tpool_wait_done(tpool *pool, int n_items) {
 #else
 	unsigned spins = 0;
 	for (;;) {
-		if (tpool_executed_total(pool) >= n_items)
+		if (tpool_executed_total(pool, roster_idx, n_workers) >= n_items)
 			return;
 		if (++spins % TPOOL_SPIN_CHECK_EVERY != 0) {
 			cpu_relax();
 			continue;
 		}
-		if (time_ns() - t_start < TPOOL_COMPLETION_SPIN_NS) {
+		if (time_ns() - t_start < (uint64_t)spin_ns) {
 			cpu_relax();
 			continue;
 		}
 		atomic_store_explicit(&pool->sync.done_waiting, 1, memory_order_seq_cst);
 		pthread_mutex_lock(&pool->done_mtx);
-		while (tpool_executed_total(pool) < n_items)
+		while (tpool_executed_total(pool, roster_idx, n_workers) < n_items)
 			pthread_cond_wait(&pool->done_cv, &pool->done_mtx);
 		pthread_mutex_unlock(&pool->done_mtx);
 		atomic_store_explicit(&pool->sync.done_waiting, 0, memory_order_relaxed);
@@ -437,10 +458,12 @@ static void tpool_drain_work(tpool *pool, int tid, int expected_epoch) {
 	tpool_chunk_fn fn = atomic_load_explicit(&pool->job.job_fn, memory_order_acquire);
 	if (!fn)
 		return;
-	void *ctx		= (void *)atomic_load_explicit(&pool->job.job_ctx, memory_order_acquire);
-	int	  end		= atomic_load_explicit(&pool->job.job_end, memory_order_acquire);
-	int	  min_chunk = atomic_load_explicit(&pool->job.chunk_size, memory_order_acquire);
-	int	  n_active	= atomic_load_explicit(&pool->job.n_workers, memory_order_relaxed) + 1;
+	void *ctx		 = (void *)atomic_load_explicit(&pool->job.job_ctx, memory_order_acquire);
+	int	  end		 = atomic_load_explicit(&pool->job.job_end, memory_order_acquire);
+	int	  min_chunk	 = atomic_load_explicit(&pool->job.chunk_size, memory_order_acquire);
+	int	  n_workers	 = atomic_load_explicit(&pool->job.n_workers, memory_order_relaxed);
+	int	  n_active	 = n_workers + 1;
+	int	  roster_idx = atomic_load_explicit(&pool->job.job_roster, memory_order_relaxed);
 
 	tpool_slot *s = &pool->slot[tid];
 	for (;;) {
@@ -467,7 +490,7 @@ static void tpool_drain_work(tpool *pool, int tid, int expected_epoch) {
 		tpool_run_timed(s, fn, cur, next, tid, ctx, pool->stats_enabled);
 		atomic_fetch_add_explicit(&s->executed, next - cur, memory_order_release);
 		if (atomic_load_explicit(&pool->job.end_claimed, memory_order_acquire) &&
-			tpool_executed_total(pool) >= end)
+			tpool_executed_total(pool, roster_idx, n_workers) >= end)
 			tpool_signal_done(pool);
 	}
 }
@@ -568,7 +591,10 @@ tpool *tpool_create(const tpool_member *members, int n_threads) {
 	atomic_store_explicit(&pool->job.end_claimed, 0, memory_order_relaxed);
 	atomic_store_explicit(&pool->job.job_epoch, 0, memory_order_relaxed);
 	atomic_store_explicit(&pool->job.n_workers, 0, memory_order_relaxed);
-	pool->stats_enabled = getenv("TPOOL_STATS") != NULL;
+	const config *cfg	 = config_get();
+	pool->spin_budget_ns = (cfg->tpool_spin_us > 0 ? cfg->tpool_spin_us : 20) * 1000;
+	pool->done_spin_ns	 = (cfg->tpool_done_spin_us > 0 ? cfg->tpool_done_spin_us : 20) * 1000;
+	pool->stats_enabled	 = getenv("TPOOL_STATS") != NULL;
 
 	int started = 1;
 	for (int i = 1; i < n_threads; i++) {
@@ -706,6 +732,9 @@ void tpool_parallel_for(tpool *pool, int n_items, int min_items_per_thread, tpoo
 		chunk_size = 1;
 
 	int new_epoch = atomic_load_explicit(&pool->sync.epoch, memory_order_relaxed) + 1;
+#if defined(__linux__)
+	atomic_store_explicit(&pool->sync.epoch, new_epoch, memory_order_relaxed);
+#endif
 
 	atomic_store_explicit(&pool->sync.pub_gate, new_epoch, memory_order_release);
 	atomic_store_explicit(&pool->sync.in_job, 1, memory_order_relaxed);
@@ -718,19 +747,17 @@ void tpool_parallel_for(tpool *pool, int n_items, int min_items_per_thread, tpoo
 	atomic_store_explicit(&pool->job.job_ctx, (uintptr_t)ctx, memory_order_relaxed);
 	atomic_store_explicit(&pool->job.cursor_ep, (int64_t)new_epoch << 32, memory_order_relaxed);
 	atomic_store_explicit(&pool->job.end_claimed, 0, memory_order_relaxed);
+	int n_workers = usable - 1;
 	for (int i = 0; i < pool->n_threads; i++)
-		atomic_store_explicit(&pool->slot[i].executed, 0, memory_order_relaxed);
-
-	{
-		int n_workers = usable - 1;
-		atomic_store_explicit(&pool->job.n_workers, n_workers, memory_order_relaxed);
-		atomic_store_explicit(&pool->job.job_epoch, new_epoch, memory_order_release);
-	}
+		if (tpool_slot_participates(pool, i, tpool_cur_roster, n_workers))
+			atomic_store_explicit(&pool->slot[i].executed, 0, memory_order_relaxed);
+	atomic_store_explicit(&pool->job.n_workers, n_workers, memory_order_relaxed);
+	atomic_store_explicit(&pool->job.job_epoch, new_epoch, memory_order_release);
 
 	tpool_wake_workers(pool, (uint32_t)new_epoch);
 
 	tpool_drain_work(pool, 0, new_epoch);
-	tpool_wait_done(pool, n_items);
+	tpool_wait_done(pool, n_items, tpool_cur_roster, n_workers);
 
 	atomic_store_explicit(&pool->sync.pub_gate, 0, memory_order_release);
 	atomic_store_explicit(&pool->sync.in_job, 0, memory_order_relaxed);

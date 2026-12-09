@@ -63,6 +63,7 @@ struct batch_scratch {
 	char	 *moe_pack;
 	size_t	  moe_pack_cap;
 	float_buf copy_tmp;
+	float_buf op_scratch;
 
 	buffer			  arena;
 	float_buf		  arena_host;

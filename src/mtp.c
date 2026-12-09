@@ -163,6 +163,9 @@ static void mtp_free_buffers(mtp_state *st) {
 	xfree(st->tok_buf);
 	xfree(st->queue_hid);
 	xfree(st->queue_tok);
+	xfree(st->carry_buf.p);
+	st->carry_buf.p	  = NULL;
+	st->carry_buf.cap = 0;
 	for (int i = 0; st->snapshot && i < st->snap_n; i++)
 		xfree(st->snapshot[i]);
 	xfree(st->snapshot);
@@ -526,7 +529,7 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 	bool carry		= st->has_pending && st->pending_pos == pos - 1;
 	int	 carry_pos	= pos - 1;
 	st->has_pending = false;
-	float *carry_h	= xmalloc((size_t)dim * sizeof(float));
+	float *carry_h	= float_buf_ensure_nocopy(&st->carry_buf, (size_t)dim, 64);
 	if (carry)
 		memcpy(carry_h, st->pending_hidden, (size_t)dim * sizeof(float));
 
@@ -563,11 +566,8 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 				st->tok_buf[m] = tokens[off + r + 1];
 			}
 			if (m > 0) {
-				int		 q0 = carry ? carry_pos : pos + off;
-				int32_t *nx = xmalloc((size_t)m * sizeof(int32_t));
-				memcpy(nx, st->tok_buf, (size_t)m * sizeof(int32_t));
-				status_code hs = mtp_head_run(st, c, nx, st->hid_head, m, q0, false, NULL);
-				xfree(nx);
+				int			q0 = carry ? carry_pos : pos + off;
+				status_code hs = mtp_head_run(st, c, st->tok_buf, st->hid_head, m, q0, false, NULL);
 				if (hs != OK)
 					mtp_disable(st, "head prefill failed");
 			}
@@ -586,7 +586,6 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 		context_fed_ids_append(c, tokens[i]);
 	if (status == OK && carry)
 		mtp_set_pending(st, c, carry_h, carry_pos);
-	xfree(carry_h);
 	return status == OK ? pos + n : status;
 }
 

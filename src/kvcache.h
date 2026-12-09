@@ -69,6 +69,7 @@ typedef struct kvcache {
 	size_t		  kv_transfer_cap;
 	void		 *kv_native_buf;
 	size_t		  kv_native_cap;
+	float_buf	  shift_tables;
 	kv_quant_type kv_quant;
 	bool		  is_mla;
 	backend		 *backend;

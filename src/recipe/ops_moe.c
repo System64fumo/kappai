@@ -525,17 +525,30 @@ status_code moe_router_batch(exec_ctx *ctx) {
 				   sizeof(*(ctx->bs->moe_union_order)));
 		arr_ensure((void **)&(ctx->bs->moe_union_sorted_ids), (n_union),
 				   &(ctx->bs->moe_union_sorted_ids_cap), sizeof(*(ctx->bs->moe_union_sorted_ids)));
-		arr_ensure((void **)&(ctx->bs->moe_order_pairs), (n_union), &(ctx->bs->moe_order_pairs_cap),
-				   sizeof(*(ctx->bs->moe_order_pairs)));
+		int all_single = 1;
 		for (int u = 0; u < n_union; u++)
-			ctx->bs->moe_order_pairs[u] =
-				(moe_order_pair){.cnt = ctx->bs->moe_union_count[u], .u = u};
-		qsort(ctx->bs->moe_order_pairs, (size_t)n_union, sizeof(moe_order_pair),
-			  moe_order_pair_cmp);
-		for (int i = 0; i < n_union; i++) {
-			ctx->bs->moe_union_order[i] = ctx->bs->moe_order_pairs[i].u;
-			ctx->bs->moe_union_sorted_ids[i] =
-				ctx->bs->moe_union_ids[ctx->bs->moe_order_pairs[i].u];
+			if (ctx->bs->moe_union_count[u] != 1) {
+				all_single = 0;
+				break;
+			}
+		if (all_single) {
+			for (int i = 0; i < n_union; i++) {
+				ctx->bs->moe_union_order[i]		 = i;
+				ctx->bs->moe_union_sorted_ids[i] = ctx->bs->moe_union_ids[i];
+			}
+		} else {
+			arr_ensure((void **)&(ctx->bs->moe_order_pairs), (n_union),
+					   &(ctx->bs->moe_order_pairs_cap), sizeof(*(ctx->bs->moe_order_pairs)));
+			for (int u = 0; u < n_union; u++)
+				ctx->bs->moe_order_pairs[u] =
+					(moe_order_pair){.cnt = ctx->bs->moe_union_count[u], .u = u};
+			qsort(ctx->bs->moe_order_pairs, (size_t)n_union, sizeof(moe_order_pair),
+				  moe_order_pair_cmp);
+			for (int i = 0; i < n_union; i++) {
+				ctx->bs->moe_union_order[i] = ctx->bs->moe_order_pairs[i].u;
+				ctx->bs->moe_union_sorted_ids[i] =
+					ctx->bs->moe_union_ids[ctx->bs->moe_order_pairs[i].u];
+			}
 		}
 	}
 
@@ -558,6 +571,20 @@ status_code moe_router_batch(exec_ctx *ctx) {
 	}
 	ctx->bs->moe_union_pending_n = n_union;
 	return OK;
+}
+
+static void moe_host_matmul_rows(const void *w, uint32_t wt, const float *x, float *y, int n, int k,
+								 int m) {
+	backend *host = backend_host();
+	if (m > 1 && host && host->matmul_batch) {
+		buffer wb = buffer_host_view(host, (void *)w, ggml_row_size(wt, (size_t)k) * (size_t)n);
+		buffer xb = buffer_host_view(host, (void *)x, (size_t)m * (size_t)k * sizeof(float));
+		buffer yb = buffer_host_view(host, y, (size_t)m * (size_t)n * sizeof(float));
+		if (host->matmul_batch(host, &wb, wt, &xb, &yb, n, k, m) == OK)
+			return;
+	}
+	for (int row = 0; row < m; row++)
+		host_matmul_generic(w, wt, x + (size_t)row * k, y + (size_t)row * n, n, k);
 }
 
 static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K, int I,
@@ -598,9 +625,7 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 
 		if (es->gate_up_fused) {
 			float *GU = float_buf_ensure(&bs->moe_exp_gu, (size_t)cnt * I * 2);
-			for (int c = 0; c < cnt; c++)
-				host_matmul_generic(es->gate_w, es->gate_type, X + (size_t)c * dim,
-									GU + (size_t)c * I * 2, I * 2, dim);
+			moe_host_matmul_rows(es->gate_w, es->gate_type, X, GU, I * 2, dim, cnt);
 			for (int c = 0; c < cnt; c++) {
 				st = moe_activate(backend_host(), A + (size_t)c * I, GU + (size_t)c * I * 2,
 								  GU + (size_t)c * I * 2 + I, I, es->gate_scale, es->up_scale,
@@ -611,12 +636,8 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 		} else {
 			float *G = float_buf_ensure(&bs->moe_exp_gu, (size_t)cnt * I);
 			float *U = float_buf_ensure(&bs->moe_up_scratch, (size_t)cnt * I);
-			for (int c = 0; c < cnt; c++) {
-				host_matmul_generic(es->gate_w, es->gate_type, X + (size_t)c * dim,
-									G + (size_t)c * I, I, dim);
-				host_matmul_generic(es->up_w, es->up_type, X + (size_t)c * dim, U + (size_t)c * I,
-									I, dim);
-			}
+			moe_host_matmul_rows(es->gate_w, es->gate_type, X, G, I, dim, cnt);
+			moe_host_matmul_rows(es->up_w, es->up_type, X, U, I, dim, cnt);
 			for (int c = 0; c < cnt; c++) {
 				st = moe_activate(backend_host(), A + (size_t)c * I, G + (size_t)c * I,
 								  U + (size_t)c * I, I, es->gate_scale, es->up_scale, use_gelu);
@@ -626,9 +647,7 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 		}
 
 		float *Y = bs->moe_exp_y.p;
-		for (int c = 0; c < cnt; c++)
-			host_matmul_generic(es->down_w, es->down_type, A + (size_t)c * I, Y + (size_t)c * dim,
-								dim, I);
+		moe_host_matmul_rows(es->down_w, es->down_type, A, Y, dim, I, cnt);
 
 		float ds = es->down_scale;
 		for (int c = 0; c < cnt; c++) {
@@ -934,15 +953,16 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 			if (st != ERR_UNSUPPORTED)
 				WARN("moe resident expert batch failed (st=%d) -- falling back to cpu", (int)st);
 		}
-		if (ctx->m->layers[ctx->li].experts_resident)
+		if (ctx->m->layers[ctx->li].experts_resident) {
 			moe_experts_batch_split(ctx, a, dim, K, I, use_gelu);
-		moe_experts_grouped(ctx, a, dim, K, I, use_gelu);
-		goto finish;
+			moe_experts_grouped(ctx, a, dim, K, I, use_gelu);
+			goto finish;
+		}
 	}
 
 	tpool *pool			  = model_get_pool(ctx->m);
 	int	   total_experts  = ctx->rows.n_rows * K;
-	size_t per_expert_out = (size_t)ctx->rows.n_rows * dim;
+	size_t per_expert_out = (size_t)dim;
 
 	if (pool && total_experts >= 2 &&
 		(size_t)total_experts * per_expert_out * sizeof(float) <= (size_t)256 * 1024 * 1024) {
@@ -985,10 +1005,13 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 
 		tpool_parallel_for(pool, total_experts, 1, moe_batch_expert_chunk, &job);
 
-		for (int idx = 0; idx < total_experts; idx++) {
-			const float *o = all_outs + (size_t)idx * per_expert_out;
-			for (int i = 0; i < (int)per_expert_out; i++)
-				ctx->bs->moe_out.p[i] += o[i];
+		for (int row = 0; row < ctx->rows.n_rows; row++) {
+			float *o = ctx->bs->moe_out.p + (size_t)row * dim;
+			for (int k = 0; k < K; k++) {
+				const float *e = all_outs + (size_t)(row * K + k) * dim;
+				for (int d = 0; d < dim; d++)
+					o[d] += e[d];
+			}
 		}
 	} else {
 		float *scratch =
@@ -1300,7 +1323,7 @@ static void moe_batch_expert_chunk(int begin, int end, int tid, void *ctx) {
 
 		const float *xb_row = j->xb_base + (size_t)row * j->dim;
 		float		*w		= &j->bs->moe_router_w[(size_t)row * j->top_k + k];
-		cx.out				= j->all_outs + (size_t)idx * j->per_expert_out + (size_t)row * j->dim;
+		cx.out				= j->all_outs + (size_t)idx * j->per_expert_out;
 		(void)moe_expert_exec(&cx, es, xb_row, *w, tid);
 	}
 }

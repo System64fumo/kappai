@@ -466,6 +466,11 @@ status_code op_matmul_residual(exec_ctx *ctx) {
 	int			  n	   = ctx->op->u.matmul.n;
 	int			  k	   = ctx->op->u.matmul.k;
 	profile_weight_bytes(prof, ctx->op->stage, wt, n, k);
+	if (ctx->rows.n_rows == 1 && a->matmul_residual && backend_has_cap(a, BCAP_MATMUL_RESIDUAL)) {
+		buffer *out = exec_slot(ctx, ctx->op->out);
+		st			= a->matmul_residual(a, w, wt, exec_slot(ctx, ctx->op->in[0]), out, out, n, k);
+		goto out;
+	}
 	buffer *tmp = batch_slot(ctx->bs, RECIPE_SLOT_RESID_TMP);
 	st = a->matmul_batch(a, w, wt, exec_slot(ctx, ctx->op->in[0]), tmp, n, k, ctx->rows.n_rows);
 	if (st != OK)
@@ -626,8 +631,11 @@ static status_code attention_multi_run(exec_ctx *ctx, backend *a, buffer *q_all,
 	int	  n_kv_heads_active = ctx->op->u.attention.n_kv_heads_active;
 	int	  kv_layer =
 		ctx->m->arch_info->has_variable_layer_dims ? ctx->op->u.attention.kv_layer : ctx->li;
-	attn_batch_call *calls = xmalloc((size_t)seg->n_calls * sizeof(*calls));
-	status_code		 st	   = OK;
+	size_t			 bytes	= (size_t)seg->n_calls * sizeof(attn_batch_call);
+	size_t			 floats = (bytes + sizeof(float) - 1) / sizeof(float);
+	attn_batch_call *calls =
+		(attn_batch_call *)float_buf_ensure_nocopy(&ctx->bs->op_scratch, floats, 64);
+	status_code st = OK;
 	for (int c = 0; c < seg->n_calls && st == OK; c++) {
 		kvcache *cache = exec_segment_cache(ctx, c);
 		buffer	*kb;
@@ -651,7 +659,6 @@ static status_code attention_multi_run(exec_ctx *ctx, backend *a, buffer *q_all,
 		st = a->attention_batch_multi(a, q_all, o_all, calls, seg->n_calls, n_heads, n_kv_heads,
 									  head_dim, ctx->flash_attn, scale, n_kv_heads_active,
 									  use_swa ? sliding_window : 0);
-	xfree(calls);
 	return st;
 }
 

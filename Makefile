@@ -500,7 +500,7 @@ $(BACKEND_OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(CONFIG_FILE)
 A64_QUANT_FLAGS_base    := -march=armv8-a
 A64_QUANT_FLAGS_dotprod := -march=armv8.2-a+dotprod
 A64_QUANT_FLAGS_i8mm    := -march=armv8.2-a+dotprod+i8mm
-A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve
+A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve+dotprod
 
 define a64_quant_rule
 $(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \
