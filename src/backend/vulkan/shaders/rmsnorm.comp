@@ -92,10 +92,9 @@ float block_sum(float sum) {
 	if (gl_SubgroupInvocationID == 0u)
 		partial[gl_SubgroupID] = sg;
 	barrier();
-	uint n_subgroups = (uint(gl_WorkGroupSize.x) + gl_SubgroupSize - 1u) / gl_SubgroupSize;
 	if (tid == 0u) {
 		float total = 0.0;
-		for (uint i = 0u; i < n_subgroups; i++)
+		for (uint i = 0u; i < gl_NumSubgroups; i++)
 			total += partial[i];
 		partial[0] = total;
 	}

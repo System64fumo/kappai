@@ -855,7 +855,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc0 = fma(xd, d * float(sumi) - dmin * float(summ), acc0);
+				acc0 = fma(xd, fma(d, float(sumi), -(dmin * float(summ))), acc0);
 			}
 		}
 
@@ -900,7 +900,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc1 = fma(xd, d * float(sumi) - dmin * float(summ), acc1);
+				acc1 = fma(xd, fma(d, float(sumi), -(dmin * float(summ))), acc1);
 			}
 		}
 #endif
@@ -1259,7 +1259,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc0 = fma(xd, d * float(sumi) - dmin * float(summ), acc0);
+				acc0 = fma(xd, fma(d, float(sumi), -(dmin * float(summ))), acc0);
 			}
 		}
 
@@ -1304,7 +1304,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc1 = fma(xd, d * float(sumi) - dmin * float(summ), acc1);
+				acc1 = fma(xd, fma(d, float(sumi), -(dmin * float(summ))), acc1);
 			}
 		}
 #endif
@@ -1457,7 +1457,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc = fma(xd, d * float(sumi) - dmin * float(summ), acc);
+				acc = fma(xd, fma(d, float(sumi), -(dmin * float(summ))), acc);
 			}
 		}
 		barrier();

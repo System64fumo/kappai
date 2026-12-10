@@ -88,7 +88,7 @@ void main() {
 				float a = acc[r * COLS + c];
 #ifdef HAS_MIN
 				if (pp == 0u)
-					a += mn * sx[c];
+					a = fma(mn, sx[c], a);
 #endif
 				acc[r * COLS + c] = fma(d * dx[c], float(sumi), a);
 			}
@@ -453,6 +453,9 @@ int block_sum(uint b, uint xbase, uint p) {
 
 shared float s_red[16 * MAX_SUBGROUPS];
 shared float s_part[8 * 64];
+#if defined(Q6_K)
+shared int s_q6p[8 * 64];
+#endif
 
 void main() {
 	uint tid  = gl_LocalInvocationID.x;
@@ -514,35 +517,53 @@ void main() {
 		}
 	}
 #else
-	for (uint it = tid; it < kb * PARTS; it += WG) {
-		uint bi = it / PARTS;
-		uint pp = it % PARTS;
-		for (uint r = 0u; r < ROWS; r++) {
-			uint row = min(row0 + r, n - 1u);
-			for (uint c = 0u; c < COLS; c++) {
-				uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
+	for (uint it0 = 0u; it0 < kb * PARTS; it0 += WG) {
+		uint it	 = it0 + tid;
+		bool act = it < kb * PARTS;
+		uint bi	 = act ? it / PARTS : 0u;
+		uint pp	 = act ? it % PARTS : 0u;
+		int	 parts[ROWS * COLS];
+		for (uint i = 0u; i < ROWS * COLS; i++)
+			parts[i] = 0;
+		if (act) {
+			for (uint r = 0u; r < ROWS; r++) {
+				uint row = min(row0 + r, n - 1u);
+				for (uint c = 0u; c < COLS; c++) {
+					uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
 #ifdef REPACKED
-				uint base = (row >> 3u) * kb * 1680u + bi * 1680u;
-				int	 part = block_sum_rp(base, row & 7u, xbase, pp);
+					uint base			= (row >> 3u) * kb * 1680u + bi * 1680u;
+					parts[r * COLS + c] = block_sum_rp(base, row & 7u, xbase, pp);
 #else
-				uint b	  = (row * kb + bi) * BLOCK_U16;
-				int	 part = block_sum(b, xbase, pp);
+					uint b				= (row * kb + bi) * BLOCK_U16;
+					parts[r * COLS + c] = block_sum(b, xbase, pp);
 #endif
-				part += subgroupShuffleXor(part, 1u);
-				part += subgroupShuffleXor(part, 2u);
-				part += subgroupShuffleXor(part, 4u);
-				part += subgroupShuffleXor(part, 8u);
-				if (pp != 0u)
-					continue;
-#ifdef REPACKED
-				float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
-#else
-				float d = unpackHalf2x16(wq16(b + 104u)).x;
-#endif
-				acc[r * COLS + c] =
-					fma(d * uintBitsToFloat(xq[xbase + 64u]), float(part), acc[r * COLS + c]);
+				}
 			}
 		}
+		for (uint i = 0u; i < ROWS * COLS; i++)
+			s_q6p[i * 64u + tid] = parts[i];
+		barrier();
+		if (act && pp == 0u) {
+			for (uint r = 0u; r < ROWS; r++) {
+				uint row = min(row0 + r, n - 1u);
+				for (uint c = 0u; c < COLS; c++) {
+					uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
+					int	 total = 0;
+					for (uint s = 0u; s < PARTS; s++)
+						total += s_q6p[(r * COLS + c) * 64u + tid + s];
+#ifdef REPACKED
+					uint  base = (row >> 3u) * kb * 1680u + bi * 1680u;
+					float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
+#else
+					uint  b = (row * kb + bi) * BLOCK_U16;
+					float d = unpackHalf2x16(wq16(b + 104u)).x;
+#endif
+					acc[r * COLS + c] =
+						fma(d * uintBitsToFloat(xq[xbase + 64u]), float(total), acc[r * COLS + c]);
+				}
+			}
+		}
+		barrier();
 	}
 
 #endif
