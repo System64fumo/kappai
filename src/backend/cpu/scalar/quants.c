@@ -579,13 +579,12 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		break;
 	}
 
-	size_t row_stride = ggml_row_size(w_type, k);
-	float *row_buf	  = xmalloc((size_t)k * sizeof(float));
+	float *row_buf = xmalloc((size_t)k * sizeof(float));
 	memset(row_buf, 0, (size_t)k * sizeof(float));
 
 	for (int i = 0; i < n; i++) {
-		const uint8_t *row = (const uint8_t *)w + ((size_t)i * row_stride);
-		dequant_row_dispatch(w_type, row, k, row_buf);
+		if (dequant_row_any(w_type, w, i, k, row_buf) != OK)
+			memset(row_buf, 0, (size_t)k * sizeof(float));
 		y[i] = dot_f32(row_buf, x, k);
 	}
 	xfree(row_buf);

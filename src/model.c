@@ -983,10 +983,10 @@ static status_code dequant_base_row(void *ctx, uint32_t type, const void *src, i
 	return dq->dequant_row(dq, type, src, n_elems, dst);
 }
 
-static void dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *type,
-								  size_t row_len, size_t n_rows) {
+static status_code dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *type,
+										 size_t row_len, size_t n_rows) {
 	if (*type == GGML_TYPE_F32)
-		return;
+		return OK;
 	backend *dq = (backend *)dev;
 	if (!dq || !dq->dequant_row) {
 		backend_report_host_fallback(dev, "weight_dequant", HFB_WEIGHT_TYPE,
@@ -996,20 +996,26 @@ static void dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *
 		dq = backend_host();
 	}
 	if (!dq || !dq->dequant_row)
-		return;
+		return ERR_UNSUPPORTED;
 	size_t		   row_bytes = ggml_row_size(*type, row_len);
 	float		  *f32_buf	 = xmalloc(n_rows * row_len * sizeof(float));
 	const uint8_t *src		 = *w;
 	for (size_t r = 0; r < n_rows; r++) {
+		status_code s;
 		if (repack_supported(*type))
-			repack_row_f32(dq, dequant_base_row, *type, *w, (int)r, (int)row_len,
-						   f32_buf + (r * row_len));
+			s = repack_row_f32(dq, dequant_base_row, *type, *w, (int)r, (int)row_len,
+							   f32_buf + (r * row_len));
 		else
-			dq->dequant_row(dq, *type, src + (r * row_bytes), (int)row_len,
-							f32_buf + (r * row_len));
+			s = dq->dequant_row(dq, *type, src + (r * row_bytes), (int)row_len,
+								f32_buf + (r * row_len));
+		if (s != OK) {
+			xfree(f32_buf);
+			return s;
+		}
 	}
 	*w	  = f32_buf;
 	*type = GGML_TYPE_F32;
+	return OK;
 }
 
 static int dequant_ref_to_host_f32(model *m, weight_ref *ref, size_t row_len, size_t n_rows,
@@ -1022,8 +1028,8 @@ static int dequant_ref_to_host_f32(model *m, weight_ref *ref, size_t row_len, si
 		void *copy = xmalloc(bytes);
 		memcpy(copy, orig, bytes);
 		ref->host_ptr = copy;
-	} else {
-		dequant_weight_to_f32(dev, &ref->host_ptr, &ref->type, row_len, n_rows);
+	} else if (dequant_weight_to_f32(dev, &ref->host_ptr, &ref->type, row_len, n_rows) != OK) {
+		return 0;
 	}
 	release_original_weight_data(m, orig, bytes);
 	return 1;
@@ -1276,9 +1282,11 @@ static status_code upload_one_to(model *m, weight_ref *ref, uint32_t wtype, int 
 			ref->host_ptr	  = NULL;
 			return OK;
 		}
-		const void *orig = ref->host_ptr;
-		dequant_weight_to_f32(target, &ref->host_ptr, &ref->type, ref->dequant_cols,
-							  ref->dequant_rows);
+		const void *orig	   = ref->host_ptr;
+		status_code ds_dequant = dequant_weight_to_f32(target, &ref->host_ptr, &ref->type,
+													   ref->dequant_cols, ref->dequant_rows);
+		if (ds_dequant != OK)
+			return ds_dequant;
 		release_original_weight_data(m, orig, bytes);
 	}
 	return upload_tensor_to(m, ref->host_ptr, ref->type, ndims, d0, d1, wc, target, &ref->buf, 0);

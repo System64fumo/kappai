@@ -304,6 +304,8 @@ void dequant_bf16_row(const void *src, int n, float *dst);
 
 void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *dst);
 
+status_code dequant_row_any(uint32_t type, const void *base, int row, int k, float *dst);
+
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
 float rmsnorm_sum_sq(const float *x, int n);
