@@ -56,20 +56,20 @@ float k_partial(uint row, int lane, int pairs, uint q_base) {
 	if (pc.kv_q8 == 0) {
 		uint wb = row >> 1u;
 		for (int d = lane; d < hd; d += LANES) {
-			vec2 kv = unpackHalf2x16(kcache[wb + uint(d >> 1)]);
+			vec2  kv = unpackHalf2x16(kcache[wb + uint(d >> 1)]);
 			float kd = (d & 1) != 0 ? kv.y : kv.x;
 			a		 = fma(kd, q[q_base + uint(d)], a);
 		}
 		return a;
 	}
 	for (int d = lane; d < hd; d += LANES) {
-		int	  b	 = d / 32;
-		int	  o	 = d % 32;
+		int	  b	   = d / 32;
+		int	  o	   = d % 32;
 		uint  soff = row + uint(b) * 34u;
-		uint  w	 = kcache[soff >> 2u];
-		float s	 = unpackHalf2x16((w >> ((soff & 2u) * 8u)) & 0xFFFFu).x;
-		uint  wb = kcache[(soff + 2u + uint(o)) >> 2u];
-		int	  qv = int((wb >> (((soff + 2u + uint(o)) & 3u) * 8u)) & 0xFFu);
+		uint  w	   = kcache[soff >> 2u];
+		float s	   = unpackHalf2x16((w >> ((soff & 2u) * 8u)) & 0xFFFFu).x;
+		uint  wb   = kcache[(soff + 2u + uint(o)) >> 2u];
+		int	  qv   = int((wb >> (((soff + 2u + uint(o)) & 3u) * 8u)) & 0xFFu);
 		if (qv > 127)
 			qv -= 256;
 		a = fma(s * float(qv), q[q_base + uint(d)], a);
@@ -128,16 +128,16 @@ void main() {
 		int			  tok	= t0 + int(tid);
 		precise float score = neg_inf;
 		if (tok < t_end) {
-			float p0 = partial[0 * (WG + 1) + int(tid)];
-			float p1 = partial[1 * (WG + 1) + int(tid)];
-			float p2 = partial[2 * (WG + 1) + int(tid)];
-			float p3 = partial[3 * (WG + 1) + int(tid)];
-			float p4 = partial[4 * (WG + 1) + int(tid)];
-			float p5 = partial[5 * (WG + 1) + int(tid)];
-			float p6 = partial[6 * (WG + 1) + int(tid)];
-			float p7 = partial[7 * (WG + 1) + int(tid)];
-			precise float s = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-			score			= s * pc.scale;
+			float		  p0 = partial[0 * (WG + 1) + int(tid)];
+			float		  p1 = partial[1 * (WG + 1) + int(tid)];
+			float		  p2 = partial[2 * (WG + 1) + int(tid)];
+			float		  p3 = partial[3 * (WG + 1) + int(tid)];
+			float		  p4 = partial[4 * (WG + 1) + int(tid)];
+			float		  p5 = partial[5 * (WG + 1) + int(tid)];
+			float		  p6 = partial[6 * (WG + 1) + int(tid)];
+			float		  p7 = partial[7 * (WG + 1) + int(tid)];
+			precise float s	 = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+			score			 = s * pc.scale;
 		}
 		s_tile[tid] = score;
 		barrier();

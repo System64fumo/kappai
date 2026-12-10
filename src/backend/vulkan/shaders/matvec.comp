@@ -204,6 +204,12 @@ struct xpart {
 	int	  sum_hi;
 };
 
+struct qpart {
+	int	 sumi;
+	int	 summ;
+	vec2 dm;
+};
+
 int dot4(uvec4 w, uvec4 x) {
 	return dot2(w.x, w.y, x.x, x.y) + dot2(w.z, w.w, x.z, x.w);
 }
@@ -256,7 +262,7 @@ void scale_min(uvec3 s, uint g, out int sc0, out int sc1, out int mn0, out int m
 	mn1 = int(mns >> 8u);
 }
 
-float block_part(uint row, uint bi, uint part, xpart xp) {
+qpart block_part(uint row, uint bi, uint part, xpart xp) {
 	uint g = part >> 1u;
 #ifdef REPACKED
 #ifdef Q5_K
@@ -306,10 +312,9 @@ float block_part(uint row, uint bi, uint part, xpart xp) {
 #else
 	scale_min(hdr.yzw, g, s0, s1, m0, m1);
 #endif
-	int	 sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
-	int	 summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
-	vec2 dm	  = unpackHalf2x16(hdr.x);
-	return xp.d * (dm.x * float(sumi) - dm.y * float(summ));
+	int sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
+	int summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
+	return qpart(sumi, summ, unpackHalf2x16(hdr.x));
 }
 #if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
 #define HDR_MAX_KB 32u
@@ -318,7 +323,7 @@ shared uint s_hdr_q4k[HDR_MAX_ROWS * HDR_MAX_KB * 5u];
 #endif
 
 #if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
-float block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp) {
+qpart block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp) {
 	uint  g	   = part >> 1u;
 	uint  r	   = row & 7u;
 	uint  si   = (lr * uint(pc.kb) + bi) * 5u;
@@ -330,10 +335,9 @@ float block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp) {
 	uvec4 h	   = (q >> 4u) & 0x0F0F0F0Fu;
 	int	  s0, s1, m0, m1;
 	scale_min(hdr.yzw, g, s0, s1, m0, m1);
-	int	 sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
-	int	 summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
-	vec2 dm	  = unpackHalf2x16(hdr.x);
-	return xp.d * (dm.x * float(sumi) - dm.y * float(summ));
+	int sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
+	int summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
+	return qpart(sumi, summ, unpackHalf2x16(hdr.x));
 }
 #endif
 
@@ -454,7 +458,15 @@ int block_sum(uint b, uint xbase, uint p) {
 shared float s_red[16 * MAX_SUBGROUPS];
 shared float s_part[8 * 64];
 #if defined(Q6_K)
-shared int s_q6p[8 * 64];
+shared int	 s_q6p[8 * 64];
+shared float s_q6_dm[8 * 8];
+shared float s_q6_xd[4 * 8];
+#endif
+#if defined(Q4_K) || defined(Q5_K)
+shared int	 s_qk_i[8 * 64];
+shared int	 s_qk_m[8 * 64];
+shared vec2	 s_qk_dm[8 * 8];
+shared float s_qk_xd[4 * 8];
 #endif
 
 void main() {
@@ -498,24 +510,89 @@ void main() {
 	for (uint c = 0u; c < COLS; c++)
 		xcol[c] = min(col0 + c, m - 1u) * kb;
 
-	for (uint it = tid; it < kb * PARTS; it += WG) {
-		uint  bi = it / PARTS;
-		uint  pp = it % PARTS;
-		xpart xp[COLS];
-		for (uint c = 0u; c < COLS; c++)
-			xp[c] = load_xpart(xcol[c] + bi, pp >> 1u, pp & 1u);
-		for (uint r = 0u; r < ROWS; r++) {
-			uint row = min(row0 + r, n - 1u);
+	for (uint it0 = 0u; it0 < kb * PARTS; it0 += WG) {
+		uint  it  = it0 + tid;
+		bool  act = it < kb * PARTS;
+		uint  bi  = act ? it / PARTS : 0u;
+		uint  pp  = act ? it % PARTS : 0u;
+		int	  pi[ROWS * COLS];
+		int	  pm[ROWS * COLS];
+		vec2  dmv[ROWS];
+		float xd[COLS];
+		for (uint i = 0u; i < ROWS * COLS; i++) {
+			pi[i] = 0;
+			pm[i] = 0;
+		}
+		if (act) {
+			xpart xp[COLS];
 			for (uint c = 0u; c < COLS; c++) {
+				xp[c] = load_xpart(xcol[c] + bi, pp >> 1u, pp & 1u);
+				xd[c] = xp[c].d;
+			}
+			for (uint r = 0u; r < ROWS; r++) {
+				uint row = min(row0 + r, n - 1u);
+				for (uint c = 0u; c < COLS; c++) {
+					qpart qp;
 #if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
-				if (hdr_cached)
-					acc[r * COLS + c] += block_part_q4k_cached(row, r, bi, pp, xp[c]);
-				else
+					if (hdr_cached)
+						qp = block_part_q4k_cached(row, r, bi, pp, xp[c]);
+					else
 #endif
-					acc[r * COLS + c] += block_part(row, bi, pp, xp[c]);
+						qp = block_part(row, bi, pp, xp[c]);
+					pi[r * COLS + c] = qp.sumi;
+					pm[r * COLS + c] = qp.summ;
+					dmv[r]			 = qp.dm;
+				}
 			}
 		}
+		if (act && pp == 0u) {
+			uint g = tid / PARTS;
+			for (uint r = 0u; r < ROWS; r++)
+				s_qk_dm[r * 8u + g] = dmv[r];
+			for (uint c = 0u; c < COLS; c++)
+				s_qk_xd[c * 8u + g] = xd[c];
+		}
+		for (uint i = 0u; i < ROWS * COLS; i++) {
+			s_qk_i[i * 64u + tid] = pi[i];
+			s_qk_m[i * 64u + tid] = pm[i];
+		}
+		barrier();
+		if (tid < ROWS * COLS) {
+			uint r		 = tid / COLS;
+			uint c		 = tid % COLS;
+			uint bi_base = it0 / PARTS;
+			for (uint g = 0u; g < WG / PARTS; g++) {
+				if (bi_base + g >= kb)
+					break;
+				int sumi = 0, summ = 0;
+				for (uint s = 0u; s < PARTS; s++) {
+					uint si = (r * COLS + c) * 64u + g * PARTS + s;
+					sumi += s_qk_i[si];
+					summ += s_qk_m[si];
+				}
+				vec2  dmv2		  = s_qk_dm[r * 8u + g];
+				float inner		  = fma(dmv2.x, float(sumi), -(dmv2.y * float(summ)));
+				acc[r * COLS + c] = fma(s_qk_xd[c * 8u + g], inner, acc[r * COLS + c]);
+			}
+		}
+		barrier();
 	}
+	if (tid < ROWS * COLS) {
+		uint r	 = tid / COLS;
+		uint c	 = tid % COLS;
+		uint row = row0 + r;
+		uint col = col0 + c;
+		if (row < n && col < m) {
+			uint yi = col * n + row;
+			if (pc.res_mode == 1)
+				y[yi] = acc[tid] + res[row];
+			else if (pc.res_mode == 2)
+				y[yi] += acc[tid];
+			else
+				y[yi] = acc[tid];
+		}
+	}
+	return;
 #else
 	for (uint it0 = 0u; it0 < kb * PARTS; it0 += WG) {
 		uint it	 = it0 + tid;
@@ -539,32 +616,60 @@ void main() {
 #endif
 				}
 			}
+			if (pp == 0u) {
+				uint g = tid / PARTS;
+				for (uint r = 0u; r < ROWS; r++) {
+					uint row = min(row0 + r, n - 1u);
+#ifdef REPACKED
+					uint base = (row >> 3u) * kb * 1680u + bi * 1680u;
+					s_q6_dm[r * 8u + g] =
+						unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
+#else
+					uint b				= (row * kb + bi) * BLOCK_U16;
+					s_q6_dm[r * 8u + g] = unpackHalf2x16(wq16(b + 104u)).x;
+#endif
+				}
+				for (uint c = 0u; c < COLS; c++) {
+					uint xbase			= (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
+					s_q6_xd[c * 8u + g] = uintBitsToFloat(xq[xbase + 64u]);
+				}
+			}
 		}
 		for (uint i = 0u; i < ROWS * COLS; i++)
 			s_q6p[i * 64u + tid] = parts[i];
 		barrier();
-		if (act && pp == 0u) {
-			for (uint r = 0u; r < ROWS; r++) {
-				uint row = min(row0 + r, n - 1u);
-				for (uint c = 0u; c < COLS; c++) {
-					uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
-					int	 total = 0;
-					for (uint s = 0u; s < PARTS; s++)
-						total += s_q6p[(r * COLS + c) * 64u + tid + s];
-#ifdef REPACKED
-					uint  base = (row >> 3u) * kb * 1680u + bi * 1680u;
-					float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
-#else
-					uint  b = (row * kb + bi) * BLOCK_U16;
-					float d = unpackHalf2x16(wq16(b + 104u)).x;
-#endif
-					acc[r * COLS + c] =
-						fma(d * uintBitsToFloat(xq[xbase + 64u]), float(total), acc[r * COLS + c]);
-				}
+		if (tid < ROWS * COLS) {
+			uint r		 = tid / COLS;
+			uint c		 = tid % COLS;
+			uint bi_base = it0 / PARTS;
+			for (uint g = 0u; g < WG / PARTS; g++) {
+				if (bi_base + g >= kb)
+					break;
+				int total = 0;
+				for (uint s = 0u; s < PARTS; s++)
+					total += s_q6p[(r * COLS + c) * 64u + g * PARTS + s];
+				acc[r * COLS + c] =
+					fma(s_q6_dm[r * 8u + g] * s_q6_xd[c * 8u + g], float(total), acc[r * COLS + c]);
 			}
 		}
 		barrier();
 	}
+	if (tid < ROWS * COLS) {
+		uint r	 = tid / COLS;
+		uint c	 = tid % COLS;
+		uint row = row0 + r;
+		uint col = col0 + c;
+		if (row < n && col < m) {
+			uint yi = col * n + row;
+			if (pc.res_mode == 1)
+				y[yi] = acc[tid] + res[row];
+			else if (pc.res_mode == 2)
+				y[yi] += acc[tid];
+			else
+				y[yi] = acc[tid];
+		}
+	}
+	return;
 
 #endif
 
