@@ -115,7 +115,45 @@ void dequant32(int type, uint b) {
 }
 
 void dequant256(int type, uint b) {
-	if (type == GTYPE_Q4_K) {
+	if (type == GTYPE_Q3_K) {
+		const float d_all = rd_f16(b + 108u);
+		uint		aux[4];
+		aux[0]			  = rd_u32(b + 96u);
+		aux[1]			  = rd_u32(b + 100u);
+		aux[2]			  = rd_u32(b + 104u);
+		aux[3]			  = 0u;
+		const uint kmask1 = 0x03030303u;
+		const uint kmask2 = 0x0f0f0f0fu;
+		uint	   tmp	  = aux[2];
+		aux[2]			  = ((aux[0] >> 4u) & kmask2) | (((tmp >> 4u) & kmask1) << 4u);
+		aux[3]			  = ((aux[1] >> 4u) & kmask2) | (((tmp >> 6u) & kmask1) << 4u);
+		aux[0]			  = (aux[0] & kmask2) | (((tmp >> 0u) & kmask1) << 4u);
+		aux[1]			  = (aux[1] & kmask2) | (((tmp >> 2u) & kmask1) << 4u);
+		int	 is			  = 0;
+		uint m			  = 1u;
+		uint qoff		  = 32u;
+		int	 y			  = 0;
+		for (int n = 0; n < 256; n += 128) {
+			int shift = 0;
+			for (int j = 0; j < 4; j++) {
+				for (int part = 0; part < 2; part++) {
+					int sc = int((aux[is >> 2] >> uint(8 * (is & 3))) & 0xFFu);
+					if (sc >= 128)
+						sc -= 256;
+					is++;
+					float dl = d_all * float(sc - 32);
+					for (int l = 0; l < 16; l++) {
+						uint qv	  = (rd_u8(b + qoff + uint(part * 16 + l)) >> uint(shift)) & 3u;
+						uint hv	  = (rd_u8(b + uint(part * 16 + l)) & m) != 0u ? 0u : 4u;
+						ybuf[y++] = dl * (float(int(qv)) - float(int(hv)));
+					}
+				}
+				shift += 2;
+				m <<= 1u;
+			}
+			qoff += 32u;
+		}
+	} else if (type == GTYPE_Q4_K) {
 		const float d  = rd_f16(b);
 		const float mn = rd_f16(b + 2u);
 		uint		q  = b + 16u;
