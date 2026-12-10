@@ -87,20 +87,6 @@ shared float partial[256];
 
 float block_sum(float sum) {
 	uint tid = gl_LocalInvocationID.x;
-#ifdef USE_SUBGROUP
-	float sg = subgroupAdd(sum);
-	if (gl_SubgroupInvocationID == 0u)
-		partial[gl_SubgroupID] = sg;
-	barrier();
-	if (tid == 0u) {
-		float total = 0.0;
-		for (uint i = 0u; i < gl_NumSubgroups; i++)
-			total += partial[i];
-		partial[0] = total;
-	}
-	barrier();
-	return partial[0];
-#else
 	barrier();
 	partial[tid] = sum;
 	barrier();
@@ -110,7 +96,6 @@ float block_sum(float sum) {
 		barrier();
 	}
 	return partial[0];
-#endif
 }
 
 void main() {
