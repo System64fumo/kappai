@@ -691,6 +691,9 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	case GGML_TYPE_IQ3_XXS_REPACKED:
 	case GGML_TYPE_IQ2_XXS_REPACKED:
 	case GGML_TYPE_IQ2_S_REPACKED:
+	case GGML_TYPE_Q4_K_REPACKED:
+	case GGML_TYPE_Q5_K_REPACKED:
+	case GGML_TYPE_Q6_K_REPACKED:
 	case GGML_TYPE_IQ3_S:
 	case GGML_TYPE_IQ3_S_REPACKED: {
 		static _Thread_local quant_scratch qs = {NULL, 0};
@@ -792,7 +795,6 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		break;
 	}
 
-	size_t						row_stride	= ggml_row_size(w_type, k);
 	static _Thread_local float *row_buf		= NULL;
 	static _Thread_local size_t row_buf_cap = 0;
 	if (!row_buf || (size_t)k > row_buf_cap) {
@@ -802,8 +804,8 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	}
 
 	for (int i = 0; i < n; i++) {
-		const uint8_t *row = (const uint8_t *)w + ((size_t)i * row_stride);
-		dequant_row_dispatch(w_type, row, k, row_buf);
+		if (dequant_row_any(w_type, w, i, k, row_buf) != OK)
+			memset(row_buf, 0, (size_t)k * sizeof(float));
 		y[i] = dot_f32(row_buf, x, k);
 	}
 }

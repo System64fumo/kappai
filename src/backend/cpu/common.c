@@ -868,6 +868,14 @@ static status_code dequant_dispatch_blocks(void *ctx, uint32_t type, const void 
 	return OK;
 }
 
+status_code dequant_row_any(uint32_t type, const void *base, int row, int k, float *dst) {
+	if (repack_supported(type))
+		return repack_row_f32(NULL, dequant_dispatch_blocks, type, base, row, k, dst);
+	dequant_row_dispatch(type, (const uint8_t *)base + (size_t)row * ggml_row_size(type, k), k,
+						 dst);
+	return OK;
+}
+
 void quant_scratch_ensure(quant_scratch *qs, size_t need) {
 	if (qs->q8_buf_elems < need) {
 		xfree(qs->q8_buf);
