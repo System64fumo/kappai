@@ -32,7 +32,7 @@ static model_recipe *build_glm_dsa_recipe(const model *m) {
 		OP_EMIT(&e, mk_mla_qkv_proj_fused(RECIPE_SLOT_XB, RECIPE_SLOT_Q, q_b_rows, dim));
 
 		OP_EMIT(&e, mk_attention_mla(RECIPE_SLOT_Q, RECIPE_SLOT_XB2, n_heads, qk_head, n_ctx,
-									 1.0f / sqrtf((float)qk_head)));
+									 qk_head > 0 ? 1.0f / sqrtf((float)qk_head) : 1.0f));
 
 		if (backend_has_cap(m->backend, BCAP_MATMUL_RESIDUAL)) {
 			OP_EMIT(&e, mk_matmul_residual(RECIPE_SLOT_XB2, RECIPE_SLOT_X, RECIPE_SLOT_X, WIDX_WO,
