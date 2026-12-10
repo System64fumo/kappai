@@ -3190,7 +3190,39 @@ static inline float x86_cvt_bf16(uint16_t h) {
 	void matmul_##SUF##_f32(const void *restrict w, const float *restrict x, float *restrict y,    \
 							int n, int k) {                                                        \
 		const uint16_t *Wb = w;                                                                    \
-		for (int i = 0; i < n; i++) {                                                              \
+		int				i  = 0;                                                                    \
+		for (; i + 4 <= n; i += 4) {                                                               \
+			const uint16_t *r0	  = Wb + ((size_t)(i + 0) * k);                                    \
+			const uint16_t *r1	  = Wb + ((size_t)(i + 1) * k);                                    \
+			const uint16_t *r2	  = Wb + ((size_t)(i + 2) * k);                                    \
+			const uint16_t *r3	  = Wb + ((size_t)(i + 3) * k);                                    \
+			__m256			a00	  = _mm256_setzero_ps();                                           \
+			__m256			a01	  = _mm256_setzero_ps();                                           \
+			__m256			a10	  = _mm256_setzero_ps();                                           \
+			__m256			a11	  = _mm256_setzero_ps();                                           \
+			__m256			a20	  = _mm256_setzero_ps();                                           \
+			__m256			a21	  = _mm256_setzero_ps();                                           \
+			__m256			a30	  = _mm256_setzero_ps();                                           \
+			__m256			a31	  = _mm256_setzero_ps();                                           \
+			int				j	  = 0;                                                             \
+			for (; j + 16 <= k; j += 16) {                                                         \
+				__m256 x0 = _mm256_loadu_ps(x + j);                                                \
+				__m256 x1 = _mm256_loadu_ps(x + j + 8);                                            \
+				a00		  = _mm256_fmadd_ps(x0, x86_load_##SUF##x8(r0 + j), a00);                  \
+				a01		  = _mm256_fmadd_ps(x1, x86_load_##SUF##x8(r0 + j + 8), a01);              \
+				a10		  = _mm256_fmadd_ps(x0, x86_load_##SUF##x8(r1 + j), a10);                  \
+				a11		  = _mm256_fmadd_ps(x1, x86_load_##SUF##x8(r1 + j + 8), a11);              \
+				a20		  = _mm256_fmadd_ps(x0, x86_load_##SUF##x8(r2 + j), a20);                  \
+				a21		  = _mm256_fmadd_ps(x1, x86_load_##SUF##x8(r2 + j + 8), a21);              \
+				a30		  = _mm256_fmadd_ps(x0, x86_load_##SUF##x8(r3 + j), a30);                  \
+				a31		  = _mm256_fmadd_ps(x1, x86_load_##SUF##x8(r3 + j + 8), a31);              \
+			}                                                                                      \
+			y[i + 0] = x86_half_##SUF##_finish(a00, a01, x, r0, j, k);                             \
+			y[i + 1] = x86_half_##SUF##_finish(a10, a11, x, r1, j, k);                             \
+			y[i + 2] = x86_half_##SUF##_finish(a20, a21, x, r2, j, k);                             \
+			y[i + 3] = x86_half_##SUF##_finish(a30, a31, x, r3, j, k);                             \
+		}                                                                                          \
+		for (; i < n; i++) {                                                                       \
 			const uint16_t *row	 = Wb + ((size_t)i * k);                                           \
 			__m256			acc0 = _mm256_setzero_ps();                                            \
 			__m256			acc1 = _mm256_setzero_ps();                                            \
