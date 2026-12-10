@@ -63,17 +63,6 @@ layout(constant_id = 5) const int LOCAL_SIZE_X	  = 64;
 #define W_CONV(a) bf16_to_float(a)
 #endif
 
-#if defined(W_F32)
-float w_step(uint p, vec4 xv) {
-	return w[p] * xv.x + w[p + 1u] * xv.y + w[p + 2u] * xv.z + w[p + 3u] * xv.w;
-}
-#else
-float w_step(uint p, vec4 xv0, vec4 xv1) {
-	return dot(W_CONV2(w[p]), xv0.xy) + dot(W_CONV2(w[p + 1u]), xv0.zw) +
-		   dot(W_CONV2(w[p + 2u]), xv1.xy) + dot(W_CONV2(w[p + 3u]), xv1.zw);
-}
-#endif
-
 const int VBLK		= W_VEC_LEN * LANES_PER_ROW;
 const int RED_SLOTS = LOCAL_SIZE_X * M_PER_WG * ROWS_PER_THREAD;
 
@@ -127,21 +116,29 @@ void main() {
 
 		if (vec_ok) {
 			for (int jb = lane * W_VEC_LEN; jb < tile_len; jb += VBLK) {
-				for (int mr = 0; mr < rows_here; ++mr) {
-					const vec4 xv0 = vec4(x_shared[mr][jb], x_shared[mr][jb + 1],
-										  x_shared[mr][jb + 2], x_shared[mr][jb + 3]);
-#if !defined(W_F32)
-					const vec4 xv1 = vec4(x_shared[mr][jb + 4], x_shared[mr][jb + 5],
-										  x_shared[mr][jb + 6], x_shared[mr][jb + 7]);
-#endif
-					for (int r = 0; r < ROWS_PER_THREAD; ++r) {
-						const uint p = row_off[r] + uint((tile_off + jb) / W_WPW);
+				for (int r = 0; r < ROWS_PER_THREAD; ++r) {
+					const uint p = row_off[r] + uint((tile_off + jb) / W_WPW);
 #if defined(W_F32)
-						acc[mr][r] += w_step(p, xv0);
-#else
-						acc[mr][r] += w_step(p, xv0, xv1);
-#endif
+					const vec4 wv = vec4(w[p], w[p + 1u], w[p + 2u], w[p + 3u]);
+					for (int mr = 0; mr < rows_here; ++mr) {
+						const vec4 xv0 = vec4(x_shared[mr][jb], x_shared[mr][jb + 1],
+											  x_shared[mr][jb + 2], x_shared[mr][jb + 3]);
+						acc[mr][r] += dot(wv, xv0);
 					}
+#else
+					const vec2 w0 = W_CONV2(w[p]);
+					const vec2 w1 = W_CONV2(w[p + 1u]);
+					const vec2 w2 = W_CONV2(w[p + 2u]);
+					const vec2 w3 = W_CONV2(w[p + 3u]);
+					for (int mr = 0; mr < rows_here; ++mr) {
+						const vec4 xv0 = vec4(x_shared[mr][jb], x_shared[mr][jb + 1],
+											  x_shared[mr][jb + 2], x_shared[mr][jb + 3]);
+						const vec4 xv1 = vec4(x_shared[mr][jb + 4], x_shared[mr][jb + 5],
+											  x_shared[mr][jb + 6], x_shared[mr][jb + 7]);
+						acc[mr][r] += dot(w0, xv0.xy) + dot(w1, xv0.zw) + dot(w2, xv1.xy) +
+									  dot(w3, xv1.zw);
+					}
+#endif
 				}
 			}
 		} else {
