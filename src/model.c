@@ -852,7 +852,7 @@ void model_repack_table_build(model *m) {
 }
 
 static status_code host_repack_weight(backend *home, const void *src, void *dst, uint32_t type,
-								 int n_rows, int k) {
+									  int n_rows, int k) {
 	if (!home || !home->repack_weight)
 		return ERR_UNSUPPORTED;
 	return home->repack_weight(home, type, src, dst, n_rows, k);
@@ -1126,13 +1126,13 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	size_t half_dst		 = dst_row_bytes * (size_t)intermediate;
 
 	void	   *repacked = xmalloc_huge(half_dst * 2);
-	status_code prs		 = host_repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
+	status_code prs = host_repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
 	prs = host_repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
-						(int)dim);
+							 (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
@@ -1205,7 +1205,7 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 
 	void	   *repacked = xmalloc_huge(total_dst);
 	uint8_t	   *dst		 = repacked;
-	status_code prs		 = host_repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
+	status_code prs = host_repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;

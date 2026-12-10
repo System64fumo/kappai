@@ -122,8 +122,8 @@ static void test_layer_map(void) {
 			 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 &&
 			 cfg.layer_counts[0] == n_layers - 1 && cfg.layer_counts[1] == 1 &&
 			 strcmp(cfg.device, "opengl0") == 0;
-	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s uma=%d",
-			   cfg.n_layer_devices, cfg.device, uma_gl);
+	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s uma=%d", cfg.n_layer_devices,
+			   cfg.device, uma_gl);
 
 	h	= two_devices("opengl0", HCS_COUNT_ALL, "cpu_scalar0", 1);
 	cfg = config_defaults();
@@ -153,8 +153,8 @@ static void test_layer_map(void) {
 	else
 		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "vulkan0") == 0 &&
 			 strcmp(cfg.layer_devices[1], "opengl0") == 0;
-	record_hcs("map.accelerators_keep_listing_order", ok, "n=%d uma=%d",
-			   cfg.n_layer_devices, uma_vk);
+	record_hcs("map.accelerators_keep_listing_order", ok, "n=%d uma=%d", cfg.n_layer_devices,
+			   uma_vk);
 }
 
 static void test_cpu_clusters(void) {

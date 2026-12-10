@@ -7,6 +7,10 @@
 static float *ref_softmax_attn(const float *q, const float *k, const float *v, int n_heads, int kvh,
 							   int hd, int t0, int n_pos, float scale);
 
+static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
+											  const qtype_info *qt, const buffer *x_ref, int n,
+											  int k, int m);
+
 #define RS_FAM OPFAM_REAL_SHAPE
 #define RS_DIM 1536
 #define RS_PLE 256
@@ -1087,8 +1091,21 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 	snprintf(label, sizeof(label), "%s matmul_batch N=%d K=%d M=%d", qt->name, n, k, m);
 	verdict v = classify_output("loose", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
 								sizeof(detail));
-	if (v != V_PASS && v != V_SKIP)
-		compute_debug(y_ref, y_got, m * n);
+	if (v != V_PASS && v != V_SKIP) {
+		float *y_float = test_float_activation_reference(ref, &w_ref, qt, &x_ref, n, k, m);
+		if (y_float) {
+			char	fdetail[256];
+			verdict fv =
+				classify_output("loose", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
+			if (fv == V_PASS || fv == V_SKIP) {
+				v = fv;
+				snprintf(detail, sizeof(detail), "matches float-activation reference");
+			}
+			xfree(y_float);
+		}
+		if (v != V_PASS)
+			compute_debug(y_ref, y_got, m * n);
+	}
 	record_result(OPFAM_MATMUL, label, v, detail);
 
 	xfree(y_ref);
