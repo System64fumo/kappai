@@ -3192,19 +3192,19 @@ static inline float x86_cvt_bf16(uint16_t h) {
 		const uint16_t *Wb = w;                                                                    \
 		int				i  = 0;                                                                    \
 		for (; i + 4 <= n; i += 4) {                                                               \
-			const uint16_t *r0	  = Wb + ((size_t)(i + 0) * k);                                    \
-			const uint16_t *r1	  = Wb + ((size_t)(i + 1) * k);                                    \
-			const uint16_t *r2	  = Wb + ((size_t)(i + 2) * k);                                    \
-			const uint16_t *r3	  = Wb + ((size_t)(i + 3) * k);                                    \
-			__m256			a00	  = _mm256_setzero_ps();                                           \
-			__m256			a01	  = _mm256_setzero_ps();                                           \
-			__m256			a10	  = _mm256_setzero_ps();                                           \
-			__m256			a11	  = _mm256_setzero_ps();                                           \
-			__m256			a20	  = _mm256_setzero_ps();                                           \
-			__m256			a21	  = _mm256_setzero_ps();                                           \
-			__m256			a30	  = _mm256_setzero_ps();                                           \
-			__m256			a31	  = _mm256_setzero_ps();                                           \
-			int				j	  = 0;                                                             \
+			const uint16_t *r0	= Wb + ((size_t)(i + 0) * k);                                      \
+			const uint16_t *r1	= Wb + ((size_t)(i + 1) * k);                                      \
+			const uint16_t *r2	= Wb + ((size_t)(i + 2) * k);                                      \
+			const uint16_t *r3	= Wb + ((size_t)(i + 3) * k);                                      \
+			__m256			a00 = _mm256_setzero_ps();                                             \
+			__m256			a01 = _mm256_setzero_ps();                                             \
+			__m256			a10 = _mm256_setzero_ps();                                             \
+			__m256			a11 = _mm256_setzero_ps();                                             \
+			__m256			a20 = _mm256_setzero_ps();                                             \
+			__m256			a21 = _mm256_setzero_ps();                                             \
+			__m256			a30 = _mm256_setzero_ps();                                             \
+			__m256			a31 = _mm256_setzero_ps();                                             \
+			int				j	= 0;                                                               \
 			for (; j + 16 <= k; j += 16) {                                                         \
 				__m256 x0 = _mm256_loadu_ps(x + j);                                                \
 				__m256 x1 = _mm256_loadu_ps(x + j + 8);                                            \

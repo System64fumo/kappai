@@ -7541,7 +7541,7 @@ static status_code vk_rmsnorm_batch(backend *self, const buffer *x, const buffer
 	}
 
 	vk_pipeline_set *ps =
-		p->p_rmsnorm_sg_batch.pipeline ? &p->p_rmsnorm_sg_batch : &p->p_rmsnorm_batch;
+		(p->p_rmsnorm_sg_batch.pipeline && n > 512) ? &p->p_rmsnorm_sg_batch : &p->p_rmsnorm_batch;
 	if (!ps->pipeline)
 		return ERR_UNSUPPORTED;
 	if (ps == &p->p_rmsnorm_sg_batch && p->p_rmsnorm_sg_quant.pipeline && p->qcore_ok &&
@@ -7619,8 +7619,9 @@ static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, con
 		return st;
 	}
 
-	vk_pipeline_set *ps = p->p_rmsnorm_per_head_sg_batch.pipeline ? &p->p_rmsnorm_per_head_sg_batch
-																  : &p->p_rmsnorm_per_head_batch;
+	vk_pipeline_set *ps = (p->p_rmsnorm_per_head_sg_batch.pipeline && head_dim > 256)
+							  ? &p->p_rmsnorm_per_head_sg_batch
+							  : &p->p_rmsnorm_per_head_batch;
 	if (!ps->pipeline)
 		return ERR_UNSUPPORTED;
 	struct {
@@ -7638,7 +7639,7 @@ static status_code vk_rmsnorm_per_head_batch(backend *self, const buffer *x, con
 static status_code vk_rmsnorm_noweight_per_head_batch(backend *self, const buffer *x, buffer *y,
 													  int n_heads, int head_dim, float eps, int m) {
 	vk_priv			*p	= self->priv;
-	vk_pipeline_set *ps = p->p_rmsnorm_noweight_per_head_sg_batch.pipeline
+	vk_pipeline_set *ps = (p->p_rmsnorm_noweight_per_head_sg_batch.pipeline && head_dim > 256)
 							  ? &p->p_rmsnorm_noweight_per_head_sg_batch
 							  : &p->p_rmsnorm_noweight_per_head_batch;
 	if (!ps->pipeline)

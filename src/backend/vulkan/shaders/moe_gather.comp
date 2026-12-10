@@ -25,10 +25,10 @@ void main() {
 		uint vec_dim = dim / 4u;
 		if (idx >= total / 4u)
 			return;
-		uint c		 = idx / vec_dim;
-		uint d		 = idx - c * vec_dim;
-		uint src_base = uint(rows[c]) * dim + d * 4u;
-		uint dst_base = idx * 4u;
+		uint c			   = idx / vec_dim;
+		uint d			   = idx - c * vec_dim;
+		uint src_base	   = uint(rows[c]) * dim + d * 4u;
+		uint dst_base	   = idx * 4u;
 		dst[dst_base + 0u] = src[src_base + 0u];
 		dst[dst_base + 1u] = src[src_base + 1u];
 		dst[dst_base + 2u] = src[src_base + 2u];

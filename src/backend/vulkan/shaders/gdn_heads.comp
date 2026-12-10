@@ -100,10 +100,10 @@ void main() {
 			qss += qv * qv;
 			kss += kv_ * kv_;
 		}
-		qss		 = reduce_sum(tid, qss);
-		kss		 = reduce_sum(tid, kss);
-		float qn = inversesqrt(float(kd)) / sqrt(params.eps + qss);
-		float kn = 1.0 / sqrt(params.eps + kss);
+		qss					= reduce_sum(tid, qss);
+		kss					= reduce_sum(tid, kss);
+		float qn			= inversesqrt(float(kd)) / sqrt(params.eps + qss);
+		float kn			= 1.0 / sqrt(params.eps + kss);
 		bool  use_shared_qk = kd <= MAX_SHARED_KD;
 		if (use_shared_qk) {
 			for (int d = tid; d < kd; d += 64) {
@@ -136,16 +136,16 @@ void main() {
 			float yacc	= 0.0;
 			if (use_shared_qk) {
 				for (int d = 0; d < kd; d++) {
-					uint  idx = scol + uint(d) * uint(vd);
-					float row = (rz ? 0.0 : state[idx] * decay) + s_k[d] * delta;
+					uint  idx  = scol + uint(d) * uint(vd);
+					float row  = (rz ? 0.0 : state[idx] * decay) + s_k[d] * delta;
 					state[idx] = row;
 					yacc += row * s_q[d];
 				}
 			} else {
 				for (int d = 0; d < kd; d++) {
 					uint  idx = scol + uint(d) * uint(vd);
-					float row = (rz ? 0.0 : state[idx] * decay) +
-								(conv_out[kbase + uint(d)] * kn) * delta;
+					float row =
+						(rz ? 0.0 : state[idx] * decay) + (conv_out[kbase + uint(d)] * kn) * delta;
 					state[idx] = row;
 					yacc += row * (conv_out[qbase + uint(d)] * qn);
 				}
