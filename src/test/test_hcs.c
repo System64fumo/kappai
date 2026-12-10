@@ -102,7 +102,6 @@ static void test_layer_map(void) {
 					  "opengl0/vulkan0 unavailable");
 		return;
 	}
-	int uma_gl = backend_device_uma("opengl0");
 	int uma_vk = backend_device_uma("vulkan0");
 
 	hcs_config h = two_devices("cpu_scalar0", 1, "opengl0", HCS_COUNT_ALL);
@@ -114,27 +113,18 @@ static void test_layer_map(void) {
 
 	config cfg = config_defaults();
 	hcs_materialize(&h, synth_chat_model_path, &cfg);
-	if (uma_gl)
-		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "cpu_scalar0") == 0 &&
-			 cfg.layer_counts[0] == n_layers && strcmp(cfg.device, "cpu_scalar0") == 0;
-	else
-		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-			 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 &&
-			 cfg.layer_counts[0] == n_layers - 1 && cfg.layer_counts[1] == 1 &&
-			 strcmp(cfg.device, "opengl0") == 0;
-	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s uma=%d", cfg.n_layer_devices,
-			   cfg.device, uma_gl);
+	ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
+		 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 && cfg.layer_counts[0] == n_layers - 1 &&
+		 cfg.layer_counts[1] == 1 && strcmp(cfg.device, "opengl0") == 0;
+	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s", cfg.n_layer_devices,
+			   cfg.device);
 
 	h	= two_devices("opengl0", HCS_COUNT_ALL, "cpu_scalar0", 1);
 	cfg = config_defaults();
 	hcs_materialize(&h, synth_chat_model_path, &cfg);
-	if (uma_gl)
-		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-			 cfg.layer_counts[0] == n_layers;
-	else
-		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-			 cfg.layer_counts[0] == n_layers - 1;
-	record_hcs("map.host_listed_last_runs_last", ok, "n=%d uma=%d", cfg.n_layer_devices, uma_gl);
+	ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
+		 cfg.layer_counts[0] == n_layers - 1;
+	record_hcs("map.host_listed_last_runs_last", ok, "n=%d", cfg.n_layer_devices);
 
 	h.devices[1].layers = 0;
 	cfg					= config_defaults();
