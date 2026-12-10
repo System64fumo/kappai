@@ -4215,7 +4215,8 @@ static status_code vk_buffer_write_f32(backend *self, buffer *buf, const float *
 }
 
 static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
-	if (!b->buf || !b->size)
+	size_t size = b->size & ~(size_t)3u;
+	if (!b->buf || !size)
 		return OK;
 	vk_ring_slot *r = &p->ring[p->ring_cur];
 	if (!r->recording) {
@@ -4224,7 +4225,7 @@ static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
 			return bs;
 	}
 	p->stream_seq++;
-	vkCmdFillBuffer(p->cmd, b->buf, 0, VK_WHOLE_SIZE, value);
+	vkCmdFillBuffer(p->cmd, b->buf, 0, (VkDeviceSize)size, value);
 	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	r->has_work = 1;
 	return vk_run_cmd_sync(p);
@@ -5120,19 +5121,25 @@ static vk_pipeline_set *vk_matmul_pipeline(vk_priv *p, uint32_t w_type) {
 	return vk_matmul_batch_pipeline(p, w_type, 0);
 }
 
+static vk_buf *vk_iq_grid_buf(vk_priv *p, uint32_t w_type);
+
 static int vk_matmul_type_native(backend *self, uint32_t w_type) {
 	vk_priv *p	 = self->priv;
 	int		 rpi = vk_repacked_index(w_type);
 	if (rpi >= 0) {
 		int qi = vk_repacked_qcore_index(w_type);
 		if (qi >= 0)
-			return p->p_qmv_rp[qi][0].pipeline != NULL;
+			return p->qcore_ok && p->p_qmv_rp[qi][0].pipeline != NULL;
 		return p->p_rp[rpi].pipeline != NULL;
 	}
 	if (w_type == GGML_TYPE_IQ4_NL)
 		return p->p_matmul_iq4_nl_batch.pipeline != NULL;
 	vk_pipeline_set *ps = vk_matmul_pipeline(p, w_type);
 	if (!ps || !ps->pipeline)
+		return 0;
+	if ((w_type == GGML_TYPE_IQ3_S || w_type == GGML_TYPE_IQ2_XXS || w_type == GGML_TYPE_IQ3_XXS ||
+		 w_type == GGML_TYPE_IQ2_S) &&
+		!vk_iq_grid_buf(p, w_type))
 		return 0;
 	return 1;
 }
@@ -5508,9 +5515,9 @@ static status_code vk_matmul_legacy(vk_priv *p, const buffer *w, uint32_t w_type
 									const buffer *residual, buffer *y, int n, int k, int m) {
 	int is_iqx_grid =
 		(w_type == GGML_TYPE_IQ2_S || w_type == GGML_TYPE_IQ2_XXS || w_type == GGML_TYPE_IQ3_XXS);
-	int is_kquant =
-		(w_type == GGML_TYPE_Q4_K || w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K ||
-		 w_type == GGML_TYPE_IQ3_S || is_iqx_grid || w_type == GGML_TYPE_IQ4_XS);
+	int is_kquant = (w_type == GGML_TYPE_Q3_K || w_type == GGML_TYPE_Q4_K ||
+					 w_type == GGML_TYPE_Q5_K || w_type == GGML_TYPE_Q6_K ||
+					 w_type == GGML_TYPE_IQ3_S || is_iqx_grid || w_type == GGML_TYPE_IQ4_XS);
 	int is_dense = (w_type == GGML_TYPE_F32 || w_type == GGML_TYPE_F16 || w_type == GGML_TYPE_BF16);
 
 	uint32_t groups_x	   = is_kquant ? (uint32_t)((n + p->matmul_wg_size - 1) / p->matmul_wg_size)
@@ -5779,9 +5786,9 @@ static status_code vk_alloc_rope_buf(vk_priv *p, size_t size, buffer *out) {
 }
 
 static status_code vk_ensure_rope_bufs(backend *self, int half, const float *cos_base,
-									   const float *sin_base) {
+									   const float *sin_base, int n_pos) {
 	vk_priv *p	   = self->priv;
-	int		 n_ctx = p->n_ctx_stored;
+	int		 n_ctx = p->n_ctx_stored > n_pos ? p->n_ctx_stored : n_pos;
 	if (n_ctx <= 0 || half <= 0)
 		return ERR_INVALID_ARG;
 
@@ -5856,6 +5863,9 @@ static status_code vk_ensure_rope_bufs(backend *self, int half, const float *cos
 		if (s != OK)
 			return s;
 		s = vk_buffer_write_f32(self, sin_buf, sin_base, need);
+		if (s != OK)
+			return s;
+		s = vk_run_cmd_sync(p);
 		if (s != OK)
 			return s;
 		*cos_base_p	 = cos_base;
@@ -7717,7 +7727,7 @@ static status_code vk_rope_batch(backend *self, buffer *vec, int n_heads, int he
 	if (!p->p_rope_batch.pipeline)
 		return ERR_UNSUPPORTED;
 	int			half = head_dim / 2;
-	status_code s	 = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base);
+	status_code s	 = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base, pos_start + m);
 	if (s != OK)
 		return s;
 	struct {
@@ -7739,7 +7749,7 @@ static status_code vk_rope_qk_batch(backend *self, buffer *q, buffer *k, int n_h
 	if (!p->p_rope_qk_batch.pipeline)
 		return ERR_UNSUPPORTED;
 	int			half = head_dim / 2;
-	status_code s	 = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base);
+	status_code s	 = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base, pos_start + m);
 	if (s != OK)
 		return s;
 	struct {
@@ -7766,7 +7776,8 @@ static status_code vk_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 		return ERR_UNSUPPORTED;
 
 	int			table_half = rope_dim / 2;
-	status_code s		   = vk_ensure_rope_bufs(self, table_half, rope_cos_base, rope_sin_base);
+	status_code s =
+		vk_ensure_rope_bufs(self, table_half, rope_cos_base, rope_sin_base, pos_start + n_rows);
 	if (s != OK)
 		return s;
 
@@ -7831,7 +7842,7 @@ static status_code vk_rope_tables_get(backend *self, int head_dim, const float *
 		*out		= (vk_rope_tables){ffb, ffb, 0, (VkDeviceSize)table_floats * sizeof(float)};
 		return OK;
 	}
-	status_code s = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base);
+	status_code s = vk_ensure_rope_bufs(self, half, rope_cos_base, rope_sin_base, 0);
 	if (s != OK)
 		return s;
 	*out =
@@ -8598,7 +8609,7 @@ static status_code vk_attention_mla(backend *self, const buffer *q, const buffer
 	if (half_rope > 0 && rope_cos_base && rope_sin_base) {
 		if (p->n_ctx_stored <= pos)
 			p->n_ctx_stored = pos + 1;
-		s = vk_ensure_rope_bufs(self, half_rope, rope_cos_base, rope_sin_base);
+		s = vk_ensure_rope_bufs(self, half_rope, rope_cos_base, rope_sin_base, pos + 1);
 		if (s != OK)
 			return s;
 	}
@@ -8779,8 +8790,8 @@ static status_code vk_gated_delta_net(backend *self, const gdn_desc *d) {
 
 static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								  uint32_t *re_type_out) {
-	(void)self;
-	if (d1 % 8u != 0)
+	vk_priv *p = self->priv;
+	if (d1 % 8u != 0 || d0 > INT_MAX)
 		return ERR_UNSUPPORTED;
 	static const struct {
 		uint32_t type;
@@ -8788,6 +8799,7 @@ static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 		uint32_t align;
 	} map[] = {
 		{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0_REPACKED, 32},
+		{GGML_TYPE_Q4_1, GGML_TYPE_Q4_1_REPACKED, 32},
 		{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0_REPACKED, 32},
 		{GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL_REPACKED, 32},
 		{GGML_TYPE_Q5_0, GGML_TYPE_Q5_0_REPACKED, 32},
@@ -8802,7 +8814,8 @@ static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 		{GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S_REPACKED, 256},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(map); i++)
-		if (map[i].type == type && d0 % map[i].align == 0) {
+		if (map[i].type == type && d0 % map[i].align == 0 &&
+			vk_repacked_usable(p, map[i].packed, (int)d0)) {
 			*re_type_out = map[i].packed;
 			return OK;
 		}

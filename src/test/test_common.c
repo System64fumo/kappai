@@ -614,6 +614,8 @@ void fill_random_blocks(void *blocks, int n_blocks, size_t block_bytes, uint32_t
 		uint16_t d16   = test_f32_to_f16(d_val);
 		if (type == GGML_TYPE_Q6_K) {
 			memcpy(bp + 208, &d16, 2);
+		} else if (type == GGML_TYPE_Q3_K) {
+			memcpy(bp + 108, &d16, 2);
 		} else {
 			memcpy(bp, &d16, 2);
 			if (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1) {
@@ -779,6 +781,7 @@ const qtype_info QTYPES[] = {
 	{"q5_1_repacked", GGML_TYPE_Q5_1_REPACKED, 32, 24},
 	{"q8_0", GGML_TYPE_Q8_0, 32, 34},
 	{"q8_0_repacked", GGML_TYPE_Q8_0_REPACKED, 32, 34},
+	{"q3_K", GGML_TYPE_Q3_K, 256, 110},
 	{"q4_K", GGML_TYPE_Q4_K, 256, 144},
 	{"q4_k_repacked", GGML_TYPE_Q4_K_REPACKED, 256, 144},
 	{"q5_K", GGML_TYPE_Q5_K, 256, 176},
