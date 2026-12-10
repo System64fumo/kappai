@@ -4,6 +4,7 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint COLS					 = 1;
@@ -385,7 +386,7 @@ uint q6_rp_u8(uint byte_off) {
 	return (uint(w16[byte_off >> 1u]) >> ((byte_off & 1u) * 8u)) & 0xFFu;
 }
 
-float block_part_rp(uint base, uint r, uint xbase, uint p) {
+int block_sum_rp(uint base, uint r, uint xbase, uint p) {
 	uint h	  = p >> 3u;
 	uint sub  = (p >> 2u) & 1u;
 	uint qq	  = p & 3u;
@@ -415,14 +416,11 @@ float block_part_rp(uint base, uint r, uint xbase, uint p) {
 	uint xb	  = xbase + (w_hi >> 2u);
 	int	 sumi =
 		s_lo * dot2(lo0, lo1, xq[xa], xq[xa + 1u]) + s_hi * dot2(hi0, hi1, xq[xb], xq[xb + 1u]);
-	uint  dw = uint(w16[(base + 1664u + r * 2u) >> 1u]);
-	float d	 = unpackHalf2x16(dw).x;
-	float xd = uintBitsToFloat(xq[xbase + 64u]);
-	return d * xd * float(sumi);
+	return sumi;
 }
 #endif
 
-float block_part(uint b, uint xbase, uint p) {
+int block_sum(uint b, uint xbase, uint p) {
 	uint h	  = p >> 3u;
 	uint sub  = (p >> 2u) & 1u;
 	uint qq	  = p & 3u;
@@ -449,9 +447,7 @@ float block_part(uint b, uint xbase, uint p) {
 	uint xb	  = xbase + (w_hi >> 2u);
 	int	 sumi =
 		s_lo * dot2(lo0, lo1, xq[xa], xq[xa + 1u]) + s_hi * dot2(hi0, hi1, xq[xb], xq[xb + 1u]);
-	float d	 = unpackHalf2x16(wq16(b + 104u)).x;
-	float xd = uintBitsToFloat(xq[xbase + 64u]);
-	return d * xd * float(sumi);
+	return sumi;
 }
 #endif
 
@@ -527,11 +523,24 @@ void main() {
 				uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
 #ifdef REPACKED
 				uint base = (row >> 3u) * kb * 1680u + bi * 1680u;
-				acc[r * COLS + c] += block_part_rp(base, row & 7u, xbase, pp);
+				int	 part = block_sum_rp(base, row & 7u, xbase, pp);
 #else
-				uint b = (row * kb + bi) * BLOCK_U16;
-				acc[r * COLS + c] += block_part(b, xbase, pp);
+				uint b	  = (row * kb + bi) * BLOCK_U16;
+				int	 part = block_sum(b, xbase, pp);
 #endif
+				part += subgroupShuffleXor(part, 1u);
+				part += subgroupShuffleXor(part, 2u);
+				part += subgroupShuffleXor(part, 4u);
+				part += subgroupShuffleXor(part, 8u);
+				if (pp != 0u)
+					continue;
+#ifdef REPACKED
+				float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
+#else
+				float d = unpackHalf2x16(wq16(b + 104u)).x;
+#endif
+				acc[r * COLS + c] =
+					fma(d * uintBitsToFloat(xq[xbase + 64u]), float(part), acc[r * COLS + c]);
 			}
 		}
 	}

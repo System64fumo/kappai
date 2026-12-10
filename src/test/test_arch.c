@@ -1,5 +1,70 @@
 #include "recipe/graph.h"
+#include "recipe/internal.h"
 #include "test_core.h"
+
+typedef struct {
+	FILE *f;
+} gen_trace;
+
+static status_code gen_trace_after(void *ud, const exec_ctx *ctx, int op_index, size_t out_elems) {
+	gen_trace *t = ud;
+	if (!t->f || ctx->li < 0 || ctx->op->out == RECIPE_SLOT_NONE)
+		return OK;
+	buffer *b = batch_slot(ctx->bs, ctx->op->out);
+	if (!b || !b->size)
+		return OK;
+	int n = (int)(b->size / sizeof(float));
+	if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx && n % ctx->m->n_ctx == 0)
+		n = n / ctx->m->n_ctx * ctx->rows.n_rows;
+	if (out_elems > 0 && out_elems < (size_t)n)
+		n = (int)out_elems;
+	if (n <= 0)
+		return OK;
+	backend *be = b->owner ? b->owner : ctx->layer_be;
+	if (!be || !be->buffer_read_f32)
+		return OK;
+	if (be->synchronize)
+		be->synchronize(be);
+	float *data = xmalloc((size_t)n * sizeof(float));
+	if (be->buffer_read_f32(be, b, data, n) != OK) {
+		xfree(data);
+		return OK;
+	}
+	double sum = 0, ss = 0;
+	for (int i = 0; i < n; i++) {
+		sum += data[i];
+		ss += (double)data[i] * data[i];
+	}
+	double isum = 0, iss = 0;
+	int	   in_n = 0;
+	if (ctx->op->in[0] != RECIPE_SLOT_NONE) {
+		buffer *ib = batch_slot(ctx->bs, ctx->op->in[0]);
+		if (ib && ib->size) {
+			in_n = (int)(ib->size / sizeof(float));
+			if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx && in_n % ctx->m->n_ctx == 0)
+				in_n = in_n / ctx->m->n_ctx * ctx->rows.n_rows;
+			backend *ibe = ib->owner ? ib->owner : ctx->layer_be;
+			if (ibe && ibe->buffer_read_f32) {
+				float *ind = xmalloc((size_t)in_n * sizeof(float));
+				if ((!ibe->synchronize || (ibe->synchronize(ibe), 1)) &&
+					ibe->buffer_read_f32(ibe, ib, ind, in_n) == OK) {
+					for (int i = 0; i < in_n; i++) {
+						isum += ind[i];
+						iss += (double)ind[i] * ind[i];
+					}
+				}
+				xfree(ind);
+			}
+		}
+	}
+	fprintf(t->f,
+			"li=%d op=%d kind=%s slot=%u n=%d sum=%.9e rms=%.9e "
+			"in_n=%d in_sum=%.9e in_rms=%.9e\n",
+			ctx->li, op_index, recipe_op_name(ctx->op->kind), ctx->op->out, n, sum, sqrt(ss / n),
+			in_n, isum, in_n ? sqrt(iss / in_n) : 0.0);
+	xfree(data);
+	return OK;
+}
 
 typedef struct {
 	model m;
@@ -215,11 +280,15 @@ static void synth_fill_q4_k(void *p, int rows, int cols) {
 	fill_random_blocks(p, (int)n_blocks, 144, GGML_TYPE_Q4_K);
 }
 
-static void synth_fill_f32(float *p, int n, float bias) {
+static void synth_fill_f32_scaled(float *p, int n, float scale, float bias) {
 	seed_test_rng(0xABCDULL + (uint64_t)n);
-	fill_random_f32(p, n, 1.0f);
+	fill_random_f32(p, n, scale);
 	for (int i = 0; i < n; i++)
 		p[i] += bias;
+}
+
+static void synth_fill_f32(float *p, int n, float bias) {
+	synth_fill_f32_scaled(p, n, 1.0f, bias);
 }
 
 static void synth_alloc_layer(layer_weights *L, int li, const synth_cfg *cfg, model *m) {
@@ -424,13 +493,13 @@ static void synth_fill_layer_rng(layer_weights *L, int li, uint64_t *seed) {
 		int wo_in	  = cfg->n_heads * v_head;
 		int dim		  = cfg->dim;
 
-		synth_fill_f32((float *)L->q_a_w.host_ptr, dim * q_lora, 0.0f);
-		synth_fill_f32((float *)L->kv_a_w.host_ptr, dim * kv_a_rows, 0.0f);
+		synth_fill_f32_scaled((float *)L->q_a_w.host_ptr, dim * q_lora, 0.05f, 0.0f);
+		synth_fill_f32_scaled((float *)L->kv_a_w.host_ptr, dim * kv_a_rows, 0.05f, 0.0f);
 		synth_fill_f32((float *)L->q_a_norm_w.host_ptr, q_lora, 1.0f);
-		synth_fill_f32((float *)L->q_b_w.host_ptr, q_lora * q_b_rows, 0.0f);
+		synth_fill_f32_scaled((float *)L->q_b_w.host_ptr, q_lora * q_b_rows, 0.05f, 0.0f);
 		synth_fill_f32((float *)L->kv_a_norm_w.host_ptr, kv_lora, 1.0f);
-		synth_fill_f32((float *)L->k_b_w.host_ptr, kv_lora * wo_in, 0.0f);
-		synth_fill_f32((float *)L->v_b_w.host_ptr, kv_lora * wo_in, 0.0f);
+		synth_fill_f32_scaled((float *)L->k_b_w.host_ptr, kv_lora * wo_in, 0.05f, 0.0f);
+		synth_fill_f32_scaled((float *)L->v_b_w.host_ptr, kv_lora * wo_in, 0.05f, 0.0f);
 	}
 
 	if (L->hc_attn_fn_w.host_ptr) {
@@ -917,6 +986,7 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 	m->moe.routed_scale		 = cfg->routed_scale;
 	m->moe.norm_topk_prob	 = cfg->norm_topk_prob;
 	m->moe.first_dense_layer = cfg->first_dense_layer;
+	m->moe.router_dim_scale	 = 1.0f / sqrtf((float)cfg->dim);
 
 	m->mla.q_lora  = cfg->q_lora;
 	m->mla.kv_lora = cfg->kv_lora;
@@ -924,6 +994,10 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 	m->mla.qk_rope = cfg->qk_rope;
 	m->mla.qk_nope = cfg->qk_nope;
 	m->mla.v_head  = cfg->v_head;
+	if (m->arch_info->is_mla) {
+		m->head_dim = m->mla.qk_head;
+		m->rope_dim = m->mla.qk_rope;
+	}
 
 	if (m->arch_info->is_kda) {
 		const int S						  = cfg->head_dim;
@@ -2103,19 +2177,41 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	char label[160];
 	char detail[320];
 
-	status_code s_ref_status = compute_forward_batch(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill,
-													 0, flash_attn, logits_ref);
+	gen_trace trace_ref = {0}, trace_tgt = {0};
+	int		  trace_on =
+		getenv("KAPPAI_GEN_TRACE") != NULL && arch == ARCH_GLM_DSA && cfg->first_dense_layer > 0;
+	recipe_op_gate gate_ref = {.after = gen_trace_after, .ud = &trace_ref};
+	recipe_op_gate gate_tgt = {.after = gen_trace_after, .ud = &trace_tgt};
+	if (trace_on) {
+		trace_ref.f = fopen("/tmp/kappai-ref.trace", "w");
+		trace_tgt.f = fopen("/tmp/kappai-tgt.trace", "w");
+	}
+	status_code s_ref_status =
+		trace_on
+			? compute_forward_batch_traced_recipe(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill, 0,
+												  flash_attn, &gate_ref, logits_ref)
+			: compute_forward_batch(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill, 0, flash_attn,
+									logits_ref);
 	kv_ref.n_pos += n_prefill;
 	if (ref->synchronize)
 		ref->synchronize(ref);
 	status_code s_tgt_status = OK;
 	if (sm_tgt) {
-		s_tgt_status = compute_forward_batch(&sm_tgt->m, &kv_tgt, &s_tgt, prompt, n_prefill, 0,
-											 flash_attn, logits_tgt);
+		s_tgt_status = trace_on
+						   ? compute_forward_batch_traced_recipe(&sm_tgt->m, &kv_tgt, &s_tgt,
+																 prompt, n_prefill, 0, flash_attn,
+																 &gate_tgt, logits_tgt)
+						   : compute_forward_batch(&sm_tgt->m, &kv_tgt, &s_tgt, prompt, n_prefill,
+												   0, flash_attn, logits_tgt);
 		kv_tgt.n_pos += n_prefill;
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
+
+	if (trace_ref.f)
+		fclose(trace_ref.f);
+	if (trace_tgt.f)
+		fclose(trace_tgt.f);
 
 	if (s_ref_status != OK) {
 		self_test_fail = 1;

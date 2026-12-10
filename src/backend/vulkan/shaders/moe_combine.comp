@@ -29,8 +29,8 @@ void main() {
 		uint vec_dim = dim / 4u;
 		if (idx >= total / 4u)
 			return;
-		uint  c		 = idx / vec_dim;
-		uint  d		 = idx - c * vec_dim;
+		uint  c		   = idx / vec_dim;
+		uint  d		   = idx - c * vec_dim;
 		uint  out_base = uint(rows[c]) * dim + d * 4u;
 		uint  src_base = idx * 4u;
 		float scale	   = params.ds * w[c];

@@ -6,6 +6,9 @@
 
 static float *ref_softmax_attn(const float *q, const float *k, const float *v, int n_heads, int kvh,
 							   int hd, int t0, int n_pos, float scale);
+static buffer rs_scratch(backend *b, const float *src, int n);
+static void	  rs_read(backend *b, const buffer *buf, float *dst, int n);
+static void	  rs_free(backend *b, buffer **bufs, int n);
 
 static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
 											  const qtype_info *qt, const buffer *x_ref, int n,
@@ -1027,6 +1030,75 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 	tgt->buffer_free(tgt, &g_tgt);
 	tgt->buffer_free(tgt, &u_tgt);
 	tgt->buffer_free(tgt, &y_tgt);
+}
+
+static void test_op_matmul_ffn_down_batch_quant(backend *ref, backend *tgt, const qtype_info *base,
+												int n, int k, int m) {
+	char label[160];
+	snprintf(label, sizeof(label), "%s ffn_down_batch N=%d K=%d M=%d", base->name, n, k, m);
+	if (!ref->matmul_ffn_down || !tgt->matmul_ffn_down_batch || !tgt->repack_plan ||
+		!tgt->repack_weight) {
+		record_result(OPFAM_MATMUL_FFN_DOWN, label, V_SKIP, "fused ffn_down path unavailable");
+		return;
+	}
+	int		 n_pad = (n + 7) & ~7;
+	uint32_t rt	   = 0;
+	if (tgt->repack_plan(tgt, base->type, (uint64_t)k, (uint64_t)n_pad, &rt) != OK || !rt) {
+		record_result(OPFAM_MATMUL_FFN_DOWN, label, V_SKIP, "weight type is not repacked");
+		return;
+	}
+	void  *base_blocks = test_make_weight(ref, base, n_pad, k, NULL);
+	size_t rep_bytes   = ggml_row_size(rt, (size_t)k) * (size_t)n_pad;
+	void  *rep_blocks  = xmalloc(rep_bytes);
+	if (!base_blocks ||
+		tgt->repack_weight(tgt, base->type, base_blocks, rep_blocks, n_pad, k) != OK) {
+		xfree(rep_blocks);
+		xfree(base_blocks);
+		record_result(OPFAM_MATMUL_FFN_DOWN, label, V_SKIP, "cannot repack weight");
+		return;
+	}
+	tensor_desc bd = {
+		.host_data = base_blocks, .type = base->type, .n_dims = 2, .dims = {k, n_pad}};
+	tensor_desc rd	  = {.host_data = rep_blocks, .type = rt, .n_dims = 2, .dims = {k, n_pad}};
+	buffer		w_ref = {0}, w_tgt = {0};
+	ref->buffer_alloc_weight(ref, &bd, &w_ref);
+	tgt->buffer_alloc_weight(tgt, &rd, &w_tgt);
+
+	seed_test_rng(0xD090ULL + (uint64_t)base->type * 131 + (uint64_t)n * 17 + (uint64_t)k +
+				  (uint64_t)m);
+	float *g = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	float *u = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	fill_random_f32(g, m * k, 2.0f);
+	fill_random_f32(u, m * k, 2.0f);
+	buffer g_r = rs_scratch(ref, g, m * k), u_r = rs_scratch(ref, u, m * k);
+	buffer g_t = rs_scratch(tgt, g, m * k), u_t = rs_scratch(tgt, u, m * k);
+	buffer y_r = rs_scratch(ref, NULL, m * n), y_t = rs_scratch(tgt, NULL, m * n);
+	for (int row = 0; row < m; row++) {
+		buffer gr = g_r, ur = u_r, yr = y_r;
+		gr.offset += (size_t)row * (size_t)k * sizeof(float);
+		ur.offset += (size_t)row * (size_t)k * sizeof(float);
+		yr.offset += (size_t)row * (size_t)n * sizeof(float);
+		ref->matmul_ffn_down(ref, &w_ref, base->type, &gr, &ur, &yr, n, k, 1);
+	}
+	status_code st	  = tgt->matmul_ffn_down_batch(tgt, &w_tgt, rt, &g_t, &u_t, &y_t, n, k, 1, m);
+	float	   *r_ref = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float	   *r_got = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	rs_read(ref, &y_r, r_ref, m * n);
+	rs_read(tgt, &y_t, r_got, m * n);
+	char	detail[256];
+	verdict v = classify_output("loose", r_ref, r_got, m * n, st, detail, sizeof(detail));
+	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
+
+	buffer *all_r[] = {&w_ref, &g_r, &u_r, &y_r};
+	buffer *all_t[] = {&w_tgt, &g_t, &u_t, &y_t};
+	rs_free(ref, all_r, 4);
+	rs_free(tgt, all_t, 4);
+	xfree(base_blocks);
+	xfree(rep_blocks);
+	xfree(g);
+	xfree(u);
+	xfree(r_ref);
+	xfree(r_got);
 }
 
 static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *qt, int n, int k,
@@ -4119,6 +4191,83 @@ static void rs_free(backend *b, buffer **bufs, int n) {
 		b->buffer_free(b, bufs[i]);
 }
 
+static void test_op_matmul_batch_repack(backend *ref, backend *tgt, const qtype_info *base, int n,
+										int k, int m) {
+	char label[160];
+	snprintf(label, sizeof(label), "%s matmul_batch target-repack N=%d K=%d M=%d", base->name, n, k,
+			 m);
+	if (!tgt->repack_plan || !tgt->repack_weight || !tgt->matmul_batch || !ref->matmul_batch) {
+		record_result(OPFAM_MATMUL, label, V_SKIP, "repack path unavailable");
+		return;
+	}
+	int		 n_pad = (n + 7) & ~7;
+	uint32_t rt	   = 0;
+	if (tgt->repack_plan(tgt, base->type, (uint64_t)k, (uint64_t)n_pad, &rt) != OK || !rt) {
+		record_result(OPFAM_MATMUL, label, V_SKIP, "weight type is not repacked");
+		return;
+	}
+	size_t base_bytes  = 0;
+	void  *base_blocks = test_make_weight(ref, base, n_pad, k, &base_bytes);
+	if (!base_blocks) {
+		record_result(OPFAM_MATMUL, label, V_SKIP, "cannot build base weight");
+		return;
+	}
+	size_t		rep_bytes  = ggml_row_size(rt, (size_t)k) * (size_t)n_pad;
+	void	   *rep_blocks = xmalloc(rep_bytes);
+	status_code rs		   = tgt->repack_weight(tgt, base->type, base_blocks, rep_blocks, n_pad, k);
+	if (rs != OK) {
+		xfree(rep_blocks);
+		xfree(base_blocks);
+		record_result(OPFAM_MATMUL, label, V_SKIP, "target cannot repack weight");
+		return;
+	}
+
+	tensor_desc bd = {
+		.host_data = base_blocks, .type = base->type, .n_dims = 2, .dims = {k, n_pad}};
+	tensor_desc rd	  = {.host_data = rep_blocks, .type = rt, .n_dims = 2, .dims = {k, n_pad}};
+	buffer		w_ref = {0}, w_tgt = {0};
+	ref->buffer_alloc_weight(ref, &bd, &w_ref);
+	tgt->buffer_alloc_weight(tgt, &rd, &w_tgt);
+	if (!w_ref.handle || !w_tgt.handle) {
+		rs_free(ref, (buffer *[]){&w_ref}, 1);
+		rs_free(tgt, (buffer *[]){&w_tgt}, 1);
+		xfree(rep_blocks);
+		xfree(base_blocks);
+		record_result(OPFAM_MATMUL, label, V_SKIP, "weight allocation failed");
+		return;
+	}
+
+	seed_test_rng(0x2B2BULL + (uint64_t)base->type * 131 + (uint64_t)n * 17 + (uint64_t)k +
+				  (uint64_t)m);
+	float *x = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	fill_random_f32(x, m * k, 1.0f);
+
+	buffer		xr	 = rs_scratch(ref, x, m * k);
+	buffer		yr	 = rs_scratch(ref, NULL, m * n);
+	buffer		xt	 = rs_scratch(tgt, x, m * k);
+	buffer		yt	 = rs_scratch(tgt, NULL, m * n);
+	float	   *yr_h = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float	   *yt_h = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	status_code sr	 = ref->matmul_batch(ref, &w_ref, base->type, &xr, &yr, n, k, m);
+	status_code st	 = tgt->matmul_batch(tgt, &w_tgt, rt, &xt, &yt, n, k, m);
+	rs_read(ref, &yr, yr_h, m * n);
+	rs_read(tgt, &yt, yt_h, m * n);
+	char	detail[256];
+	verdict v =
+		classify_output("loose", yr_h, yt_h, m * n, st != OK ? st : sr, detail, sizeof(detail));
+	record_result(OPFAM_MATMUL, label, v, detail);
+
+	buffer *all_r[] = {&w_ref, &xr, &yr};
+	buffer *all_t[] = {&w_tgt, &xt, &yt};
+	rs_free(ref, all_r, 3);
+	rs_free(tgt, all_t, 3);
+	xfree(rep_blocks);
+	xfree(base_blocks);
+	xfree(x);
+	xfree(yr_h);
+	xfree(yt_h);
+}
+
 static void test_multi_batch_shared_input(backend *ref, backend *tgt, uint32_t middle_type, int m) {
 	char label[128];
 	snprintf(label, sizeof(label), "multi_batch shared Q8 input middle=%s M=%d",
@@ -5181,14 +5330,47 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 1536, 24);
 	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 1536, 8);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 128);
+	static const int batch_shapes[][2] = {
+		{32, 32},	{64, 64},	{96, 64},	{64, 96},	  {128, 256},
+		{256, 512}, {512, 256}, {256, 256}, {2048, 2048},
+	};
 	for (int qi = 0; qi < QTYPES_N; qi++)
+		for (int sh = 0; sh < (int)(sizeof(batch_shapes) / sizeof(batch_shapes[0])); sh++)
+			for (int m = 1; m <= 8; m += 7)
+				test_op_matmul_batch(ref, tgt, &QTYPES[qi], batch_shapes[sh][0],
+									 batch_shapes[sh][1], m);
+	for (int qi = 0; qi < QTYPES_N; qi++)
+		for (int sh = 0; sh < (int)(sizeof(batch_shapes) / sizeof(batch_shapes[0])); sh++)
+			test_op_matmul_batch(ref, tgt, &QTYPES[qi], batch_shapes[sh][0], batch_shapes[sh][1],
+								 24);
+	flush_family(OPFAM_MATMUL);
+	static const uint32_t repack_base[] = {
+		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
+		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
+		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+	};
+	for (size_t i = 0; i < sizeof(repack_base) / sizeof(repack_base[0]); i++) {
+		const qtype_info *qt = rs_qtype(repack_base[i]);
+		if (!qt)
+			continue;
+		for (int sh = 0; sh < (int)(sizeof(batch_shapes) / sizeof(batch_shapes[0])); sh++)
+			for (int m = 1; m <= 8; m += 7)
+				test_op_matmul_batch_repack(ref, tgt, qt, batch_shapes[sh][0], batch_shapes[sh][1],
+											m);
+	}
+	for (int qi = 0; qi < QTYPES_N; qi++) {
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 256, 256, 2);
-	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 256, 256, 3);
+	}
 	flush_family(OPFAM_MATMUL);
 
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_embd_lookup(ref, tgt, &QTYPES[qi], QTYPES[qi].block * 4, 32);
+	for (int qi = 0; qi < QTYPES_N; qi++) {
+		test_op_embd_lookup(ref, tgt, &QTYPES[qi], 96, 64);
+		test_op_embd_lookup(ref, tgt, &QTYPES[qi], 96, 256);
+		test_op_embd_lookup(ref, tgt, &QTYPES[qi], 512, 256);
+	}
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S_REPACKED), 256, 96);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K_REPACKED), 256, 96);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K), 1536, 64);
@@ -5254,6 +5436,21 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	flush_family(OPFAM_RMSNORM_ADD);
 
 	test_op_matmul_ffn_down_batch(ref, tgt, 128, 64);
+	static const uint32_t ffn_repack_base[] = {
+		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
+		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
+		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+	};
+	static const int ffn_shapes[][2] = {{64, 96}, {96, 64}, {256, 512}, {512, 256}};
+	for (size_t i = 0; i < sizeof(ffn_repack_base) / sizeof(ffn_repack_base[0]); i++) {
+		const qtype_info *qt = rs_qtype(ffn_repack_base[i]);
+		if (!qt)
+			continue;
+		for (int sh = 0; sh < (int)(sizeof(ffn_shapes) / sizeof(ffn_shapes[0])); sh++)
+			for (int m = 1; m <= 8; m += 7)
+				test_op_matmul_ffn_down_batch_quant(ref, tgt, qt, ffn_shapes[sh][0],
+													ffn_shapes[sh][1], m);
+	}
 	flush_family(OPFAM_MATMUL_FFN_DOWN);
 
 	test_op_ffn_activate(ref, tgt, 256);

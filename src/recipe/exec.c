@@ -247,6 +247,17 @@ static status_code layer_run_schedule(layer_run *w) {
 			exec_step_account(step, t0);
 		if (st != OK)
 			return st;
+		if (ctx.rows.op_gate && ctx.rows.op_gate->after) {
+			size_t			out_elems = 0;
+			const cg_graph *g		  = w->graphs->graphs[w->graphs->layer_graph[w->li]];
+			const cg_node  *n =
+				step->node >= 0 && step->node < g->n_nodes ? &g->nodes[step->node] : NULL;
+			if (n && n->n_out > 0 && n->out[0] >= 0 && n->out[0] < g->n_values)
+				out_elems = g->values[n->out[0]].elems;
+			st = ctx.rows.op_gate->after(ctx.rows.op_gate->ud, &ctx, step->op_index, out_elems);
+			if (st != OK)
+				return st;
+		}
 		next = step->op_index + advance;
 	}
 	return layer_run_finish(w);
@@ -1022,6 +1033,27 @@ status_code compute_forward_batch_recipe(struct model *m, struct kvcache *cache,
 	return compute_forward_rows(m, &rows, s, tokens, flash_attn, logits_out, NULL);
 }
 
+status_code compute_forward_traced_recipe(struct model *m, struct kvcache *cache,
+										  struct compute_scratch *s, int token, int pos,
+										  int flash_attn, const recipe_op_gate *gate,
+										  float *logits_out) {
+	row_desc rows = {
+		.n_rows = 1, .pos_start = pos, .cache = cache, .last_only = 1, .op_gate = gate};
+	return compute_forward_rows(m, &rows, s, &token, flash_attn, logits_out, NULL);
+}
+
+status_code compute_forward_batch_traced_recipe(struct model *m, struct kvcache *cache,
+												struct compute_scratch *s, const int32_t *tokens,
+												int n_tokens, int pos_start, int flash_attn,
+												const recipe_op_gate *gate, float *logits_out) {
+	row_desc rows = {.n_rows	= n_tokens,
+					 .pos_start = pos_start,
+					 .cache		= cache,
+					 .last_only = 1,
+					 .op_gate	= gate};
+	return compute_forward_rows(m, &rows, s, tokens, flash_attn, logits_out, NULL);
+}
+
 status_code compute_forward_batch_ex_recipe(struct model *m, struct kvcache *cache,
 											struct compute_scratch *s, const int32_t *tokens,
 											int n_tokens, int pos_start, int flash_attn,
@@ -1344,10 +1376,11 @@ status_code compute_forward_sequence_recipe(model *m, compute_scratch *s, const 
 	return compute_forward_rows(m, &rows, s, tokens, flash_attn, scores, NULL);
 }
 
-status_code compute_prefill_range_recipe(struct model *m, struct kvcache *cache,
-										 struct compute_scratch *s, const int32_t *tokens,
-										 int n_tokens, int pos_start, int flash_attn,
-										 const recipe_layer_gate *gate, float *logits_out) {
+static status_code compute_prefill_range_impl(struct model *m, struct kvcache *cache,
+											  struct compute_scratch *s, const int32_t *tokens,
+											  int n_tokens, int pos_start, int flash_attn,
+											  const recipe_layer_gate *gate,
+											  const recipe_op_gate *op_gate, float *logits_out) {
 	if (n_tokens < 1)
 		return OK;
 	if (!recipe_is_decode_batchable(m) || model_mixed_backend_mode(m))
@@ -1357,9 +1390,13 @@ status_code compute_prefill_range_recipe(struct model *m, struct kvcache *cache,
 	if (!p || p->n_nodes != 2 || p->nodes[0].kind != PART_COMPUTE)
 		return ERR_UNSUPPORTED;
 
-	row_desc rows = {.n_rows = n_tokens, .pos_start = pos_start, .cache = cache, .last_only = 1};
-	batch_scratch *bs = batch_scratch_prepare(m, s, n_tokens);
-	bs->tokens		  = tokens;
+	row_desc	   rows = {.n_rows	  = n_tokens,
+						   .pos_start = pos_start,
+						   .cache	  = cache,
+						   .last_only = 1,
+						   .op_gate	  = op_gate};
+	batch_scratch *bs	= batch_scratch_prepare(m, s, n_tokens);
+	bs->tokens			= tokens;
 
 	status_code st = embd_fill_rows(m->backend, &m->tok_embd.buf, m->tok_embd.type, tokens,
 									&bs->pair[r->embd_slot].b, n_tokens, m->dim,
@@ -1396,6 +1433,22 @@ status_code compute_prefill_range_recipe(struct model *m, struct kvcache *cache,
 	if (st != OK)
 		return st;
 	return batch_run_post_ops(m, cache, s, bs, rows_n_logit_rows(&rows), flash_attn, logits_out);
+}
+status_code compute_prefill_range_recipe(struct model *m, struct kvcache *cache,
+										 struct compute_scratch *s, const int32_t *tokens,
+										 int n_tokens, int pos_start, int flash_attn,
+										 const recipe_layer_gate *gate, float *logits_out) {
+	return compute_prefill_range_impl(m, cache, s, tokens, n_tokens, pos_start, flash_attn, gate,
+									  NULL, logits_out);
+}
+
+status_code compute_prefill_range_traced_recipe(struct model *m, struct kvcache *cache,
+												struct compute_scratch *s, const int32_t *tokens,
+												int n_tokens, int pos_start, int flash_attn,
+												const recipe_layer_gate *gate,
+												const recipe_op_gate *op_gate, float *logits_out) {
+	return compute_prefill_range_impl(m, cache, s, tokens, n_tokens, pos_start, flash_attn, gate,
+									  op_gate, logits_out);
 }
 
 status_code compute_logits_publish(struct model *m, struct compute_scratch *s,

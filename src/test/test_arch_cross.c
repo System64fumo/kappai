@@ -233,6 +233,188 @@ typedef struct {
 	int				loaded;
 } cross_side;
 
+typedef struct {
+	int		li;
+	int		op_index;
+	op_kind kind;
+	uint8_t slot;
+	int		n;
+	float  *data;
+	int		in_n;
+	float  *in_data;
+} cross_trace_rec;
+
+typedef struct {
+	cross_trace_rec *rec;
+	int				 n;
+	int				 cap;
+} cross_trace;
+
+static size_t cross_trace_op_elems(const exec_ctx *ctx) {
+	size_t rows = (size_t)ctx->rows.n_rows;
+	switch (ctx->op->kind) {
+	case OP_MATMUL:
+	case OP_MATMUL_GATE:
+	case OP_MATMUL_RESIDUAL:
+		return rows * (size_t)ctx->op->u.matmul.n;
+	case OP_RMSNORM:
+	case OP_RMSNORM_NOWEIGHT:
+	case OP_RMSNORM_ADD:
+	case OP_RMSNORM_MATMUL:
+		return rows * (size_t)ctx->m->dim;
+	case OP_RMSNORM_PER_HEAD:
+		return rows * (size_t)ctx->op->u.attention.n_heads * (size_t)ctx->op->u.attention.head_dim;
+	case OP_ATTENTION:
+	case OP_ATTENTION_FULL:
+		return rows * (size_t)ctx->op->u.attention.n_heads * (size_t)ctx->op->u.attention.head_dim;
+	case OP_SHORTCONV:
+		return rows * (size_t)ctx->m->dim;
+	default:
+		return 0;
+	}
+}
+
+static void cross_trace_add(cross_trace *t, const exec_ctx *ctx, int op_index, size_t out_elems) {
+	if (ctx->li < 0 || ctx->op->out == RECIPE_SLOT_NONE)
+		return;
+	buffer *b = batch_slot(ctx->bs, ctx->op->out);
+	if (!b || !b->size)
+		return;
+	backend *be = b->owner ? b->owner : ctx->layer_be;
+	if (!be || !be->buffer_read_f32)
+		return;
+	if (be->synchronize)
+		be->synchronize(be);
+	int	   n		= (int)(b->size / sizeof(float));
+	size_t expected = cross_trace_op_elems(ctx);
+	if (expected > 0 && expected < (size_t)n)
+		n = (int)expected;
+	else if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx && n % ctx->m->n_ctx == 0) {
+		int cap = n / ctx->m->n_ctx * ctx->rows.n_rows;
+		if (n > cap)
+			n = cap;
+	}
+	if (out_elems > 0 && out_elems < (size_t)n)
+		n = (int)out_elems;
+	if (n <= 0)
+		return;
+	float *data = xmalloc((size_t)n * sizeof(float));
+	if (be->buffer_read_f32(be, b, data, n) != OK) {
+		xfree(data);
+		return;
+	}
+	int	   in_n	   = 0;
+	float *in_data = NULL;
+	if (ctx->op->in[0] != RECIPE_SLOT_NONE) {
+		buffer *ib = batch_slot(ctx->bs, ctx->op->in[0]);
+		if (ib && ib->size) {
+			in_n = (int)(ib->size / sizeof(float));
+			if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx &&
+				in_n % ctx->m->n_ctx == 0) {
+				int cap = in_n / ctx->m->n_ctx * ctx->rows.n_rows;
+				if (in_n > cap)
+					in_n = cap;
+			}
+			in_data		 = xmalloc((size_t)in_n * sizeof(float));
+			backend *ibe = ib->owner ? ib->owner : ctx->layer_be;
+			if (ibe && ibe->buffer_read_f32) {
+				if (ibe->synchronize)
+					ibe->synchronize(ibe);
+				if (ibe->buffer_read_f32(ibe, ib, in_data, in_n) != OK) {
+					xfree(in_data);
+					in_data = NULL;
+					in_n	= 0;
+				}
+			}
+		}
+	}
+	arr_reserve((void **)&t->rec, t->n, &t->cap, sizeof(*t->rec));
+	cross_trace_rec *r = &t->rec[t->n++];
+	r->li			   = ctx->li;
+	r->op_index		   = op_index;
+	r->kind			   = ctx->op->kind;
+	r->slot			   = ctx->op->out;
+	r->n			   = n;
+	r->data			   = data;
+	r->in_n			   = in_n;
+	r->in_data		   = in_data;
+}
+
+static status_code cross_trace_after(void *ud, const exec_ctx *ctx, int op_index,
+									 size_t out_elems) {
+	cross_trace_add((cross_trace *)ud, ctx, op_index, out_elems);
+	return OK;
+}
+
+static void cross_trace_free(cross_trace *t) {
+	for (int i = 0; i < t->n; i++) {
+		xfree(t->rec[i].data);
+		xfree(t->rec[i].in_data);
+	}
+	xfree(t->rec);
+	memset(t, 0, sizeof(*t));
+}
+
+static void cross_trace_compare(const cross_trace *r, const cross_trace *t, int step) {
+	enum { MAX_TRACE_LAYERS = 512, MAX_WRITES = 16 };
+	int t_map[MAX_TRACE_LAYERS][RECIPE_SLOT_MAX][MAX_WRITES];
+	for (int l = 0; l < MAX_TRACE_LAYERS; l++)
+		for (int q = 0; q < RECIPE_SLOT_MAX; q++)
+			for (int w = 0; w < MAX_WRITES; w++)
+				t_map[l][q][w] = -1;
+	int t_ord[MAX_TRACE_LAYERS][RECIPE_SLOT_MAX] = {0};
+	for (int i = 0; i < t->n; i++) {
+		const cross_trace_rec *e = &t->rec[i];
+		if (e->li < 0 || e->li >= MAX_TRACE_LAYERS || e->slot >= RECIPE_SLOT_MAX)
+			continue;
+		int ord = t_ord[e->li][e->slot]++;
+		if (ord < MAX_WRITES)
+			t_map[e->li][e->slot][ord] = i;
+	}
+	int ord_r[MAX_TRACE_LAYERS][RECIPE_SLOT_MAX] = {0};
+	for (int i = 0; i < r->n; i++) {
+		const cross_trace_rec *a = &r->rec[i];
+		if (a->li < 0 || a->li >= MAX_TRACE_LAYERS || a->slot >= RECIPE_SLOT_MAX)
+			continue;
+		int ord = ord_r[a->li][a->slot]++;
+		if (ord >= MAX_WRITES)
+			continue;
+		int it = t_map[a->li][a->slot][ord];
+		if (it < 0)
+			continue;
+		const cross_trace_rec *b = &t->rec[it];
+		if (a->n != b->n)
+			continue;
+		double max = 0, se = 0, ss = 0;
+		for (int j = 0; j < a->n; j++) {
+			double d = fabs((double)a->data[j] - b->data[j]);
+			max		 = d > max ? d : max;
+			se += d * d;
+			ss += (double)a->data[j] * a->data[j];
+		}
+		double rms = sqrt(se / a->n);
+		double rr  = rms / (sqrt(ss / a->n) + 1e-12);
+		if (max > 1e-6 && rr > 1e-5) {
+			double in_max = 0, in_se = 0, in_ss = 0;
+			if (a->in_n == b->in_n && a->in_data && b->in_data) {
+				for (int j = 0; j < a->in_n; j++) {
+					double d = fabs((double)a->in_data[j] - b->in_data[j]);
+					in_max	 = d > in_max ? d : in_max;
+					in_se += d * d;
+					in_ss += (double)a->in_data[j] * a->in_data[j];
+				}
+			}
+			double in_rr =
+				in_se > 0 ? sqrt(in_se / a->in_n) / (sqrt(in_ss / a->in_n) + 1e-12) : 0.0;
+			printf("  trace %s: first divergence li=%d slot=%d write=%d max|d|=%.3e "
+				   "rel_rms=%.3e in_max|d|=%.3e in_rel=%.3e (ref %s, tgt %s)\n",
+				   step < 0 ? "prefill" : "decode", a->li, a->slot, ord, max, rr, in_max, in_rr,
+				   recipe_op_name(a->kind), recipe_op_name(b->kind));
+			return;
+		}
+	}
+}
+
 static void cross_side_free(cross_side *c) {
 	if (c->be && c->be->synchronize)
 		c->be->synchronize(c->be);
@@ -280,23 +462,38 @@ static int cross_chunk_limit(const model *m, int n_ctx) {
 }
 
 static status_code cross_prefill(cross_side *c, const int32_t *toks, int n, int chunk, int flash,
-								 float *logits) {
+								 float *logits, cross_trace *trace) {
 	status_code st = OK;
 	capture_ctx cc = {.m = &c->m, .s = &c->s, .hid = c->hid, .total_tokens = n};
 	for (int off = 0; off < n && st == OK; off += chunk) {
 		int rows = n - off < chunk ? n - off : chunk;
 		compute_scratch_reserve_rows(&c->m, &c->s, rows);
 		backend_bind_phase(TPOOL_PHASE_PREFILL);
-		cc.chunk_offset		   = off;
-		cc.chunk_tokens		   = rows;
-		recipe_layer_gate gate = {.after = capture_after, .ud = &cc};
-		st = compute_prefill_range(&c->m, &c->kv, &c->s, toks + off, rows, off, flash, &gate,
-								   logits);
+		cc.chunk_offset				  = off;
+		cc.chunk_tokens				  = rows;
+		recipe_layer_gate gate		  = {.after = capture_after, .ud = &cc};
+		int				  trace_chunk = trace && off + rows == n;
+		recipe_op_gate	  ogate		  = {.after = cross_trace_after, .ud = trace};
+		st = trace_chunk
+				 ? compute_prefill_range_traced_recipe(&c->m, &c->kv, &c->s, toks + off, rows, off,
+													   flash, &gate, &ogate, logits)
+				 : compute_prefill_range(&c->m, &c->kv, &c->s, toks + off, rows, off, flash, &gate,
+										 logits);
 		if (st == ERR_UNSUPPORTED)
 			st = compute_forward_batch(&c->m, &c->kv, &c->s, toks + off, rows, off, flash, logits);
 		if (c->be->synchronize)
 			c->be->synchronize(c->be);
 	}
+	return st;
+}
+
+static status_code cross_decode_traced(cross_side *c, int32_t token, int pos, int flash,
+									   float *logits, cross_trace *trace) {
+	recipe_op_gate gate = {.after = cross_trace_after, .ud = trace};
+	status_code	   st =
+		compute_forward_traced_recipe(&c->m, &c->kv, &c->s, token, pos, flash, &gate, logits);
+	if (c->be->synchronize)
+		c->be->synchronize(c->be);
 	return st;
 }
 
@@ -425,7 +622,7 @@ static uint32_t cross_rng(void) {
 
 static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_spec, backend *tgt,
 						   const char *tgt_spec, const cross_quant *q, int n_prefill, int n_decode,
-						   int flash, cross_row *row) {
+						   int flash, int trace, cross_row *row) {
 	memset(row, 0, sizeof(*row));
 	row->arch			  = e->name;
 	row->quant			  = q->name;
@@ -481,8 +678,13 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	int			  chunk_t = cross_chunk_limit(&t.m, n_ctx);
 	if (chunk_t < chunk)
 		chunk = chunk_t;
-	status_code sr = cross_prefill(&r, prompt, n_prefill, chunk, flash, lr);
-	status_code st = cross_prefill(&t, prompt, n_prefill, chunk, flash, lt);
+	cross_trace pre_r = {0}, pre_t = {0};
+	status_code sr = cross_prefill(&r, prompt, n_prefill, chunk, flash, lr, trace ? &pre_r : NULL);
+	status_code st = cross_prefill(&t, prompt, n_prefill, chunk, flash, lt, trace ? &pre_t : NULL);
+	if (trace && sr == OK && st == OK)
+		cross_trace_compare(&pre_r, &pre_t, -1);
+	cross_trace_free(&pre_r);
+	cross_trace_free(&pre_t);
 	if (sr != OK || st != OK) {
 		char detail[128];
 		snprintf(detail, sizeof(detail), "prefill failed (ref status %d, target status %d)",
@@ -500,8 +702,18 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	int32_t next = sampler_argmax(lr, vocab);
 	for (int i = 0; i < n_decode; i++) {
 		int pos = n_prefill + i;
-		sr		= cross_decode(&r, next, pos, flash, lr);
-		st		= cross_decode(&t, next, pos, flash, lt);
+		if (trace) {
+			cross_trace tr = {0}, tt = {0};
+			sr = cross_decode_traced(&r, next, pos, flash, lr, &tr);
+			st = cross_decode_traced(&t, next, pos, flash, lt, &tt);
+			if (sr == OK && st == OK)
+				cross_trace_compare(&tr, &tt, i);
+			cross_trace_free(&tr);
+			cross_trace_free(&tt);
+		} else {
+			sr = cross_decode(&r, next, pos, flash, lr);
+			st = cross_decode(&t, next, pos, flash, lt);
+		}
 		if (sr != OK || st != OK) {
 			char detail[128];
 			snprintf(detail, sizeof(detail), "decode step %d failed (ref %d, target %d)", i,
@@ -555,6 +767,7 @@ typedef struct {
 	int			n_prefill;
 	int			n_decode;
 	int			flash;
+	int			trace;
 	const char *quant_filters[CROSS_MAX_QUANT_FILTERS];
 	int			n_quant_filters;
 	const char *filters[CROSS_MAX_ARCH_FILTERS];
@@ -571,6 +784,7 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 	o->n_prefill	   = CROSS_DEFAULT_PREFILL;
 	o->n_decode		   = CROSS_DEFAULT_DECODE;
 	o->flash		   = 1;
+	o->trace		   = 0;
 	o->n_quant_filters = 0;
 	o->n_filters	   = 0;
 	for (int ai = 1; ai < argc; ai++) {
@@ -580,6 +794,8 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 			o->n_decode = atoi(argv[++ai]);
 		} else if (strcmp(argv[ai], "--no-flash") == 0) {
 			o->flash = 0;
+		} else if (strcmp(argv[ai], "--trace") == 0) {
+			o->trace = 1;
 		} else if (strcmp(argv[ai], "--quant") == 0 && ai + 1 < argc) {
 			if (o->n_quant_filters >= CROSS_MAX_QUANT_FILTERS) {
 				fprintf(stderr, "error: too many --quant filters\n");
@@ -723,7 +939,8 @@ int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
 				any_run = 1;
 				cross_row row;
 				cross_run_arch(&CROSS_ARCHS[ai], ref, TEST_REFERENCE_DEVICE, tgt, devs[di].spec,
-							   &quants[qi], opt.n_prefill, opt.n_decode, opt.flash, &row);
+							   &quants[qi], opt.n_prefill, opt.n_decode, opt.flash, opt.trace,
+							   &row);
 				cross_table_add(&table, &row);
 				backend_destroy(tgt);
 			}

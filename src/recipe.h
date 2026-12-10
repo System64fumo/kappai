@@ -411,19 +411,22 @@ typedef struct model_recipe {
 	int ple_build_dev_ok_batch;
 } model_recipe;
 
+struct recipe_op_gate;
+
 typedef struct {
-	int				 n_rows;
-	int				 pos_start;
-	const int		*pos;
-	struct kvcache	*cache;
-	struct kvcache **caches;
-	const uint8_t	*needs_logits;
-	const int		*seg_rows;
-	const int		*seg_pos;
-	int				 n_segs;
-	int				 token_type;
-	int				 last_only;
-	const float		*x_in;
+	int							 n_rows;
+	int							 pos_start;
+	const int					*pos;
+	struct kvcache				*cache;
+	struct kvcache			   **caches;
+	const uint8_t				*needs_logits;
+	const int					*seg_rows;
+	const int					*seg_pos;
+	int							 n_segs;
+	int							 token_type;
+	int							 last_only;
+	const float					*x_in;
+	const struct recipe_op_gate *op_gate;
 } row_desc;
 
 typedef struct {
@@ -438,6 +441,11 @@ typedef struct {
 	float				   *logits_out;
 	uint32_t				caps;
 } exec_ctx;
+
+typedef struct recipe_op_gate {
+	status_code (*after)(void *ud, const exec_ctx *ctx, int op_index, size_t out_elems);
+	void *ud;
+} recipe_op_gate;
 
 typedef model_recipe *(*recipe_builder_fn)(const struct model *m);
 
@@ -504,6 +512,22 @@ status_code compute_prefill_range_recipe(struct model *m, struct kvcache *cache,
 										 struct compute_scratch *s, const int32_t *tokens,
 										 int n_tokens, int pos_start, int flash_attn,
 										 const recipe_layer_gate *gate, float *logits_out);
+
+status_code compute_prefill_range_traced_recipe(struct model *m, struct kvcache *cache,
+												struct compute_scratch *s, const int32_t *tokens,
+												int n_tokens, int pos_start, int flash_attn,
+												const recipe_layer_gate *gate,
+												const recipe_op_gate *op_gate, float *logits_out);
+
+status_code compute_forward_traced_recipe(struct model *m, struct kvcache *cache,
+										  struct compute_scratch *s, int token, int pos,
+										  int flash_attn, const recipe_op_gate *gate,
+										  float *logits_out);
+
+status_code compute_forward_batch_traced_recipe(struct model *m, struct kvcache *cache,
+												struct compute_scratch *s, const int32_t *tokens,
+												int n_tokens, int pos_start, int flash_attn,
+												const recipe_op_gate *gate, float *logits_out);
 
 status_code compute_forward_decode_batch_recipe(struct model *m, struct kvcache **caches,
 												struct compute_scratch *s, const int32_t *tokens,

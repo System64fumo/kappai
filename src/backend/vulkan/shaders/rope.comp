@@ -50,22 +50,23 @@ void main() {
 		int vec_half = half_dim / 4;
 		if (int(gid) >= params.n_heads * vec_half)
 			return;
-		int h = int(gid) / vec_half;
-		int j = (int(gid) - h * vec_half) * 4;
-		int base = h * params.head_dim;
-		int rope_off = pos * half_dim + j;
-		vec4 c = vec4(rcos[rope_off + 0], rcos[rope_off + 1], rcos[rope_off + 2], rcos[rope_off + 3]);
-		vec4 s = vec4(rsin[rope_off + 0], rsin[rope_off + 1], rsin[rope_off + 2], rsin[rope_off + 3]);
+		int	 h		  = int(gid) / vec_half;
+		int	 j		  = (int(gid) - h * vec_half) * 4;
+		int	 base	  = h * params.head_dim;
+		int	 rope_off = pos * half_dim + j;
+		vec4 c =
+			vec4(rcos[rope_off + 0], rcos[rope_off + 1], rcos[rope_off + 2], rcos[rope_off + 3]);
+		vec4 s =
+			vec4(rsin[rope_off + 0], rsin[rope_off + 1], rsin[rope_off + 2], rsin[rope_off + 3]);
 		vec4 v0 = vec4(vec[vec_row_off + base + j + 0], vec[vec_row_off + base + j + 1],
 					   vec[vec_row_off + base + j + 2], vec[vec_row_off + base + j + 3]);
-		vec4 v1 = vec4(vec[vec_row_off + base + j + half_dim + 0],
-					   vec[vec_row_off + base + j + half_dim + 1],
-					   vec[vec_row_off + base + j + half_dim + 2],
-					   vec[vec_row_off + base + j + half_dim + 3]);
-		vec[vec_row_off + base + j + 0] = v0.x * c.x - v1.x * s.x;
-		vec[vec_row_off + base + j + 1] = v0.y * c.y - v1.y * s.y;
-		vec[vec_row_off + base + j + 2] = v0.z * c.z - v1.z * s.z;
-		vec[vec_row_off + base + j + 3] = v0.w * c.w - v1.w * s.w;
+		vec4 v1 = vec4(
+			vec[vec_row_off + base + j + half_dim + 0], vec[vec_row_off + base + j + half_dim + 1],
+			vec[vec_row_off + base + j + half_dim + 2], vec[vec_row_off + base + j + half_dim + 3]);
+		vec[vec_row_off + base + j + 0]			   = v0.x * c.x - v1.x * s.x;
+		vec[vec_row_off + base + j + 1]			   = v0.y * c.y - v1.y * s.y;
+		vec[vec_row_off + base + j + 2]			   = v0.z * c.z - v1.z * s.z;
+		vec[vec_row_off + base + j + 3]			   = v0.w * c.w - v1.w * s.w;
 		vec[vec_row_off + base + j + half_dim + 0] = v0.x * s.x + v1.x * c.x;
 		vec[vec_row_off + base + j + half_dim + 1] = v0.y * s.y + v1.y * c.y;
 		vec[vec_row_off + base + j + half_dim + 2] = v0.z * s.z + v1.z * c.z;
