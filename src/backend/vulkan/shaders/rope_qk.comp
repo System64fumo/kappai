@@ -50,13 +50,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0					  = q[base + uint(j)];
 			float v1					  = q[base + uint(j) + uint(rd2)];
-			q[base + uint(j)]			  = v0 * c - v1 * s;
-			q[base + uint(j) + uint(rd2)] = v0 * s + v1 * c;
+			q[base + uint(j)]			  = fma(-v1, s, v0 * c);
+			q[base + uint(j) + uint(rd2)] = fma(v1, c, v0 * s);
 		} else {
 			float v0				  = q[base + uint(j * 2)];
 			float v1				  = q[base + uint(j * 2 + 1)];
-			q[base + uint(j * 2)]	  = v0 * c - v1 * s;
-			q[base + uint(j * 2 + 1)] = v0 * s + v1 * c;
+			q[base + uint(j * 2)]	  = fma(-v1, s, v0 * c);
+			q[base + uint(j * 2 + 1)] = fma(v1, c, v0 * s);
 		}
 		return;
 	}
@@ -73,13 +73,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0					  = k[base + uint(j)];
 			float v1					  = k[base + uint(j) + uint(rd2)];
-			k[base + uint(j)]			  = v0 * c - v1 * s;
-			k[base + uint(j) + uint(rd2)] = v0 * s + v1 * c;
+			k[base + uint(j)]			  = fma(-v1, s, v0 * c);
+			k[base + uint(j) + uint(rd2)] = fma(v1, c, v0 * s);
 		} else {
 			float v0				  = k[base + uint(j * 2)];
 			float v1				  = k[base + uint(j * 2 + 1)];
-			k[base + uint(j * 2)]	  = v0 * c - v1 * s;
-			k[base + uint(j * 2 + 1)] = v0 * s + v1 * c;
+			k[base + uint(j * 2)]	  = fma(-v1, s, v0 * c);
+			k[base + uint(j * 2 + 1)] = fma(v1, c, v0 * s);
 		}
 	}
 }

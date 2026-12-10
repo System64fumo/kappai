@@ -232,7 +232,7 @@ VK_SPVS += $(VK_OUT)/$(1).spv
 $(VK_OUT)/$(1).spv: $(VK_SRC)/$(2).comp $(VK_INCLUDES)
 	@mkdir -p $$(@D)
 	@echo "  GLSLC   $(1).spv"
-	@$(GLSLC) -O --target-env=vulkan1.1 -I$(VK_SRC) -I$(SRC_DIR)/backend/opengl/shaders $(3) $$< -o $$@
+	@$(GLSLC) -O --target-env=vulkan1.1 -DKAPPAI_VULKAN=1 -I$(VK_SRC) -I$(SRC_DIR)/backend/opengl/shaders $(3) $$< -o $$@
 endef
 
 vk  = $(eval $(call vk_rule,$(1),$(2),$(3)))

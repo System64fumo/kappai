@@ -1,7 +1,7 @@
 #ifndef NUMERIC_GLSL
 #define NUMERIC_GLSL
 
-#ifdef GL_EXT_gpu_shader5
+#if defined(GL_EXT_gpu_shader5) || defined(KAPPAI_VULKAN)
 #define num_fma(a, b, c) fma(a, b, c)
 #else
 #define num_fma(a, b, c) ((a) * (b) + (c))

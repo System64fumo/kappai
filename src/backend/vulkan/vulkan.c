@@ -6187,8 +6187,7 @@ static status_code vk_attention_decode(backend *self, const buffer *q, vk_buf *k
 	} mpush					  = {head_dim, n_splits};
 	vk_buf			*mbufs[2] = {pb, as_vkbuf(out)};
 	VkDeviceSize	 moffs[2] = {p->attn_part_buf.offset, out->offset};
-	vk_pipeline_set *merge_ps =
-		p->p_attn_merge_sg.pipeline ? &p->p_attn_merge_sg : &p->p_attn_merge;
+	vk_pipeline_set *merge_ps = &p->p_attn_merge;
 	return vk_dispatch_ex(p, merge_ps, mbufs, moffs, NULL, 2, &mpush, sizeof(mpush), (uint32_t)n_wg,
 						  1, 0x2);
 }

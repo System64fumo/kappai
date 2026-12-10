@@ -92,8 +92,8 @@ void main() {
 		float s						= sin(angle);
 		float v0					= vec[vec_row_off + base + j];
 		float v1					= vec[vec_row_off + base + j + half_dim];
-		vec[vec_row_off + base + j] = v0 * c - v1 * s;
-		vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+		vec[vec_row_off + base + j] = fma(-v1, s, v0 * c);
+		vec[vec_row_off + base + j + half_dim] = fma(v1, c, v0 * s);
 	} else {
 		int	  rope_off = pos * half_dim + j;
 		float c		   = rcos[rope_off];
@@ -101,13 +101,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0							   = vec[vec_row_off + base + j];
 			float v1							   = vec[vec_row_off + base + j + half_dim];
-			vec[vec_row_off + base + j]			   = v0 * c - v1 * s;
-			vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+			vec[vec_row_off + base + j]			   = fma(-v1, s, v0 * c);
+			vec[vec_row_off + base + j + half_dim] = fma(v1, c, v0 * s);
 		} else {
 			float v0							= vec[vec_row_off + base + 2 * j];
 			float v1							= vec[vec_row_off + base + 2 * j + 1];
-			vec[vec_row_off + base + 2 * j]		= v0 * c - v1 * s;
-			vec[vec_row_off + base + 2 * j + 1] = v0 * s + v1 * c;
+			vec[vec_row_off + base + 2 * j]		= fma(-v1, s, v0 * c);
+			vec[vec_row_off + base + 2 * j + 1] = fma(v1, c, v0 * s);
 		}
 	}
 #else
@@ -118,13 +118,13 @@ void main() {
 	if (params.neox != 0) {
 		float v0							   = vec[vec_row_off + base + j];
 		float v1							   = vec[vec_row_off + base + j + half_dim];
-		vec[vec_row_off + base + j]			   = v0 * c - v1 * s;
-		vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+		vec[vec_row_off + base + j]			   = fma(-v1, s, v0 * c);
+		vec[vec_row_off + base + j + half_dim] = fma(v1, c, v0 * s);
 	} else {
 		float v0							= vec[vec_row_off + base + 2 * j];
 		float v1							= vec[vec_row_off + base + 2 * j + 1];
-		vec[vec_row_off + base + 2 * j]		= v0 * c - v1 * s;
-		vec[vec_row_off + base + 2 * j + 1] = v0 * s + v1 * c;
+		vec[vec_row_off + base + 2 * j]		= fma(-v1, s, v0 * c);
+		vec[vec_row_off + base + 2 * j + 1] = fma(v1, c, v0 * s);
 	}
 #endif
 }
