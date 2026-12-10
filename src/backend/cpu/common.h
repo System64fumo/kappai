@@ -56,6 +56,8 @@ const char		   *cpu_arch_name(void);
 
 #define ATTN_BITREV_MIN_M 8
 
+#define ATTN_POOL_MIN_WORK 65536
+
 #define HC_SUPPORTED 4
 
 #define CPU_BACKEND_CAPS                                                                           \
@@ -104,6 +106,13 @@ typedef struct {
 	float		 theta_cs_cached;
 	int			 head_dim_cs_cached;
 	const float *freq_factors_cached;
+	float		*batch_cs;
+	size_t		 batch_cs_cap;
+	int			 batch_head_dim;
+	int			 batch_pos_start;
+	int			 batch_rows;
+	float		 batch_theta;
+	const float *batch_freq_factors;
 } cpu_rope_cs_cache;
 
 typedef struct {
@@ -142,12 +151,17 @@ typedef struct {
 	int	 bitrev_perm_cap;
 
 	float_buf		   full_attn_kv;
+	float_buf		   attn_split;
 	cpu_mla_krot_cache mla_krot;
 	cpu_rope_cs_cache  rope_cs;
 
 	tpool			   *pool;
 	int					n_threads;
 	cpu_thread_scratch *thread_scratch;
+
+	uint32_t	kernel_cache_type;
+	const void *kernel_cache;
+	int			kernel_cache_valid;
 
 	quant_scratch matmul_multi_scratch[4];
 } cpu_priv;
@@ -268,6 +282,7 @@ typedef struct {
 	int			 neox;
 	const float *freq_factors;
 	const float *cos_base, *sin_base;
+	const float *cs_table;
 } cpu_rope_ext_batch_job;
 
 typedef struct {

@@ -416,6 +416,19 @@ int rkt_flush_weight(rkt_priv *p, rkt_weight *w) {
 	return 1;
 }
 
+static int rkt_flush_weight_rows(rkt_priv *p, rkt_weight *w, int row_begin, int row_end) {
+	for (int ci = 0; ci < w->n_kchunks; ci++)
+		for (int c = 0; c < RKT_MAX_CORES; c++) {
+			const rkt_part *pt = &w->kchunks[ci].part[c];
+			if (!pt->bo.map || pt->row_start >= row_end ||
+				pt->row_start + pt->row_count <= row_begin)
+				continue;
+			if (rkt_bo_flush(&p->dev, &pt->bo))
+				return 0;
+		}
+	return 1;
+}
+
 static void par_chunk(int begin, int end, int tid, void *arg) {
 	(void)tid;
 	par_job *j = arg;
@@ -589,14 +602,19 @@ static status_code keep_on_host(rkt_weight *w, const tensor_desc *desc) {
 	size_t	 bytes		 = w->src_row_bytes * (size_t)w->n;
 	size_t	 padded_rows = ((size_t)w->n + 7) & ~(size_t)7;
 	w->host_source		 = xcalloc(1, w->src_row_bytes * padded_rows + 64);
-	memcpy(w->host_source, desc->host_data, bytes);
+	status_code s		 = tensor_desc_read(desc, 0, w->host_source, bytes);
+	if (s != OK) {
+		xfree(w->host_source);
+		w->host_source = NULL;
+		return s;
+	}
 	tensor_desc owned		  = *desc;
 	owned.host_data			  = w->host_source;
 	owned.release_host_source = 0;
 	owned.read_fn			  = NULL;
 	owned.read_ctx			  = NULL;
 	w->host_copy			  = xcalloc(1, sizeof(*w->host_copy));
-	status_code s			  = host->buffer_alloc_weight(host, &owned, w->host_copy);
+	s						  = host->buffer_alloc_weight(host, &owned, w->host_copy);
 	if (s == OK)
 		return OK;
 	xfree(w->host_copy);
@@ -721,7 +739,7 @@ static status_code rms_dyn_sum(rkt_priv *p, const float *hi, const float *lo, in
 			row[j] = f32_to_f16_bits(lo[(size_t)r * k + j]);
 		weight_store_row_f16(p->rms_dyn, m + r, row);
 	}
-	if (!rkt_flush_weight(p, p->rms_dyn))
+	if (!rkt_flush_weight_rows(p, p->rms_dyn, 0, 2 * m))
 		return ERR_IO;
 	p->no_split	  = 1;
 	status_code s = rkt_dense_matmul(p, p->rms_dyn, 0, 2 * m, hi, sums, m);
@@ -1514,9 +1532,24 @@ static status_code rmsnorm_inv_locked(rkt_priv *p, const float *xf, int n, float
 		float inv_n = 1.0f / (float)n;
 		for (int r = 0; r < m; r++) {
 			const float *x	= xf + (size_t)r * n;
-			float		 ss = 0.0f;
-			for (int j = 0; j < n; j++)
-				ss += x[j] * x[j];
+			float32x4_t	 s0 = vdupq_n_f32(0.0f);
+			float32x4_t	 s1 = vdupq_n_f32(0.0f);
+			float32x4_t	 s2 = vdupq_n_f32(0.0f);
+			float32x4_t	 s3 = vdupq_n_f32(0.0f);
+			int			 j	= 0;
+			for (; j + 16 <= n; j += 16) {
+				float32x4_t x0 = vld1q_f32(x + j);
+				float32x4_t x1 = vld1q_f32(x + j + 4);
+				float32x4_t x2 = vld1q_f32(x + j + 8);
+				float32x4_t x3 = vld1q_f32(x + j + 12);
+				s0			   = vfmaq_f32(s0, x0, x0);
+				s1			   = vfmaq_f32(s1, x1, x1);
+				s2			   = vfmaq_f32(s2, x2, x2);
+				s3			   = vfmaq_f32(s3, x3, x3);
+			}
+			float ss = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+			for (; j < n; j++)
+				ss = fmaf(x[j], x[j], ss);
 			inv[r] = 1.0f / sqrtf(ss * inv_n + eps);
 		}
 		return OK;
@@ -1612,6 +1645,8 @@ static status_code rkt_rmsnorm_core(backend *self, const buffer *x, const buffer
 	const float *wf = NULL;
 	const float *rf = residual ? rkt_ptr(residual) : NULL;
 	float		*yf = rkt_ptr(y);
+	if (!xf || !yf)
+		return ERR_UNSUPPORTED;
 	if (apply_w) {
 		s = rmsnorm_gamma_f32(p, w, n, &wf);
 		if (s != OK)
@@ -1625,20 +1660,32 @@ static status_code rkt_rmsnorm_core(backend *self, const buffer *x, const buffer
 	s		 = rmsnorm_inv_locked(p, xf, n, eps, m, sum, p->rms_inv, 1);
 	if (s == OK) {
 		for (int r = 0; r < m; r++) {
-			float  inv = p->rms_inv[r];
-			size_t off = (size_t)r * n;
-			for (int j = 0; j < n; j++) {
-				float g								   = (apply_w ? wf[j] : 1.0f) * inv;
-				float hi							   = f16_bits_to_f32(f32_to_f16_bits(g));
-				p->rms_op[off + j]					   = hi;
-				p->rms_op[(size_t)(m + r) * n + j]	   = g - hi;
-				p->rms_op[(size_t)(2 * m + r) * n + j] = hi;
+			float		inv = p->rms_inv[r];
+			size_t		off = (size_t)r * n;
+			float32x4_t iv	= vdupq_n_f32(inv);
+			int			j	= 0;
+			for (; j + 4 <= n; j += 4) {
+				float32x4_t g  = vmulq_f32(apply_w ? vld1q_f32(wf + j) : vdupq_n_f32(1.0f), iv);
+				float32x4_t hi = vcvt_f32_f16(vcvt_f16_f32(g));
+				float32x4_t xh = vld1q_f32(p->rms_x_hi + off + j);
+				vst1q_f32(p->rms_op + off + j, hi);
+				vst1q_f32(p->rms_op + (size_t)(m + r) * n + j, vsubq_f32(g, hi));
+				vst1q_f32(p->rms_op + (size_t)(2 * m + r) * n + j, hi);
+				vst1q_f32(p->rms_stage + off + j, xh);
+				vst1q_f32(p->rms_stage + (size_t)(m + r) * n + j, xh);
+				vst1q_f32(p->rms_stage + (size_t)(2 * m + r) * n + j,
+						  vld1q_f32(p->rms_x_lo + off + j));
 			}
-			memcpy(p->rms_stage + off, p->rms_x_hi + off, (size_t)n * sizeof(float));
-			memcpy(p->rms_stage + (size_t)(m + r) * n, p->rms_x_hi + off,
-				   (size_t)n * sizeof(float));
-			memcpy(p->rms_stage + (size_t)(2 * m + r) * n, p->rms_x_lo + off,
-				   (size_t)n * sizeof(float));
+			for (; j < n; j++) {
+				float g									  = (apply_w ? wf[j] : 1.0f) * inv;
+				float hi								  = f16_bits_to_f32(f32_to_f16_bits(g));
+				p->rms_op[off + j]						  = hi;
+				p->rms_op[(size_t)(m + r) * n + j]		  = g - hi;
+				p->rms_op[(size_t)(2 * m + r) * n + j]	  = hi;
+				p->rms_stage[off + j]					  = p->rms_x_hi[off + j];
+				p->rms_stage[(size_t)(m + r) * n + j]	  = p->rms_x_hi[off + j];
+				p->rms_stage[(size_t)(2 * m + r) * n + j] = p->rms_x_lo[off + j];
+			}
 		}
 		step = 2;
 		s	 = rkt_lut_mul_rows(p, &p->lut, p->rms_stage, n, p->rms_op, n, p->rms_prod, n, 3 * m);
@@ -1986,7 +2033,6 @@ static status_code rkt_kv_put_batch(backend *self, buffer *k, buffer *v, int lay
 		int pos = pos_start + r;
 		for (int h = 0; s == OK && h < n_active; h++) {
 			const float *krow = kf + (size_t)r * in_row_stride + (size_t)h * head_dim;
-			const float *vrow = vf + (size_t)r * in_row_stride + (size_t)h * head_dim;
 			rkt_convert_to_f16(row, krow, (size_t)head_dim);
 			memset(row + head_dim, 0, (size_t)(kc->k_len - head_dim) * sizeof(uint16_t));
 			int				k_global = h * sl->pos_pad + pos;
@@ -1996,25 +2042,38 @@ static status_code rkt_kv_put_batch(backend *self, buffer *k, buffer *v, int lay
 				break;
 			}
 			rkt_tile_weight_row(pt->bo.map, row, kc->k_len, k_global - pt->row_start);
-			const rkt_kchunk *vck	  = &sl->v->kchunks[pos / vc->k_len];
-			int				  v_local = pos % vc->k_len;
-			int				  v_col = v_local / RKT_TILE_COLS, v_rem = v_local % RKT_TILE_COLS;
-			const rkt_part	 *vp = NULL;
-			for (int d = 0; d < head_dim; d++) {
-				int v_global = h * sl->hd_pad + d;
-				if (!vp || v_global < vp->row_start || v_global >= vp->row_start + vp->row_count)
-					vp = rkt_part_for_row(vck, v_global);
+		}
+	}
+	for (int h = 0; s == OK && h < n_active; h++) {
+		for (int d = 0; s == OK && d < head_dim; d++) {
+			int v_global = h * sl->hd_pad + d;
+			int t		 = 0;
+			while (t < m) {
+				int				  pos	  = pos_start + t;
+				const rkt_kchunk *vck	  = &sl->v->kchunks[pos / vc->k_len];
+				int				  v_local = pos % vck->k_len;
+				int				  v_col	  = v_local / RKT_TILE_COLS;
+				int				  v_rem	  = v_local % RKT_TILE_COLS;
+				const rkt_part	 *vp	  = rkt_part_for_row(vck, v_global);
 				if (!vp) {
 					s = ERR_INTERNAL;
 					break;
 				}
 				int		  local = v_global - vp->row_start;
-				size_t	  tile	= ((size_t)(local / RKT_TILE_ROWS) * (vck->k_len / RKT_TILE_COLS) +
+				size_t	  vtile = ((size_t)(local / RKT_TILE_ROWS) * (vck->k_len / RKT_TILE_COLS) +
 								   (size_t)v_col) *
 								  (RKT_TILE_ROWS * RKT_TILE_COLS);
-				uint16_t *vmap	= (uint16_t *)vp->bo.map;
-				vmap[tile + (size_t)(local % RKT_TILE_ROWS) * RKT_TILE_COLS + v_rem] =
-					f32_to_f16_bits(vrow[d]);
+				uint16_t *cell	= (uint16_t *)vp->bo.map + vtile +
+								  (size_t)(local % RKT_TILE_ROWS) * RKT_TILE_COLS + v_rem;
+				int		  run	= RKT_TILE_COLS - v_rem;
+				if (run > m - t)
+					run = m - t;
+				if (run > vck->k_len - v_local)
+					run = vck->k_len - v_local;
+				for (int j = 0; j < run; j++)
+					cell[j] = f32_to_f16_bits(
+						vf[(size_t)(t + j) * in_row_stride + (size_t)h * head_dim + d]);
+				t += run;
 			}
 		}
 	}
@@ -2274,11 +2333,10 @@ static void attn_copy_out(const attn_job *j, float *ws, int g0, int count) {
 	for (int i = 0; i < count; i++) {
 		attn_head_buf b = attn_head(j, ws, i);
 		for (int r = 0; r < j->m; r++)
-			for (int h = 0; h < j->n_groups; h++)
-				memcpy(j->outf + ((size_t)r * j->n_heads + (size_t)(g0 + i) * j->n_groups + h) *
-									 j->head_dim,
-					   b.out + (size_t)(r * j->n_groups + h) * j->head_dim,
-					   (size_t)j->head_dim * sizeof(float));
+			memcpy(j->outf +
+					   ((size_t)r * j->n_heads + (size_t)(g0 + i) * j->n_groups) * j->head_dim,
+				   b.out + (size_t)r * j->n_groups * j->head_dim,
+				   (size_t)j->n_groups * (size_t)j->head_dim * sizeof(float));
 	}
 }
 
@@ -2664,6 +2722,7 @@ static void rkt_free(backend *self) {
 	xfree(p->y16);
 	xfree(p->res16);
 	xfree(p->x_chunk);
+	xfree(p->pad_scratch);
 	xfree(p->y_tmp);
 	xfree(p->quant_pack[0]);
 	xfree(p->quant_pack[1]);

@@ -110,6 +110,7 @@ typedef struct expr_node {
 	struct expr_node **dict_keys;
 	struct expr_node **dict_vals;
 	uint32_t		   n_dict;
+	jinja_value		  *cached_string;
 } expr_node;
 
 typedef enum {
@@ -198,6 +199,7 @@ static const char *k_supported_ops[] = {
 	"and", "or", "+", "-", "==", "!=", ">", "<", ">=", "<=", "in", NULL};
 
 static _Thread_local jinja_arena *g_render_arena	 = NULL;
+static _Thread_local jinja_arena *g_suspended_arena	 = NULL;
 static _Thread_local time_t		  g_jinja_time_shift = 0;
 
 static expr_node	  *parse_expr(parser *p);
@@ -242,6 +244,8 @@ void jinja_set_time_shift(time_t seconds) {
 }
 
 static void arena_free_shallow(jinja_value *v) {
+	if (!v || v->persistent)
+		return;
 	switch (v->type) {
 	case JV_STRING:
 		xfree(v->as.s);
@@ -254,6 +258,7 @@ static void arena_free_shallow(jinja_value *v) {
 			xfree(e);
 			e = next;
 		}
+		xfree(v->dict_buckets);
 		break;
 	}
 	case JV_LIST:
@@ -314,8 +319,38 @@ static const char *jinja_int_text(const jinja_value *v) {
 	return m->as.integer.text;
 }
 
+static uint32_t jinja_dict_hash(const char *key) {
+	uint32_t h = 2166136261u;
+	while (*key) {
+		h ^= (unsigned char)*key++;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static void jinja_dict_rehash(jinja_value *d, uint32_t cap) {
+	jinja_dict_entry **buckets = xcalloc(cap, sizeof(*buckets));
+	for (jinja_dict_entry *e = d->as.dict; e; e = e->next) {
+		uint32_t idx = jinja_dict_hash(e->key) & (cap - 1);
+		e->hnext	 = buckets[idx];
+		buckets[idx] = e;
+	}
+	xfree(d->dict_buckets);
+	d->dict_buckets		= buckets;
+	d->dict_buckets_cap = cap;
+}
+
 static jinja_dict_entry *jinja_dict_find(jinja_value *d, const char *key) {
-	for (jinja_dict_entry *e = d ? d->as.dict : NULL; e; e = e->next)
+	if (!d || d->type != JV_DICT)
+		return NULL;
+	if (d->dict_buckets) {
+		uint32_t idx = jinja_dict_hash(key) & (d->dict_buckets_cap - 1);
+		for (jinja_dict_entry *e = d->dict_buckets[idx]; e; e = e->hnext)
+			if (!strcmp(e->key, key))
+				return e;
+		return NULL;
+	}
+	for (jinja_dict_entry *e = d->as.dict; e; e = e->next)
 		if (!strcmp(e->key, key))
 			return e;
 	return NULL;
@@ -367,9 +402,13 @@ static jinja_value *jinja_string_take(char *s) {
 }
 
 jinja_value *jinja_dict(void) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_DICT;
-	v->as.dict	   = NULL;
+	jinja_value *v		= xmalloc(sizeof(*v));
+	v->type				= JV_DICT;
+	v->as.dict			= NULL;
+	v->dict_buckets		= NULL;
+	v->dict_buckets_cap = 0;
+	v->dict_n			= 0;
+	v->dict_tail		= NULL;
 	arena_track(v);
 	return v;
 }
@@ -385,22 +424,29 @@ jinja_value *jinja_list(void) {
 }
 
 void jinja_dict_set(jinja_value *d, const char *key, jinja_value *val) {
-	jinja_dict_entry *last = NULL;
-	for (jinja_dict_entry *e = d->as.dict; e; e = e->next) {
-		if (!strcmp(e->key, key)) {
-			e->val = val;
-			return;
-		}
-		last = e;
+	jinja_dict_entry *existing = jinja_dict_find(d, key);
+	if (existing) {
+		existing->val = val;
+		return;
 	}
 	jinja_dict_entry *e = xmalloc(sizeof(*e));
 	e->key				= xstrdup(key);
 	e->val				= val;
 	e->next				= NULL;
-	if (last)
-		last->next = e;
+	e->hnext			= NULL;
+	d->dict_n++;
+	if (d->dict_tail)
+		d->dict_tail->next = e;
 	else
 		d->as.dict = e;
+	d->dict_tail = e;
+	if (d->dict_buckets) {
+		uint32_t idx		 = jinja_dict_hash(key) & (d->dict_buckets_cap - 1);
+		e->hnext			 = d->dict_buckets[idx];
+		d->dict_buckets[idx] = e;
+	} else if (d->dict_n > 8) {
+		jinja_dict_rehash(d, 32);
+	}
 }
 
 void jinja_list_append(jinja_value *l, jinja_value *val) {
@@ -409,8 +455,8 @@ void jinja_list_append(jinja_value *l, jinja_value *val) {
 	l->as.list.items[l->as.list.n++] = val;
 }
 
-void jinja_value_free(jinja_value *v) {
-	if (!v)
+static void jinja_value_free_impl(jinja_value *v, bool force) {
+	if (!v || (v->persistent && !force))
 		return;
 	switch (v->type) {
 	case JV_STRING:
@@ -421,15 +467,16 @@ void jinja_value_free(jinja_value *v) {
 		while (e) {
 			jinja_dict_entry *next = e->next;
 			xfree(e->key);
-			jinja_value_free(e->val);
+			jinja_value_free_impl(e->val, force);
 			xfree(e);
 			e = next;
 		}
+		xfree(v->dict_buckets);
 		break;
 	}
 	case JV_LIST:
 		for (size_t i = 0; i < v->as.list.n; i++)
-			jinja_value_free(v->as.list.items[i]);
+			jinja_value_free_impl(v->as.list.items[i], force);
 		xfree(v->as.list.items);
 		break;
 	default:
@@ -438,13 +485,41 @@ void jinja_value_free(jinja_value *v) {
 	xfree(v);
 }
 
+void jinja_value_free(jinja_value *v) {
+	jinja_value_free_impl(v, false);
+}
+
+void jinja_value_mark_persistent(jinja_value *v) {
+	if (!v)
+		return;
+	v->persistent = true;
+	if (v->type == JV_DICT)
+		for (jinja_dict_entry *e = v->as.dict; e; e = e->next)
+			jinja_value_mark_persistent(e->val);
+	else if (v->type == JV_LIST)
+		for (size_t i = 0; i < v->as.list.n; i++)
+			jinja_value_mark_persistent(v->as.list.items[i]);
+}
+
+void jinja_value_free_persistent(jinja_value *v) {
+	jinja_value_free_impl(v, true);
+}
+
+void jinja_persistent_begin(void) {
+	g_suspended_arena = g_render_arena;
+	g_render_arena	  = NULL;
+}
+
+void jinja_persistent_end(void) {
+	g_render_arena	  = g_suspended_arena;
+	g_suspended_arena = NULL;
+}
+
 static jinja_value *dict_get(const jinja_value *d, const char *key) {
 	if (!d || d->type != JV_DICT)
 		return NULL;
-	for (jinja_dict_entry *e = d->as.dict; e; e = e->next)
-		if (!strcmp(e->key, key))
-			return e->val;
-	return NULL;
+	jinja_dict_entry *e = jinja_dict_find((jinja_value *)d, key);
+	return e ? e->val : NULL;
 }
 
 static int truthy(const jinja_value *v) {
@@ -1700,6 +1775,8 @@ static void expr_free(expr_node *e) {
 	for (size_t i = 0; i < e->n_items; i++)
 		expr_free(e->items[i]);
 	xfree(e->items);
+	if (e->cached_string)
+		jinja_value_free_persistent(e->cached_string);
 	xfree(e);
 }
 
@@ -1875,9 +1952,14 @@ static void json_append_str(str_builder *sb, const char *s) {
 }
 
 static void json_newline(str_builder *sb, int indent, int level) {
+	static const char spaces[] = "                                                                ";
 	sb_putb(sb, "\n", 1);
-	for (int i = 0; i < indent * level; i++)
-		sb_putb(sb, " ", 1);
+	int n = indent * level;
+	while (n > 0) {
+		int chunk = n < (int)sizeof(spaces) - 1 ? n : (int)sizeof(spaces) - 1;
+		sb_putb(sb, spaces, (size_t)chunk);
+		n -= chunk;
+	}
 }
 
 static void json_to_json(str_builder *sb, const jinja_value *v, int indent, int level) {
@@ -2046,6 +2128,21 @@ static int sort_key_cmp(const jinja_value *a, const jinja_value *b, const char *
 	return strcmp(value_as_cstr(a), value_as_cstr(b));
 }
 
+typedef struct {
+	jinja_value *item;
+	size_t		 index;
+	const char	*attr;
+} sort_item;
+
+static int sort_item_cmp(const void *a, const void *b) {
+	const sort_item *ia = a;
+	const sort_item *ib = b;
+	int				 c	= sort_key_cmp(ia->item, ib->item, ia->attr);
+	if (c)
+		return c;
+	return (ia->index > ib->index) - (ia->index < ib->index);
+}
+
 static jinja_value *filter_sort(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
 	const char *attr = "";
 	for (expr_arg *a = args; a; a = a->next)
@@ -2053,15 +2150,16 @@ static jinja_value *filter_sort(eval_ctx *ctx, jinja_value *base, expr_arg *args
 			attr = value_as_cstr(eval_expr(ctx, a->val));
 	if (!base || base->type != JV_LIST)
 		return base;
-	for (size_t i = 1; i < base->as.list.n; i++) {
-		jinja_value *item = base->as.list.items[i];
-		size_t		 j	  = i;
-		while (j > 0 && sort_key_cmp(base->as.list.items[j - 1], item, attr) > 0) {
-			base->as.list.items[j] = base->as.list.items[j - 1];
-			j--;
-		}
-		base->as.list.items[j] = item;
-	}
+	size_t n = base->as.list.n;
+	if (n < 2)
+		return base;
+	sort_item *items = xmalloc(n * sizeof(*items));
+	for (size_t i = 0; i < n; i++)
+		items[i] = (sort_item){base->as.list.items[i], i, attr};
+	qsort(items, n, sizeof(*items), sort_item_cmp);
+	for (size_t i = 0; i < n; i++)
+		base->as.list.items[i] = items[i].item;
+	xfree(items);
 	return base;
 }
 
@@ -2421,7 +2519,13 @@ static jinja_value *eval_expr(eval_ctx *ctx, expr_node *e) {
 		return jinja_none();
 	switch (e->kind) {
 	case EX_STRING:
-		return jinja_string(e->str);
+		if (!e->cached_string) {
+			jinja_persistent_begin();
+			e->cached_string = jinja_string(e->str);
+			jinja_value_mark_persistent(e->cached_string);
+			jinja_persistent_end();
+		}
+		return e->cached_string;
 	case EX_NUMBER: {
 		if (strchr(e->str, '.'))
 			return jinja_float(strtod(e->str, NULL));

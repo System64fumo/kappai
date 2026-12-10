@@ -722,7 +722,7 @@ status_code decision_forward_prefill(const decision_model *dm, context *c, const
 			c->session_poisoned = true;
 		return (status_code)fed;
 	}
-	label_scores_from_logits(labels, q->n_options, c->scratch.logits_host, scores);
+	label_scores_from_logits(labels, q->n_options, compute_logits_host_view(&c->scratch), scores);
 	*n_tokens += n;
 	return OK;
 }
@@ -931,7 +931,8 @@ static status_code decision_run_prefill(const decision_model *dm, context *c, de
 			break;
 		}
 		float *scores = xmalloc((size_t)q->n_options * sizeof(*scores));
-		label_scores_from_logits(labels[i], q->n_options, c->scratch.logits_host, scores);
+		label_scores_from_logits(labels[i], q->n_options, compute_logits_host_view(&c->scratch),
+								 scores);
 		*n_tokens += ns[i];
 		answer_question(dm, q, scores, out);
 		xfree(scores);

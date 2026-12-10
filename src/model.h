@@ -274,6 +274,7 @@ typedef struct model {
 
 	model_arch arch;
 	int32_t	   n_layers, n_ctx, dim, n_heads, n_kv_heads, head_dim;
+	int32_t	   max_batch;
 	float	   dim_sqrt;
 	int32_t	   intermediate, vocab_size, rope_dim;
 	float	   norm_eps, rope_theta;

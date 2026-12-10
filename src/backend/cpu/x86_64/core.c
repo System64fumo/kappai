@@ -136,28 +136,20 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 
 void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
-	cpu_rope_ext_batch_job *j			= ctx;
-	int						half		= j->head_dim / 2;
-	double					theta_scale = pow((double)j->theta, -2.0 / (double)j->head_dim);
+	cpu_rope_ext_batch_job *j	 = ctx;
+	int						half = j->head_dim / 2;
 
 	for (int r = begin; r < end; r++) {
 		int	   pos = j->pos_start + r;
-		float  cs_stack[512];
-		float *csp = cs_stack;
+		float *v   = j->base + (size_t)r * j->row_stride;
 		if (j->freq_factors) {
-			if (half > 256)
-				csp = xmalloc((size_t)half * 2 * sizeof(float));
-			rope_cs_fill(csp, half, pos, theta_scale, j->freq_factors);
-			float *v = j->base + (size_t)r * j->row_stride;
+			const float *cs = j->cs_table + (size_t)r * (size_t)half * 2;
 			for (int h = 0; h < j->n_heads; h++)
-				cpu_rope_cs_one_avx(v + ((size_t)h * j->head_dim), half, csp, j->neox);
-			if (csp != cs_stack)
-				xfree(csp);
+				cpu_rope_cs_one_avx(v + ((size_t)h * j->head_dim), half, cs, j->neox);
 		} else {
 			const float *rc = j->cos_base + ((size_t)pos * half);
 			const float *rs = j->sin_base + ((size_t)pos * half);
-			cpu_rope_one(j->base + ((size_t)r * j->row_stride), j->n_heads, j->head_dim, rc, rs,
-						 j->neox);
+			cpu_rope_one(v, j->n_heads, j->head_dim, rc, rs, j->neox);
 		}
 	}
 }
@@ -353,7 +345,7 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 		const uint16_t *kt = k_slice + ((size_t)t * kv_stride);
 		scores[t]		   = dot8_f16(qh, kt, head_dim) * scale;
 	}
-	softmax_masked(scores, n_pos);
+	float inv = softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
 		zero_f32_avx(out_h, head_dim);
@@ -465,6 +457,7 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 		for (; d < head_dim; d++)
 			out_h[d] = fmaf(sv, f16_to_f32_fast(vt[d]), out_h[d]);
 	}
+	x86_scale_f32(out_h, head_dim, inv);
 }
 
 static float dot8_q8_0(const float *restrict a, const uint8_t *restrict block_ptr, int head_dim) {
@@ -660,7 +653,7 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 		const uint8_t *kt = k_slice + ((size_t)t * kv_stride);
 		scores[t]		  = dot8_q8_0(qh, kt, head_dim) * scale;
 	}
-	softmax_masked(scores, n_pos);
+	float inv = softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
 		zero_f32_avx(out_h, head_dim);
@@ -672,6 +665,7 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 		const uint8_t *vt = v_slice + ((size_t)t * kv_stride);
 		accum_v_q8_0(out_h, vt, scores[t], head_dim);
 	}
+	x86_scale_f32(out_h, head_dim, inv);
 }
 
 static void cpu_attn_head_chunk_avx(int begin, int end, int tid, void *ctx) {
@@ -776,7 +770,7 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 			(const uint8_t *)v_cache->handle + layer_base + ((size_t)attn_start * elem_stride);
 
 		if (can_recurse && p->pool && p->thread_scratch && n_heads > 1 &&
-			(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= 4096) {
+			(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK) {
 			cpu_attn_job job = {.kl_base	= (const uint16_t *)kl_base,
 								.vl_base	= (const uint16_t *)vl_base,
 								.qf			= qf,
@@ -823,7 +817,7 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 	vl_base += (size_t)attn_start * hd_stride;
 
 	if (can_recurse && p->pool && p->thread_scratch && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= 4096) {
+		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK) {
 		cpu_attn_job job = {.kl_base	  = kl_base,
 							.vl_base	  = vl_base,
 							.qf			  = qf,
@@ -1479,7 +1473,7 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 					   .scale		  = scale};
 
 	if (p->pool && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= 4096) {
+		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= ATTN_POOL_MIN_WORK) {
 		tpool_parallel_for(p->pool, n_heads, 1, cpu_attention_mla_head, &job);
 	} else {
 		cpu_attention_mla_head(0, n_heads, 0, &job);
@@ -1673,7 +1667,7 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			int len = t_end - t0;
 			if (len > ATTN_DEC_WG)
 				len = ATTN_DEC_WG;
-			for (int t = 0; t < ATTN_DEC_WG; t++)
+			for (int t = len; t < ATTN_DEC_WG; t++)
 				scor[t] = -INFINITY;
 			for (int t = 0; t < len; t++) {
 				const uint16_t *kt = k_slice + ((size_t)(t0 + t) * kv_stride);

@@ -6271,7 +6271,9 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	}
 }
 
-void softmax_masked(float *restrict scores, int n_valid) {
+float softmax_masked(float *restrict scores, int n_valid) {
+	if (n_valid <= 0)
+		return 0.0f;
 	float32x4_t mx_v = vdupq_n_f32(-INFINITY);
 	int			i	 = 0;
 	for (; i + 16 <= n_valid; i += 16) {
@@ -6288,35 +6290,26 @@ void softmax_masked(float *restrict scores, int n_valid) {
 			mx = scores[i];
 
 	float32x4_t mx_vec = vdupq_n_f32(mx);
+	float		sum	   = 0.0f;
 	i				   = 0;
 	for (; i + 16 <= n_valid; i += 16) {
 		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
 		vst1q_f32(scores + i + 4, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 4), mx_vec)));
 		vst1q_f32(scores + i + 8, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 8), mx_vec)));
 		vst1q_f32(scores + i + 12, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 12), mx_vec)));
+		for (int j = 0; j < 16; j++)
+			sum += scores[i + j];
 	}
-	for (; i + 4 <= n_valid; i += 4)
+	for (; i + 4 <= n_valid; i += 4) {
 		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
-	for (; i < n_valid; i++)
-		scores[i] = num_expf(scores[i] - mx);
-
-	float sum = 0.0f;
-	for (int j = 0; j < n_valid; j++)
-		sum += scores[j];
-
-	float		inv	  = 1.0f / sum;
-	float32x4_t inv_v = vdupq_n_f32(inv);
-	i				  = 0;
-	for (; i + 16 <= n_valid; i += 16) {
-		vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), inv_v));
-		vst1q_f32(scores + i + 4, vmulq_f32(vld1q_f32(scores + i + 4), inv_v));
-		vst1q_f32(scores + i + 8, vmulq_f32(vld1q_f32(scores + i + 8), inv_v));
-		vst1q_f32(scores + i + 12, vmulq_f32(vld1q_f32(scores + i + 12), inv_v));
+		for (int j = 0; j < 4; j++)
+			sum += scores[i + j];
 	}
-	for (; i + 4 <= n_valid; i += 4)
-		vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), inv_v));
-	for (; i < n_valid; i++)
-		scores[i] *= inv;
+	for (; i < n_valid; i++) {
+		scores[i] = num_expf(scores[i] - mx);
+		sum += scores[i];
+	}
+	return sum == 0.0f ? 0.0f : 1.0f / sum;
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,

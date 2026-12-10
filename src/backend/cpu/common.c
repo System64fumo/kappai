@@ -1085,10 +1085,12 @@ void cpu_free(backend *self) {
 		xfree(p->matmul_multi_scratch[i].q8_buf);
 
 	xfree(p->full_attn_kv.p);
+	xfree(p->attn_split.p);
 	xfree(p->mla_krot.buf);
 	xfree(p->residual_tmp);
 	xfree(p->bitrev_perm_cache);
 	xfree(p->rope_cs.cs);
+	xfree(p->rope_cs.batch_cs);
 	xfree(p->kv_layer_off);
 	xfree(p->kv_pos_cap);
 	xfree(p->kv_base_pos);
@@ -1639,8 +1641,20 @@ static status_code cpu_hc_final_buf(backend *self, const hc_final_desc *d) {
 	return cpu_hc_final(self, &h);
 }
 
+static _Thread_local float *cpu_default_ws;
+static _Thread_local size_t cpu_default_ws_cap;
+
+static float *cpu_default_ws_get(size_t n) {
+	if (!cpu_default_ws || cpu_default_ws_cap < n) {
+		cpu_default_ws	   = xrealloc(cpu_default_ws, n * sizeof(float));
+		cpu_default_ws_cap = n;
+		tlocal_register((void **)&cpu_default_ws);
+	}
+	return cpu_default_ws;
+}
+
 static status_code cpu_hc_pre_buf(backend *self, const hc_pre_desc *d) {
-	float			*ws = d->ws ? d->ws : xmalloc(hc_pre_ws_floats(d) * sizeof(float));
+	float			*ws = d->ws ? d->ws : cpu_default_ws_get(hc_pre_ws_floats(d));
 	hc_pre_host_desc h	= {.dim			   = d->dim,
 						   .n_hc		   = d->n_hc,
 						   .sinkhorn_iters = d->sinkhorn_iters,
@@ -1654,20 +1668,17 @@ static status_code cpu_hc_pre_buf(backend *self, const hc_pre_desc *d) {
 						   .coef		   = buffer_f32(d->coef),
 						   .ws			   = ws};
 	status_code		 st = cpu_hc_pre(self, &h);
-	if (!d->ws)
-		xfree(ws);
 	return st;
 }
 
 static status_code cpu_hc_post_buf(backend *self, const hc_post_desc *d) {
 	const size_t	  n	   = (size_t)d->n_hc * d->dim;
 	float			 *cur  = buffer_f32(d->hc);
-	float			 *next = xmalloc(n * sizeof(float));
+	float			 *next = cpu_default_ws_get(n);
 	hc_post_host_desc h	   = {d->dim, d->n_hc, buffer_f32(d->sub), buffer_f32(d->coef), cur, next};
 	status_code		  st   = cpu_hc_post(self, &h);
 	if (st == OK)
 		memcpy(cur, next, n * sizeof(float));
-	xfree(next);
 	return st;
 }
 
@@ -1679,7 +1690,7 @@ static status_code cpu_kda_buf(backend *self, const kda_desc *d) {
 		memset(conv, 0, 3 * D * (size_t)(d->conv_kernel - 1) * sizeof(float));
 		memset(state, 0, (size_t)d->n_heads * d->head_dim * d->head_dim * sizeof(float));
 	}
-	float		 *ws = d->ws ? d->ws : xmalloc(kda_ws_floats(d) * sizeof(float));
+	float		 *ws = d->ws ? d->ws : cpu_default_ws_get(kda_ws_floats(d));
 	kda_host_desc h	 = {.dim			  = d->dim,
 						.n_heads		  = d->n_heads,
 						.head_dim		  = d->head_dim,
@@ -1707,13 +1718,11 @@ static status_code cpu_kda_buf(backend *self, const kda_desc *d) {
 						.out			  = buffer_f32(d->out),
 						.ws				  = ws};
 	status_code	  st = cpu_kda(self, &h);
-	if (!d->ws)
-		xfree(ws);
 	return st;
 }
 
 static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *d) {
-	float				  *ws = d->ws ? d->ws : xmalloc(mla_absorbed_ws_floats(d) * sizeof(float));
+	float				  *ws = d->ws ? d->ws : cpu_default_ws_get(mla_absorbed_ws_floats(d));
 	mla_absorbed_host_desc h  = {.dim		   = d->dim,
 								 .n_heads	   = d->n_heads,
 								 .kv_lora	   = d->kv_lora,
@@ -1736,8 +1745,6 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 								 .out		   = buffer_f32(d->out),
 								 .ws		   = ws};
 	status_code			   st = cpu_mla_absorbed(self, &h);
-	if (!d->ws)
-		xfree(ws);
 	return st;
 }
 
@@ -2453,14 +2460,9 @@ status_code cpu_gated_delta_net(backend *self, const gdn_desc *d) {
 
 	size_t conv_need	= (size_t)d->n_tokens * d->conv_dim;
 	size_t scratch_need = (size_t)n_threads * (size_t)scratch_stride;
-	float *own_ws		= NULL;
 	float *ws			= d->ws;
-	if (!ws) {
-		own_ws = xmalloc((conv_need + scratch_need) * sizeof(float));
-		ws	   = own_ws;
-		if (!ws)
-			return ERR_OUT_OF_MEMORY;
-	}
+	if (!ws)
+		ws = cpu_default_ws_get(conv_need + scratch_need);
 	float *conv	   = ws;
 	float *scratch = ws + conv_need;
 
@@ -2496,7 +2498,6 @@ status_code cpu_gated_delta_net(backend *self, const gdn_desc *d) {
 		tpool_parallel_for(pool, d->n_value_heads, 1, gdn_chunk, &job);
 	else
 		gdn_heads(0, d->n_value_heads, &job, scratch);
-	xfree(own_ws);
 	return OK;
 }
 
@@ -2683,13 +2684,20 @@ static size_t cpu_matmul_q8_block_size(int q8_class) {
 	}
 }
 
-static inline void cpu_matmul_job_prepare_kernel(cpu_matmul_job *j) {
-	j->kernel				= matmul_kernel_lookup(j->w_type);
-	j->xq_row_stride_blocks = 0;
-	if (j->kernel)
-		j->xq_row_stride_blocks =
-			j->kernel->q8_class ? j->xq_row_stride / cpu_matmul_q8_block_size(j->kernel->q8_class)
-								: 0;
+static inline void cpu_matmul_job_prepare_kernel(cpu_priv *p, cpu_matmul_job *j) {
+	if (p && p->kernel_cache_valid && p->kernel_cache_type == j->w_type) {
+		j->kernel = (const matmul_kernel *)p->kernel_cache;
+	} else {
+		j->kernel = matmul_kernel_lookup(j->w_type);
+		if (p) {
+			p->kernel_cache_type  = j->w_type;
+			p->kernel_cache		  = j->kernel;
+			p->kernel_cache_valid = 1;
+		}
+	}
+	j->xq_row_stride_blocks = j->kernel && j->kernel->q8_class
+								  ? j->xq_row_stride / cpu_matmul_q8_block_size(j->kernel->q8_class)
+								  : 0;
 }
 
 static status_code cpu_matmul_job_pack(cpu_priv *p, cpu_matmul_job *j, const void **packed) {
@@ -2737,6 +2745,8 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 	dequant_row_plan(j->w_type, &dequant_fn, &divisor);
 	size_t n_blocks = (size_t)(j->k / divisor);
 	for (int r = 0; r < n_sub; r++) {
+		if (r + 2 < n_sub)
+			__builtin_prefetch(W_sub + ((size_t)(r + 2) * j->row_stride), 0, 3);
 		dequant_fn(W_sub + ((size_t)r * j->row_stride), n_blocks, row_buf);
 		for (int t = 0; t < j->m; t++)
 			y_sub[((size_t)t * j->n) + r] = dot_f32(row_buf, j->xf + ((size_t)t * j->k), j->k);
@@ -3001,7 +3011,7 @@ static void cpu_matmul_threaded_bias_residual(backend *self, const void *restric
 						  .xf		= x,
 						  .bias		= bias,
 						  .residual = residual};
-	cpu_matmul_job_prepare_kernel(&job);
+	cpu_matmul_job_prepare_kernel(p, &job);
 
 	int q8_class = job.kernel ? job.kernel->q8_class : 0;
 	if (q8_class) {
@@ -3167,7 +3177,7 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		j->m			  = 1;
 		j->xf			  = xf;
 
-		cpu_matmul_job_prepare_kernel(j);
+		cpu_matmul_job_prepare_kernel(p, j);
 		int q8_class = j->kernel ? j->kernel->q8_class : 0;
 		if (q8_class) {
 			if (!xq_by_class[q8_class])
@@ -3218,7 +3228,7 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 		j->k			  = k;
 		j->xf			  = xf;
 
-		cpu_matmul_job_prepare_kernel(j);
+		cpu_matmul_job_prepare_kernel(p, j);
 		int q8_class = j->kernel ? j->kernel->q8_class : 0;
 		if (q8_class) {
 			if (!xq_by_class[q8_class]) {
@@ -3301,7 +3311,7 @@ static status_code cpu_matmul_batch_prequant(backend *self, const void *W, uint3
 	job->n		= n;
 	job->k		= k;
 	job->m		= m;
-	cpu_matmul_job_prepare_kernel(job);
+	cpu_matmul_job_prepare_kernel(p, job);
 	int q8_class = job->kernel ? job->kernel->q8_class : 0;
 	if (!q8_class)
 		return ERR_UNSUPPORTED;
@@ -3333,6 +3343,22 @@ static status_code cpu_matmul_batch_local(backend *self, const buffer *w, uint32
 
 	if (!p->pool || !p->thread_scratch ||
 		(size_t)m * (size_t)n < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
+		cpu_matmul_job	job_storage;
+		cpu_matmul_job *job = &job_storage;
+		memset(job, 0, sizeof(*job));
+		job->W		= W;
+		job->w_type = w_type;
+		job->xf		= xf;
+		job->y		= yf;
+		job->n		= n;
+		job->k		= k;
+		job->m		= m;
+		cpu_matmul_job_prepare_kernel(p, job);
+		if (!job->kernel) {
+			job->row_stride = cpu_matmul_w_row_stride(w_type, k);
+			cpu_matmul_rows_worker(0, n, 0, job);
+			return OK;
+		}
 		quant_scratch *qs = cpu_scratch_for_tid(p, cur_tid);
 		for (int i = 0; i < m; i++)
 			cpu_matmul_one(W, w_type, xf + ((size_t)i * k), yf + ((size_t)i * n), n, k, qs);
@@ -3349,7 +3375,7 @@ static status_code cpu_matmul_batch_local(backend *self, const buffer *w, uint32
 	job->n		= n;
 	job->k		= k;
 	job->m		= m;
-	cpu_matmul_job_prepare_kernel(job);
+	cpu_matmul_job_prepare_kernel(p, job);
 
 	int q8_class = job->kernel ? job->kernel->q8_class : 0;
 	if (q8_class) {
@@ -3788,7 +3814,37 @@ status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head
 		return cpu_rope_ext(self, vec, n_heads, head_dim, pos_start, rope_cos_base, rope_sin_base,
 							freq_factors);
 
-	cpu_priv			  *p   = self->priv;
+	cpu_priv	*p		  = self->priv;
+	const float *cs_table = NULL;
+	if (freq_factors) {
+		int	   half		  = head_dim / 2;
+		size_t row_elems  = (size_t)half * 2;
+		size_t need_elems = (size_t)m * row_elems;
+		bool cache_valid  = p->rope_cs.batch_cs && p->rope_cs.batch_head_dim == head_dim &&
+							p->rope_cs.batch_pos_start == pos_start && p->rope_cs.batch_rows == m &&
+							p->rope_cs.batch_theta == self->rope_theta &&
+							p->rope_cs.batch_freq_factors == freq_factors;
+		if ((size_t)p->rope_cs.batch_cs_cap < need_elems * sizeof(float)) {
+			status_code grow_st =
+				cpu_buf_grow((void **)&p->rope_cs.batch_cs, &p->rope_cs.batch_cs_cap,
+							 need_elems * sizeof(float), 1);
+			if (grow_st != OK)
+				return grow_st;
+			cache_valid = 0;
+		}
+		if (!cache_valid) {
+			double theta_scale = pow((double)self->rope_theta, -2.0 / (double)head_dim);
+			for (int r = 0; r < m; r++)
+				rope_cs_fill(p->rope_cs.batch_cs + (size_t)r * row_elems, half, pos_start + r,
+							 theta_scale, freq_factors);
+			p->rope_cs.batch_head_dim	  = head_dim;
+			p->rope_cs.batch_pos_start	  = pos_start;
+			p->rope_cs.batch_rows		  = m;
+			p->rope_cs.batch_theta		  = self->rope_theta;
+			p->rope_cs.batch_freq_factors = freq_factors;
+		}
+		cs_table = p->rope_cs.batch_cs;
+	}
 	cpu_rope_ext_batch_job job = {.base			= (float *)cpu_ptr(vec),
 								  .n_heads		= n_heads,
 								  .head_dim		= head_dim,
@@ -3798,7 +3854,8 @@ status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head
 								  .neox			= self->rope_neox,
 								  .freq_factors = freq_factors,
 								  .cos_base		= rope_cos_base,
-								  .sin_base		= rope_sin_base};
+								  .sin_base		= rope_sin_base,
+								  .cs_table		= cs_table};
 	cpu_run_batch(p->pool, m, cpu_rope_ext_batch_chunk, &job);
 	return OK;
 }
@@ -3813,11 +3870,9 @@ status_code cpu_add_inplace(backend *self, buffer *x, const buffer *y, int n) {
 
 status_code cpu_matmul_vec(backend *self, const backend_weight *w, const float *x, float *y, int n,
 						   int k) {
-	buffer		xb = buffer_host_view(self, (void *)x, (size_t)k * sizeof(float));
-	buffer		yb = buffer_host_view(self, y, (size_t)n * sizeof(float));
-	status_code st = self->matmul(self, w->buf, w->type, &xb, &yb, n, k);
-	ensure_sync(self);
-	return st;
+	buffer xb = buffer_host_view(self, (void *)x, (size_t)k * sizeof(float));
+	buffer yb = buffer_host_view(self, y, (size_t)n * sizeof(float));
+	return self->matmul(self, w->buf, w->type, &xb, &yb, n, k);
 }
 
 status_code cpu_hc_init(backend *self, const hc_init_host_desc *d) {

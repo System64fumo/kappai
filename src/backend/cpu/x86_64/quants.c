@@ -3372,7 +3372,9 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	}
 }
 
-void softmax_masked(float *restrict scores, int n_valid) {
+float softmax_masked(float *restrict scores, int n_valid) {
+	if (n_valid <= 0)
+		return 0.0f;
 	__m256 mx_v = _mm256_set1_ps(-INFINITY);
 	int	   i	= 0;
 	for (; i + 32 <= n_valid; i += 32) {
@@ -3420,19 +3422,7 @@ void softmax_masked(float *restrict scores, int n_valid) {
 		scores[i] = num_expf(scores[i] - mx);
 		sum += scores[i];
 	}
-	float  inv	 = 1.0f / sum;
-	__m256 inv_v = _mm256_set1_ps(inv);
-	i			 = 0;
-	for (; i + 32 <= n_valid; i += 32) {
-		_mm256_storeu_ps(scores + i, _mm256_mul_ps(_mm256_loadu_ps(scores + i), inv_v));
-		_mm256_storeu_ps(scores + i + 8, _mm256_mul_ps(_mm256_loadu_ps(scores + i + 8), inv_v));
-		_mm256_storeu_ps(scores + i + 16, _mm256_mul_ps(_mm256_loadu_ps(scores + i + 16), inv_v));
-		_mm256_storeu_ps(scores + i + 24, _mm256_mul_ps(_mm256_loadu_ps(scores + i + 24), inv_v));
-	}
-	for (; i + 8 <= n_valid; i += 8)
-		_mm256_storeu_ps(scores + i, _mm256_mul_ps(_mm256_loadu_ps(scores + i), inv_v));
-	for (; i < n_valid; i++)
-		scores[i] *= inv;
+	return sum == 0.0f ? 0.0f : 1.0f / sum;
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,

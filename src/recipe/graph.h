@@ -204,6 +204,8 @@ int				  graph_slot_size_kind(uint8_t slot);
 int				  graph_dump_mode(void);
 cg_graph		 *graph_build(const model_recipe *r);
 cg_graph		 *graph_build_variant(const model_recipe *r, int variant);
+cg_set			 *graph_set_build_raw(const model_recipe *r, const struct model *m, int n_layers);
+void			  graph_set_finalize(cg_set *s, const model_recipe *r, const struct model *m);
 cg_set			 *graph_set_build(const model_recipe *r, const struct model *m, int n_layers);
 const weight_ref *graph_set_weight(const cg_set *s, int layer, int node);
 backend			 *graph_set_backend(const cg_set *s, int layer);
@@ -237,7 +239,7 @@ int	 graph_fuse_attn_gate_matmul(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_coalesce_matmul_runs(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_rmsnorm_add_norm(cg_graph *g, const cg_pass_ctx *ctx);
 int	 graph_fuse_matmul_residual(cg_graph *g, const cg_pass_ctx *ctx);
-void graph_optimize_recipe(model_recipe *r, const struct model *m);
+void graph_optimize_set(cg_set *s, const model_recipe *r, const struct model *m);
 int	 graph_lower_section(const cg_graph *g, cg_section section, const recipe_op *orig, int n_orig,
 						 recipe_op *out);
 

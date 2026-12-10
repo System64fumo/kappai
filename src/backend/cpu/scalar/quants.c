@@ -805,7 +805,9 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	}
 }
 
-void softmax_masked(float *restrict scores, int n_valid) {
+float softmax_masked(float *restrict scores, int n_valid) {
+	if (n_valid <= 0)
+		return 0.0f;
 	float mx = scores[0];
 	for (int i = 1; i < n_valid; i++)
 		if (scores[i] > mx)
@@ -815,9 +817,7 @@ void softmax_masked(float *restrict scores, int n_valid) {
 		scores[i] = num_expf(scores[i] - mx);
 		sum += scores[i];
 	}
-	float inv = 1.0f / sum;
-	for (int i = 0; i < n_valid; i++)
-		scores[i] *= inv;
+	return sum == 0.0f ? 0.0f : 1.0f / sum;
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,

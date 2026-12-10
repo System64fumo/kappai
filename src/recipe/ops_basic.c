@@ -79,7 +79,15 @@ status_code recipe_slot_write_commit(const exec_ctx *ctx, uint8_t idx, const flo
 
 static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int kv_out,
 									   int kv_stride, int n_rows, float_buf *stage) {
+	if (n_rows <= 0 || kv_out <= 0)
+		return OK;
+	bool contiguous = kv_stride == kv_out;
 	if (a->copy_buffer && kb->owner == vb->owner) {
+		if (contiguous) {
+			buffer krows = buffer_rows(kb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			buffer vrows = buffer_rows(vb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			return a->copy_buffer(a, &krows, &vrows, n_rows * kv_out);
+		}
 		for (int row = 0; row < n_rows; row++) {
 			buffer		krow = batch_row_view(kb, row, kv_stride);
 			buffer		vrow = batch_row_view(vb, row, kv_stride);
@@ -89,8 +97,19 @@ static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int k
 		}
 		return OK;
 	}
-	ensure_sync(a);
+	if (!buffer_is_host_resident(kb) || !buffer_is_host_resident(vb))
+		ensure_sync(a);
 	if (!kb->host_ptr || !vb->host_ptr) {
+		if (contiguous) {
+			size_t total = (size_t)n_rows * (size_t)kv_out;
+			float_buf_ensure_nocopy(stage, total, 64);
+			buffer		krows = buffer_rows(kb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			buffer		vrows = buffer_rows(vb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			status_code st	  = kb->owner->buffer_read_f32(kb->owner, &krows, stage->p, (int)total);
+			if (st == OK)
+				st = vb->owner->buffer_write_f32(vb->owner, &vrows, stage->p, (int)total);
+			return st;
+		}
 		float_buf_ensure_nocopy(stage, (size_t)kv_out, 64);
 		float	   *tmp = stage->p;
 		status_code st	= OK;
@@ -102,6 +121,11 @@ static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int k
 				st = vb->owner->buffer_write_f32(vb->owner, &vrow, tmp, kv_out);
 		}
 		return st;
+	}
+	if (contiguous) {
+		size_t total = (size_t)n_rows * (size_t)kv_out * sizeof(float);
+		memcpy((char *)vb->host_ptr + vb->offset, (const char *)kb->host_ptr + kb->offset, total);
+		return OK;
 	}
 	for (int row = 0; row < n_rows; row++) {
 		const float *k =
@@ -868,21 +892,33 @@ status_code op_softcap(exec_ctx *ctx) {
 }
 
 status_code op_logits_readback(exec_ctx *ctx) {
-	if (!ctx->logits_out)
+	if (!ctx->logits_out) {
+		ctx->s->logits_view = NULL;
 		return OK;
-	buffer *logits = exec_slot(ctx, ctx->op->in[0]);
+	}
+	buffer *logits		= exec_slot(ctx, ctx->op->in[0]);
+	ctx->s->logits_view = NULL;
+	bool primary_synced = false;
 	if (ctx->m->final_logit_softcap > 0.0f) {
 		backend *owner = logits->owner ? logits->owner : ctx->m->backend;
 		backend *t	   = owner->softcap ? owner : backend_host();
 		if (!t || !t->softcap)
 			return ERR_UNSUPPORTED;
 		ensure_sync(owner);
+		primary_synced = owner == ctx->m->backend;
 		status_code st = t->softcap(t, logits, ctx->m->final_logit_softcap,
 									ctx->rows.n_rows * model_output_size(ctx->m));
 		if (st != OK)
 			return st;
 	}
-	ensure_sync(ctx->m->backend);
+	if (!primary_synced)
+		ensure_sync(ctx->m->backend);
+	float *view = logits->host_ptr ? (float *)((char *)logits->host_ptr + logits->offset)
+								   : (buffer_is_host_resident(logits) ? buffer_f32(logits) : NULL);
+	if (view && ctx->logits_out == ctx->s->logits_host) {
+		ctx->s->logits_view = view;
+		return OK;
+	}
 	return logits->owner->buffer_read_f32(logits->owner, logits, ctx->logits_out,
 										  ctx->rows.n_rows * model_output_size(ctx->m));
 }

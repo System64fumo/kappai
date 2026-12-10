@@ -206,14 +206,18 @@ model_recipe *recipe_build(const struct model *m) {
 
 	recipe_specialize_geometry(r, m);
 
-	graph_optimize_recipe(r, m);
-
 	if (recipe_check_backend_capabilities(r, m) != OK) {
 		recipe_free(r);
 		return NULL;
 	}
 
-	r->graphs = graph_set_build(r, m, m->n_layers);
+	r->graphs = graph_set_build_raw(r, m, m->n_layers);
+	if (!r->graphs) {
+		recipe_free(r);
+		return NULL;
+	}
+	graph_optimize_set(r->graphs, r, m);
+	graph_set_finalize(r->graphs, r, m);
 	graph_set_validate(r->graphs);
 	graph_set_check_weights(r->graphs, m);
 	if (exec_plan_build(r, m) != OK) {

@@ -943,7 +943,7 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 			if (st != ERR_UNSUPPORTED)
 				WARN("moe resident expert batch failed (st=%d) -- falling back to cpu", (int)st);
 		}
-		if (ctx->rows.n_rows > 1 && ctx->m->layers[ctx->li].experts_resident) {
+		if (ctx->rows.n_rows > 1) {
 			moe_experts_batch_split(ctx, a, dim, K, I, use_gelu);
 			moe_experts_grouped(ctx, a, dim, K, I, use_gelu);
 			goto finish;
@@ -1122,9 +1122,8 @@ status_code moe_shared_batch(exec_ctx *ctx) {
 	moe_shared_plan plan;
 	if (!moe_shared_plan_fill(&plan, ctx->m, ctx->li))
 		return OK;
-	int sh_inter = plan.sh_inter;
-
-	buffer *xb = batch_slot(ctx->bs, ctx->op->in[0]);
+	int		sh_inter = plan.sh_inter;
+	buffer *xb		 = batch_slot(ctx->bs, ctx->op->in[0]);
 
 	const buffer *gate_w_buf = plan.gate_w;
 	uint32_t	  gate_wt	 = plan.gate_type;

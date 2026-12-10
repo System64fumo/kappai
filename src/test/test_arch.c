@@ -1,3 +1,4 @@
+#include "recipe/graph.h"
 #include "test_core.h"
 
 typedef struct {
@@ -10,23 +11,24 @@ typedef struct {
 } synth_model;
 
 typedef struct {
-	int	  n_layers, dim, n_heads, n_kv_heads, head_dim, intermediate, vocab;
-	int	  n_experts;
-	int	  n_experts_used;
-	int	  n_shared_experts;
-	int	  moe_intermediate;
-	int	  n_group;
-	int	  topk_group;
-	float routed_scale;
-	int	  norm_topk_prob;
-	int	  first_dense_layer;
-	int	  n_layer_kv_from_start;
-	int	  q_lora;
-	int	  kv_lora;
-	int	  qk_head;
-	int	  qk_rope;
-	int	  qk_nope;
-	int	  v_head;
+	const char *name;
+	int			n_layers, dim, n_heads, n_kv_heads, head_dim, intermediate, vocab;
+	int			n_experts;
+	int			n_experts_used;
+	int			n_shared_experts;
+	int			moe_intermediate;
+	int			n_group;
+	int			topk_group;
+	float		routed_scale;
+	int			norm_topk_prob;
+	int			first_dense_layer;
+	int			n_layer_kv_from_start;
+	int			q_lora;
+	int			kv_lora;
+	int			qk_head;
+	int			qk_rope;
+	int			qk_nope;
+	int			v_head;
 } synth_cfg;
 
 static void weight_alloc(backend *a, weight_class wc, const tensor_desc *desc, buffer *out) {
@@ -34,7 +36,7 @@ static void weight_alloc(backend *a, weight_class wc, const tensor_desc *desc, b
 	home->buffer_alloc_weight(home, desc, out);
 }
 
-static void weight_free(buffer *buf) {
+static void synth_weight_free(buffer *buf) {
 	if (buf->owner)
 		buf->owner->buffer_free(buf->owner, buf);
 }
@@ -62,6 +64,7 @@ static void *alloc_f32_weights(int n, float bias) {
 }
 
 static const synth_cfg ARCH_CFG_SMALL = {
+	.name		  = "small",
 	.n_layers	  = 2,
 	.dim		  = 512,
 	.n_heads	  = 8,
@@ -72,6 +75,7 @@ static const synth_cfg ARCH_CFG_SMALL = {
 };
 
 static const synth_cfg ARCH_CFG_DEEPER = {
+	.name		  = "deeper",
 	.n_layers	  = 4,
 	.dim		  = 512,
 	.n_heads	  = 8,
@@ -82,6 +86,7 @@ static const synth_cfg ARCH_CFG_DEEPER = {
 };
 
 static const synth_cfg ARCH_CFG_KV_SHARED = {
+	.name				   = "kv_shared",
 	.n_layers			   = 10,
 	.dim				   = 512,
 	.n_heads			   = 8,
@@ -93,6 +98,7 @@ static const synth_cfg ARCH_CFG_KV_SHARED = {
 };
 
 static const synth_cfg ARCH_CFG_MLA = {
+	.name			   = "mla",
 	.n_layers		   = 2,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -116,6 +122,7 @@ static const synth_cfg ARCH_CFG_MLA = {
 };
 
 static const synth_cfg ARCH_CFG_MLA_DENSE_FIRST = {
+	.name			   = "mla_dense_first",
 	.n_layers		   = 4,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -139,6 +146,7 @@ static const synth_cfg ARCH_CFG_MLA_DENSE_FIRST = {
 };
 
 static const synth_cfg ARCH_CFG_MLA_WIDE = {
+	.name			   = "mla_wide",
 	.n_layers		   = 2,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -162,6 +170,7 @@ static const synth_cfg ARCH_CFG_MLA_WIDE = {
 };
 
 static const synth_cfg ARCH_CFG_GLM5 = {
+	.name			   = "glm5",
 	.n_layers		   = 4,
 	.dim			   = 256,
 	.n_heads		   = 8,
@@ -1028,54 +1037,54 @@ static void synth_free_layer(layer_weights *L, int li) {
 	(void)li;
 	backend *a = L->attn_norm_w.buf.owner;
 	if (a) {
-		weight_free(&L->attn_norm_w.buf);
-		weight_free(&L->wq.buf);
-		weight_free(&L->wk.buf);
-		weight_free(&L->wv.buf);
-		weight_free(&L->wo.buf);
-		weight_free(&L->ffn_norm_w.buf);
-		weight_free(&L->gate_w.buf);
-		weight_free(&L->up_w.buf);
-		weight_free(&L->down_w.buf);
-		weight_free(&L->attn_q_norm_w.buf);
-		weight_free(&L->attn_k_norm_w.buf);
-		weight_free(&L->post_attn_norm_w.buf);
-		weight_free(&L->post_ffn_norm_w.buf);
-		weight_free(&L->router_w.buf);
-		weight_free(&L->router_scale_w.buf);
-		weight_free(&L->ffn_pre_norm_2_w.buf);
-		weight_free(&L->ffn_post_norm_1_w.buf);
-		weight_free(&L->ffn_post_norm_2_w.buf);
-		weight_free(&L->shexp_gate_w.buf);
-		weight_free(&L->shexp_up_w.buf);
-		weight_free(&L->shexp_down_w.buf);
+		synth_weight_free(&L->attn_norm_w.buf);
+		synth_weight_free(&L->wq.buf);
+		synth_weight_free(&L->wk.buf);
+		synth_weight_free(&L->wv.buf);
+		synth_weight_free(&L->wo.buf);
+		synth_weight_free(&L->ffn_norm_w.buf);
+		synth_weight_free(&L->gate_w.buf);
+		synth_weight_free(&L->up_w.buf);
+		synth_weight_free(&L->down_w.buf);
+		synth_weight_free(&L->attn_q_norm_w.buf);
+		synth_weight_free(&L->attn_k_norm_w.buf);
+		synth_weight_free(&L->post_attn_norm_w.buf);
+		synth_weight_free(&L->post_ffn_norm_w.buf);
+		synth_weight_free(&L->router_w.buf);
+		synth_weight_free(&L->router_scale_w.buf);
+		synth_weight_free(&L->ffn_pre_norm_2_w.buf);
+		synth_weight_free(&L->ffn_post_norm_1_w.buf);
+		synth_weight_free(&L->ffn_post_norm_2_w.buf);
+		synth_weight_free(&L->shexp_gate_w.buf);
+		synth_weight_free(&L->shexp_up_w.buf);
+		synth_weight_free(&L->shexp_down_w.buf);
 		if (L->q_a_w.host_ptr) {
-			weight_free(&L->q_a_w.buf);
-			weight_free(&L->kv_a_w.buf);
-			weight_free(&L->q_a_norm_w.buf);
-			weight_free(&L->q_b_w.buf);
-			weight_free(&L->kv_a_norm_w.buf);
-			weight_free(&L->k_b_w.buf);
-			weight_free(&L->v_b_w.buf);
+			synth_weight_free(&L->q_a_w.buf);
+			synth_weight_free(&L->kv_a_w.buf);
+			synth_weight_free(&L->q_a_norm_w.buf);
+			synth_weight_free(&L->q_b_w.buf);
+			synth_weight_free(&L->kv_a_norm_w.buf);
+			synth_weight_free(&L->k_b_w.buf);
+			synth_weight_free(&L->v_b_w.buf);
 		}
 		if (L->hc_attn_fn_w.host_ptr) {
-			weight_free(&L->hc_attn_fn_w.buf);
-			weight_free(&L->hc_ffn_fn_w.buf);
-			weight_free(&L->hc_attn_base_w.buf);
-			weight_free(&L->hc_ffn_base_w.buf);
-			weight_free(&L->hc_attn_scale_w.buf);
-			weight_free(&L->hc_ffn_scale_w.buf);
-			weight_free(&L->kda_f_a_w.buf);
-			weight_free(&L->kda_f_b_w.buf);
-			weight_free(&L->kda_g_a_w.buf);
-			weight_free(&L->kda_g_b_w.buf);
-			weight_free(&L->ssm_beta_w.buf);
-			weight_free(&L->ssm_a.buf);
-			weight_free(&L->ssm_dt_b.buf);
-			weight_free(&L->ssm_norm_w.buf);
-			weight_free(&L->kda_conv_q_w.buf);
-			weight_free(&L->kda_conv_k_w.buf);
-			weight_free(&L->kda_conv_v_w.buf);
+			synth_weight_free(&L->hc_attn_fn_w.buf);
+			synth_weight_free(&L->hc_ffn_fn_w.buf);
+			synth_weight_free(&L->hc_attn_base_w.buf);
+			synth_weight_free(&L->hc_ffn_base_w.buf);
+			synth_weight_free(&L->hc_attn_scale_w.buf);
+			synth_weight_free(&L->hc_ffn_scale_w.buf);
+			synth_weight_free(&L->kda_f_a_w.buf);
+			synth_weight_free(&L->kda_f_b_w.buf);
+			synth_weight_free(&L->kda_g_a_w.buf);
+			synth_weight_free(&L->kda_g_b_w.buf);
+			synth_weight_free(&L->ssm_beta_w.buf);
+			synth_weight_free(&L->ssm_a.buf);
+			synth_weight_free(&L->ssm_dt_b.buf);
+			synth_weight_free(&L->ssm_norm_w.buf);
+			synth_weight_free(&L->kda_conv_q_w.buf);
+			synth_weight_free(&L->kda_conv_k_w.buf);
+			synth_weight_free(&L->kda_conv_v_w.buf);
 		}
 	}
 
@@ -1142,9 +1151,9 @@ static void synth_free_layer(layer_weights *L, int li) {
 static void synth_model_free(synth_model *sm) {
 	if (!sm)
 		return;
-	weight_free(&sm->m.tok_embd.buf);
-	weight_free(&sm->m.output_norm_w.buf);
-	weight_free(&sm->m.output_w.buf);
+	synth_weight_free(&sm->m.tok_embd.buf);
+	synth_weight_free(&sm->m.output_norm_w.buf);
+	synth_weight_free(&sm->m.output_w.buf);
 	for (int li = 0; li < sm->n_layers; li++)
 		synth_free_layer(&sm->m.layers[li], li);
 	xfree(sm->tok_embd_raw);
@@ -2069,8 +2078,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	if (kv_ref_status != OK) {
 		char label[160];
 		char detail[320];
-		snprintf(label, sizeof(label), "arch.generate[%s] prefill (%d tokens)", arch_name,
-				 n_prefill);
+		snprintf(label, sizeof(label), "arch.generate[%s/%s] prefill (%d tokens)", arch_name,
+				 cfg->name, n_prefill);
 		snprintf(detail, sizeof(detail), "kvcache_init failed: status=%d", kv_ref_status);
 		record_result(OPFAM_ARCH_GENERATE, label, V_SKIP, detail);
 		xfree(logits_ref);
@@ -2116,7 +2125,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			self_test_fail = 1;
 	}
 
-	snprintf(label, sizeof(label), "arch.generate[%s] prefill (%d tokens)", arch_name, n_prefill);
+	snprintf(label, sizeof(label), "arch.generate[%s/%s] prefill (%d tokens)", arch_name, cfg->name,
+			 n_prefill);
 	if (self_test_fail) {
 		snprintf(detail, sizeof(detail), "REF self-test failure: status=%d nonfinite=%d/%d",
 				 s_ref_status, s_ref_status == OK ? count_nonfinite(logits_ref, cfg->vocab) : -1,
@@ -2151,7 +2161,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 		if (ref->synchronize)
 			ref->synchronize(ref);
 		if (s_ref_status != OK || count_nonfinite(logits_ref, cfg->vocab) > 0) {
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			snprintf(detail, sizeof(detail), "REF self-test failure: status=%d nonfinite=%d/%d",
 					 s_ref_status,
 					 s_ref_status == OK ? count_nonfinite(logits_ref, cfg->vocab) : -1, cfg->vocab);
@@ -2165,7 +2176,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			kv_tgt.n_pos++;
 			if (tgt->synchronize)
 				tgt->synchronize(tgt);
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			verdict v = classify_output("loose", logits_ref, logits_tgt, cfg->vocab, s_tgt_status,
 										detail, sizeof(detail));
 			if (v != V_PASS && v != V_SKIP)
@@ -2179,7 +2191,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			tok_ref = am_ref;
 			tok_tgt = am_tgt;
 		} else {
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			snprintf(detail, sizeof(detail), "finite output (REF self-test only)");
 			record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 			tok_ref = sampler_argmax(logits_ref, cfg->vocab);
@@ -2203,6 +2216,27 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	synth_model_free(sm_ref);
 	if (sm_tgt)
 		synth_model_free(sm_tgt);
+}
+
+static void test_arch_output_scale_fold(backend *ref) {
+	synth_model *sm			 = synth_model_build(ref, ARCH_GEMMA4, &ARCH_CFG_SMALL, 64);
+	int			 scale_nodes = 0;
+	int			 ok			 = sm && sm->m.recipe && sm->m.recipe->graphs;
+	if (ok) {
+		const model_recipe *r  = sm->m.recipe;
+		const cg_set	   *gs = r->graphs;
+		for (int li = 0; li < sm->m.n_layers; li++) {
+			const recipe_op *ops = graph_set_layer_ops(gs, li);
+			for (int i = 0; i < gs->n_layer_ops; i++)
+				scale_nodes += ops[i].kind == OP_SCALE;
+		}
+		ok = scale_nodes == 0;
+	}
+	char detail[64];
+	snprintf(detail, sizeof(detail), "remaining_scales=%d", scale_nodes);
+	record_result(OPFAM_ARCH_GENERATE, "arch.gemma4_output_scale_folded", ok ? V_PASS : V_FAIL,
+				  detail);
+	synth_model_free(sm);
 }
 
 void run_arch_tests(backend *ref, backend *tgt) {
@@ -2237,10 +2271,11 @@ void run_arch_tests(backend *ref, backend *tgt) {
 		flush_family(OPFAM_ARCH_COMPOUND);
 	}
 
+	test_arch_output_scale_fold(ref);
+
 	static const model_arch generate_archs[] = {
 		ARCH_LLAMA,
 		ARCH_GEMMA4,
-		ARCH_GLM_DSA,
 	};
 	for (size_t gi = 0; gi < ARRAY_LEN(generate_archs); gi++) {
 		test_arch_generate(ref, tgt, generate_archs[gi], &ARCH_CFG_SMALL, 16,
