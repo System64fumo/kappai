@@ -7032,10 +7032,10 @@ static void matmul_qk_repacked_i8mm(const qk_repacked_layout *l, const void *w,
 					for (int cp = 0; cp < 2; cp++) {
 						const float32x4_t dcol =
 							vzip1q_f32(vdupq_n_f32(xd[2 * cp]), vdupq_n_f32(xd[2 * cp + 1]));
-						facc[p][cp] = vfmaq_f32(facc[p][cp], vcvtq_f32_s32(iacc[p][cp]),
-												vmulq_f32(drow, dcol));
-						facc[p][cp] = vfmsq_f32(facc[p][cp], vcvtq_f32_s32(minacc[p][cp]),
-												vmulq_f32(mrow, dcol));
+						const float32x4_t block =
+							vfmaq_f32(vnegq_f32(vmulq_f32(mrow, vcvtq_f32_s32(minacc[p][cp]))),
+									  drow, vcvtq_f32_s32(iacc[p][cp]));
+						facc[p][cp] = vfmaq_f32(facc[p][cp], dcol, block);
 					}
 				}
 			}
