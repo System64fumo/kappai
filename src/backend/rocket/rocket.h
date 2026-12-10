@@ -301,6 +301,8 @@ typedef struct {
 	size_t				 quant_s_act_cap;
 	uint16_t			*x_chunk;
 	size_t				 x_chunk_cap;
+	uint8_t				*pad_scratch;
+	size_t				 pad_scratch_cap;
 	rkt_weight		   **weights;
 	size_t				 n_weights;
 	size_t				 cap_weights;

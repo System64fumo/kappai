@@ -77,6 +77,7 @@ typedef struct {
 	sse_frame	   *queue;
 	size_t			q_len;
 	size_t			q_cap;
+	size_t			q_head;
 	size_t			q_off;
 	bool			producer_done;
 	atomic_bool		client_gone;
@@ -95,14 +96,16 @@ typedef struct {
 
 	toolcall_scanner *tsc;
 
-	int			  generated;
-	int			  prompt_tokens;
-	unsigned char u8_pend[2][4];
-	int			  u8_len[2];
-	uint64_t	  t_gen_start_us;
-	uint64_t	  t_first_us;
-	uint64_t	  t_end_us;
-	char		  id[64];
+	int			   generated;
+	int			   prompt_tokens;
+	unsigned char  u8_pend[2][4];
+	int			   u8_len[2];
+	unsigned char *u8_scratch[2];
+	size_t		   u8_cap[2];
+	uint64_t	   t_gen_start_us;
+	uint64_t	   t_first_us;
+	uint64_t	   t_end_us;
+	char		   id[64];
 } oa_gen;
 
 typedef struct req_ctx req_ctx;
@@ -123,6 +126,8 @@ struct req_ctx {
 	decision_request decision;
 	json_object		*answers;
 	int				 answer_tokens;
+	int32_t			*prompt_ids;
+	size_t			 n_prompt_ids;
 };
 
 struct oa_job {
@@ -401,6 +406,8 @@ static void parse_sampling_params(json_object *root, oa_req_params *p) {
 }
 
 static uint64_t oa_message_hash(uint64_t h, const chat_message *m) {
+	if (m->hash_src)
+		return fnv1a_update_str(h, m->hash_src);
 	h = fnv1a_update_str(h, m->role);
 	h = fnv1a_update_str(h, "\x1f");
 	h = fnv1a_update_str(h, m->content);
@@ -583,8 +590,10 @@ static void rc_unref(req_ctx *rc) {
 	sb_free(&rc->body);
 	json_object_put(rc->body_json);
 	for (size_t i = 0; i < rc->gen.q_len; i++)
-		xfree(rc->gen.queue[i].data);
+		xfree(rc->gen.queue[rc->gen.q_head + i].data);
 	xfree(rc->gen.queue);
+	xfree(rc->gen.u8_scratch[0]);
+	xfree(rc->gen.u8_scratch[1]);
 	xfree(rc->gen.content.p);
 	xfree(rc->gen.reasoning.p);
 	xfree(rc->gen.stop_window);
@@ -594,6 +603,7 @@ static void rc_unref(req_ctx *rc) {
 	free_req_params(&rc->params);
 	decision_request_free(&rc->decision);
 	json_object_put(rc->answers);
+	xfree(rc->prompt_ids);
 	xfree(rc);
 }
 
@@ -611,14 +621,16 @@ static req_ctx *rc_new(openai_state *st) {
 static void gen_queue_push(oa_gen *g, const char *payload, size_t len) {
 	pthread_mutex_lock(&g->q_mtx);
 	if (!gen_dead(g)) {
-		arr_reserve((void **)&(g->queue), (g->q_len), &(g->q_cap), sizeof(*(g->queue)));
+		if (g->q_len == 0)
+			g->q_head = 0;
+		arr_ensure((void **)&(g->queue), g->q_head + g->q_len + 1, &g->q_cap, sizeof(*(g->queue)));
 		char *frame = xmalloc(6 + len + 2);
 		memcpy(frame, "data: ", 6);
 		memcpy(frame + 6, payload, len);
-		frame[6 + len]			= '\n';
-		frame[6 + len + 1]		= '\n';
-		g->queue[g->q_len].data = frame;
-		g->queue[g->q_len].len	= len + 8;
+		frame[6 + len]						= '\n';
+		frame[6 + len + 1]					= '\n';
+		g->queue[g->q_head + g->q_len].data = frame;
+		g->queue[g->q_head + g->q_len].len	= len + 8;
 		g->q_len++;
 	}
 	pthread_cond_broadcast(&g->q_cv);
@@ -847,12 +859,14 @@ static size_t utf8_safe_len(const unsigned char *s, size_t n) {
 static void sse_emit_delta(oa_gen *g, bool reasoning, const char *piece, size_t n);
 
 static void sse_send_delta(oa_gen *g, bool reasoning, const char *piece, size_t n) {
-	int			   slot	 = reasoning ? 1 : 0;
-	int			   plen	 = g->u8_len[slot];
-	size_t		   total = (size_t)plen + n;
-	unsigned char *buf	 = malloc(total ? total : 1);
-	if (!buf)
-		return;
+	int	   slot	 = reasoning ? 1 : 0;
+	int	   plen	 = g->u8_len[slot];
+	size_t total = (size_t)plen + n;
+	if (g->u8_cap[slot] < total) {
+		g->u8_cap[slot]		= total ? total : 1;
+		g->u8_scratch[slot] = xrealloc(g->u8_scratch[slot], g->u8_cap[slot]);
+	}
+	unsigned char *buf = g->u8_scratch[slot];
 	memcpy(buf, g->u8_pend[slot], (size_t)plen);
 	memcpy(buf + plen, piece, n);
 	size_t safe		= utf8_safe_len(buf, total);
@@ -860,7 +874,6 @@ static void sse_send_delta(oa_gen *g, bool reasoning, const char *piece, size_t 
 	memcpy(g->u8_pend[slot], buf + safe, total - safe);
 	if (safe)
 		sse_emit_delta(g, reasoning, (const char *)buf, safe);
-	xfree(buf);
 }
 
 static void sse_flush_utf8(oa_gen *g) {
@@ -1157,8 +1170,11 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 				chat_template_rewrite_last_assistant(&c->chat, g->content.p ? g->content.p : "",
 													 g->reasoning.p ? g->reasoning.p : "", calls);
 		} else {
-			g->generated = context_completion(c, rc->params.prompt, rc->params.max_tokens, &sp,
-											  gen_on_token, g);
+			g->generated = rc->prompt_ids
+							   ? context_completion_ids(c, rc->prompt_ids, (int)rc->n_prompt_ids,
+														rc->params.max_tokens, &sp, gen_on_token, g)
+							   : context_completion(c, rc->params.prompt, rc->params.max_tokens,
+													&sp, gen_on_token, g);
 		}
 		c->interrupt	 = 0;
 		g->t_end_us		 = time_us();
@@ -1207,16 +1223,18 @@ static ssize_t sse_read_cb(void *cls, uint64_t pos, char *buf, size_t max) {
 
 	ssize_t out;
 	if (g->q_len > 0) {
-		char  *f	  = g->queue[0].data;
-		size_t remain = g->queue[0].len - g->q_off;
-		size_t n	  = remain < max ? remain : max;
-		memcpy(buf, f + g->q_off, n);
+		sse_frame *f	  = &g->queue[g->q_head];
+		size_t	   remain = f->len - g->q_off;
+		size_t	   n	  = remain < max ? remain : max;
+		memcpy(buf, f->data + g->q_off, n);
 		g->q_off += n;
-		if (g->q_off == g->queue[0].len) {
-			xfree(f);
-			memmove(g->queue, g->queue + 1, (g->q_len - 1) * sizeof(*g->queue));
+		if (g->q_off == f->len) {
+			xfree(f->data);
+			g->q_head++;
 			g->q_len--;
 			g->q_off = 0;
+			if (g->q_len == 0)
+				g->q_head = 0;
 		}
 		out = (ssize_t)n;
 	} else if (g->producer_done) {
@@ -1404,8 +1422,9 @@ static oa_slot *job_pick_slot(openai_state *st, oa_job *j, bool *matched) {
 										   &st->ctx->scratch.prof);
 	if (r > 0)
 		n += r;
-	oa_slot *slot = slot_pick_text(st, ids, n, matched);
-	xfree(ids);
+	oa_slot *slot	 = slot_pick_text(st, ids, n, matched);
+	rc->prompt_ids	 = ids;
+	rc->n_prompt_ids = (size_t)n;
 	return slot;
 }
 

@@ -614,7 +614,7 @@ void moe_activate_silu(float *restrict act, const float *restrict gate, const fl
 void moe_activate_gelu(float *restrict act, const float *restrict gate, const float *restrict up,
 					   int n, float gs, float us);
 
-void softmax_masked(float *restrict scores, int n_valid);
+float softmax_masked(float *restrict scores, int n_valid);
 
 void rmsnorm_noweight(const float *x, float *y, int n, float eps);
 

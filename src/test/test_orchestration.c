@@ -32,7 +32,7 @@ void synth_apply_config(void) {
 	*((config *)config_get()) = cfg;
 }
 
-void synth_suite_common_init(void) {
+void synth_suite_env_init(void) {
 	static int done = 0;
 	if (done)
 		return;
@@ -43,6 +43,15 @@ void synth_suite_common_init(void) {
 	const char *tmpdir = getenv("TMPDIR");
 	snprintf(synth_fixture_dir, sizeof(synth_fixture_dir), "%s/kappai_test_fixtures",
 			 tmpdir && *tmpdir ? tmpdir : "/tmp");
+}
+
+void synth_suite_common_init(void) {
+	static int done = 0;
+	if (done)
+		return;
+	done = 1;
+
+	synth_suite_env_init();
 
 	tsg_llama_spec ls = {.dim		   = 64,
 						 .n_heads	   = 4,
@@ -303,7 +312,7 @@ static void t_chunked_vs_unchunked(void) {
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
 	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
-	memcpy(lg_orch, c.scratch.logits_host, (size_t)c.m.vocab_size * sizeof(float));
+	memcpy(lg_orch, compute_logits_host_view(&c.scratch), (size_t)c.m.vocab_size * sizeof(float));
 
 	ref_eng r;
 	ref_load(&r, synth_chat_model_path, 1200);
@@ -333,7 +342,7 @@ static void t_chunked_vs_unchunked(void) {
 			OK)
 			break;
 		c.kv.n_pos++;
-		tok			  = sampler_argmax(c.scratch.logits_host, c.m.vocab_size);
+		tok			  = sampler_argmax(compute_logits_host_view(&c.scratch), c.m.vocab_size);
 		chain_orch[i] = tok;
 	}
 	ref_eng r3;
@@ -425,7 +434,7 @@ static void t_batch_boundary_lengths(void) {
 				r.kv.n_pos += n;
 				maxdiff = 0;
 				for (int i = 0; i < t.m.vocab_size; i++) {
-					float d = fabsf(t.scratch.logits_host[i] - r.logits[i]);
+					float d = fabsf(compute_logits_host_view(&t.scratch)[i] - r.logits[i]);
 					if (d > maxdiff)
 						maxdiff = d;
 				}
@@ -480,12 +489,12 @@ static void t_batch_boundary_lengths(void) {
 			r.kv.n_pos += n;
 			float maxdiff = 0;
 			for (int i = 0; i < t.m.vocab_size; i++) {
-				float d = fabsf(t.scratch.logits_host[i] - r.logits[i]);
+				float d = fabsf(compute_logits_host_view(&t.scratch)[i] - r.logits[i]);
 				if (d > maxdiff)
 					maxdiff = d;
 			}
 			if (pf.rc != n || rst != OK || maxdiff > 2e-3f ||
-				count_nonfinite(t.scratch.logits_host, t.m.vocab_size) > 0) {
+				count_nonfinite(compute_logits_host_view(&t.scratch), t.m.vocab_size) > 0) {
 				all_ok = 0;
 				if (maxdiff > worst)
 					worst = maxdiff;
@@ -596,7 +605,7 @@ static void t_prefix_reuse_accounting(void) {
 					if (owner && owner->buffer_read_f32)
 						have = owner->buffer_read_f32(owner, lslot, eng_lg, c.m.vocab_size) == OK;
 					if (!have)
-						memcpy(eng_lg, c.scratch.logits_host,
+						memcpy(eng_lg, compute_logits_host_view(&c.scratch),
 							   (size_t)c.m.vocab_size * sizeof(float));
 					float fworst = 0;
 					for (int k = 0; k < KF; k++) {
@@ -1110,7 +1119,8 @@ static void t_shared_store_cpu_prefill(void) {
 		rc2				  = r2.rc;
 		diff			  = 0;
 		for (int i = 0; i < one.m.vocab_size; i++) {
-			float d = fabsf(one.scratch.logits_host[i] - two.scratch.logits_host[i]);
+			float d = fabsf(compute_logits_host_view(&one.scratch)[i] -
+							compute_logits_host_view(&two.scratch)[i]);
 			if (d > diff)
 				diff = d;
 		}

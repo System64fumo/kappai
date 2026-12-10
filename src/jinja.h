@@ -24,10 +24,12 @@ struct jinja_dict_entry {
 	char			 *key;
 	jinja_value		 *val;
 	jinja_dict_entry *next;
+	jinja_dict_entry *hnext;
 };
 
 struct jinja_value {
 	jinja_value_type type;
+	bool			 persistent;
 	union {
 		bool b;
 		struct {
@@ -48,6 +50,10 @@ struct jinja_value {
 		} list;
 		stmt_node *macro;
 	} as;
+	jinja_dict_entry **dict_buckets;
+	uint32_t		   dict_buckets_cap;
+	uint32_t		   dict_n;
+	jinja_dict_entry  *dict_tail;
 };
 
 jinja_value *jinja_none(void);
@@ -60,6 +66,10 @@ jinja_value *jinja_list(void);
 void		 jinja_dict_set(jinja_value *d, const char *key, jinja_value *val);
 void		 jinja_list_append(jinja_value *l, jinja_value *val);
 void		 jinja_value_free(jinja_value *v);
+void		 jinja_value_mark_persistent(jinja_value *v);
+void		 jinja_value_free_persistent(jinja_value *v);
+void		 jinja_persistent_begin(void);
+void		 jinja_persistent_end(void);
 
 typedef struct stmt_node jinja_program;
 

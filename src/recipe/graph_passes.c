@@ -6,15 +6,21 @@
 
 typedef int (*backend_pred)(const backend *be);
 
+typedef struct {
+	const cg_graph *g;
+	uint8_t		   *coalesced;
+	int			   *write_prefix;
+	int			   *prev_touch;
+} pass_index;
+
 static const graph_pass OPTIMIZE_PASSES[] = {
-	{"refine_matmul_stages", graph_refine_matmul_stages},
 	{"fuse_output_scale", graph_fuse_output_scale},
 	{"fuse_gate_up_multi", graph_fuse_gate_up_multi},
 	{"fuse_rmsnorm_matmul", graph_fuse_rmsnorm_matmul},
-	{"fuse_attn_gate_matmul", graph_fuse_attn_gate_matmul},
 	{"coalesce_matmul_runs", graph_coalesce_matmul_runs},
 	{"fuse_rmsnorm_add_norm", graph_fuse_rmsnorm_add_norm},
 	{"fuse_matmul_residual", graph_fuse_matmul_residual},
+	{"fuse_attn_gate_matmul", graph_fuse_attn_gate_matmul},
 };
 
 enum { N_PASSES = ARRAY_LEN(OPTIMIZE_PASSES) };
@@ -118,6 +124,10 @@ static int graph_remove_dead_nodes(cg_graph *g) {
 	return removed;
 }
 
+static int pass_removes_nodes(const graph_pass *pass) {
+	return pass->name && strncmp(pass->name, "fuse_", 5) == 0;
+}
+
 int graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const cg_pass_ctx *ctx,
 					 int *per_pass) {
 	if (g->frozen) {
@@ -129,14 +139,17 @@ int graph_run_passes(cg_graph *g, const graph_pass *passes, int n_passes, const 
 		int changed = passes[i].run(g, ctx);
 		if (changed == 0)
 			continue;
-		graph_remove_dead_nodes(g);
-		graph_compact(g);
+		if (pass_removes_nodes(&passes[i]))
+			graph_remove_dead_nodes(g);
 		if (per_pass)
 			per_pass[i] += changed;
+		total += changed;
+	}
+	if (total > 0) {
+		graph_compact(g);
 #ifdef KAPPAI_DEBUG
 		graph_validate(g);
 #endif
-		total += changed;
 	}
 	return total;
 }
@@ -188,32 +201,74 @@ static int value_is_carry_out(const cg_graph *g, int value) {
 	return 0;
 }
 
-static int in_coalesced_run(const cg_graph *g, int node) {
-	const cg_node *n = &g->nodes[node];
-	for (int i = g->section_begin[n->section]; i < g->section_begin[n->section + 1]; i++) {
-		const cg_node *s = &g->nodes[i];
-		if (s->kind != OP_MATMUL || s->coalesce_run_len <= 1)
-			continue;
-		if (n->recipe_index >= s->recipe_index &&
-			n->recipe_index < s->recipe_index + s->coalesce_run_len)
-			return 1;
+static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesced, int want_writes,
+							 int want_touch) {
+	memset(pi, 0, sizeof(*pi));
+	pi->g = g;
+	if (want_coalesced) {
+		pi->coalesced = xcalloc((size_t)g->n_nodes + 1, sizeof(uint8_t));
+		for (int i = 0; i < g->n_nodes; i++) {
+			const cg_node *head = &g->nodes[i];
+			if (head->kind != OP_MATMUL || head->coalesce_run_len <= 1)
+				continue;
+			int begin = head->recipe_index;
+			int end	  = begin + head->coalesce_run_len;
+			for (int j = 0; j < g->n_nodes; j++)
+				if (g->nodes[j].recipe_index >= begin && g->nodes[j].recipe_index < end)
+					pi->coalesced[j] = 1;
+		}
 	}
-	return 0;
+	if (want_writes) {
+		size_t count	 = ((size_t)g->n_nodes + 1) * RECIPE_SLOT_MAX;
+		pi->write_prefix = xcalloc(count, sizeof(int));
+		for (int i = 0; i < g->n_nodes; i++) {
+			int *cur  = &pi->write_prefix[(size_t)(i + 1) * RECIPE_SLOT_MAX];
+			int *prev = &pi->write_prefix[(size_t)i * RECIPE_SLOT_MAX];
+			memcpy(cur, prev, RECIPE_SLOT_MAX * sizeof(int));
+			for (int o = 0; o < g->nodes[i].n_out; o++)
+				cur[g->values[g->nodes[i].out[o]].slot]++;
+		}
+	}
+	if (want_touch) {
+		size_t count   = (size_t)g->n_nodes * RECIPE_SLOT_MAX;
+		pi->prev_touch = xmalloc(count * sizeof(int));
+		int last[RECIPE_SLOT_MAX];
+		for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
+			last[slot] = -1;
+		for (int i = 0; i < g->n_nodes; i++) {
+			int *row = &pi->prev_touch[(size_t)i * RECIPE_SLOT_MAX];
+			memcpy(row, last, RECIPE_SLOT_MAX * sizeof(int));
+			if (g->nodes[i].kind == OP_NONE)
+				continue;
+			for (int j = 0; j < g->nodes[i].n_in + g->nodes[i].n_out; j++) {
+				int v = j < g->nodes[i].n_in ? g->nodes[i].in[j]
+											 : g->nodes[i].out[j - g->nodes[i].n_in];
+				last[g->values[v].slot] = i;
+			}
+		}
+	}
 }
 
-static int writes_slot_between(const cg_graph *g, int first, int last, uint8_t slot) {
-	for (int k = first + 1; k < last; k++) {
-		const cg_node *n = &g->nodes[k];
-		if (n->kind == OP_NONE)
-			continue;
-		for (int o = 0; o < n->n_out; o++)
-			if (g->values[n->out[o]].slot == slot)
-				return 1;
-	}
-	return 0;
+static void pass_index_free(pass_index *pi) {
+	xfree(pi->coalesced);
+	xfree(pi->write_prefix);
+	xfree(pi->prev_touch);
+	memset(pi, 0, sizeof(*pi));
 }
 
-static int try_fuse_matmul_residual(cg_graph *g, int add_index) {
+static int in_coalesced_run(const pass_index *pi, int node) {
+	return pi->coalesced && node >= 0 && node < pi->g->n_nodes && pi->coalesced[node];
+}
+
+static int writes_slot_between(const pass_index *pi, int first, int last, uint8_t slot) {
+	if (!pi->write_prefix || last <= first + 1)
+		return 0;
+	int *prefix = pi->write_prefix;
+	return prefix[(size_t)last * RECIPE_SLOT_MAX + slot] >
+		   prefix[(size_t)(first + 1) * RECIPE_SLOT_MAX + slot];
+}
+
+static int try_fuse_matmul_residual(cg_graph *g, const pass_index *pi, int add_index) {
 	cg_node *add = &g->nodes[add_index];
 	if (add->kind != OP_ADD || add->section != CG_SECTION_LAYER || add->n_in != 2 ||
 		add->n_out != 1)
@@ -226,10 +281,10 @@ static int try_fuse_matmul_residual(cg_graph *g, int add_index) {
 	cg_node *mm = &g->nodes[mm_index];
 	if (mm->kind != OP_MATMUL || mm->section != add->section || mm->n_in != 1 || mm->n_out != 1)
 		return 0;
-	if (in_coalesced_run(g, mm_index))
+	if (in_coalesced_run(pi, mm_index))
 		return 0;
 	int input = mm->in[0];
-	if (writes_slot_between(g, mm_index, add_index, g->values[input].slot))
+	if (writes_slot_between(pi, mm_index, add_index, g->values[input].slot))
 		return 0;
 
 	add->kind				= OP_MATMUL_RESIDUAL;
@@ -246,9 +301,12 @@ static int try_fuse_matmul_residual(cg_graph *g, int add_index) {
 int graph_fuse_matmul_residual(cg_graph *g, const cg_pass_ctx *ctx) {
 	if (!pass_backends_ok(ctx, CG_SECTION_LAYER, has_matmul_residual))
 		return 0;
+	pass_index pi;
+	pass_index_build(&pi, g, 1, 1, 0);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++)
-		changed += try_fuse_matmul_residual(g, i);
+		changed += try_fuse_matmul_residual(g, &pi, i);
+	pass_index_free(&pi);
 	return changed;
 }
 
@@ -266,13 +324,6 @@ int graph_refine_matmul_stages(cg_graph *g, const cg_pass_ctx *ctx) {
 		changed++;
 	}
 	return changed;
-}
-
-static int node_touches_slot(const cg_graph *g, const cg_node *n, uint8_t slot) {
-	for (int j = 0; j < n->n_in + n->n_out; j++)
-		if (g->values[j < n->n_in ? n->in[j] : n->out[j - n->n_in]].slot == slot)
-			return 1;
-	return 0;
 }
 
 static void replace_value(cg_graph *g, int from, int to) {
@@ -306,11 +357,12 @@ static float layer_output_scale(const cg_node *scale, const cg_pass_ctx *ctx) {
 	return scale->params.scale.scale;
 }
 
-static int fold_scale_node(cg_graph *g, const cg_pass_ctx *ctx, int index) {
+static int fold_scale_node(cg_graph *g, const pass_index *pi, const cg_pass_ctx *ctx, int index) {
 	cg_node *scale = &g->nodes[index];
 	uint8_t	 slot  = g->values[scale->in[0]].slot;
 	float	 sc	   = layer_output_scale(scale, ctx);
-	for (int k = index - 1; k >= g->section_begin[scale->section]; k--) {
+	for (int k									  = pi->prev_touch[index * RECIPE_SLOT_MAX + slot];
+		 k >= g->section_begin[scale->section]; k = pi->prev_touch[k * RECIPE_SLOT_MAX + slot]) {
 		cg_node *prev = &g->nodes[k];
 		if (prev->kind == OP_NONE)
 			continue;
@@ -326,8 +378,7 @@ static int fold_scale_node(cg_graph *g, const cg_pass_ctx *ctx, int index) {
 			drop_scale_node(g, scale);
 			return 1;
 		}
-		if (node_touches_slot(g, prev, slot))
-			break;
+		break;
 	}
 	return 0;
 }
@@ -335,10 +386,13 @@ static int fold_scale_node(cg_graph *g, const cg_pass_ctx *ctx, int index) {
 int graph_fuse_output_scale(cg_graph *g, const cg_pass_ctx *ctx) {
 	if (!ctx || !ctx->m || ctx->layer < 0)
 		return 0;
+	pass_index pi;
+	pass_index_build(&pi, g, 0, 0, 1);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++)
 		if (g->nodes[i].kind == OP_SCALE && g->nodes[i].section == CG_SECTION_LAYER)
-			changed += fold_scale_node(g, ctx, i);
+			changed += fold_scale_node(g, &pi, ctx, i);
+	pass_index_free(&pi);
 	return changed;
 }
 
@@ -389,7 +443,8 @@ int graph_fuse_gate_up_multi(cg_graph *g, const cg_pass_ctx *ctx) {
 	return changed;
 }
 
-static int try_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx, int norm_index) {
+static int try_fuse_rmsnorm_matmul(cg_graph *g, const pass_index *pi, const cg_pass_ctx *ctx,
+								   int norm_index) {
 	cg_node *norm = &g->nodes[norm_index];
 	if (norm->kind != OP_RMSNORM || norm->n_in != 1 || norm->n_out != 1 ||
 		(norm->section != CG_SECTION_LAYER && norm->section != CG_SECTION_POST) ||
@@ -409,13 +464,13 @@ static int try_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx, int norm
 		mm->in[0] != norm_out || (mm->kind != OP_MATMUL && mm->kind != OP_MATMUL_MULTI) ||
 		mm->w_idx == RECIPE_NO_WEIGHT)
 		return 0;
-	if (in_coalesced_run(g, mm_index))
+	if (in_coalesced_run(pi, mm_index))
 		return 0;
 	int k = mm->kind == OP_MATMUL ? mm->params.matmul.k : mm->params.matmul_multi.k;
 	if (k <= 0 || (ctx && ctx->m && ctx->m->dim != k))
 		return 0;
 	int input = norm->in[0];
-	if (writes_slot_between(g, norm_index, mm_index, g->values[input].slot))
+	if (writes_slot_between(pi, norm_index, mm_index, g->values[input].slot))
 		return 0;
 
 	uint8_t inner  = mm->kind;
@@ -436,17 +491,20 @@ int graph_fuse_rmsnorm_matmul(cg_graph *g, const cg_pass_ctx *ctx) {
 	int post_ok	 = pass_backends_ok(ctx, CG_SECTION_POST, has_norm_matmul);
 	if (!layer_ok && !post_ok)
 		return 0;
+	pass_index pi;
+	pass_index_build(&pi, g, 1, 1, 0);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++) {
 		cg_section sec = g->nodes[i].section;
 		if ((sec == CG_SECTION_LAYER && !layer_ok) || (sec == CG_SECTION_POST && !post_ok))
 			continue;
-		changed += try_fuse_rmsnorm_matmul(g, ctx, i);
+		changed += try_fuse_rmsnorm_matmul(g, &pi, ctx, i);
 	}
+	pass_index_free(&pi);
 	return changed;
 }
 
-static int try_fuse_attn_gate_matmul(cg_graph *g, int gate_index) {
+static int try_fuse_attn_gate_matmul(cg_graph *g, const pass_index *pi, int gate_index) {
 	cg_node *gate = &g->nodes[gate_index];
 	if (gate->kind != OP_ATTN_OUTPUT_GATE || gate->section != CG_SECTION_LAYER || gate->n_in != 2 ||
 		gate->n_out != 1)
@@ -466,7 +524,7 @@ static int try_fuse_attn_gate_matmul(cg_graph *g, int gate_index) {
 	if (mm_index <= gate_index || mm->kind != OP_MATMUL || mm->section != gate->section ||
 		mm->n_in != 1 || mm->in[0] != gate_out)
 		return 0;
-	if (writes_slot_between(g, gate_index, mm_index, g->values[input].slot))
+	if (writes_slot_between(pi, gate_index, mm_index, g->values[input].slot))
 		return 0;
 	mm->kind	 = OP_MATMUL_GATE;
 	mm->n_in	 = 2;
@@ -481,9 +539,12 @@ static int try_fuse_attn_gate_matmul(cg_graph *g, int gate_index) {
 int graph_fuse_attn_gate_matmul(cg_graph *g, const cg_pass_ctx *ctx) {
 	if (!pass_backends_ok(ctx, CG_SECTION_LAYER, has_matmul_gate))
 		return 0;
+	pass_index pi;
+	pass_index_build(&pi, g, 0, 1, 0);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++)
-		changed += try_fuse_attn_gate_matmul(g, i);
+		changed += try_fuse_attn_gate_matmul(g, &pi, i);
+	pass_index_free(&pi);
 	return changed;
 }
 
@@ -629,20 +690,8 @@ int graph_lower_section(const cg_graph *g, cg_section section, const recipe_op *
 		n_lowered += n->kind != base->kind;
 		out[n->recipe_index] = lower_node(g, n, base);
 	}
-	if (n_lowered)
-		recipe_refine_matmul_stages(out, n_orig);
+	recipe_refine_matmul_stages(out, n_orig);
 	return n_lowered;
-}
-
-static void lower_into(const cg_graph *g, cg_section section, recipe_op *ops, int n_ops) {
-	if (n_ops <= 0)
-		return;
-	recipe_op *lowered = xcalloc((size_t)n_ops, sizeof(recipe_op));
-	if (graph_lower_section(g, section, ops, n_ops, lowered) == CG_NONE)
-		WARN("graph: could not lower the optimized graph; keeping the recipe ops unchanged");
-	else
-		memcpy(ops, lowered, (size_t)n_ops * sizeof(recipe_op));
-	xfree(lowered);
 }
 
 static void log_pass_totals(const int *totals) {
@@ -660,23 +709,14 @@ static void log_pass_totals(const int *totals) {
 	DEBUG("graph: optimization passes changed: %s", used ? line : "nothing");
 }
 
-void graph_optimize_recipe(model_recipe *r, const struct model *m) {
+void graph_optimize_set(cg_set *s, const model_recipe *r, const struct model *m) {
+	if (!s)
+		return;
 	int totals[N_PASSES];
 	memset(totals, 0, sizeof(totals));
-	int n_variants = r->per_layer_ops ? MAX(m->n_layers, 1) : 1;
-	for (int v = 0; v < n_variants; v++) {
-		cg_graph   *g	= graph_build_variant(r, v);
-		cg_pass_ctx ctx = {.m = m, .layer = r->per_layer_ops ? v : CG_NONE};
-		if (graph_run_passes(g, OPTIMIZE_PASSES, N_PASSES, &ctx, totals) > 0) {
-			recipe_op *ops =
-				r->per_layer_ops ? &r->per_layer_ops[(size_t)v * r->layer.n_ops] : r->layer.ops;
-			lower_into(g, CG_SECTION_LAYER, ops, r->layer.n_ops);
-			if (v == 0) {
-				lower_into(g, CG_SECTION_PRE, r->pre_ops, r->n_pre_ops);
-				lower_into(g, CG_SECTION_POST, r->post_ops, r->n_post_ops);
-			}
-		}
-		graph_free(g);
+	for (int g = 0; g < s->n_graphs; g++) {
+		cg_pass_ctx ctx = {.m = m, .layer = r->per_layer_ops ? s->first_layer[g] : CG_NONE};
+		graph_run_passes(s->graphs[g], OPTIMIZE_PASSES, N_PASSES, &ctx, totals);
 	}
 	log_pass_totals(totals);
 }

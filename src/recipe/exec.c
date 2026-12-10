@@ -143,11 +143,13 @@ static exec_ctx layer_run_ctx(layer_run *w) {
 	model	*m		  = w->m;
 	int		 li		  = w->li;
 	backend *layer_be = NULL;
-	if (m->mixed_backend_mode)
-		layer_be = graph_set_backend(w->graphs, li) ? graph_set_backend(w->graphs, li)
-													: model_layer_backend(m, li);
-	else
+	if (m->mixed_backend_mode) {
+		layer_be = graph_set_backend(w->graphs, li);
+		if (!layer_be)
+			layer_be = model_layer_backend(m, li);
+	} else {
 		layer_be = m->backend;
+	}
 	weight_ref **wtab_row =
 		&w->plan->wtab[(size_t)((li >= 0 && li < w->plan->n_layers) ? li : 0) * WIDX_COUNT];
 	return (exec_ctx){
@@ -671,19 +673,34 @@ static status_code part_run_gather(model *m, compute_scratch *s, const part_plan
 		return OK;
 	batch_scratch *bs  = part_scratch(m, s, node->be);
 	int			   dst = 0;
-	for (int src = 0; src < rows->n_rows; src++) {
-		if (!row_needs_logits(rows, src))
+	for (int src = 0; src < rows->n_rows;) {
+		if (!row_needs_logits(rows, src)) {
+			src++;
 			continue;
-		for (int c = 0; src != dst && c < p->n_carry; c++) {
-			const buffer *whole = batch_slot(bs, p->carry[c].slot);
-			int			  e		= p->carry[c].row_elems;
-			buffer		  from	= batch_row_view(whole, src, e);
-			buffer		  to	= batch_row_view(whole, dst, e);
-			status_code	  st	= compute_copy_buffer_cross(s, &from, &to, e);
-			if (st != OK)
-				return st;
 		}
-		dst++;
+		int run = 1;
+		while (src + run < rows->n_rows && row_needs_logits(rows, src + run))
+			run++;
+		if (src != dst) {
+			int gap = src - dst;
+			int off = 0;
+			while (off < run) {
+				int n = MIN(run - off, gap);
+				for (int c = 0; c < p->n_carry; c++) {
+					const buffer *whole = batch_slot(bs, p->carry[c].slot);
+					size_t		  e		= (size_t)p->carry[c].row_elems * sizeof(float);
+					buffer		  from	= buffer_rows(whole, src + off, n, e);
+					buffer		  to	= buffer_rows(whole, dst + off, n, e);
+					status_code	  st	= compute_copy_buffer_cross(
+						s, &from, &to, (int)((size_t)n * p->carry[c].row_elems));
+					if (st != OK)
+						return st;
+				}
+				off += n;
+			}
+		}
+		src += run;
+		dst += run;
 	}
 	return OK;
 }

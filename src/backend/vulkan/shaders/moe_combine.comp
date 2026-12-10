@@ -22,11 +22,28 @@ layout(push_constant) uniform Params {
 params;
 
 void main() {
-	uint idx = gl_GlobalInvocationID.x;
-	if (idx >= uint(params.cnt) * uint(params.dim))
+	uint idx   = gl_GlobalInvocationID.x;
+	uint dim   = uint(params.dim);
+	uint total = uint(params.cnt) * dim;
+	if ((dim & 3u) == 0u) {
+		uint vec_dim = dim / 4u;
+		if (idx >= total / 4u)
+			return;
+		uint  c		 = idx / vec_dim;
+		uint  d		 = idx - c * vec_dim;
+		uint  out_base = uint(rows[c]) * dim + d * 4u;
+		uint  src_base = idx * 4u;
+		float scale	   = params.ds * w[c];
+		out_[out_base + 0u] += y[src_base + 0u] * scale;
+		out_[out_base + 1u] += y[src_base + 1u] * scale;
+		out_[out_base + 2u] += y[src_base + 2u] * scale;
+		out_[out_base + 3u] += y[src_base + 3u] * scale;
 		return;
-	uint  c = idx / uint(params.dim);
-	uint  d = idx - c * uint(params.dim);
+	}
+	if (idx >= total)
+		return;
+	uint  c = idx / dim;
+	uint  d = idx - c * dim;
 	float v = y[idx] * params.ds * w[c];
-	out_[uint(rows[c]) * uint(params.dim) + d] += v;
+	out_[uint(rows[c]) * dim + d] += v;
 }

@@ -22,21 +22,24 @@ struct toolcall_scanner {
 	toolcall_call_fn	on_call;
 	void			   *ud;
 
-	bool		 in_call;
-	bool		 suppressed;
-	str_builder	 buf;
-	size_t		 scan_pos;
-	size_t		 close_scan;
-	size_t		 open_len;
-	size_t		 close_len;
-	size_t		 stop_len;
-	size_t		 auto_stop_end;
-	bool		 auto_stop_found;
-	size_t		 auto_dead_i;
-	size_t		 auto_dead_n;
-	bool		 force_json_attempt;
-	size_t		 n_calls;
-	json_object *calls;
+	bool				 in_call;
+	bool				 suppressed;
+	str_builder			 buf;
+	size_t				 scan_pos;
+	size_t				 close_scan;
+	size_t				 open_len;
+	size_t				 close_len;
+	size_t				 stop_len;
+	size_t				 auto_stop_end;
+	bool				 auto_stop_found;
+	size_t				 auto_dead_i;
+	size_t				 auto_dead_n;
+	struct json_tokener *auto_tok;
+	size_t				 auto_i;
+	size_t				 auto_avail;
+	bool				 force_json_attempt;
+	size_t				 n_calls;
+	json_object			*calls;
 };
 
 #define CC_STR_DELIM "<|\"|>"
@@ -688,6 +691,8 @@ void toolcall_scanner_free(toolcall_scanner *sc) {
 	if (!sc)
 		return;
 	xfree(sc->buf.p);
+	if (sc->auto_tok)
+		json_tokener_free(sc->auto_tok);
 	if (sc->calls)
 		json_object_put(sc->calls);
 	xfree(sc);
@@ -766,6 +771,40 @@ static void salvage_record(toolcall_scanner *sc, char *name, json_object *args) 
 	json_object_put(args);
 }
 
+static json_object *auto_parse_incremental(toolcall_scanner *sc, const char *p, size_t i,
+										   size_t avail, size_t *used,
+										   enum json_tokener_error *perr) {
+	if (!sc->auto_tok)
+		sc->auto_tok = json_tokener_new();
+	if (!sc->auto_tok)
+		return json_parse_len_ex_code(p + i, avail, used, perr);
+	if (sc->auto_i != i || avail < sc->auto_avail) {
+		json_tokener_reset(sc->auto_tok);
+		sc->auto_i	   = i;
+		sc->auto_avail = 0;
+	}
+	size_t		 delta = avail - sc->auto_avail;
+	json_object *inc   = NULL;
+	if (delta <= (size_t)INT_MAX)
+		inc = json_tokener_parse_ex(sc->auto_tok, p + i + sc->auto_avail, (int)delta);
+	enum json_tokener_error err = json_tokener_get_error(sc->auto_tok);
+	sc->auto_avail				= avail;
+	if (inc)
+		json_object_put(inc);
+	if (err == json_tokener_continue)
+		return NULL;
+	if (err != json_tokener_success) {
+		json_tokener_reset(sc->auto_tok);
+		sc->auto_i	   = (size_t)-1;
+		sc->auto_avail = 0;
+		return NULL;
+	}
+	json_tokener_reset(sc->auto_tok);
+	sc->auto_i	   = (size_t)-1;
+	sc->auto_avail = 0;
+	return json_parse_len_ex_code(p + i, avail, used, perr);
+}
+
 static void advance(toolcall_scanner *sc) {
 	const marker_pair *fmt = sc->fmt;
 	for (int guard = 0; guard < 8192; guard++) {
@@ -810,7 +849,7 @@ static void advance(toolcall_scanner *sc) {
 				json_object *obj   = NULL;
 				if (i != sc->auto_dead_i || avail > sc->auto_dead_n) {
 					enum json_tokener_error perr = json_tokener_success;
-					obj = json_parse_len_ex_code(c->p + i, avail, &used, &perr);
+					obj = auto_parse_incremental(sc, c->p, i, avail, &used, &perr);
 					if (!obj && perr != json_tokener_continue) {
 						sc->auto_dead_i = i;
 						sc->auto_dead_n = avail;

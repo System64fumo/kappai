@@ -115,10 +115,10 @@
 	X(rmsnorm_per_head,                                                                            \
 	  (const float *x, const float *w, float *y, int n_heads, int head_dim, float eps),            \
 	  (x, w, y, n_heads, head_dim, eps))                                                           \
-	X(scale_f32, (float *x, float s, int n), (x, s, n))                                            \
-	X(softmax_masked, (float *scores, int n_valid), (scores, n_valid))
+	X(scale_f32, (float *x, float s, int n), (x, s, n))
 
 #define CPU_QUANT_FLOAT_FUNCS(X)                                                                   \
+	X(softmax_masked, (float *scores, int n_valid), (scores, n_valid))                             \
 	X(dot_f32, (const float *a, const float *b, int n), (a, b, n))                                 \
 	X(f16_to_f32, (uint16_t h), (h))                                                               \
 	X(bf16_to_f32, (uint16_t h), (h))

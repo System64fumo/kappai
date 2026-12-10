@@ -5,6 +5,8 @@
 #include "loader/gguf.h"
 #include "recipe/internal.h"
 
+#include <sys/stat.h>
+
 #define CROSS_DEFAULT_PREFILL 24
 #define CROSS_DEFAULT_DECODE 8
 #define CROSS_LAYER_REL_TOL 1e-3
@@ -108,6 +110,16 @@ static const cross_arch CROSS_ARCHS[] = {
 	{"qwen3vl", tsg_build_qwen3vl, ARCH_QWEN3VL, 3},
 };
 
+static int cross_fixture_fresh(const char *path) {
+	struct stat fixture;
+	struct stat exe;
+	if (stat(path, &fixture) != 0 || fixture.st_size <= 0)
+		return 0;
+	if (stat("/proc/self/exe", &exe) != 0)
+		return 0;
+	return fixture.st_mtime > exe.st_mtime;
+}
+
 static const char *cross_fixture(const cross_arch *e, const cross_quant *q, char *buf, size_t sz) {
 	tsg_arch_spec spec = {.dim			= q->wide_dims ? 256 : 64,
 						  .n_heads		= 4,
@@ -118,8 +130,10 @@ static const char *cross_fixture(const cross_arch *e, const cross_quant *q, char
 						  .ctx			= 256,
 						  .vocab		= 96,
 						  .seed			= 0xA2C4ULL + (uint64_t)e->arch};
-	tsg_set_quant(q->type);
 	snprintf(buf, sz, "%s/archs_%s_%s.gguf", synth_fixture_dir, e->name, q->name);
+	if (cross_fixture_fresh(buf))
+		return buf;
+	tsg_set_quant(q->type);
 	e->build(buf, &spec);
 	return buf;
 }
@@ -220,6 +234,8 @@ typedef struct {
 } cross_side;
 
 static void cross_side_free(cross_side *c) {
+	if (c->be && c->be->synchronize)
+		c->be->synchronize(c->be);
 	if (c->hid) {
 		for (int i = 0; i < c->n_layers; i++)
 			xfree(c->hid[i]);
@@ -676,7 +692,7 @@ int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
 	}
 	printf("reference device: %s\n", TEST_REFERENCE_DEVICE);
 
-	synth_suite_common_init();
+	synth_suite_env_init();
 	cross_quant quants[CROSS_MAX_QUANTS];
 	int			n_quants = cross_collect_quants(&opt, quants, CROSS_MAX_QUANTS);
 	if (n_quants == 0) {

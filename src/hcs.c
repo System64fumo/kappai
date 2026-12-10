@@ -230,9 +230,8 @@ static int hcs_build_pools(const hcs_config *h, hcs_pool_group *pools) {
 	memset(pools, 0, sizeof(*pools) * HCS_MAX_DEVICES);
 	int n_pools = 0;
 	for (int i = 0; i < h->n_devices; i++) {
-		bool shares_host =
-			backend_device_is_host(h->devices[i].name) || backend_device_uma(h->devices[i].name);
-		int pool = -1;
+		bool shares_host = backend_device_is_host(h->devices[i].name);
+		int	 pool		 = -1;
 		if (shares_host) {
 			for (int p = 0; p < n_pools; p++)
 				if (pools[p].host) {

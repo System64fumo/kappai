@@ -2117,13 +2117,16 @@ static status_code enqueue_kchunks(rkt_priv *p, const rkt_weight *w, int row0, i
 			if (blk == 1 && remaining > 1) {
 				size_t row_bytes = (size_t)kc->k_len * esz;
 				blk				 = 4;
-				padded			 = xcalloc(4, row_bytes);
+				if (!rkt_ensure_capacity((void **)&p->pad_scratch, &p->pad_scratch_cap,
+										 4 * row_bytes, 1))
+					return ERR_OUT_OF_MEMORY;
+				padded = p->pad_scratch;
+				memset(padded, 0, 4 * row_bytes);
 				memcpy(padded, src, (size_t)remaining * row_bytes);
 				src = padded;
 			}
 			b.m_done	  = done;
 			status_code s = queue_block(p, &b, blk, src);
-			xfree(padded);
 			if (s != OK)
 				return s;
 			done += blk;

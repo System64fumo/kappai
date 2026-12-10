@@ -106,12 +106,17 @@ typedef struct compute_scratch {
 	batch_scratch *bs;
 
 	float  *logits_host;
+	float  *logits_view;
 	profile prof;
 
 	layer_progress_cb			layer_cb;
 	void					   *layer_cb_ud;
 	const _Atomic sig_atomic_t *interrupt;
 } compute_scratch;
+
+static inline float *compute_logits_host_view(compute_scratch *s) {
+	return s->logits_view ? s->logits_view : s->logits_host;
+}
 
 void			  compute_scratch_init(compute_scratch *s);
 void			  compute_scratch_free(compute_scratch *s);

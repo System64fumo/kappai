@@ -47,6 +47,7 @@
 #define VK_TIMELINE_SPIN_US 50
 #define VK_SCRATCH_POOL_CAP 32
 #define VK_SCRATCH_POOL_MAX_BYTES (64u << 20)
+#define VK_WEIGHT_STAGE_SLOTS 2
 
 typedef enum {
 	VK_NN_LAYERNORM_MODULATE,
@@ -222,6 +223,12 @@ typedef struct {
 	size_t					 staging_cap;
 	size_t					 wbatch_off;
 	uint64_t				 staging_pending_value;
+	vk_buf					 weight_staging[VK_WEIGHT_STAGE_SLOTS];
+	size_t					 weight_staging_cap[VK_WEIGHT_STAGE_SLOTS];
+	uint64_t				 weight_staging_pending[VK_WEIGHT_STAGE_SLOTS];
+	int						 weight_staging_cur;
+	size_t					 weight_staging_off;
+	int						 weight_staging_count;
 	uint64_t				 last_signal_value;
 	uint64_t				 pending_free_after;
 	size_t					 argmax_partial_cap;
@@ -3175,11 +3182,11 @@ static status_code vk_init(backend *self, int device_index) {
 
 	if (p->caps.supports_subgroup_basic && p->caps.supports_subgroup_arithmetic &&
 		p->caps.subgroup_size >= 16) {
-		VK_PIPE_OPT(rmsnorm_sg_batch, shader_rmsnorm_batch, 3, 12);
-		VK_PIPE_OPT(rmsnorm_noweight_sg_batch, shader_rmsnorm_noweight_batch, 2, 12);
-		VK_PIPE_OPT(rmsnorm_per_head_sg_batch, shader_rmsnorm_per_head_batch, 3, 16);
-		VK_PIPE_OPT(rmsnorm_noweight_per_head_sg_batch, shader_rmsnorm_noweight_per_head_batch, 2,
-					16);
+		VK_PIPE_OPT(rmsnorm_sg_batch, shader_rmsnorm_sg_batch, 3, 12);
+		VK_PIPE_OPT(rmsnorm_noweight_sg_batch, shader_rmsnorm_noweight_sg_batch, 2, 12);
+		VK_PIPE_OPT(rmsnorm_per_head_sg_batch, shader_rmsnorm_per_head_sg_batch, 3, 16);
+		VK_PIPE_OPT(rmsnorm_noweight_per_head_sg_batch, shader_rmsnorm_noweight_per_head_sg_batch,
+					2, 16);
 		VK_PIPE_OPT(rmsnorm_add_batch, shader_rmsnorm_add_batch, 4, 16);
 		VK_PIPE_OPT(rmsnorm_sg_quant, shader_rmsnorm_sg_quant_batch, 4, 12);
 		VK_PIPE_OPT(rmsnorm_add_norm, shader_rmsnorm_add_norm_batch, 7, 16);
@@ -3314,6 +3321,15 @@ static void vk_free(backend *self) {
 			vk_free_buffer(p, &p->staging_buf);
 			p->staging_cap = 0;
 		}
+		for (int i = 0; i < VK_WEIGHT_STAGE_SLOTS; i++) {
+			if (!p->weight_staging[i].buf)
+				continue;
+			if (!vk_timeline_done(p, p->weight_staging_pending[i]))
+				vk_timeline_wait(p, p->weight_staging_pending[i]);
+			vk_free_buffer(p, &p->weight_staging[i]);
+			p->weight_staging_cap[i]	 = 0;
+			p->weight_staging_pending[i] = 0;
+		}
 		if (p->tok_reg_buf.buf) {
 			vk_free_buffer(p, &p->tok_reg_buf);
 		}
@@ -3441,10 +3457,11 @@ static vk_buf *vk_scratch_pool_take(vk_priv *p, size_t size, int *slot_out) {
 	vk_invalidate_desc_cache_for_buf(p, b->buf);
 	if (slot_out)
 		*slot_out = best;
+	size_t taken_bytes			= p->scratch_pool_sizes[best];
 	p->scratch_pool[best]		= p->scratch_pool[p->scratch_pool_count - 1];
 	p->scratch_pool_sizes[best] = p->scratch_pool_sizes[p->scratch_pool_count - 1];
 	p->scratch_pool_count--;
-	p->scratch_pool_bytes -= p->scratch_pool_sizes[best];
+	p->scratch_pool_bytes -= taken_bytes;
 	return b;
 }
 
@@ -3483,33 +3500,89 @@ static status_code vk_buffer_alloc_scratch(backend *self, size_t size, buffer *o
 	return OK;
 }
 
+static status_code vk_weight_stage_ensure(vk_priv *p, size_t need) {
+	int i = p->weight_staging_cur;
+	if (p->weight_staging[i].buf && p->weight_staging_cap[i] >= need)
+		return OK;
+	if (p->weight_staging[i].buf) {
+		if (!vk_timeline_done(p, p->weight_staging_pending[i]))
+			vk_timeline_wait(p, p->weight_staging_pending[i]);
+		vk_free_buffer(p, &p->weight_staging[i]);
+		p->weight_staging_cap[i]	 = 0;
+		p->weight_staging_pending[i] = 0;
+	}
+	VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VkMemoryPropertyFlags flags =
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	status_code s = vk_alloc_buffer(p, need, usage, flags, &p->weight_staging[i]);
+	if (s != OK)
+		return s;
+	p->weight_staging_cap[i] = need;
+	return OK;
+}
+
+static status_code vk_weight_stage_submit(vk_priv *p) {
+	if (!p->weight_staging_count)
+		return OK;
+	int i = p->weight_staging_cur;
+	if (!p->ring[p->ring_cur].recording) {
+		status_code bs = vk_ring_begin(p, p->ring_cur);
+		if (bs != OK)
+			return bs;
+	}
+	VkMemoryBarrier wbar = {
+		.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	};
+	vkCmdPipelineBarrier(p->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+						 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &wbar, 0, NULL, 0, NULL);
+	status_code s = vk_run_cmd(p);
+	if (s != OK)
+		return s;
+	p->weight_staging_pending[i] = p->ring[i].signal_value;
+	p->weight_staging_off		 = 0;
+	p->weight_staging_count		 = 0;
+	p->weight_staging_cur		 = (i + 1) & 1;
+	int next					 = p->weight_staging_cur;
+	if (!vk_timeline_done(p, p->weight_staging_pending[next])) {
+		status_code ws = vk_timeline_wait(p, p->weight_staging_pending[next]);
+		if (ws != OK)
+			return ws;
+	}
+	return OK;
+}
+
 static status_code vk_stage_upload(vk_priv *p, vk_buf *dst, const tensor_desc *desc, size_t size) {
 	for (size_t off = 0; off < size; off += VK_WEIGHT_STAGE_CHUNK_BYTES) {
-		size_t len		  = MIN(size - off, VK_WEIGHT_STAGE_CHUNK_BYTES);
-		bool   batch_full = p->wbatch_off + len > p->staging_cap;
-		if (!p->staging_buf.buf || (p->wbatch_count && batch_full) ||
-			!vk_timeline_done(p, p->staging_pending_value)) {
-			status_code fs = vk_wbatch_flush(p);
+		size_t len = MIN(size - off, VK_WEIGHT_STAGE_CHUNK_BYTES);
+		if (!p->weight_staging[p->weight_staging_cur].buf ||
+			p->weight_staging_off + len > p->weight_staging_cap[p->weight_staging_cur]) {
+			status_code fs = vk_weight_stage_submit(p);
 			if (fs != OK)
 				return fs;
-		}
-		if (!p->wbatch_count) {
-			status_code s = vk_ensure_staging_cap(p, MAX(len, VK_WEIGHT_STAGE_BATCH_BYTES));
+			status_code s = vk_weight_stage_ensure(p, MAX(len, VK_WEIGHT_STAGE_BATCH_BYTES));
 			if (s != OK)
 				return s;
 		}
-
-		status_code rs = tensor_desc_read(desc, off, p->staging_buf.mapped + p->wbatch_off, len);
+		if (!p->ring[p->ring_cur].recording) {
+			status_code bs = vk_ring_begin(p, p->ring_cur);
+			if (bs != OK)
+				return bs;
+		}
+		int			cur = p->weight_staging_cur;
+		status_code rs =
+			tensor_desc_read(desc, off, p->weight_staging[cur].mapped + p->weight_staging_off, len);
 		if (rs != OK)
 			return rs;
-		VkBufferCopy copy = {.srcOffset = p->wbatch_off, .dstOffset = off, .size = len};
-		vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, dst->buf, 1, &copy);
+		VkBufferCopy copy = {.srcOffset = p->weight_staging_off, .dstOffset = off, .size = len};
+		vkCmdCopyBuffer(p->cmd, p->weight_staging[cur].buf, dst->buf, 1, &copy);
 		p->ring[p->ring_cur].stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-		p->wbatch_off += len;
-		p->wbatch_count++;
+		p->weight_staging_off += len;
+		p->weight_staging_count++;
 		p->ring[p->ring_cur].has_work = 1;
 	}
-	if (p->wbatch_count) {
+	if (p->weight_staging_count) {
 		VkMemoryBarrier wbar = {
 			.sType		   = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4228,7 +4301,7 @@ static status_code vk_fill_buffer(vk_priv *p, vk_buf *b, uint32_t value) {
 	vkCmdFillBuffer(p->cmd, b->buf, 0, (VkDeviceSize)size, value);
 	r->stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	r->has_work = 1;
-	return vk_run_cmd_sync(p);
+	return OK;
 }
 
 static status_code vk_kv_store_alloc(vk_priv *p, size_t total, size_t per_layer_size,

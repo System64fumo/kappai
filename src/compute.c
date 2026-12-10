@@ -167,6 +167,7 @@ static void scratch_free_device_buffers(compute_scratch *s) {
 	s->run.transfer_buf_cap = 0;
 	xfree(s->logits_host);
 	s->logits_host = NULL;
+	s->logits_view = NULL;
 }
 
 static void scratch_free_host_buffers(compute_scratch *s) {
@@ -300,6 +301,7 @@ status_code compute_forward(model *m, kvcache *cache, compute_scratch *s, int to
 	status_code st = compute_scratch_ensure(s, m, cache->n_ctx);
 	if (st != OK)
 		return st;
+	compute_scratch_reserve_rows(m, s, MAX(m->max_batch, 1));
 	backend_bind_phase(TPOOL_PHASE_DECODE);
 	return compute_forward_recipe(m, cache, s, token, pos, flash_attn, logits_out);
 }
@@ -402,6 +404,7 @@ status_code compute_forward_decode_batch(model *m, kvcache **caches, compute_scr
 	status_code st = compute_scratch_ensure(s, m, caches[0]->n_ctx);
 	if (st != OK)
 		return st;
+	compute_scratch_reserve_rows(m, s, MAX(m->max_batch, n_seqs));
 	backend_bind_phase(TPOOL_PHASE_DECODE);
 	return compute_forward_decode_batch_recipe(m, caches, s, tokens, positions, needs_logits,
 											   n_seqs, flash_attn, logits_out);
