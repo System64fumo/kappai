@@ -505,6 +505,9 @@ static const uint32_t VQ_MV_SPEC_MALI_K[2][4]	 = {{16, 1, 4, 1}, {16, 3, 2, 1}};
 static const uint32_t VQ_MV_FAM0_SPEC[4]		 = {64, 1, 8, 0};
 static const uint32_t VQ_MV_FAM0_SPEC_MALI[4]	 = {16, 1, 8, 1};
 static const uint32_t VQ_MV_FAM0_SPEC_MALI_32[4] = {32, 1, 8, 1};
+static const uint32_t VQ_MV_QCORE_SPEC[2][4]	   = {{64, 1, 64, 0}, {64, VK_QMV_COLS, 64, 0}};
+static const uint32_t VQ_MV_QCORE_SPEC_MALI[2][4]   = {{16, 1, 16, 0}, {16, VK_QMV_COLS, 16, 0}};
+static const uint32_t VQ_MV_QCORE_SPEC_MALI_Q8[4]   = {32, 1, 32, 0};
 
 typedef struct {
 	const uint32_t *spv;
@@ -2442,10 +2445,13 @@ static void vk_qcore_init(vk_priv *p) {
 	p->p_q8_quant[1].name = sg_q8k ? "q8k_quant_sg" : "q8k_quant";
 	for (int t = 0; t < VQ_COUNT; t++) {
 		for (int c = 0; c < 2; c++) {
-			const uint32_t *spec =
-				p->caps.is_mali
-					? ((t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC_MALI : VQ_MV_SPEC_MALI[c])
-					: ((t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c]);
+			const uint32_t *spec;
+			if (t < VQ_MM_COUNT)
+				spec = p->caps.is_mali ? VQ_MV_QCORE_SPEC_MALI[c] : VQ_MV_QCORE_SPEC[c];
+			else if (p->caps.is_mali)
+				spec = (t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC_MALI : VQ_MV_SPEC_MALI[c];
+			else
+				spec = (t < VQ_DENSE && c == 0) ? VQ_MV_FAM0_SPEC : VQ_MV_SPEC[c];
 			if (vk_create_pipeline_spec(p, MV[t].spv, MV[t].len, 4, 16, spec, sizeof(VQ_MV_SPEC[0]),
 										&p->p_qmv[t][c]) != OK)
 				return;
@@ -2517,12 +2523,20 @@ static void vk_qcore_init(vk_priv *p) {
 			continue;
 		for (int c = 0; c < 2; c++) {
 			int				k_low = t == VQ_Q4_K || t == VQ_Q5_K;
-			const uint32_t *spec =
-				p->caps.is_mali
-					? (c == 0 ? ((t == VQ_Q8_0 || t == VQ_Q4_K) ? VQ_MV_FAM0_SPEC_MALI_32
-																: VQ_MV_FAM0_SPEC_MALI)
-							  : (k_low ? VQ_MV_SPEC_MALI_K[c] : VQ_MV_SPEC_MALI[c]))
-					: (c == 0 ? VQ_MV_FAM0_SPEC : (k_low ? VQ_MV_SPEC_K[c] : VQ_MV_SPEC[c]));
+			const uint32_t *spec;
+			if (p->caps.is_mali) {
+				if (t < VQ_MM_COUNT)
+					spec = (t == VQ_Q8_0 && c == 0) ? VQ_MV_QCORE_SPEC_MALI_Q8
+												   : VQ_MV_QCORE_SPEC_MALI[c];
+				else if (c == 0)
+					spec = t == VQ_Q4_K ? VQ_MV_FAM0_SPEC_MALI_32 : VQ_MV_FAM0_SPEC_MALI;
+				else
+					spec = k_low ? VQ_MV_SPEC_MALI_K[c] : VQ_MV_SPEC_MALI[c];
+			} else if (t < VQ_MM_COUNT) {
+				spec = VQ_MV_QCORE_SPEC[c];
+			} else {
+				spec = c == 0 ? VQ_MV_FAM0_SPEC : (k_low ? VQ_MV_SPEC_K[c] : VQ_MV_SPEC[c]);
+			}
 			const uint32_t *spv = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].spv_c1 : MVRP[t].spv;
 			size_t			len = (c == 1 && MVRP[t].spv_c1) ? MVRP[t].len_c1 : MVRP[t].len;
 			if (vk_create_pipeline_spec(p, spv, len, MVRP[t].nbufs ? MVRP[t].nbufs : 4, 16, spec,
@@ -5357,7 +5371,12 @@ static status_code vk_qcore_matmul(vk_priv *p, int t, const buffer *w, const buf
 	} else {
 		int c	 = m == 1 ? 0 : 1;
 		ps		 = &p->p_qmv[t][c];
-		int rows = (t < VQ_DENSE && c == 0) ? 8 : (int)VQ_MV_SPEC[c][2];
+		int rows;
+		if (t < VQ_MM_COUNT)
+			rows = p->caps.is_mali ? (int)VQ_MV_QCORE_SPEC_MALI[c][2]
+								   : (int)VQ_MV_QCORE_SPEC[c][2];
+		else
+			rows = (t < VQ_DENSE && c == 0) ? 8 : (int)VQ_MV_SPEC[c][2];
 		gx		 = (uint32_t)((n + rows - 1) / rows);
 		gy		 = (uint32_t)((m + (int)VQ_MV_SPEC[c][1] - 1) / (int)VQ_MV_SPEC[c][1]);
 	}
@@ -5421,7 +5440,13 @@ static status_code vk_repacked_qcore_run(backend *self, uint32_t w_type, const b
 	} else {
 		int c	  = m == 1 ? 0 : 1;
 		int k_low = t == VQ_Q4_K || t == VQ_Q5_K;
-		int rows  = c == 0 ? 8 : (int)VQ_MV_SPEC[c][2];
+		int rows;
+		if (t < VQ_MM_COUNT)
+			rows = p->caps.is_mali ? (int)((t == VQ_Q8_0 && c == 0) ? VQ_MV_QCORE_SPEC_MALI_Q8[2]
+																   : VQ_MV_QCORE_SPEC_MALI[c][2])
+								   : (int)VQ_MV_QCORE_SPEC[c][2];
+		else
+			rows = c == 0 ? 8 : (int)VQ_MV_SPEC[c][2];
 		int cols  = c == 0 ? 1 : (k_low ? 3 : (int)VQ_MV_SPEC[c][1]);
 		ps		  = &p->p_qmv_rp[t][c];
 		gx		  = (uint32_t)((n + rows - 1) / rows);

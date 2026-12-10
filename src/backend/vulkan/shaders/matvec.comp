@@ -39,97 +39,73 @@ pc;
 
 #include "qblock.glsl"
 
-shared float s_red[16 * MAX_SUBGROUPS];
-shared float s_part[8 * 64];
-
 void main() {
 	qblock_init();
 	barrier();
 
-	uint tid  = gl_LocalInvocationID.x;
-	uint n	  = uint(pc.n);
-	uint m	  = uint(pc.m);
-	uint kb	  = uint(pc.kb);
-	uint row0 = gl_WorkGroupID.x * ROWS;
-	uint col0 = gl_WorkGroupID.y * COLS;
+	uint tid	= gl_LocalInvocationID.x;
+	uint n		= uint(pc.n);
+	uint m		= uint(pc.m);
+	uint kb		= uint(pc.kb);
+	uint row_raw = gl_WorkGroupID.x * ROWS + tid;
+	uint row	 = min(row_raw, n - 1u);
+	uint col0	 = gl_WorkGroupID.y * COLS;
 
-	uint wrow[ROWS];
-	for (uint r = 0u; r < ROWS; r++)
-		wrow[r] = min(row0 + r, n - 1u);
 	uint xcol[COLS];
 	for (uint c = 0u; c < COLS; c++)
 		xcol[c] = min(col0 + c, m - 1u) * kb;
 
-	float acc[ROWS * COLS];
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		acc[i] = 0.0;
+	float acc[COLS];
+	for (uint c = 0u; c < COLS; c++)
+		acc[c] = 0.0;
 
-	for (uint it = tid; it < kb * 4u; it += WG) {
-		uint  bi = it >> 2u;
-		uint  pp = it & 3u;
-		uint  xa[COLS];
-		uint  xb[COLS];
+	for (uint bi = 0u; bi < kb; bi++) {
 		float dx[COLS];
 		float sx[COLS];
 		for (uint c = 0u; c < COLS; c++) {
 			uint base = (xcol[c] + bi) * XQ_BLOCK_WORDS;
-			xa[c]	  = xq[base + XW_A(pp)];
-			xb[c]	  = xq[base + XW_B(pp)];
 			dx[c]	  = uintBitsToFloat(xq[base + XQ_D_WORD]);
 			sx[c]	  = uintBitsToFloat(xq[base + XQ_S_WORD]);
 		}
-		for (uint r = 0u; r < ROWS; r++) {
-			uint  wa, wb;
-			float d, mn;
-			load_wpart_row(wrow[r], bi, pp, wa, wb, d, mn);
+		int	  total[COLS];
+		float d = 0.0, mn = 0.0;
+		for (uint c = 0u; c < COLS; c++)
+			total[c] = 0;
+		for (uint pp = 0u; pp < 4u; pp++) {
+			uint wa, wb;
+			load_wpart_row(row, bi, pp, wa, wb, d, mn);
 			for (uint c = 0u; c < COLS; c++) {
-				int sumi =
-					dotPacked4x8EXT(int(wa), int(xa[c])) + dotPacked4x8EXT(int(wb), int(xb[c]));
-				float a = acc[r * COLS + c];
-#ifdef HAS_MIN
-				if (pp == 0u)
-					a = fma(mn, sx[c], a);
-#endif
-				acc[r * COLS + c] = fma(d * dx[c], float(sumi), a);
+				uint base  = (xcol[c] + bi) * XQ_BLOCK_WORDS;
+				uint xa	   = xq[base + XW_A(pp)];
+				uint xb	   = xq[base + XW_B(pp)];
+				total[c] += dotPacked4x8EXT(int(wa), int(xa)) +
+							dotPacked4x8EXT(int(wb), int(xb));
 			}
 		}
+#ifdef HAS_MIN
+		for (uint c = 0u; c < COLS; c++)
+			acc[c] = fma(mn, sx[c], acc[c]);
+#endif
+		for (uint c = 0u; c < COLS; c++)
+			acc[c] = fma(d * dx[c], float(total[c]), acc[c]);
 	}
 
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint i = 0u; i < ROWS * COLS; i++)
-			s_part[i * 64 + tid] = acc[i];
-	} else {
-		for (uint i = 0u; i < ROWS * COLS; i++) {
-			float v = subgroupAdd(acc[i]);
-			if (subgroupElect())
-				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
+	if (row_raw < n) {
+		for (uint c = 0u; c < COLS; c++) {
+			uint col = col0 + c;
+			if (col >= m)
+				continue;
+			uint yi = col * n + row_raw;
+			if (pc.res_mode == 1)
+				y[yi] = acc[c] + res[row_raw];
+			else if (pc.res_mode == 2)
+				y[yi] += acc[c];
+			else
+				y[yi] = acc[c];
 		}
 	}
-	barrier();
-	if (tid >= ROWS * COLS)
-		return;
-	uint r	 = tid / COLS;
-	uint c	 = tid % COLS;
-	uint row = row0 + r;
-	uint col = col0 + c;
-	if (row >= n || col >= m)
-		return;
-	float v = 0.0;
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint s = 0u; s < WG; s++)
-			v += s_part[tid * 64 + s];
-	} else {
-		for (uint s = 0u; s < gl_NumSubgroups; s++)
-			v += s_red[tid * MAX_SUBGROUPS + s];
-	}
-	uint yi = col * n + row;
-	if (pc.res_mode == 1)
-		y[yi] = v + res[row];
-	else if (pc.res_mode == 2)
-		y[yi] += v;
-	else
-		y[yi] = v;
 }
+
 #endif
 
 #if defined(MV_KQ)
