@@ -8,6 +8,8 @@
 
 #define MR 8
 #include "microkernels.h"
+static void q4_1_repacked_rows_range(const void *w, const q8_1_block *restrict xq,
+									 float *restrict y, int row_begin, int row_end, int k);
 static void q5_0_repacked_rows_range(const void *w, const q8_0_block *restrict xq,
 									 float *restrict y, int row_begin, int row_end, int k);
 static void q5_1_repacked_rows_range(const void *w, const q8_1_block *restrict xq,
@@ -17,6 +19,8 @@ static void matmul_q8k_repacked_q8_k_f32_generic(
 	const void *w, const float *restrict x, float *restrict y, int n, int k, quant_scratch *qs,
 	void (*qonly)(const void *, const q8_k_block *, size_t, float *, int, int, int, int));
 
+void matmul_q4_1_repacked_q8_f32(const void *w, const float *restrict x, float *restrict y, int n,
+								 int k, quant_scratch *qs);
 void matmul_q5_0_repacked_q8_f32(const void *w, const float *restrict x, float *restrict y, int n,
 								 int k, quant_scratch *qs);
 void matmul_q5_1_repacked_q8_f32(const void *w, const float *restrict x, float *restrict y, int n,
@@ -680,6 +684,7 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	case GGML_TYPE_Q5_K:
 	case GGML_TYPE_Q5_0:
 	case GGML_TYPE_Q5_1:
+	case GGML_TYPE_Q4_1_REPACKED:
 	case GGML_TYPE_Q5_0_REPACKED:
 	case GGML_TYPE_Q5_1_REPACKED:
 	case GGML_TYPE_IQ4_XS_REPACKED:
@@ -728,6 +733,9 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		case GGML_TYPE_Q5_1:
 			matmul_q5_1_q8_f32(w, x, y, n, k, &qs);
 			break;
+		case GGML_TYPE_Q4_1_REPACKED:
+			matmul_q4_1_repacked_q8_f32(w, x, y, n, k, &qs);
+			break;
 		case GGML_TYPE_Q5_0_REPACKED:
 			matmul_q5_0_repacked_q8_f32(w, x, y, n, k, &qs);
 			break;
@@ -749,6 +757,18 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		case GGML_TYPE_IQ2_S_REPACKED:
 			matmul_q8k_repacked_q8_k_f32_generic(w, x, y, n, k, &qs,
 												 matmul_iq2_s_repacked_q8_k_qonly_f32);
+			break;
+		case GGML_TYPE_Q4_K_REPACKED:
+			matmul_q8k_repacked_q8_k_f32_generic(w, x, y, n, k, &qs,
+												 matmul_q4_k_repacked_q8_k_qonly_f32);
+			break;
+		case GGML_TYPE_Q5_K_REPACKED:
+			matmul_q8k_repacked_q8_k_f32_generic(w, x, y, n, k, &qs,
+												 matmul_q5_k_repacked_q8_k_qonly_f32);
+			break;
+		case GGML_TYPE_Q6_K_REPACKED:
+			matmul_q8k_repacked_q8_k_f32_generic(w, x, y, n, k, &qs,
+												 matmul_q6_k_repacked_q8_k_qonly_f32);
 			break;
 		case GGML_TYPE_IQ3_S:
 			matmul_iq3_s_q8_k_f32(w, x, y, n, k, &qs);
@@ -1899,6 +1919,10 @@ static inline int32_t q6k_dot_ymm(const __m256i a[8], const __m256i xv[8], const
 	return vreduce_add_epi32(acc);
 }
 
+MATMUL_REPACKED_QX_BATCH(q4_1_repacked_q8, q8_1_block, q4_1_repacked_rows_range)
+
+MATMUL_Q8_F32(q4_1_repacked_q8, q8_1_block, 32, quantize_q8_1, matmul_q4_1_repacked_q8_qonly_f32)
+
 MATMUL_REPACKED_QX_BATCH(q5_0_repacked_q8, q8_0_block, q5_0_repacked_rows_range)
 
 MATMUL_Q8_F32(q5_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q5_0_repacked_q8_qonly_f32)
@@ -2231,7 +2255,7 @@ matmul_q45k_repacked_main(const void *w, const q8_k_block *restrict xq, size_t x
 					float d	   = f16_to_f32_fast(ds[r]);
 					float dmin = f16_to_f32_fast(mins[r]);
 					for (int c = 0; c < tile; c++)
-						sums[c][r] += fmaf(
+						sums[c][r] = fmaf(
 							xd[c],
 							fmaf(d, (float)vreduce_add_epi32(acc[c]), -(dmin * (float)summ[c])),
 							sums[c][r]);
@@ -2362,16 +2386,19 @@ typedef struct {
 	size_t off_qh;
 	size_t off_qs;
 	int	   rows;
+	bool   has_qh;
 	bool   has_min;
 	int	   bias;
 	bool   xq_has_scale;
-} x86_repack_q5_layout;
+} x86_repack_qx_layout;
 
-static void q5_repacked_rows_range(const void *w, const void *xq, const x86_repack_q5_layout *l,
+static void repacked_qx_rows_range(const void *w, const void *xq, const x86_repack_qx_layout *l,
 								   float *restrict y, int row_begin, int row_end, int k) {
 	const int	   bpr = k / 32;
 	const uint8_t *wb  = w;
-	_Static_assert(Q5_0_REPACKED_ROWS == Q5_1_REPACKED_ROWS, "q5 repacked row counts differ");
+	_Static_assert(Q5_0_REPACKED_ROWS == Q5_1_REPACKED_ROWS &&
+					   Q5_0_REPACKED_ROWS >= Q4_1_REPACKED_ROWS,
+				   "repacked row counts differ");
 	for (int g = row_begin - (row_begin % l->rows); g < row_end; g += l->rows) {
 		const uint8_t *dgroup					= wb + (size_t)(g / l->rows) * bpr * l->group_bytes;
 		float		   sumf[Q5_0_REPACKED_ROWS] = {0};
@@ -2379,7 +2406,7 @@ static void q5_repacked_rows_range(const void *w, const void *xq, const x86_repa
 			const uint8_t  *dblk = dgroup + (size_t)bi * l->group_bytes;
 			const uint16_t *dd	 = (const uint16_t *)(dblk + l->off_d);
 			const uint16_t *dm	 = l->has_min ? (const uint16_t *)(dblk + l->off_m) : NULL;
-			const uint8_t  *dqh	 = dblk + l->off_qh;
+			const uint8_t  *dqh	 = l->has_qh ? dblk + l->off_qh : NULL;
 			const uint8_t  *dq	 = dblk + l->off_qs;
 			const uint8_t  *xb =
 				(const uint8_t *)xq +
@@ -2388,15 +2415,21 @@ static void q5_repacked_rows_range(const void *w, const void *xq, const x86_repa
 			const float	  dx  = f16_to_f32_fast(*(const uint16_t *)xb);
 			const float sx = l->xq_has_scale ? f16_to_f32_fast(*(const uint16_t *)(xb + 2u)) : 0.0f;
 			for (int r = 0; r < l->rows; r++) {
-				uint32_t qh;
-				memcpy(&qh, dqh + (size_t)r * 4, 4);
 				const uint8_t *qs	= dq + (size_t)r * 16;
 				int32_t		   sumi = 0;
-				for (int j = 0; j < 16; j++) {
-					int lo = (qs[j] & 0xF) | ((int)((qh >> j) & 1) << 4);
-					int hi = (qs[j] >> 4) | ((int)((qh >> (j + 16)) & 1) << 4);
-					sumi += ((lo - l->bias) * (int32_t)xq8[j]) +
-							((hi - l->bias) * (int32_t)xq8[j + 16]);
+				if (l->has_qh) {
+					uint32_t qh;
+					memcpy(&qh, dqh + (size_t)r * 4, 4);
+					for (int j = 0; j < 16; j++) {
+						int lo = (qs[j] & 0xF) | ((int)((qh >> j) & 1) << 4);
+						int hi = (qs[j] >> 4) | ((int)((qh >> (j + 16)) & 1) << 4);
+						sumi += ((lo - l->bias) * (int32_t)xq8[j]) +
+								((hi - l->bias) * (int32_t)xq8[j + 16]);
+					}
+				} else {
+					for (int j = 0; j < 16; j++)
+						sumi += (((qs[j] & 0xF) - l->bias) * (int32_t)xq8[j]) +
+								(((qs[j] >> 4) - l->bias) * (int32_t)xq8[j + 16]);
 				}
 				float acc = sumf[r];
 				if (l->has_min)
@@ -2412,32 +2445,88 @@ static void q5_repacked_rows_range(const void *w, const void *xq, const x86_repa
 	}
 }
 
+static void q4_1_repacked_rows_range(const void *w, const q8_1_block *restrict xq,
+									 float *restrict y, int row_begin, int row_end, int k) {
+	const int	   bpr = k / 32;
+	const uint8_t *wb  = w;
+	for (int g = row_begin - (row_begin % Q4_1_REPACKED_ROWS); g < row_end;
+		 g += Q4_1_REPACKED_ROWS) {
+		const uint8_t *group =
+			wb + (size_t)(g / Q4_1_REPACKED_ROWS) * bpr * Q4_1_REPACKED_GROUP_BYTES;
+		__m128 acc_lo = _mm_setzero_ps();
+		__m128 acc_hi = _mm_setzero_ps();
+		for (int bi = 0; bi < bpr; bi++) {
+			const uint8_t	 *blk	= group + (size_t)bi * Q4_1_REPACKED_GROUP_BYTES;
+			const q8_1_block *xb	= xq + bi;
+			const __m256i	  xq8	= _mm256_loadu_si256((const __m256i *)xb->qs);
+			const __m128	  d_xq	= _mm_set1_ps(f16_to_f32_fast(xb->d));
+			const __m128	  s_xq	= _mm_set1_ps(f16_to_f32_fast(xb->s));
+			const uint16_t	 *d_ptr = (const uint16_t *)(blk + Q4_1_REPACKED_OFF_D);
+			const uint16_t	 *m_ptr = (const uint16_t *)(blk + Q4_1_REPACKED_OFF_M);
+			const uint8_t	 *qs	= blk + Q4_1_REPACKED_OFF_QS;
+
+			__m256i dots[Q4_1_REPACKED_ROWS];
+			for (int r = 0; r < Q4_1_REPACKED_ROWS; r++) {
+				const __m128i q	  = _mm_loadu_si128((const __m128i *)(qs + (size_t)r * 16));
+				const __m128i lo  = _mm_and_si128(q, _mm_set1_epi8(0x0F));
+				const __m128i hi  = _mm_and_si128(_mm_srli_epi16(q, 4), _mm_set1_epi8(0x0F));
+				const __m256i q32 = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+				dots[r]			  = dotprod_u8_s8_i32(q32, xq8);
+			}
+
+			const __m128i sum0_3 = vreduce4_add_epi32(dots[0], dots[1], dots[2], dots[3]);
+			const __m128i sum4_7 = vreduce4_add_epi32(dots[4], dots[5], dots[6], dots[7]);
+			const __m256  d_w	 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)d_ptr));
+			const __m256  m_w	 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)m_ptr));
+
+			acc_lo = _mm_fmadd_ps(_mm256_castps256_ps128(m_w), s_xq, acc_lo);
+			acc_hi = _mm_fmadd_ps(_mm256_extractf128_ps(m_w, 1), s_xq, acc_hi);
+			acc_lo = _mm_fmadd_ps(_mm_cvtepi32_ps(sum0_3),
+								  _mm_mul_ps(_mm256_castps256_ps128(d_w), d_xq), acc_lo);
+			acc_hi = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4_7),
+								  _mm_mul_ps(_mm256_extractf128_ps(d_w, 1), d_xq), acc_hi);
+		}
+
+		float lo[4], hi[4];
+		_mm_storeu_ps(lo, acc_lo);
+		_mm_storeu_ps(hi, acc_hi);
+		for (int r = 0; r < 4; r++) {
+			if (g + r >= row_begin && g + r < row_end)
+				y[g + r] = lo[r];
+			if (g + 4 + r >= row_begin && g + 4 + r < row_end)
+				y[g + 4 + r] = hi[r];
+		}
+	}
+}
+
 static void q5_0_repacked_rows_range(const void *w, const q8_0_block *restrict xq,
 									 float *restrict y, int row_begin, int row_end, int k) {
-	static const x86_repack_q5_layout l = {Q5_0_REPACKED_GROUP_BYTES,
+	static const x86_repack_qx_layout l = {Q5_0_REPACKED_GROUP_BYTES,
 										   Q5_0_REPACKED_OFF_D,
 										   0,
 										   Q5_0_REPACKED_OFF_QH,
 										   Q5_0_REPACKED_OFF_QS,
 										   Q5_0_REPACKED_ROWS,
+										   true,
 										   false,
 										   16,
 										   false};
-	q5_repacked_rows_range(w, xq, &l, y, row_begin, row_end, k);
+	repacked_qx_rows_range(w, xq, &l, y, row_begin, row_end, k);
 }
 
 static void q5_1_repacked_rows_range(const void *w, const q8_1_block *restrict xq,
 									 float *restrict y, int row_begin, int row_end, int k) {
-	static const x86_repack_q5_layout l = {Q5_1_REPACKED_GROUP_BYTES,
+	static const x86_repack_qx_layout l = {Q5_1_REPACKED_GROUP_BYTES,
 										   Q5_1_REPACKED_OFF_D,
 										   Q5_1_REPACKED_OFF_M,
 										   Q5_1_REPACKED_OFF_QH,
 										   Q5_1_REPACKED_OFF_QS,
 										   Q5_1_REPACKED_ROWS,
 										   true,
+										   true,
 										   0,
 										   true};
-	q5_repacked_rows_range(w, xq, &l, y, row_begin, row_end, k);
+	repacked_qx_rows_range(w, xq, &l, y, row_begin, row_end, k);
 }
 
 static void iq_nk_repacked_rows_range(const void *w, const q8_k_block *restrict xq,

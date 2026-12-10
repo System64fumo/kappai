@@ -5152,18 +5152,18 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 64, 64, 5);
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 8, 64, 5);
-	test_op_matmul(ref, tgt, OPFAM_MATMUL, &QTYPES[18], 2048, 2048);
+	test_op_matmul(ref, tgt, OPFAM_MATMUL, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 2048, m);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048, m);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[14], 2048, 2048, m);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 2048, 24);
-	test_op_matmul_batch(ref, tgt, &QTYPES[14], 2048, 2048, 24);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_Q6_K), 2048, 2048, m);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048, 24);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_Q6_K), 2048, 2048, 24);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 1536, m);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 1536, 24);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 256, 1536, 8);
-	test_op_embd_lookup(ref, tgt, &QTYPES[18], 256, 128);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 1536, m);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 1536, 24);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 1536, 8);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 128);
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 256, 256, 2);
 	for (int qi = 0; qi < QTYPES_N; qi++)
@@ -5172,8 +5172,8 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_embd_lookup(ref, tgt, &QTYPES[qi], QTYPES[qi].block * 4, 32);
-	test_op_embd_lookup(ref, tgt, &QTYPES[19], 256, 96);
-	test_op_embd_lookup(ref, tgt, &QTYPES[11], 256, 96);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S_REPACKED), 256, 96);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K_REPACKED), 256, 96);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K), 1536, 64);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q5_K), 8960, 64);
 	test_op_embd_lookup_f32(ref, tgt);

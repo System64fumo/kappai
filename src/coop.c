@@ -589,7 +589,7 @@ static status_code coop_run_lanes(coop *k, coop_board *b) {
 	return (status_code)atomic_load(&b->failed);
 }
 
-static void coop_release_board(coop *k, coop_board *b) {
+static void coop_release_board(coop_board *b) {
 	for (int i = 0; i < b->n_ranges; i++) {
 		for (int layer = 0; layer < b->n_layers; layer++) {
 			xfree(b->ranges[i].stage[layer]);
@@ -690,7 +690,7 @@ status_code coop_prefill(coop *k, context *c, const int32_t *tokens, int n, int 
 		coop_log_run(k, n, t0_us);
 	} else
 		coop_forget_helpers(k);
-	coop_release_board(k, &b);
+	coop_release_board(&b);
 
 	if (st == OK || st == ERR_INTERRUPTED)
 		return st;
