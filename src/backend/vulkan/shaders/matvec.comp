@@ -733,62 +733,49 @@ shared float s_red[16 * MAX_SUBGROUPS];
 shared float s_part[8 * 64];
 
 void main() {
-	uint tid  = gl_LocalInvocationID.x;
-	uint n	  = uint(pc.n);
-	uint m	  = uint(pc.m);
-	uint k4	  = uint(pc.k4);
-	uint row0 = gl_WorkGroupID.x * ROWS;
-	uint col0 = gl_WorkGroupID.y * COLS;
+	uint tid	 = gl_LocalInvocationID.x;
+	uint n		 = uint(pc.n);
+	uint m		 = uint(pc.m);
+	uint k4		 = uint(pc.k4);
+	uint row_raw = gl_WorkGroupID.x * ROWS + tid;
+	uint col0	 = gl_WorkGroupID.y * COLS;
+	if (tid >= ROWS)
+		return;
+	uint row = min(row_raw, n - 1u);
 
-	float acc[ROWS * COLS];
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		acc[i] = 0.0;
+	float lane[COLS][16];
+	for (uint c = 0u; c < COLS; c++)
+		for (uint l = 0u; l < 16u; l++)
+			lane[c][l] = 0.0;
 
-	for (uint i = tid; i < k4; i += WG) {
-		vec4 xv[COLS];
-		for (uint c = 0u; c < COLS; c++)
-			xv[c] = x4[min(col0 + c, m - 1u) * k4 + i];
-		for (uint r = 0u; r < ROWS; r++) {
-			vec4 wv = wload(min(row0 + r, n - 1u) * k4 + i);
-			for (uint c = 0u; c < COLS; c++)
-				acc[r * COLS + c] += dot(wv, xv[c]);
+	for (uint i = 0u; i < k4; i++) {
+		vec4 wv	  = wload(row * k4 + i);
+		uint base = (i & 3u) * 4u;
+		for (uint c = 0u; c < COLS; c++) {
+			vec4 xv			   = x4[min(col0 + c, m - 1u) * k4 + i];
+			lane[c][base]	   = fma(wv.x, xv.x, lane[c][base]);
+			lane[c][base + 1u] = fma(wv.y, xv.y, lane[c][base + 1u]);
+			lane[c][base + 2u] = fma(wv.z, xv.z, lane[c][base + 2u]);
+			lane[c][base + 3u] = fma(wv.w, xv.w, lane[c][base + 3u]);
 		}
 	}
 
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint i = 0u; i < ROWS * COLS; i++)
-			s_part[i * 64 + tid] = acc[i];
-	} else {
-		for (uint i = 0u; i < ROWS * COLS; i++) {
-			float v = subgroupAdd(acc[i]);
-			if (subgroupElect())
-				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
-		}
+	for (uint c = 0u; c < COLS; c++) {
+		for (uint s = 8u; s > 0u; s >>= 1u)
+			for (uint l = 0u; l < s; l++)
+				lane[c][l] += lane[c][l + s];
+		uint col = col0 + c;
+		if (row_raw >= n || col >= m)
+			continue;
+		float v	 = lane[c][0];
+		uint  yi = col * n + row_raw;
+		if (pc.res_mode == 1)
+			y[yi] = v + res[row_raw];
+		else if (pc.res_mode == 2)
+			y[yi] += v;
+		else
+			y[yi] = v;
 	}
-	barrier();
-	if (tid >= ROWS * COLS)
-		return;
-	uint r	 = tid / COLS;
-	uint c	 = tid % COLS;
-	uint row = row0 + r;
-	uint col = col0 + c;
-	if (row >= n || col >= m)
-		return;
-	float v = 0.0;
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint s = 0u; s < WG; s++)
-			v += s_part[tid * 64 + s];
-	} else {
-		for (uint s = 0u; s < gl_NumSubgroups; s++)
-			v += s_red[tid * MAX_SUBGROUPS + s];
-	}
-	uint yi = col * n + row;
-	if (pc.res_mode == 1)
-		y[yi] = v + res[row];
-	else if (pc.res_mode == 2)
-		y[yi] += v;
-	else
-		y[yi] = v;
 }
 #endif
 
