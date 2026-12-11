@@ -239,6 +239,7 @@ typedef struct model_tensor_slot {
 typedef struct model {
 	const arch_info			*arch_info;
 	const float				*rope_freqs;
+	float					*rope_freqs_host;
 	weight_ref				 rope_freqs_w;
 	weight_ref				 tok_embd, output_norm_w, output_w;
 	weight_ref				 hc_head_norm_w, hc_head_down_w, hc_head_up_w;

@@ -1407,6 +1407,9 @@ static status_code upload_embeddings(model *m, progress *prog) {
 		progress_step(prog);
 	}
 	if (m->rope_freqs_count > 0) {
+		float *host_copy = xmalloc((size_t)m->rope_freqs_count * sizeof(float));
+		memcpy(host_copy, m->rope_freqs, (size_t)m->rope_freqs_count * sizeof(float));
+		m->rope_freqs_host		 = host_copy;
 		m->rope_freqs_w.host_ptr = m->rope_freqs;
 		s = upload_one_to(m, &m->rope_freqs_w, GGML_TYPE_F32, 1, m->rope_freqs_count, 0,
 						  WCLASS_MISC, m->backend);
@@ -1415,10 +1418,17 @@ static status_code upload_embeddings(model *m, progress *prog) {
 			return s;
 		}
 		const buffer *rb = &m->rope_freqs_w.buf;
-		m->rope_freqs =
+		const float	 *uploaded_host =
 			rb->host_ptr
 				? rb->host_ptr
 				: (rb->mem ? (const float *)((const char *)rb->mem->host + rb->offset) : NULL);
+		if (uploaded_host) {
+			xfree(host_copy);
+			m->rope_freqs_host = NULL;
+			m->rope_freqs	   = uploaded_host;
+		} else {
+			m->rope_freqs = host_copy;
+		}
 		progress_step(prog);
 	}
 	return OK;
@@ -3997,6 +4007,7 @@ status_code model_attach_weights(model *dst, const model *src, mem_role role) {
 	dst->output_w						  = src->output_w;
 	dst->rope_freqs_w					  = src->rope_freqs_w;
 	dst->rope_freqs						  = src->rope_freqs;
+	dst->rope_freqs_host				  = role == MEM_ROLE_SHARED ? src->rope_freqs_host : NULL;
 	dst->layer_dims.per_layer_tok_embd	  = src->layer_dims.per_layer_tok_embd;
 	dst->layer_dims.per_layer_model_proj  = src->layer_dims.per_layer_model_proj;
 	dst->layer_dims.per_layer_proj_norm_w = src->layer_dims.per_layer_proj_norm_w;
@@ -4161,6 +4172,8 @@ void model_free(model *m) {
 		free_weight_buf(&m->layer_dims.per_layer_model_proj.buf);
 		free_weight_buf(&m->layer_dims.per_layer_proj_norm_w.buf);
 		free_weight_buf(&m->rope_freqs_w.buf);
+		xfree(m->rope_freqs_host);
+		m->rope_freqs_host = NULL;
 	}
 
 	while (m->bindings) {
