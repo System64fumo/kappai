@@ -3,6 +3,9 @@
 #include "config.h"
 #include "decision.h"
 #include "loader/loader.h"
+#if defined(__x86_64__)
+#include "loader/repack.h"
+#endif
 #include "log.h"
 #include "memory.h"
 #include "moe/moe_stream.h"
@@ -850,8 +853,14 @@ void model_repack_table_build(model *m) {
 	m->repack_table_valid = true;
 }
 
-static status_code repack_weight(backend *home, const void *src, void *dst, uint32_t type,
-								 int n_rows, int k) {
+#if defined(__x86_64__)
+#define model_repack_weight host_repack_weight
+#else
+#define model_repack_weight repack_weight
+#endif
+
+static status_code model_repack_weight(backend *home, const void *src, void *dst, uint32_t type,
+									   int n_rows, int k) {
 	if (!home || !home->repack_weight)
 		return ERR_UNSUPPORTED;
 	return home->repack_weight(home, type, src, dst, n_rows, k);
@@ -925,7 +934,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 				mem_store_release_alloc(m->mem_store, a);
 				return s;
 			}
-			s = repack_weight(home, host_ptr, host, type, n_rows, k);
+			s = model_repack_weight(home, host_ptr, host, type, n_rows, k);
 			if (s == OK && dst_rows > (size_t)n_rows)
 				memset((uint8_t *)host + dst_row_bytes * (size_t)n_rows, 0,
 					   dst_row_bytes * (dst_rows - (size_t)n_rows));
@@ -943,7 +952,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 		}
 
 		void	   *repacked = xmalloc_huge(logical_total);
-		status_code prs		 = repack_weight(home, host_ptr, repacked, type, n_rows, k);
+		status_code prs		 = model_repack_weight(home, host_ptr, repacked, type, n_rows, k);
 		if (prs != OK) {
 			xfree(repacked);
 			return prs;
@@ -1113,13 +1122,14 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	size_t half_dst		 = dst_row_bytes * (size_t)intermediate;
 
 	void	   *repacked = xmalloc_huge(half_dst * 2);
-	status_code prs		 = repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
+	status_code prs =
+		model_repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
-	prs = repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
-						(int)dim);
+	prs = model_repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
+							  (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
@@ -1172,6 +1182,12 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 
 	if (!re_type || !model_should_repack_cached(m, type))
 		return ERR_FALLBACK;
+#if defined(__x86_64__)
+	int rows_per_group = repack_rows_per_group(re_type);
+	if (rows_per_group <= 0 || q_rows % (uint64_t)rows_per_group ||
+		kv_rows % (uint64_t)rows_per_group)
+		return ERR_FALLBACK;
+#endif
 	status_code ls = ensure_tensor_loaded(m, L->wq.host_ptr);
 	if (ls == OK)
 		ls = ensure_tensor_loaded(m, L->wk.host_ptr);
@@ -1188,20 +1204,20 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 
 	void	   *repacked = xmalloc_huge(total_dst);
 	uint8_t	   *dst		 = repacked;
-	status_code prs		 = repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
+	status_code prs = model_repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)q_rows * dst_row_bytes;
-	prs = repack_weight(home, L->wk.host_ptr, dst, type, (int)kv_rows, (int)dim);
+	prs = model_repack_weight(home, L->wk.host_ptr, dst, type, (int)kv_rows, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)kv_rows * dst_row_bytes;
 	if (has_own_v) {
-		prs = repack_weight(home, L->wv.host_ptr, dst, type, (int)kv_rows, (int)dim);
+		prs = model_repack_weight(home, L->wv.host_ptr, dst, type, (int)kv_rows, (int)dim);
 		if (prs != OK) {
 			xfree(repacked);
 			return prs;
