@@ -67,6 +67,9 @@ typedef enum {
 	GGML_TYPE_IQ2_S_REPACKED   = 0x4E,
 	GGML_TYPE_IQ3_XXS_REPACKED = 0x4F,
 	GGML_TYPE_IQ4_XS_REPACKED  = 0x50,
+#if defined(__x86_64__)
+	GGML_TYPE_Q3_K_REPACKED = 0x51,
+#endif
 
 } ggml_type;
 

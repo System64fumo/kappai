@@ -5331,6 +5331,9 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
 		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
 		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+#if defined(__x86_64__)
+		GGML_TYPE_Q3_K,
+#endif
 	};
 	for (size_t i = 0; i < sizeof(repack_base) / sizeof(repack_base[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_base[i]);
@@ -5423,6 +5426,9 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
 		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
 		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+#if defined(__x86_64__)
+		GGML_TYPE_Q3_K,
+#endif
 	};
 	static const int ffn_shapes[][2] = {{64, 96}, {96, 64}, {256, 512}, {512, 256}};
 	for (size_t i = 0; i < sizeof(ffn_repack_base) / sizeof(ffn_repack_base[0]); i++) {
