@@ -169,16 +169,20 @@ endef
 ARCH_OPT := $(if $(filter 1,$(CPU_ARCH_OPT)),$(filter aarch64 x86_64,$(CPU_ARCH)),)
 SCALAR_LIB := $(BACKEND_DIR)/libkappai_cpu_scalar$(SHLIB_SUFFIX)
 
-ifeq ($(CPU_ARCH),aarch64)
+SCALAR_FLAGS := -ffp-contract=off -fno-fast-math -fno-tree-vectorize
 SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common_scalar.o
+SCALAR_NN_OBJ     := $(BACKEND_OBJ_DIR)/backend/cpu/nn_ops_scalar.o
 $(SCALAR_COMMON_OBJ): $(SRC_DIR)/backend/cpu/common.c $(CONFIG_FILE)
 	@mkdir -p $(@D)
 	@echo "  CC(b)   $< (scalar)"
 	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
-else
-SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common.o
-endif
-SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(call backend_objs,cpu/nn_ops.o cpu/scalar/core.o cpu/scalar/quants.o)
+$(SCALAR_NN_OBJ): $(SRC_DIR)/backend/cpu/nn_ops.c $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (scalar)"
+	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
+SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(SCALAR_NN_OBJ) \
+               $(call backend_objs,cpu/scalar/core.o cpu/scalar/quants.o)
+$(SCALAR_OBJS): BACKEND_CFLAGS += $(SCALAR_FLAGS)
 
 $(eval $(call add_backend,cpu_scalar,$(SCALAR_OBJS),))
 $(eval $(call add_backend,rpc,$(call backend_objs,rpc/rpc.o),))
@@ -490,9 +494,10 @@ $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
 
 kappai-monitor: $(OUT_DIR)/kappai-monitor
-$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(CONFIG_FILE)
+$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(CONFIG_FILE) | $(ENGINE)
 	@echo "  CC      $<"
-	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< -o $@ $(PKG_LIBS)
+	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< -o $@ \
+		$(ENGINE_LDFLAGS) $(PKG_LIBS)
 
 $(ENGINE): $(LIB_OBJS)
 	@echo "  LD      $@"

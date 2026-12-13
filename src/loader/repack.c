@@ -1,6 +1,6 @@
 #include "loader/repack.h"
+#include "backend/cpu/q3_k_repacked.h"
 #include "backend/cpu/quants.h"
-#include "backend/cpu/x86_64/q3_k_repacked.h"
 #include "threadpool.h"
 
 #include <math.h>
@@ -44,10 +44,8 @@ static const repack_info *repack_info_for(uint32_t type) {
 		 sizeof(iq3_xxs_block), IQ3_XXS_REPACKED_GROUP_BYTES},
 		{GGML_TYPE_IQ3_S_REPACKED, GGML_TYPE_IQ3_S, IQ3_S_REPACKED_ROWS, 256, sizeof(iq3_s_block),
 		 IQ3_S_REPACKED_GROUP_BYTES},
-#if defined(__x86_64__)
 		{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K, Q3_K_REPACKED_ROWS, 256, 110,
 		 Q3_K_REPACKED_GROUP_BYTES},
-#endif
 	};
 	for (size_t i = 0; i < ARRAY_LEN(info); i++)
 		if (info[i].rep == type)
@@ -59,12 +57,10 @@ int repack_supported(uint32_t type) {
 	return repack_info_for(type) != NULL;
 }
 
-#if defined(__x86_64__)
 int repack_rows_per_group(uint32_t type) {
 	const repack_info *info = repack_info_for(type);
 	return info ? info->rows : 0;
 }
-#endif
 
 uint32_t repack_base_type(uint32_t type) {
 	const repack_info *info = repack_info_for(type);
@@ -292,14 +288,12 @@ status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t
 			memcpy(b + 192, g + Q6_K_REPACKED_OFF_SCALES + (size_t)r * 16, 16);
 			memcpy(b + 208, g + Q6_K_REPACKED_OFF_D + (size_t)r * 2, 2);
 			break;
-#if defined(__x86_64__)
 		case GGML_TYPE_Q3_K_REPACKED:
 			memcpy(b, g + Q3_K_REPACKED_OFF_HM + (size_t)r * 32, 32);
 			memcpy(b + 32, g + Q3_K_REPACKED_OFF_QS + (size_t)r * 64, 64);
 			memcpy(b + 96, g + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, 12);
 			memcpy(b + 108, g + Q3_K_REPACKED_OFF_D + (size_t)r * 2, 2);
 			break;
-#endif
 		case GGML_TYPE_IQ4_XS_REPACKED: {
 			memcpy(b, g + (size_t)r * 2, 2);
 			const int8_t *sc	 = (const int8_t *)(g + IQ4_XS_REPACKED_OFF_SCALES + (size_t)r * 8);
@@ -636,7 +630,6 @@ void repack_q6_k_to_q6_k_repacked_rows(const void *src, void *dst, int row_begin
 	}
 }
 
-#if defined(__x86_64__)
 void repack_q3_k_to_q3_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k) {
 	const int	 blocks_per_row = k / 256;
@@ -669,7 +662,6 @@ void repack_q3_k_to_q3_k_repacked_rows(const void *src, void *dst, int row_begin
 		}
 	}
 }
-#endif
 
 void repack_q4_1_to_q4_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k) {
@@ -957,10 +949,8 @@ status_code repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 		re_type = GGML_TYPE_IQ3_XXS_REPACKED;
 	} else if (type == GGML_TYPE_IQ4_XS && (d0 % 256) == 0 && (d1 % 8) == 0) {
 		re_type = GGML_TYPE_IQ4_XS_REPACKED;
-#if defined(__x86_64__)
 	} else if (type == GGML_TYPE_Q3_K && (d0 % 256) == 0 && (d1 % Q3_K_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_Q3_K_REPACKED;
-#endif
 	}
 	if (!re_type)
 		return ERR_UNSUPPORTED;
@@ -1015,11 +1005,9 @@ status_code repack_weight(backend *self, uint32_t type, const void *src, void *d
 	} else if (type == GGML_TYPE_IQ4_XS) {
 		job.rows_per_group = 8;
 		job.repack_fn	   = repack_iq4_xs_to_iq4_xs_repacked_rows;
-#if defined(__x86_64__)
 	} else if (type == GGML_TYPE_Q3_K) {
 		job.rows_per_group = Q3_K_REPACKED_ROWS;
 		job.repack_fn	   = repack_q3_k_to_q3_k_repacked_rows;
-#endif
 	} else {
 		return ERR_UNSUPPORTED;
 	}

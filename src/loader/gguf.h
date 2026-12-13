@@ -67,9 +67,7 @@ typedef enum {
 	GGML_TYPE_IQ2_S_REPACKED   = 0x4E,
 	GGML_TYPE_IQ3_XXS_REPACKED = 0x4F,
 	GGML_TYPE_IQ4_XS_REPACKED  = 0x50,
-#if defined(__x86_64__)
-	GGML_TYPE_Q3_K_REPACKED = 0x51,
-#endif
+	GGML_TYPE_Q3_K_REPACKED	   = 0x51,
 
 } ggml_type;
 
@@ -172,6 +170,7 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path);
 status_code gguf_sparse_read_tensors(gguf_ctx *ctx, int layer);
 
 status_code gguf_sparse_read_tensor(gguf_ctx *ctx, gguf_tensor *t);
+status_code gguf_sparse_load_tensor(gguf_ctx *ctx, gguf_tensor *t);
 
 status_code gguf_layer_tensor_list(gguf_ctx *ctx, int layer, const int **indices, size_t *count);
 
@@ -218,6 +217,7 @@ status_code gguf_rename_tensors(gguf_ctx *c,
 								void *ud);
 
 const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name);
+gguf_tensor		  *gguf_find_tensor_mut(gguf_ctx *c, const char *name);
 const gguf_tensor *gguf_require_tensor(const gguf_ctx *c, const char *name);
 
 int gguf_tensor_name_is_expert(const char *name);

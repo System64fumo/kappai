@@ -57,6 +57,7 @@
 #define matmul_iq4_xs_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_iq4_xs_q8_k_qonly_f32)
 #define matmul_iq4_xs_repacked_q8_k_qonly_f32                                                      \
 	CPU_QUANTS_RENAME(matmul_iq4_xs_repacked_q8_k_qonly_f32)
+#define matmul_q3_k_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_q3_k_repacked_q8_k_qonly_f32)
 #define matmul_q4_0_repacked_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q4_0_repacked_q8_qonly_f32)
 #define matmul_q4_1_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q4_1_q8_qonly_f32)
 #define matmul_q4_1_repacked_q8_f32 CPU_QUANTS_RENAME(matmul_q4_1_repacked_q8_f32)

@@ -342,6 +342,11 @@ MATMUL_QONLY_PANEL(q6_k_repacked_q8_k, q8_k_block,
 				   (((size_t)k / 256) * (Q6_K_REPACKED_GROUP_BYTES / Q6_K_REPACKED_ROWS)),
 				   Q6_K_REPACKED_ROWS, matmul_q6_k_repacked_q8_k_qonly_f32_row)
 
+MATMUL_ROWS_ROW(q3_k_repacked_q8_k, q8_k_block, q3_k_repacked_q8_k_rows_generic)
+
+MATMUL_QONLY_PANEL(q3_k_repacked_q8_k, q8_k_block, (((size_t)k / 256) * Q3_K_REPACKED_ROW_BYTES),
+				   Q3_K_REPACKED_ROWS, matmul_q3_k_repacked_q8_k_qonly_f32_row)
+
 MATMUL_ROWS_ROW(q4_0_repacked_q8, q8_0_block, matmul_q4_0_repacked_q8_qonly_f32_rows_range)
 
 MATMUL_QONLY_PANEL(q4_0_repacked_q8, q8_0_block, (((size_t)k / 32) * sizeof(q4_0_block)),

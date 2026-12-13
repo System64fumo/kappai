@@ -3,9 +3,7 @@
 #include "config.h"
 #include "decision.h"
 #include "loader/loader.h"
-#if defined(__x86_64__)
 #include "loader/repack.h"
-#endif
 #include "log.h"
 #include "memory.h"
 #include "moe/moe_stream.h"
@@ -661,6 +659,12 @@ static void tensor_release_index_ensure(model *m) {
 	m->tensor_data_order_n = live;
 }
 
+static void tensor_release_index_invalidate(model *m) {
+	xfree(m->tensor_data_order);
+	m->tensor_data_order   = NULL;
+	m->tensor_data_order_n = 0;
+}
+
 static gguf_tensor *owned_tensor_for_ptr(model *m, const void *ptr) {
 	if (!ptr || mapped_pages_live(m) || !m->gctx.owns_tensor_data)
 		return NULL;
@@ -683,6 +687,8 @@ static gguf_tensor *owned_tensor_for_ptr(model *m, const void *ptr) {
 }
 
 static int weight_retains_host_copy(const model *m, const gguf_tensor *t) {
+	if (!t->data)
+		return 0;
 	if (gguf_tensor_is_eager(t))
 		return 1;
 	if (m->tie_embeddings && t->data == m->tok_embd.host_ptr)
@@ -725,9 +731,10 @@ static status_code upload_shared_desc(model *m, const tensor_desc *desc, size_t 
 	return s;
 }
 
-static status_code upload_tensor_to(model *m, const void *host_ptr, uint32_t type, int n_dims,
-									uint64_t d0, uint64_t d1, weight_class wc,
-									backend *target_backend, buffer *out, int repack) {
+static status_code upload_tensor_to(model *m, const void *host_ptr, gguf_tensor *owned,
+									uint32_t type, int n_dims, uint64_t d0, uint64_t d1,
+									weight_class wc, backend *target_backend, buffer *out,
+									int repack) {
 	tensor_desc desc = {
 		.type	   = type,
 		.n_dims	   = n_dims,
@@ -735,11 +742,12 @@ static status_code upload_tensor_to(model *m, const void *host_ptr, uint32_t typ
 		.host_data = host_ptr,
 		.repack	   = repack,
 	};
-	backend			  *home = backend_weight_home(target_backend ? target_backend : m->backend, wc);
-	int				   home_host = backend_has_cap(home, BCAP_IS_HOST);
-	gguf_tensor		  *owned	 = owned_tensor_for_ptr(m, host_ptr);
-	gguf_tensor_source source	 = {&m->gctx, owned};
-	desc.name					 = owned ? owned->name : NULL;
+	backend *home	   = backend_weight_home(target_backend ? target_backend : m->backend, wc);
+	int		 home_host = backend_has_cap(home, BCAP_IS_HOST);
+	if (!owned)
+		owned = owned_tensor_for_ptr(m, host_ptr);
+	gguf_tensor_source source = {&m->gctx, owned};
+	desc.name				  = owned ? owned->name : NULL;
 	if (!home_host && owned && !owned->loaded && !weight_retains_host_copy(m, owned)) {
 		desc.read_fn  = gguf_tensor_read;
 		desc.read_ctx = &source;
@@ -853,12 +861,6 @@ void model_repack_table_build(model *m) {
 	m->repack_table_valid = true;
 }
 
-#if defined(__x86_64__)
-#define model_repack_weight host_repack_weight
-#else
-#define model_repack_weight repack_weight
-#endif
-
 static status_code model_repack_weight(backend *home, const void *src, void *dst, uint32_t type,
 									   int n_rows, int k) {
 	if (!home || !home->repack_weight)
@@ -904,7 +906,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 
 	if (re_type && remote) {
 		status_code s =
-			upload_tensor_to(m, host_ptr, type, n_dims, d0, d1, wc, target_backend, out, 1);
+			upload_tensor_to(m, host_ptr, NULL, type, n_dims, d0, d1, wc, target_backend, out, 1);
 		if (s != OK)
 			return s;
 		out->size = ggml_row_size(re_type, (size_t)d0) * (size_t)d1;
@@ -982,7 +984,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 		return OK;
 	}
 
-	return upload_tensor_to(m, host_ptr, type, n_dims, d0, d1, wc, target_backend, out, 0);
+	return upload_tensor_to(m, host_ptr, NULL, type, n_dims, d0, d1, wc, target_backend, out, 0);
 }
 
 static void dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *type,
@@ -1182,12 +1184,10 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 
 	if (!re_type || !model_should_repack_cached(m, type))
 		return ERR_FALLBACK;
-#if defined(__x86_64__)
 	int rows_per_group = repack_rows_per_group(re_type);
 	if (rows_per_group <= 0 || q_rows % (uint64_t)rows_per_group ||
 		kv_rows % (uint64_t)rows_per_group)
 		return ERR_FALLBACK;
-#endif
 	status_code ls = ensure_tensor_loaded(m, L->wq.host_ptr);
 	if (ls == OK)
 		ls = ensure_tensor_loaded(m, L->wk.host_ptr);
@@ -1252,8 +1252,9 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 	return OK;
 }
 
-static status_code upload_one_to(model *m, weight_ref *ref, uint32_t wtype, int ndims, uint64_t d0,
-								 uint64_t d1, weight_class wc, backend *target) {
+static status_code upload_one_to(model *m, gguf_tensor *owned, weight_ref *ref, uint32_t wtype,
+								 int ndims, uint64_t d0, uint64_t d1, weight_class wc,
+								 backend *target) {
 	ref->type = wtype;
 	if (ref->dequant_native) {
 		backend *home		 = backend_weight_home(target, wc);
@@ -1280,7 +1281,8 @@ static status_code upload_one_to(model *m, weight_ref *ref, uint32_t wtype, int 
 							  ref->dequant_rows);
 		release_original_weight_data(m, orig, bytes);
 	}
-	return upload_tensor_to(m, ref->host_ptr, ref->type, ndims, d0, d1, wc, target, &ref->buf, 0);
+	return upload_tensor_to(m, ref->host_ptr, owned, ref->type, ndims, d0, d1, wc, target,
+							&ref->buf, 0);
 }
 
 static status_code upload_one_repack_to(model *m, weight_ref *ref, int ndims, uint64_t d0,
@@ -1298,7 +1300,7 @@ static status_code upload_bound_tensors(model *m, int li) {
 		status_code st = b->wc == WCLASS_MATMUL
 							 ? upload_one_repack_to(m, &b->ref, t->n_dims, t->dims[0],
 													t->n_dims == 2 ? t->dims[1] : 1, b->wc, be)
-							 : upload_one_to(m, &b->ref, t->type, t->n_dims, t->dims[0],
+							 : upload_one_to(m, NULL, &b->ref, t->type, t->n_dims, t->dims[0],
 											 t->n_dims == 2 ? t->dims[1] : 1, b->wc, be);
 		if (st != OK)
 			return st;
@@ -1321,8 +1323,8 @@ static void progress_step(progress *prog) {
 static status_code upload_embeddings(model *m, progress *prog) {
 	status_code s;
 
-	s = upload_one_to(m, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size, WCLASS_EMBEDDING,
-					  m->backend);
+	s = upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
+					  WCLASS_EMBEDDING, m->backend);
 	if (s != OK) {
 		ERROR("model_upload: token_embd upload failed (%d)", s);
 		return s;
@@ -1335,20 +1337,20 @@ static status_code upload_embeddings(model *m, progress *prog) {
 	}
 	if (m->arch == ARCH_QWEN4) {
 		const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
-		s = upload_one_to(m, &m->hc_head_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM,
+		s = upload_one_to(m, NULL, &m->hc_head_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM,
 						  backend_host());
 		if (s == OK)
-			s = upload_one_to(m, &m->hc_head_down_w, m->hc_head_down_w.type, 2, hc_dim,
+			s = upload_one_to(m, NULL, &m->hc_head_down_w, m->hc_head_down_w.type, 2, hc_dim,
 							  (uint64_t)m->kda.hc_low_rank, WCLASS_MATMUL, backend_host());
 		if (s == OK)
-			s = upload_one_to(m, &m->hc_head_up_w, m->hc_head_up_w.type, 2,
+			s = upload_one_to(m, NULL, &m->hc_head_up_w, m->hc_head_up_w.type, 2,
 							  (uint64_t)m->kda.hc_low_rank, hc_dim, WCLASS_MATMUL, backend_host());
 		if (s != OK) {
 			ERROR("model_upload: qwen4 output hyper-connection upload failed (%d)", s);
 			return s;
 		}
 	} else {
-		s = upload_one_to(m, &m->output_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM,
+		s = upload_one_to(m, NULL, &m->output_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM,
 						  m->backend);
 		if (s != OK) {
 			ERROR("model_upload: output_norm upload failed (%d)", s);
@@ -1370,8 +1372,21 @@ static status_code upload_embeddings(model *m, progress *prog) {
 	progress_step(prog);
 
 	if (m->has_per_layer_embeddings) {
-		if (!ple_table_host_only(m)) {
-			s = upload_one_to(m, &m->layer_dims.per_layer_tok_embd,
+		gguf_tensor *ple	   = gguf_find_tensor_mut(&m->gctx, "per_layer_token_embd.weight");
+		backend		*embd_home = backend_weight_home(m->backend, WCLASS_EMBEDDING);
+		int			 host_only = ple_table_host_only(m);
+		if (ple && !m->layer_dims.per_layer_tok_embd.host_ptr &&
+			(host_only || backend_has_cap(embd_home, BCAP_IS_HOST))) {
+			s = gguf_sparse_load_tensor(&m->gctx, ple);
+			if (s != OK) {
+				ERROR("model_upload: per_layer_token_embd load failed (%d)", s);
+				return s;
+			}
+			m->layer_dims.per_layer_tok_embd.host_ptr = ple->data;
+			tensor_release_index_invalidate(m);
+		}
+		if (!host_only) {
+			s = upload_one_to(m, ple, &m->layer_dims.per_layer_tok_embd,
 							  m->layer_dims.per_layer_tok_embd.type, 2,
 							  (uint64_t)m->layer_dims.n_embd_per_layer * m->n_layers, m->vocab_size,
 							  WCLASS_EMBEDDING, m->backend);
@@ -1389,7 +1404,7 @@ static status_code upload_embeddings(model *m, progress *prog) {
 			return s;
 		}
 		progress_step(prog);
-		s = upload_one_to(m, &m->layer_dims.per_layer_proj_norm_w, GGML_TYPE_F32, 1,
+		s = upload_one_to(m, NULL, &m->layer_dims.per_layer_proj_norm_w, GGML_TYPE_F32, 1,
 						  m->layer_dims.n_embd_per_layer, 0, WCLASS_NORM, m->backend);
 		if (s != OK) {
 			ERROR("model_upload: per_layer_proj_norm upload failed (%d)", s);
@@ -1399,7 +1414,7 @@ static status_code upload_embeddings(model *m, progress *prog) {
 	}
 	if (m->rope_freqs_count > 0) {
 		m->rope_freqs_w.host_ptr = m->rope_freqs;
-		s = upload_one_to(m, &m->rope_freqs_w, GGML_TYPE_F32, 1, m->rope_freqs_count, 0,
+		s = upload_one_to(m, NULL, &m->rope_freqs_w, GGML_TYPE_F32, 1, m->rope_freqs_count, 0,
 						  WCLASS_MISC, m->backend);
 		if (s != OK) {
 			ERROR("model_upload: rope_freqs upload failed (%d)", s);
@@ -1417,7 +1432,7 @@ static status_code upload_embeddings(model *m, progress *prog) {
 
 static status_code upload_layer_one(model *m, backend *target, weight_ref *ref, uint32_t wtype,
 									int ndims, uint64_t d0, uint64_t d1, weight_class wc) {
-	return upload_one_to(m, ref, wtype, ndims, d0, d1, wc, target);
+	return upload_one_to(m, NULL, ref, wtype, ndims, d0, d1, wc, target);
 }
 
 static status_code upload_layer_one_repack(model *m, backend *target, weight_ref *ref, int ndims,

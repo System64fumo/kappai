@@ -2,6 +2,7 @@
 #define QUANTS_H
 
 #include "../../common.h"
+#include "backend/cpu/q3_k_repacked.h"
 #include "backend/cpu/scalar/numeric.h"
 #include "loader/gguf.h"
 #include <math.h>
@@ -204,6 +205,91 @@ typedef struct {
 } q8_k_block;
 _Static_assert(sizeof(q8_k_block) == 292, "");
 
+float f16_to_f32(uint16_t h);
+
+static inline void q3_k_repacked_unpack_scales(const uint8_t *src, int32_t out[16]) {
+	const uint32_t kmask1 = 0x03030303;
+	const uint32_t kmask2 = 0x0f0f0f0f;
+	uint32_t	   aux[4];
+	memcpy(aux, src, 12);
+	uint32_t tmp		 = aux[2];
+	aux[2]				 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+	aux[3]				 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+	aux[0]				 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+	aux[1]				 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+	const int8_t *scales = (const int8_t *)aux;
+	for (int i = 0; i < 16; i++)
+		out[i] = (int32_t)scales[i] - 32;
+}
+
+static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
+											const q8_k_block *restrict xb) {
+	const uint8_t *hm = block + Q3_K_REPACKED_OFF_HM + (size_t)r * 32;
+	const uint8_t *qb = block + Q3_K_REPACKED_OFF_QS + (size_t)r * 64;
+	int32_t		   scales[16];
+	q3_k_repacked_unpack_scales(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scales);
+
+	int32_t total = 0;
+	for (int half = 0; half < 2; half++) {
+		const uint8_t *q	= qb + half * 32;
+		const uint8_t *hm_h = hm + half * 32;
+		const int8_t  *x	= xb->qs + half * 128;
+		for (int j = 0; j < 4; j++) {
+			const uint8_t mask = (uint8_t)(1u << (j + 4 * half));
+			int32_t		  acc0 = 0;
+			int32_t		  acc1 = 0;
+			for (int l = 0; l < 16; l++) {
+				int q0 = (q[l] >> (2 * j)) & 3;
+				int q1 = (q[l + 16] >> (2 * j)) & 3;
+				int h0 = (hm_h[l] & mask) ? 0 : 4;
+				int h1 = (hm_h[l + 16] & mask) ? 0 : 4;
+				acc0 += (q0 - h0) * x[j * 32 + l];
+				acc1 += (q1 - h1) * x[j * 32 + 16 + l];
+			}
+			int si = half * 8 + 2 * j;
+			total += scales[si] * acc0 + scales[si + 1] * acc1;
+		}
+	}
+	float d = f16_to_f32(*(const uint16_t *)(block + Q3_K_REPACKED_OFF_D + (size_t)r * 2));
+	return d * xb->d * (float)total;
+}
+
+static inline void q3_k_repacked_q8_k_rows_generic(const void *w, const q8_k_block *restrict xq,
+												   float *restrict y, int row_begin, int row_end,
+												   int k) {
+	const int	   blocks_per_row = k / 256;
+	const uint8_t *wb			  = w;
+
+	for (int g = row_begin - (row_begin % Q3_K_REPACKED_ROWS); g < row_end;
+		 g += Q3_K_REPACKED_ROWS) {
+		const uint8_t *dgroup = wb + ((size_t)g / Q3_K_REPACKED_ROWS) * (size_t)blocks_per_row *
+										 Q3_K_REPACKED_GROUP_BYTES;
+		float		   sumf[Q3_K_REPACKED_ROWS] = {0};
+
+		for (int bi = 0; bi < blocks_per_row; bi++) {
+			const uint8_t	 *block = dgroup + (size_t)bi * Q3_K_REPACKED_GROUP_BYTES;
+			const q8_k_block *xb	= &xq[bi];
+			for (int r = 0; r < Q3_K_REPACKED_ROWS; r++)
+				sumf[r] += q3_k_repacked_dot_block(block, r, xb);
+		}
+		for (int r = 0; r < Q3_K_REPACKED_ROWS; r++) {
+			int row = g + r;
+			if (row >= row_begin && row < row_end)
+				y[row] = sumf[r];
+		}
+	}
+}
+
+static inline void matmul_q3_k_repacked_q8_k_qonly_f32_generic(const void *w,
+															   const q8_k_block *restrict xq,
+															   size_t xq_row_stride_blocks,
+															   float *restrict y, int y_row_stride,
+															   int n, int k, int m) {
+	for (int t = 0; t < m; t++)
+		q3_k_repacked_q8_k_rows_generic(w, xq + (size_t)t * xq_row_stride_blocks,
+										y + (size_t)t * y_row_stride, 0, n, k);
+}
+
 typedef struct {
 	void  *q8_buf;
 	size_t q8_buf_elems;
@@ -226,7 +312,6 @@ void  cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float
 void  cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst);
 void  cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst);
 
-float f16_to_f32(uint16_t h);
 typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 
 static const int8_t kvalues_iq4nl[16] = {
@@ -391,6 +476,12 @@ void matmul_q5_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 void repack_q6_k_to_q6_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k);
 void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										 size_t		 xq_row_stride_blocks, float *restrict y,
+										 int y_row_stride, int n, int k, int m);
+
+void repack_q3_k_to_q3_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m);
 

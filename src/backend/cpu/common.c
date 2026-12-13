@@ -2617,7 +2617,7 @@ status_code cpu_partial_rope_qk(backend *self, buffer *q, buffer *k, int n_heads
 	return OK;
 }
 
-static const matmul_kernel k_kernel_by_type[GGML_TYPE_IQ4_XS_REPACKED + 1] = {
+static const matmul_kernel k_kernel_by_type[GGML_TYPE_Q3_K_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_Q4_0, matmul_q4_q8_qonly_f32, 1),
 	MATMUL_KERNEL(GGML_TYPE_IQ4_NL, matmul_iq4_nl_q8_qonly_f32, 1),
 	MATMUL_KERNEL(GGML_TYPE_Q8_0, matmul_q8_0_q8_qonly_f32, 1),
@@ -2646,6 +2646,7 @@ static const matmul_kernel k_kernel_by_type[GGML_TYPE_IQ4_XS_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_IQ2_S_REPACKED, matmul_iq2_s_repacked_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_IQ3_XXS_REPACKED, matmul_iq3_xxs_repacked_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_IQ4_XS_REPACKED, matmul_iq4_xs_repacked_q8_k_qonly_f32, 3),
+	MATMUL_KERNEL(GGML_TYPE_Q3_K_REPACKED, matmul_q3_k_repacked_q8_k_qonly_f32, 3),
 };
 
 static inline void cpu_matmul_add_bias_residual(float *restrict y, const float *restrict bias,

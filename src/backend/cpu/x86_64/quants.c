@@ -1,6 +1,6 @@
 #include "backend/cpu/quants.h"
+#include "backend/cpu/q3_k_repacked.h"
 #include "backend/cpu/x86_64/common.h"
-#include "backend/cpu/x86_64/q3_k_repacked.h"
 #include "common.h"
 #include "threadpool.h"
 
@@ -19,10 +19,6 @@ static void q5_1_repacked_rows_range(const void *w, const q8_1_block *restrict x
 static void matmul_q8k_repacked_q8_k_f32_generic(
 	const void *w, const float *restrict x, float *restrict y, int n, int k, quant_scratch *qs,
 	void (*qonly)(const void *, const q8_k_block *, size_t, float *, int, int, int, int));
-
-static void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-												size_t xq_row_stride_blocks, float *restrict y,
-												int y_row_stride, int n, int k, int m);
 
 void matmul_q4_1_repacked_q8_f32(const void *w, const float *restrict x, float *restrict y, int n,
 								 int k, quant_scratch *qs);
@@ -2464,9 +2460,9 @@ static void q3_k_repacked_q8_k_rows(const void *w, const q8_k_block *restrict xq
 	}
 }
 
-static void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-												size_t xq_row_stride_blocks, float *restrict y,
-												int y_row_stride, int n, int k, int m) {
+void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										 size_t		 xq_row_stride_blocks, float *restrict y,
+										 int y_row_stride, int n, int k, int m) {
 	if (!repacked_k_prepare(w, xq, xq_row_stride_blocks, y, y_row_stride, &n, k, m,
 							Q3_K_REPACKED_ROWS, 4, q3_k_repacked_q8_k_rows))
 		return;

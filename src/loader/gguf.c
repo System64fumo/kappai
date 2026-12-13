@@ -109,9 +109,7 @@ static const ggml_type_info *ggml_type_lookup(uint32_t t) {
 		[GGML_TYPE_IQ2_S_REPACKED]	 = {GGML_TYPE_IQ2_S_REPACKED, "iq2_s_repacked", 146, 256},
 		[GGML_TYPE_IQ3_XXS_REPACKED] = {GGML_TYPE_IQ3_XXS_REPACKED, "iq3_xxs_repacked", 138, 256},
 		[GGML_TYPE_IQ4_XS_REPACKED]	 = {GGML_TYPE_IQ4_XS_REPACKED, "iq4_xs_repacked", 138, 256},
-#if defined(__x86_64__)
-		[GGML_TYPE_Q3_K_REPACKED] = {GGML_TYPE_Q3_K_REPACKED, "q3_k_repacked", 110, 256},
-#endif
+		[GGML_TYPE_Q3_K_REPACKED]	 = {GGML_TYPE_Q3_K_REPACKED, "q3_k_repacked", 110, 256},
 	};
 	if (t >= ARRAY_LEN(table))
 		return NULL;
@@ -1297,6 +1295,32 @@ status_code gguf_layer_tensor_list(gguf_ctx *ctx, int layer, const int **indices
 	return OK;
 }
 
+static status_code gguf_sparse_alloc_tensor(gguf_ctx *ctx, gguf_tensor *t) {
+	size_t align  = ctx->sparse_align;
+	size_t tbytes = t->byte_size;
+	if (t->offset > ctx->data_size || tbytes > ctx->data_size - t->offset) {
+		ERROR("gguf_load_sparse: tensor '%s' extends past end of data section", t->name);
+		return ERR_FORMAT;
+	}
+
+	size_t pad = 0;
+	if (align > 0)
+		pad = align_up_bytes(gguf_tensor_slop(ctx, t, align) + tbytes, align) - tbytes;
+	void *buf = NULL;
+	if (tbytes + pad >= HUGE_PAGE_BYTES && align <= HUGE_PAGE_BYTES)
+		buf = xmalloc_huge(tbytes + pad);
+	else
+		buf = xmalloc_aligned(tbytes + pad, align > 0 ? align : sizeof(void *));
+	if (!buf) {
+		ERROR("gguf_load_sparse: OOM allocating %zu bytes for tensor '%s'", tbytes, t->name);
+		return ERR_OUT_OF_MEMORY;
+	}
+	t->data_alloc = buf;
+	t->data		  = (const char *)buf + gguf_tensor_slop(ctx, t, align);
+	t->loaded	  = 0;
+	return OK;
+}
+
 status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 	ctx->sparse_fd = open(path, O_RDONLY);
 	if (ctx->sparse_fd < 0)
@@ -1308,11 +1332,11 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 	else if (direct_io_probe_fd(fd, "gguf sparse-load", 4096, 0, &ctx->sparse_align) == OK)
 		ctx->sparse_direct_fd = fd;
 
-	size_t		align = ctx->sparse_align;
-	status_code ret	  = OK;
+	status_code ret = OK;
 	for (size_t i = 0; i < ctx->n_tensors; i++) {
 		gguf_tensor *t = &ctx->tensors[i];
 		t->data		   = NULL;
+		t->loaded	   = 0;
 		if (gguf_tensor_name_is_expert(t->name))
 			continue;
 
@@ -1324,27 +1348,9 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 		if (strcmp(t->name, "per_layer_token_embd.weight") == 0 &&
 			tbytes >= (size_t)256 * 1024 * 1024)
 			continue;
-		if (t->offset > ctx->data_size || tbytes > ctx->data_size - t->offset) {
-			ERROR("gguf_load_sparse: tensor '%s' extends past end of data section", t->name);
-			ret = ERR_FORMAT;
+		ret = gguf_sparse_alloc_tensor(ctx, t);
+		if (ret != OK)
 			break;
-		}
-
-		size_t pad = 0;
-		if (align > 0)
-			pad = align_up_bytes(gguf_tensor_slop(ctx, t, align) + tbytes, align) - tbytes;
-		void *buf = NULL;
-		if (tbytes + pad >= HUGE_PAGE_BYTES && align <= HUGE_PAGE_BYTES)
-			buf = xmalloc_huge(tbytes + pad);
-		else
-			buf = xmalloc_aligned(tbytes + pad, align > 0 ? align : sizeof(void *));
-		if (!buf) {
-			ERROR("gguf_load_sparse: OOM allocating %zu bytes for tensor '%s'", tbytes, t->name);
-			ret = ERR_OUT_OF_MEMORY;
-			break;
-		}
-		t->data_alloc = buf;
-		t->data		  = (const char *)buf + gguf_tensor_slop(ctx, t, align);
 	}
 
 	if (ret != OK) {
@@ -1461,6 +1467,19 @@ status_code gguf_sparse_read_tensors(gguf_ctx *ctx, int layer) {
 
 status_code gguf_sparse_read_tensor(gguf_ctx *ctx, gguf_tensor *t) {
 	return gguf_sparse_read_matching(ctx, 0, t);
+}
+
+status_code gguf_sparse_load_tensor(gguf_ctx *ctx, gguf_tensor *t) {
+	if (!ctx || !t || t->byte_size == 0)
+		return ERR_INVALID_ARG;
+	if (!t->data) {
+		status_code s = gguf_sparse_alloc_tensor(ctx, t);
+		if (s != OK)
+			return s;
+	}
+	if (t->loaded)
+		return OK;
+	return gguf_sparse_read_tensor(ctx, t);
 }
 
 status_code gguf_tensor_read(void *source, size_t off, void *dst, size_t len) {
@@ -1703,11 +1722,19 @@ status_code gguf_tensor_read_rows(const gguf_ctx *c, const gguf_tensor *t, uint6
 	return gguf_tensor_read(&src, (size_t)row * row_bytes, dst, bytes);
 }
 
-const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name) {
+static ptrdiff_t gguf_tensor_index(const gguf_ctx *c, const char *name) {
 	ptrdiff_t i = strtab_find(c->tensor_hash, c->tensor_hash_cap, name);
-	if (i < 0 || c->tensors[i].byte_size == 0)
-		return NULL;
-	return &c->tensors[i];
+	return i >= 0 && c->tensors[i].byte_size > 0 ? i : -1;
+}
+
+const gguf_tensor *gguf_find_tensor(const gguf_ctx *c, const char *name) {
+	ptrdiff_t i = gguf_tensor_index(c, name);
+	return i < 0 ? NULL : &c->tensors[i];
+}
+
+gguf_tensor *gguf_find_tensor_mut(gguf_ctx *c, const char *name) {
+	ptrdiff_t i = gguf_tensor_index(c, name);
+	return i < 0 ? NULL : &c->tensors[i];
 }
 
 const gguf_tensor *gguf_require_tensor(const gguf_ctx *c, const char *name) {
