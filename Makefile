@@ -6,6 +6,7 @@ CONFIG_FILE := $(OUT_DIR)/config.mk
 PKG_CONFIG ?= pkg-config
 GLSLC      ?= glslc
 OBJCOPY    ?= objcopy
+OBJDUMP    ?= objdump
 STRIP      ?= strip
 
 BUILD        ?= debug
@@ -469,9 +470,18 @@ $(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 endif
 
 .PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-monitor
-.PHONY: config help clean format tidy shader-check
+.PHONY: config help clean format tidy shader-check spill-check
 
 shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
+
+spill-check: $(BACKEND_DIR)/libkappai_cpu_aarch64$(SHLIB_SUFFIX)
+	@$(OBJDUMP) -d $< | awk '\
+		/^[0-9a-f]+ <.*>:/ { f = $$2; gsub(/[<>:]/, "", f); next } \
+		/\[sp/ && /(^|[[:space:]])(stp|str)[[:space:]]+q/ { st[f]++ } \
+		/\[sp/ && /(^|[[:space:]])(ldp|ldr)[[:space:]]+q/ { ld[f]++ } \
+		END { for (f in st) printf "%6d %6d  %s\n", st[f], ld[f] + 0, f }' | \
+		sort -k1,1nr -k2,2nr | head -30 | \
+		awk 'BEGIN { print "  STACKQ   LOADQ  FUNCTION" } { print "  " $$0 }'
 
 all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server
 backends: $(BACKEND_LIBS)
@@ -549,7 +559,7 @@ help:
 	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-tts, kappai-rpc-server"
 	@echo "make kappai-test      backend regression tests"
 	@echo "make kappai-monitor   monitor viewer"
-	@echo "make clean | format | tidy"
+	@echo "make clean | format | tidy | spill-check"
 
 clean:
 	rm -rf $(OUT_DIR)

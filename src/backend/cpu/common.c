@@ -112,7 +112,12 @@ typedef struct {
 	int		 q8_class;
 } matmul_kernel;
 
-typedef struct {
+typedef struct cpu_matmul_job cpu_matmul_job;
+
+typedef void (*cpu_matmul_run_fn)(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								  int n_sub, int begin);
+
+struct cpu_matmul_job {
 	const void				 *W;
 	uint32_t				  w_type;
 	const void				 *xq;
@@ -128,7 +133,8 @@ typedef struct {
 	const cpu_matmul_packing *packing;
 	const void				 *packed_xq;
 	size_t					  xq_row_stride_blocks;
-} cpu_matmul_job;
+	cpu_matmul_run_fn		  run;
+};
 
 typedef struct {
 	uint32_t	   w_type;
@@ -142,6 +148,7 @@ typedef struct {
 	int			 k;
 	size_t		 row_stride;
 	uint8_t		*xq;
+	void (*quantize)(const float *restrict, void *restrict, int);
 } cpu_quantize_x_rows_job;
 
 typedef struct {
@@ -2676,33 +2683,73 @@ static const matmul_kernel *matmul_kernel_lookup(uint32_t w_type) {
 	return k->qonly ? k : NULL;
 }
 
+typedef struct {
+	size_t	 block;
+	size_t	 bytes;
+	uint32_t type;
+} cpu_q8_info;
+
+static const cpu_q8_info k_q8_info[] = {
+	{0, 0, 0},
+	{32, sizeof(q8_0_block), GGML_TYPE_Q8_0},
+	{32, sizeof(q8_1_block), GGML_TYPE_Q8_1},
+	{256, sizeof(q8_k_block), GGML_TYPE_Q8_K},
+};
+
 static size_t cpu_matmul_q8_block_size(int q8_class) {
-	switch (q8_class) {
-	case 1:
-		return sizeof(q8_0_block);
-	case 2:
-		return sizeof(q8_1_block);
-	case 3:
-		return sizeof(q8_k_block);
-	default:
-		return 0;
-	}
+	return q8_class > 0 && (size_t)q8_class < ARRAY_LEN(k_q8_info) ? k_q8_info[q8_class].bytes : 0;
 }
 
-static inline void cpu_matmul_job_prepare_kernel(cpu_priv *p, cpu_matmul_job *j) {
-	if (p && p->kernel_cache_valid && p->kernel_cache_type == j->w_type) {
-		j->kernel = (const matmul_kernel *)p->kernel_cache;
-	} else {
-		j->kernel = matmul_kernel_lookup(j->w_type);
-		if (p) {
-			p->kernel_cache_type  = j->w_type;
-			p->kernel_cache		  = j->kernel;
-			p->kernel_cache_valid = 1;
-		}
-	}
+static void cpu_matmul_run_packing(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								   int n_sub, int begin);
+static void cpu_matmul_run_qonly(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								 int n_sub, int begin);
+static void cpu_matmul_run_f32(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+							   int begin);
+static void cpu_matmul_run_f32_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										int n_sub, int begin);
+static void cpu_matmul_run_f16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+							   int begin);
+static void cpu_matmul_run_f16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										int n_sub, int begin);
+static void cpu_matmul_run_bf16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+								int begin);
+static void cpu_matmul_run_bf16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										 int n_sub, int begin);
+static void cpu_matmul_run_generic(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								   int n_sub, int begin);
+
+static inline void cpu_matmul_job_prepare_kernel(cpu_matmul_job *j) {
+	j->kernel				= matmul_kernel_lookup(j->w_type);
 	j->xq_row_stride_blocks = j->kernel && j->kernel->q8_class
 								  ? j->xq_row_stride / cpu_matmul_q8_block_size(j->kernel->q8_class)
 								  : 0;
+	if (j->kernel)
+		j->run = cpu_matmul_run_qonly;
+	else
+		switch (j->w_type) {
+		case GGML_TYPE_F32:
+			j->run = cpu_matmul_run_f32;
+			break;
+		case GGML_TYPE_F32_REPACKED:
+			j->run = cpu_matmul_run_f32_repacked;
+			break;
+		case GGML_TYPE_F16:
+			j->run = cpu_matmul_run_f16;
+			break;
+		case GGML_TYPE_F16_REPACKED:
+			j->run = cpu_matmul_run_f16_repacked;
+			break;
+		case GGML_TYPE_BF16:
+			j->run = cpu_matmul_run_bf16;
+			break;
+		case GGML_TYPE_BF16_REPACKED:
+			j->run = cpu_matmul_run_bf16_repacked;
+			break;
+		default:
+			j->run = cpu_matmul_run_generic;
+			break;
+		}
 }
 
 static status_code cpu_matmul_job_pack(cpu_priv *p, cpu_matmul_job *j, const void **packed) {
@@ -2720,20 +2767,12 @@ static status_code cpu_matmul_job_pack(cpu_priv *p, cpu_matmul_job *j, const voi
 	}
 	j->packed_xq = *packed;
 	j->packing	 = plan;
+	j->run		 = cpu_matmul_run_packing;
 	return OK;
 }
 
 static uint32_t cpu_matmul_q8_expected_type(int q8_class) {
-	switch (q8_class) {
-	case 1:
-		return GGML_TYPE_Q8_0;
-	case 2:
-		return GGML_TYPE_Q8_1;
-	case 3:
-		return GGML_TYPE_Q8_K;
-	default:
-		return 0;
-	}
+	return q8_class > 0 && (size_t)q8_class < ARRAY_LEN(k_q8_info) ? k_q8_info[q8_class].type : 0;
 }
 
 static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *restrict W_sub,
@@ -2768,6 +2807,61 @@ static void cpu_matmul_qonly_cols(const cpu_matmul_job *j, const matmul_kernel *
 	}
 }
 
+static void cpu_matmul_run_packing(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								   int n_sub, int begin) {
+	(void)begin;
+	j->packing->matmul(W_sub, j->packed_xq, y_sub, j->n, n_sub, j->k, j->m);
+}
+
+static void cpu_matmul_run_qonly(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								 int n_sub, int begin) {
+	(void)begin;
+	cpu_matmul_qonly_cols(j, j->kernel, W_sub, y_sub, n_sub);
+}
+
+static void cpu_matmul_run_f32(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+							   int begin) {
+	(void)begin;
+	matmul_f32_f32_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
+static void cpu_matmul_run_f32_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										int n_sub, int begin) {
+	(void)begin;
+	matmul_f32_f32_repacked_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k,
+								  j->n);
+}
+
+static void cpu_matmul_run_f16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+							   int begin) {
+	(void)begin;
+	matmul_f16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
+static void cpu_matmul_run_f16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										int n_sub, int begin) {
+	(void)begin;
+	matmul_f16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
+static void cpu_matmul_run_bf16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
+								int begin) {
+	(void)begin;
+	matmul_bf16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
+static void cpu_matmul_run_bf16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+										 int n_sub, int begin) {
+	(void)begin;
+	matmul_bf16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
+static void cpu_matmul_run_generic(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
+								   int n_sub, int begin) {
+	(void)begin;
+	cpu_matmul_generic_block(j, W_sub, y_sub, n_sub);
+}
+
 static void cpu_matmul_rows_worker(int begin, int end, int tid, void *ctx) {
 	(void)tid;
 	cpu_matmul_job *j			  = ctx;
@@ -2778,27 +2872,7 @@ static void cpu_matmul_rows_worker(int begin, int end, int tid, void *ctx) {
 	const float *res_ptr = j->residual;
 	int			 res_off = begin;
 
-	const matmul_kernel *entry = j->kernel;
-	if (j->packing) {
-		j->packing->matmul(W_sub, j->packed_xq, y_sub, j->n, n_sub, j->k, j->m);
-	} else if (entry) {
-		cpu_matmul_qonly_cols(j, entry, W_sub, y_sub, n_sub);
-	} else if (j->w_type == GGML_TYPE_F32) {
-		matmul_f32_f32_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-	} else if (j->w_type == GGML_TYPE_F32_REPACKED) {
-		matmul_f32_f32_repacked_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k,
-									  j->n);
-	} else if (j->w_type == GGML_TYPE_F16) {
-		matmul_f16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-	} else if (j->w_type == GGML_TYPE_F16_REPACKED) {
-		matmul_f16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-	} else if (j->w_type == GGML_TYPE_BF16) {
-		matmul_bf16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-	} else if (j->w_type == GGML_TYPE_BF16_REPACKED) {
-		matmul_bf16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-	} else {
-		cpu_matmul_generic_block(j, W_sub, y_sub, n_sub);
-	}
+	j->run(j, W_sub, y_sub, n_sub, begin);
 
 	if (j->m == 1)
 		cpu_matmul_add_bias_residual(y_sub, j->bias ? j->bias + begin : NULL,
@@ -2897,31 +2971,70 @@ static size_t cpu_matmul_w_row_stride(uint32_t w_type, int k) {
 }
 
 static size_t cpu_matmul_xq_row_stride(int q8_class, int k) {
-	switch (q8_class) {
-	case 1:
-		return (size_t)(k / 32) * sizeof(q8_0_block);
-	case 2:
-		return (size_t)(k / 32) * sizeof(q8_1_block);
-	case 3:
-		return (size_t)(k / 256) * sizeof(q8_k_block);
-	default:
+	if (q8_class <= 0 || (size_t)q8_class >= ARRAY_LEN(k_q8_info))
 		return 0;
-	}
+	const cpu_q8_info *info = &k_q8_info[q8_class];
+	return (size_t)(k / (int)info->block) * info->bytes;
 }
 
+static void cpu_matmul_job_init(cpu_matmul_job *j, const void *W, uint32_t w_type, const float *xf,
+								float *y, int n, int k, int m) {
+	memset(j, 0, sizeof(*j));
+	j->W	  = W;
+	j->w_type = w_type;
+	j->xf	  = xf;
+	j->y	  = y;
+	j->n	  = n;
+	j->k	  = k;
+	j->m	  = m;
+	cpu_matmul_job_prepare_kernel(j);
+	j->row_stride = cpu_matmul_w_row_stride(w_type, k);
+}
+
+static status_code cpu_matmul_job_execute(cpu_priv *p, cpu_matmul_job *j) {
+	const void *packed = NULL;
+	status_code st	   = cpu_matmul_job_pack(p, j, &packed);
+	if (st != OK)
+		return st;
+	if (!p->pool || !p->thread_scratch ||
+		(size_t)j->m * (size_t)j->n < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
+		cpu_matmul_rows_worker(0, j->n, 0, j);
+		return OK;
+	}
+	cpu_matmul_dispatch_rows(p->pool, j->w_type, j->n, j, cpu_matmul_rows_worker);
+	return OK;
+}
+
+static void (*cpu_quantize_class_fn(int q8_class))(const float *restrict, void *restrict, int);
+
 static void cpu_quantize_class(const float *restrict xf, void *restrict dst, int k, int q8_class) {
+	void (*fn)(const float *restrict, void *restrict, int) = cpu_quantize_class_fn(q8_class);
+	if (fn)
+		fn(xf, dst, k);
+}
+
+static void cpu_quantize_class_q8_0(const float *restrict xf, void *restrict dst, int k) {
+	quantize_q8_0(xf, dst, k);
+}
+
+static void cpu_quantize_class_q8_1(const float *restrict xf, void *restrict dst, int k) {
+	quantize_q8_1(xf, dst, k);
+}
+
+static void cpu_quantize_class_q8_k(const float *restrict xf, void *restrict dst, int k) {
+	quantize_q8_k(xf, dst, k);
+}
+
+static void (*cpu_quantize_class_fn(int q8_class))(const float *restrict, void *restrict, int) {
 	switch (q8_class) {
 	case 1:
-		quantize_q8_0(xf, dst, k);
-		break;
+		return cpu_quantize_class_q8_0;
 	case 2:
-		quantize_q8_1(xf, dst, k);
-		break;
+		return cpu_quantize_class_q8_1;
 	case 3:
-		quantize_q8_k(xf, dst, k);
-		break;
+		return cpu_quantize_class_q8_k;
 	default:
-		break;
+		return NULL;
 	}
 }
 
@@ -2931,7 +3044,7 @@ static void cpu_quantize_x_rows_chunk(int begin, int end, int tid, void *ctx) {
 	for (int i = begin; i < end; i++) {
 		const float *xi	 = j->xf + ((size_t)i * j->k);
 		void		*dst = j->xq + ((size_t)i * j->row_stride);
-		cpu_quantize_class(xi, dst, j->k, j->q8_class);
+		j->quantize(xi, dst, j->k);
 	}
 }
 
@@ -2942,19 +3055,24 @@ static void *cpu_matmul_quantize_x_rows(backend *self, quant_scratch *qs, int q8
 
 	cpu_priv *p = self->priv;
 
+	void (*quantize)(const float *restrict, void *restrict, int) = cpu_quantize_class_fn(q8_class);
+	if (!quantize)
+		return xq;
+
 	if (p->pool && m >= 2 * CPU_QUANTIZE_MIN_ROWS_PER_THREAD) {
-		cpu_quantize_x_rows_job job = {
-			.q8_class = q8_class, .xf = xf, .k = k, .row_stride = row_stride, .xq = xq};
+		cpu_quantize_x_rows_job job = {.q8_class   = q8_class,
+									   .xf		   = xf,
+									   .k		   = k,
+									   .row_stride = row_stride,
+									   .xq		   = xq,
+									   .quantize   = quantize};
 		tpool_parallel_for(p->pool, m, CPU_QUANTIZE_MIN_ROWS_PER_THREAD, cpu_quantize_x_rows_chunk,
 						   &job);
 		return xq;
 	}
 
-	for (int i = 0; i < m; i++) {
-		const float *xi	 = xf + ((size_t)i * k);
-		void		*dst = xq + ((size_t)i * row_stride);
-		cpu_quantize_class(xi, dst, k, q8_class);
-	}
+	for (int i = 0; i < m; i++)
+		quantize(xf + ((size_t)i * k), xq + ((size_t)i * row_stride), k);
 	return xq;
 }
 
@@ -3021,22 +3139,14 @@ static void cpu_matmul_threaded_bias_residual(backend *self, const void *restric
 		return;
 	}
 
-	cpu_matmul_job job = {.W		= W,
-						  .w_type	= w_type,
-						  .n		= n,
-						  .k		= k,
-						  .m		= 1,
-						  .y		= y,
-						  .xf		= x,
-						  .bias		= bias,
-						  .residual = residual};
-	cpu_matmul_job_prepare_kernel(p, &job);
+	cpu_matmul_job job;
+	cpu_matmul_job_init(&job, W, w_type, x, y, n, k, 1);
+	job.bias	 = bias;
+	job.residual = residual;
 
 	int q8_class = job.kernel ? job.kernel->q8_class : 0;
-	if (q8_class) {
+	if (q8_class)
 		job.xq = cpu_matmul_quantize_x(&p->qscratch, q8_class, x, k);
-	}
-	job.row_stride = cpu_matmul_w_row_stride(w_type, k);
 
 	if (aliases_residual && residual) {
 		status_code grow_st = cpu_buf_grow((void **)&p->residual_tmp, &p->residual_tmp_cap,
@@ -3188,15 +3298,8 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 		mj.row_offset[i + 1] = mj.row_offset[i] + n_list[i];
 
 		cpu_matmul_job *j = &mj.jobs[i];
-		j->W			  = cpu_ptr(w[i]);
-		j->w_type		  = w_types[i];
-		j->y			  = cpu_ptr(y[i]);
-		j->k			  = k;
-		j->n			  = n_list[i];
-		j->m			  = 1;
-		j->xf			  = xf;
+		cpu_matmul_job_init(j, cpu_ptr(w[i]), w_types[i], xf, cpu_ptr(y[i]), n_list[i], k, 1);
 
-		cpu_matmul_job_prepare_kernel(p, j);
 		int q8_class = j->kernel ? j->kernel->q8_class : 0;
 		if (q8_class) {
 			if (!xq_by_class[q8_class])
@@ -3204,7 +3307,6 @@ status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_
 					cpu_matmul_quantize_x(&local_scratch[q8_class], q8_class, xf, k);
 			j->xq = xq_by_class[q8_class];
 		}
-		j->row_stride = cpu_matmul_w_row_stride(w_types[i], k);
 	}
 
 	if (cpu_matmul_multi_grouped(p, &mj, w_types, n_list, n_matmuls))
@@ -3241,13 +3343,8 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 	mj.row_offset[0]		= 0;
 	for (int i = 0; i < n_matmuls; i++) {
 		cpu_matmul_job *j = &mj.jobs[i];
-		j->W			  = cpu_ptr(w[i]);
-		j->w_type		  = w_types[i];
-		j->y			  = cpu_ptr(y[i]);
-		j->k			  = k;
-		j->xf			  = xf;
+		cpu_matmul_job_init(j, cpu_ptr(w[i]), w_types[i], xf, cpu_ptr(y[i]), n_list[i], k, m);
 
-		cpu_matmul_job_prepare_kernel(p, j);
 		int q8_class = j->kernel ? j->kernel->q8_class : 0;
 		if (q8_class) {
 			if (!xq_by_class[q8_class]) {
@@ -3259,10 +3356,7 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 			j->xq_row_stride		= cpu_matmul_xq_row_stride(q8_class, k);
 			j->xq_row_stride_blocks = j->xq_row_stride / cpu_matmul_q8_block_size(q8_class);
 		}
-		j->n				 = n_list[i];
-		j->m				 = m;
 		mj.row_offset[i + 1] = mj.row_offset[i] + n_list[i];
-		j->row_stride		 = cpu_matmul_w_row_stride(w_types[i], k);
 		status_code st		 = cpu_matmul_job_pack(p, j, &packed);
 		if (st != OK)
 			return st;
@@ -3320,35 +3414,16 @@ status_code cpu_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 static status_code cpu_matmul_batch_prequant(backend *self, const void *W, uint32_t w_type,
 											 const void *xq, size_t xq_row_stride, float *yf, int n,
 											 int k, int m) {
-	cpu_priv	   *p = self->priv;
-	cpu_matmul_job	job_storage;
-	cpu_matmul_job *job = &job_storage;
-	memset(job, 0, sizeof(*job));
-	job->W		= W;
-	job->w_type = w_type;
-	job->y		= yf;
-	job->n		= n;
-	job->k		= k;
-	job->m		= m;
-	cpu_matmul_job_prepare_kernel(p, job);
-	int q8_class = job->kernel ? job->kernel->q8_class : 0;
+	cpu_priv	  *p = self->priv;
+	cpu_matmul_job job;
+	cpu_matmul_job_init(&job, W, w_type, NULL, yf, n, k, m);
+	int q8_class = job.kernel ? job.kernel->q8_class : 0;
 	if (!q8_class)
 		return ERR_UNSUPPORTED;
-	job->xq					  = (void *)xq;
-	job->xq_row_stride		  = xq_row_stride;
-	job->xq_row_stride_blocks = xq_row_stride / cpu_matmul_q8_block_size(q8_class);
-	job->row_stride			  = cpu_matmul_w_row_stride(w_type, k);
-	const void *packed		  = NULL;
-	status_code st			  = cpu_matmul_job_pack(p, job, &packed);
-	if (st != OK)
-		return st;
-	if (!p->pool || !p->thread_scratch ||
-		(size_t)m * (size_t)n < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
-		cpu_matmul_rows_worker(0, n, 0, job);
-		return OK;
-	}
-	cpu_matmul_dispatch_rows(p->pool, w_type, n, job, cpu_matmul_rows_worker);
-	return OK;
+	job.xq					 = (void *)xq;
+	job.xq_row_stride		 = xq_row_stride;
+	job.xq_row_stride_blocks = xq_row_stride / cpu_matmul_q8_block_size(q8_class);
+	return cpu_matmul_job_execute(p, &job);
 }
 
 static status_code cpu_matmul_batch_local(backend *self, const buffer *w, uint32_t w_type,
@@ -3358,54 +3433,17 @@ static status_code cpu_matmul_batch_local(backend *self, const buffer *w, uint32
 	float		*yf = cpu_ptr(y);
 	const void	*W	= cpu_ptr(w);
 
-	int cur_tid = tpool_current_tid();
+	cpu_matmul_job job;
+	cpu_matmul_job_init(&job, W, w_type, xf, yf, n, k, m);
 
-	if (!p->pool || !p->thread_scratch ||
-		(size_t)m * (size_t)n < 2 * CPU_MATMUL_MIN_ROWS_PER_THREAD) {
-		cpu_matmul_job	job_storage;
-		cpu_matmul_job *job = &job_storage;
-		memset(job, 0, sizeof(*job));
-		job->W		= W;
-		job->w_type = w_type;
-		job->xf		= xf;
-		job->y		= yf;
-		job->n		= n;
-		job->k		= k;
-		job->m		= m;
-		cpu_matmul_job_prepare_kernel(p, job);
-		if (!job->kernel) {
-			job->row_stride = cpu_matmul_w_row_stride(w_type, k);
-			cpu_matmul_rows_worker(0, n, 0, job);
-			return OK;
-		}
-		quant_scratch *qs = cpu_scratch_for_tid(p, cur_tid);
-		for (int i = 0; i < m; i++)
-			cpu_matmul_one(W, w_type, xf + ((size_t)i * k), yf + ((size_t)i * n), n, k, qs);
-		return OK;
-	}
-
-	cpu_matmul_job	job_storage;
-	cpu_matmul_job *job = &job_storage;
-	memset(job, 0, sizeof(*job));
-	job->W		= W;
-	job->w_type = w_type;
-	job->xf		= xf;
-	job->y		= yf;
-	job->n		= n;
-	job->k		= k;
-	job->m		= m;
-	cpu_matmul_job_prepare_kernel(p, job);
-
-	int q8_class = job->kernel ? job->kernel->q8_class : 0;
+	int q8_class = job.kernel ? job.kernel->q8_class : 0;
 	if (q8_class) {
 		size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
-		void  *xq	  = cpu_matmul_quantize_x_rows(self, &p->qscratch, q8_class, xf, k, m, stride);
-		return cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
+		job.xq		  = cpu_matmul_quantize_x_rows(self, &p->qscratch, q8_class, xf, k, m, stride);
+		job.xq_row_stride		 = stride;
+		job.xq_row_stride_blocks = stride / cpu_matmul_q8_block_size(q8_class);
 	}
-	job->row_stride = cpu_matmul_w_row_stride(w_type, k);
-
-	cpu_matmul_dispatch_rows(p->pool, w_type, n, job, cpu_matmul_rows_worker);
-	return OK;
+	return cpu_matmul_job_execute(p, &job);
 }
 
 status_code cpu_matmul_batch(backend *self, const buffer *w, uint32_t w_type, const buffer *x,

@@ -159,10 +159,6 @@ typedef struct {
 	int					n_threads;
 	cpu_thread_scratch *thread_scratch;
 
-	uint32_t	kernel_cache_type;
-	const void *kernel_cache;
-	int			kernel_cache_valid;
-
 	quant_scratch matmul_multi_scratch[4];
 } cpu_priv;
 

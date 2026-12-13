@@ -103,6 +103,29 @@ static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int 
 	return 1;
 }
 
+static int bench_include_base_quants(void) {
+	const char *v = getenv("KAPPAI_BENCH_ALL_QUANTS");
+	return v && *v && strcmp(v, "0") != 0;
+}
+
+static int bench_is_repacked(uint32_t type, uint32_t *base_type_out) {
+	if (test_repack_base_type(type, base_type_out))
+		return 1;
+	switch (type) {
+	case GGML_TYPE_F32_REPACKED:
+		*base_type_out = GGML_TYPE_F32;
+		return 1;
+	case GGML_TYPE_F16_REPACKED:
+		*base_type_out = GGML_TYPE_F16;
+		return 1;
+	case GGML_TYPE_BF16_REPACKED:
+		*base_type_out = GGML_TYPE_BF16;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static int bench_matmul_one(backend *b, const char *name, void *ud) {
 	matmul_bench_ud *u = ud;
 	printf("\n[%s]  N=%d K=%d  best-of-%d\n", name, u->n, u->k, u->iters);
@@ -132,7 +155,10 @@ static int bench_matmul_one(backend *b, const char *name, void *ud) {
 		if (b->matmul_type_native && !b->matmul_type_native(b, QTYPES[qi].type))
 			continue;
 		uint32_t repack_base;
-		if (test_repack_base_type(QTYPES[qi].type, &repack_base) && u->n % 8 != 0)
+		int		 is_repacked = bench_is_repacked(QTYPES[qi].type, &repack_base);
+		if (!is_repacked && !bench_include_base_quants())
+			continue;
+		if (is_repacked && u->n % 8 != 0)
 			continue;
 		double vals[8];
 		int	   ok = 1;

@@ -957,6 +957,8 @@ void usage(const char *prog) {
 		"  --bench      matmul GFLOPS | attention latency | dequant throughput |\n"
 		"               tokenizer throughput | end-to-end tok/s | memory bandwidth\n"
 		"               (pick: matmul attn dequant tok e2e mem all)\n"
+		"               matmul defaults to repacked quants; KAPPAI_BENCH_ALL_QUANTS=1\n"
+		"               includes base quants\n"
 		"  --archs      fabricate a GGUF for every architecture and quant, run prefill +\n"
 		"               decode against cpu_scalar0, and print a final sweep table\n"
 		"\n"
