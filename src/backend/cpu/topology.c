@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "cpu_topology.h"
+#include "topology.h"
 
 #include <pthread.h>
 #include <sched.h>

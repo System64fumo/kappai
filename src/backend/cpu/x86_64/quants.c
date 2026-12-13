@@ -1,5 +1,4 @@
 #include "backend/cpu/quants.h"
-#include "backend/cpu/q3_k_repacked.h"
 #include "backend/cpu/x86_64/common.h"
 #include "common.h"
 #include "threadpool.h"
@@ -2388,21 +2387,6 @@ void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 	}
 }
 
-static inline void q3_k_unpack_scales(const uint8_t *scales, int32_t out[16]) {
-	const uint32_t kmask1 = 0x03030303;
-	const uint32_t kmask2 = 0x0f0f0f0f;
-	uint32_t	   aux[4];
-	int8_t		  *s = (int8_t *)aux;
-	memcpy(aux, scales, 12);
-	uint32_t tmp = aux[2];
-	aux[2]		 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-	aux[3]		 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-	aux[0]		 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-	aux[1]		 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-	for (int i = 0; i < 16; i++)
-		out[i] = (int32_t)s[i] - 32;
-}
-
 static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
 											const q8_k_block *restrict xb) {
 	const __m256i cmask = _mm256_set1_epi8(3);
@@ -2412,7 +2396,7 @@ static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
 	const uint8_t *hm = block + Q3_K_REPACKED_OFF_HM + (size_t)r * 32;
 	const uint8_t *qb = block + Q3_K_REPACKED_OFF_QS + (size_t)r * 64;
 	int32_t		   scl[16];
-	q3_k_unpack_scales(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scl);
+	q3_k_repacked_unpack_scales(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scl);
 
 	__m256i dacc = zero;
 	for (int half = 0; half < 2; half++) {
@@ -2458,6 +2442,12 @@ static void q3_k_repacked_q8_k_rows(const void *w, const q8_k_block *restrict xq
 				y[row] = sumf[r];
 		}
 	}
+}
+
+void matmul_q3_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
+								int n, int k, int m) {
+	matmul_q3_k_q8_k_qonly_f32_generic(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m);
 }
 
 void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,

@@ -2720,7 +2720,8 @@ bool model_probe_ngram(const char *path) {
 	gguf_ctx g;
 	bool	 has = false;
 	if (loader_load_metadata(&g, path) == OK) {
-		has = gguf_find_tensor(&g, "per_layer_token_embd.weight") != NULL;
+		const arch_info *ai = arch_lookup(arch_detect(&g));
+		has					= ai && ai->has_ngram_ple;
 		gguf_free(&g);
 	}
 	log_mute_pop();

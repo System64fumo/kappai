@@ -121,7 +121,7 @@ objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
                        $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/tts/*.c \
                        $(SRC_DIR)/rpc/*.c $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) \
-                       $(SRC_DIR)/backend/backend.c $(SRC_DIR)/backend/cpu/cpu_topology.c
+                       $(SRC_DIR)/backend/backend.c $(SRC_DIR)/backend/cpu/topology.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o $(OBJ_DIR)/server/toolcall.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))

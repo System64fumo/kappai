@@ -1,5 +1,6 @@
 #include "editor.h"
 
+#include "arch.h"
 #include "backend/backend.h"
 #include "common.h"
 #include "dialog.h"
@@ -9,6 +10,7 @@
 #include "log.h"
 #include "model.h"
 #include "model_picker.h"
+#include "mtp.h"
 #include "settings.h"
 #include "tts/tts.h"
 #include "ui.h"
@@ -25,8 +27,6 @@
 #define EDITOR_HCS_PANEL_MIN_COLS 100
 
 #define EDITOR_MULTI_MAX 32
-
-int mtp_probe_gguf(const struct gguf_ctx *g);
 
 typedef struct {
 	saved_config sc;
@@ -152,6 +152,8 @@ static const char EDITOR_HCS_POOL_HINT[] =
 	"rank of this device type's memory pool for expert streaming; the highest pool above the "
 	"host's gets the promoted experts; order is automatic when unset";
 
+static bool editor_mtp_available(const editor_state *st);
+
 static int editor_tab_count(void) {
 	return SCHEMA_TAB_COUNT + 1;
 }
@@ -274,7 +276,9 @@ static bool editor_tab_visible(const editor_state *st, int tab) {
 		return st->probe_tts;
 	if (strcmp(name, "ngram") == 0)
 		return false;
-	if (strcmp(name, "llm") == 0 || strcmp(name, "mtp") == 0)
+	if (strcmp(name, "mtp") == 0)
+		return known && !st->probe_diffusion && !st->probe_tts && editor_mtp_available(st);
+	if (strcmp(name, "llm") == 0)
 		return known && !st->probe_diffusion && !st->probe_tts;
 	if (strcmp(name, "sampling") == 0)
 		return known && !st->probe_tts;
@@ -342,7 +346,8 @@ static void editor_pools_build(editor_state *st) {
 		st->ident_got[i]	   = false;
 		st->device_ident[i][0] = '\0';
 	}
-	if (!h->enabled || (!editor_model_is_moe(st) && !st->probe_diffusion && !st->probe_tts))
+	editor_hcs_caps caps = editor_hcs_main_caps(st);
+	if (!h->enabled || (!caps.layers && !st->probe_diffusion && !st->probe_tts))
 		return;
 
 	int next = 0;
@@ -763,17 +768,19 @@ static editor_mtp_ext_cache g_mtp_ext_cache;
 static size_t editor_mtp_external_bytes(const char *path) {
 	if (!path || !*path)
 		return 0;
+	char resolved[SC_PATH_MAX];
+	tui_resolve_path(path, resolved, sizeof(resolved));
 	struct stat sb;
-	if (stat(path, &sb) != 0)
+	if (stat(resolved, &sb) != 0)
 		return 0;
-	if (g_mtp_ext_cache.valid && strcmp(g_mtp_ext_cache.path, path) == 0 &&
+	if (g_mtp_ext_cache.valid && strcmp(g_mtp_ext_cache.path, resolved) == 0 &&
 		g_mtp_ext_cache.size == sb.st_size && g_mtp_ext_cache.mtime == sb.st_mtime)
 		return g_mtp_ext_cache.bytes;
 
 	size_t	 bytes = 0;
 	gguf_ctx g;
 	log_mute_push();
-	if (loader_load_metadata(&g, path) == OK) {
+	if (loader_load_metadata(&g, resolved) == OK) {
 		for (size_t i = 0; i < g.n_tensors; i++) {
 			const gguf_tensor *t = &g.tensors[i];
 			if (strstr(t->name, ".nextn.") || strncmp(t->name, "mtp.", 4) == 0)
@@ -784,8 +791,43 @@ static size_t editor_mtp_external_bytes(const char *path) {
 	log_mute_pop();
 	g_mtp_ext_cache = (editor_mtp_ext_cache){
 		.valid = true, .size = sb.st_size, .mtime = sb.st_mtime, .bytes = bytes};
-	snprintf(g_mtp_ext_cache.path, sizeof(g_mtp_ext_cache.path), "%s", path);
+	snprintf(g_mtp_ext_cache.path, sizeof(g_mtp_ext_cache.path), "%s", resolved);
 	return bytes;
+}
+
+static bool editor_mtp_available(const editor_state *st) {
+	if (st->probe_mtp)
+		return true;
+	if (!st->sc.mtp_model[0])
+		return false;
+	if (editor_mtp_external_bytes(st->sc.mtp_model) > 0)
+		return true;
+	char resolved[SC_PATH_MAX];
+	tui_resolve_path(st->sc.mtp_model, resolved, sizeof(resolved));
+	struct stat sb;
+	return stat(resolved, &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+static void editor_mtp_state_sync(editor_state *st) {
+	if (editor_mtp_available(st))
+		return;
+	if (st->sc.mtp) {
+		st->sc.mtp = false;
+		st->dirty  = true;
+	}
+	bool changed = false;
+	for (int i = 0; i < st->sc.hcs.n_devices; i++) {
+		if (!(st->sc.hcs.devices[i].tasks & HCS_TASK_MTP))
+			continue;
+		st->sc.hcs.devices[i].tasks &= ~HCS_TASK_MTP;
+		changed = true;
+	}
+	if (st->sc.mtp_device[0]) {
+		st->sc.mtp_device[0] = '\0';
+		changed				 = true;
+	}
+	if (changed)
+		st->dirty = true;
 }
 
 static void editor_probe_metadata(editor_state *st, const char *model) {
@@ -809,8 +851,8 @@ static void editor_probe_metadata(editor_state *st, const char *model) {
 		st->probe_diffusion = diffusion_probe_gguf(&g);
 		st->probe_tts		= tts_probe_gguf(&g);
 		st->probe_mtp		= mtp_probe_gguf(&g) >= 0;
-		st->probe_ngram		= !st->probe_diffusion && !st->probe_tts &&
-							  gguf_find_tensor(&g, "per_layer_token_embd.weight") != NULL;
+		const arch_info *ai = arch_lookup(arch_detect(&g));
+		st->probe_ngram		= !st->probe_diffusion && !st->probe_tts && ai && ai->has_ngram_ple;
 		const char *prefix	= NULL;
 		int32_t		n_heads = 0, embd = 0;
 		char		key[192];
@@ -1731,14 +1773,15 @@ static void editor_edit_pool_pins(editor_state *st, int pool) {
 }
 
 static void editor_edit_tasks(editor_state *st, hcs_device *d) {
+	bool					 has_mtp   = editor_mtp_available(st);
 	static const char *const choices[] = {"prefill", "decode", "mtp"};
 	bool sel[]	  = {(d->tasks & HCS_TASK_PREFILL) != 0, (d->tasks & HCS_TASK_DECODE) != 0,
-					 (d->tasks & HCS_TASK_MTP) != 0};
+					 has_mtp && (d->tasks & HCS_TASK_MTP) != 0};
 	st->status[0] = '\0';
-	if (!ui_toggle("Tasks", choices, 3, sel))
+	if (!ui_toggle("Tasks", choices, has_mtp ? 3 : 2, sel))
 		return;
 	d->tasks  = (sel[0] ? HCS_TASK_PREFILL : 0) | (sel[1] ? HCS_TASK_DECODE : 0) |
-				(sel[2] ? HCS_TASK_MTP : 0);
+				(has_mtp && sel[2] ? HCS_TASK_MTP : 0);
 	st->dirty = true;
 }
 
@@ -2055,6 +2098,7 @@ static const char *editor_row_hint(const editor_state *st, char *label_buf, size
 static void editor_loop(editor_state *st) {
 	for (;;) {
 		editor_refresh_probe(st);
+		editor_mtp_state_sync(st);
 		if (!editor_tab_visible(st, st->tab))
 			editor_switch_tab(st, editor_tab_next_visible(st, st->tab, 1));
 		editor_snap_row(st);

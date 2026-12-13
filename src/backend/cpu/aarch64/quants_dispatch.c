@@ -80,6 +80,7 @@
 	CPU_Q8_F32(X, matmul_iq4_xs_q8_k_f32)                                                          \
 	CPU_QONLY(X, matmul_iq4_xs_q8_k_qonly_f32, q8_k_block)                                         \
 	CPU_QONLY(X, matmul_iq4_xs_repacked_q8_k_qonly_f32, q8_k_block)                                \
+	CPU_QONLY(X, matmul_q3_k_q8_k_qonly_f32, q8_k_block)                                           \
 	CPU_QONLY(X, matmul_q3_k_repacked_q8_k_qonly_f32, q8_k_block)                                  \
 	CPU_QONLY(X, matmul_q4_0_repacked_q8_qonly_f32, q8_0_block)                                    \
 	CPU_QONLY(X, matmul_q4_1_q8_qonly_f32, q8_1_block)                                             \

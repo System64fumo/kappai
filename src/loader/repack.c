@@ -1,5 +1,4 @@
 #include "loader/repack.h"
-#include "backend/cpu/q3_k_repacked.h"
 #include "backend/cpu/quants.h"
 #include "threadpool.h"
 
@@ -44,7 +43,7 @@ static const repack_info *repack_info_for(uint32_t type) {
 		 sizeof(iq3_xxs_block), IQ3_XXS_REPACKED_GROUP_BYTES},
 		{GGML_TYPE_IQ3_S_REPACKED, GGML_TYPE_IQ3_S, IQ3_S_REPACKED_ROWS, 256, sizeof(iq3_s_block),
 		 IQ3_S_REPACKED_GROUP_BYTES},
-		{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K, Q3_K_REPACKED_ROWS, 256, 110,
+		{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K, Q3_K_REPACKED_ROWS, 256, Q3_K_REPACKED_ROW_BYTES,
 		 Q3_K_REPACKED_GROUP_BYTES},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(info); i++)

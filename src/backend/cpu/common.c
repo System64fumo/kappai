@@ -3,13 +3,13 @@
 #endif
 #include "backend/cpu/common.h"
 #include "backend/backend.h"
-#include "cpu_topology.h"
 #include "hcs.h"
 #include "loader/repack.h"
 #include "memory.h"
 #include "model.h"
 #include "moe/moe_stream.h"
 #include "threadpool.h"
+#include "topology.h"
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -2625,6 +2625,7 @@ static const matmul_kernel k_kernel_by_type[GGML_TYPE_Q3_K_REPACKED + 1] = {
 	MATMUL_KERNEL(GGML_TYPE_Q5_0, matmul_q5_0_q8_qonly_f32, 1),
 	MATMUL_KERNEL(GGML_TYPE_Q5_1, matmul_q5_1_q8_qonly_f32, 2),
 	MATMUL_KERNEL(GGML_TYPE_Q6_K, matmul_q6_k_q8_qonly_f32, 3),
+	MATMUL_KERNEL(GGML_TYPE_Q3_K, matmul_q3_k_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_Q4_K, matmul_q4_k_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_Q5_K, matmul_q5_k_q8_k_qonly_f32, 3),
 	MATMUL_KERNEL(GGML_TYPE_IQ3_S, matmul_iq3_s_q8_k_qonly_f32, 3),
@@ -2823,6 +2824,7 @@ static const grouped_matmul_kernel k_grouped_by_type[] = {
 	GROUPED_KERNEL(GGML_TYPE_IQ2_S_REPACKED, 8, cpu_matmul_groups_worker),
 	GROUPED_KERNEL(GGML_TYPE_IQ3_XXS_REPACKED, 8, cpu_matmul_groups_worker),
 	GROUPED_KERNEL(GGML_TYPE_IQ4_XS_REPACKED, 8, cpu_matmul_groups_worker),
+	GROUPED_KERNEL(GGML_TYPE_Q3_K_REPACKED, Q3_K_REPACKED_ROWS, cpu_matmul_groups_worker),
 };
 
 static const grouped_matmul_kernel *grouped_matmul_kernel_lookup(uint32_t w_type) {
