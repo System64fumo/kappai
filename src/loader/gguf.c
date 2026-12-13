@@ -110,6 +110,9 @@ static const ggml_type_info *ggml_type_lookup(uint32_t t) {
 		[GGML_TYPE_IQ3_XXS_REPACKED] = {GGML_TYPE_IQ3_XXS_REPACKED, "iq3_xxs_repacked", 138, 256},
 		[GGML_TYPE_IQ4_XS_REPACKED]	 = {GGML_TYPE_IQ4_XS_REPACKED, "iq4_xs_repacked", 138, 256},
 		[GGML_TYPE_Q3_K_REPACKED]	 = {GGML_TYPE_Q3_K_REPACKED, "q3_k_repacked", 110, 256},
+		[GGML_TYPE_F32_REPACKED]	 = {GGML_TYPE_F32_REPACKED, "f32_repacked", 4, 1},
+		[GGML_TYPE_F16_REPACKED]	 = {GGML_TYPE_F16_REPACKED, "f16_repacked", 2, 1},
+		[GGML_TYPE_BF16_REPACKED]	 = {GGML_TYPE_BF16_REPACKED, "bf16_repacked", 2, 1},
 	};
 	if (t >= ARRAY_LEN(table))
 		return NULL;

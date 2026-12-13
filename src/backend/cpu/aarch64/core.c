@@ -2076,9 +2076,11 @@ static void detect_features_once(void) {
 	g_features.neon		 = (hwcap & HWCAP_ASIMD) != 0;
 	g_features.fma		 = (hwcap & HWCAP_ASIMD) != 0;
 	g_features.fp16		 = (hwcap & HWCAP_ASIMDHP) != 0;
+	g_features.fp16fml	 = (hwcap & HWCAP_ASIMDFHM) != 0;
 	g_features.dotprod	 = (hwcap & HWCAP_ASIMDDP) != 0;
 	g_features.sve		 = (hwcap & HWCAP_SVE) != 0;
 	g_features.i8mm		 = (hwcap2 & HWCAP2_I8MM) != 0;
+	g_features.bf16		 = (hwcap2 & HWCAP2_BF16) != 0;
 #elif defined(__APPLE__)
 	int	   value = 0;
 	size_t len	 = sizeof(value);
@@ -2096,6 +2098,14 @@ static void detect_features_once(void) {
 	len	  = sizeof(value);
 	if (sysctlbyname("hw.optional.arm.FEAT_FP16", &value, &len, NULL, 0) == 0)
 		g_features.fp16 = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_FHM", &value, &len, NULL, 0) == 0)
+		g_features.fp16fml = value != 0;
+	value = 0;
+	len	  = sizeof(value);
+	if (sysctlbyname("hw.optional.arm.FEAT_BF16", &value, &len, NULL, 0) == 0)
+		g_features.bf16 = value != 0;
 	g_features.neon = true;
 	g_features.fma	= true;
 #else
@@ -2163,13 +2173,18 @@ cpu_variant cpu_variant_select(void) {
 }
 
 void detect_features(char *buf, size_t cap) {
-	buf[0]		  = '\0';
-	unsigned mask = cpu_feature_mask(cpu_features_get());
+	buf[0]					 = '\0';
+	const cpu_features *f	 = cpu_features_get();
+	unsigned			mask = cpu_feature_mask(f);
 	for (size_t i = 0; i < ARRAY_LEN(k_aarch64_features); i++) {
 		const cpu_feature_desc *d = &k_aarch64_features[i];
 		if ((mask & d->need) == d->need)
 			feat_add(buf, cap, d->name);
 	}
+	if (f->fp16fml)
+		feat_add(buf, cap, "fp16fml");
+	if (f->bf16)
+		feat_add(buf, cap, "bf16");
 }
 static void shortconv_centered_neon(int begin, int end, int tid, void *ctx) {
 	(void)tid;

@@ -51,13 +51,25 @@
 	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_bf16_f32_repacked_batch,                                                              \
+	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_f16_f32, (const void *w, const float *x, float *y, int n, int k), (w, x, y, n, k))    \
 	X(matmul_f16_f32_batch,                                                                        \
 	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_f16_f32_repacked_batch,                                                               \
+	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_f32_f32, (const float *w, const float *x, float *y, int n, int k), (w, x, y, n, k))   \
 	X(matmul_f32_f32_batch,                                                                        \
+	  (const float *w, const float *x, float *y, int n, int k, int m, int x_row_stride,            \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_f32_f32_repacked_batch,                                                               \
 	  (const float *w, const float *x, float *y, int n, int k, int m, int x_row_stride,            \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \

@@ -635,6 +635,15 @@ void matmul_bf16_f32(const void *restrict w, const float *restrict x, float *res
 					 int k);
 void matmul_bf16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y,
 						   int n, int k, int m, int x_row_stride, int y_row_stride);
+void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride);
+void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride);
+void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+									float *restrict y, int n, int k, int m, int x_row_stride,
+									int y_row_stride);
 
 float dot_f32(const float *restrict a, const float *restrict b, int n);
 

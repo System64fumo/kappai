@@ -728,7 +728,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 		return buf;
 	}
 
-	if (qt->type == GGML_TYPE_F32) {
+	if (qt->type == GGML_TYPE_F32 || qt->type == GGML_TYPE_F32_REPACKED) {
 		size_t bytes = (size_t)n_rows * (size_t)k * sizeof(float);
 		float *buf	 = xmalloc(bytes);
 		fill_random_f32(buf, n_rows * k, 1.0f);
@@ -736,7 +736,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 			*out_bytes = bytes;
 		return buf;
 	}
-	if (qt->type == GGML_TYPE_F16) {
+	if (qt->type == GGML_TYPE_F16 || qt->type == GGML_TYPE_F16_REPACKED) {
 		size_t	  bytes = (size_t)n_rows * (size_t)k * sizeof(uint16_t);
 		uint16_t *buf	= xmalloc(bytes);
 		fill_random_f16(buf, n_rows * k);
@@ -744,7 +744,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 			*out_bytes = bytes;
 		return buf;
 	}
-	if (qt->type == GGML_TYPE_BF16) {
+	if (qt->type == GGML_TYPE_BF16 || qt->type == GGML_TYPE_BF16_REPACKED) {
 		size_t	  bytes = (size_t)n_rows * (size_t)k * sizeof(uint16_t);
 		uint16_t *buf	= xmalloc(bytes);
 		fill_random_bf16(buf, n_rows * k);
@@ -803,8 +803,11 @@ const qtype_info QTYPES[] = {
 	{"iq4_nl", GGML_TYPE_IQ4_NL, 32, 18},
 	{"iq4_nl_repacked", GGML_TYPE_IQ4_NL_REPACKED, 32, 18},
 	{"f32", GGML_TYPE_F32, 1, sizeof(float)},
+	{"f32_repacked", GGML_TYPE_F32_REPACKED, 1, sizeof(float)},
 	{"f16", GGML_TYPE_F16, 1, sizeof(uint16_t)},
+	{"f16_repacked", GGML_TYPE_F16_REPACKED, 1, sizeof(uint16_t)},
 	{"bf16", GGML_TYPE_BF16, 1, sizeof(uint16_t)},
+	{"bf16_repacked", GGML_TYPE_BF16_REPACKED, 1, sizeof(uint16_t)},
 };
 const int QTYPES_N = (int)(sizeof(QTYPES) / sizeof(QTYPES[0]));
 #define QTYPES_N ((int)(sizeof(QTYPES) / sizeof(QTYPES[0])))

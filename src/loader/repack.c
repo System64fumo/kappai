@@ -62,6 +62,12 @@ int repack_rows_per_group(uint32_t type) {
 }
 
 uint32_t repack_base_type(uint32_t type) {
+	if (type == GGML_TYPE_F32_REPACKED)
+		return GGML_TYPE_F32;
+	if (type == GGML_TYPE_F16_REPACKED)
+		return GGML_TYPE_F16;
+	if (type == GGML_TYPE_BF16_REPACKED)
+		return GGML_TYPE_BF16;
 	const repack_info *info = repack_info_for(type);
 	return info ? info->base : type;
 }
@@ -920,7 +926,13 @@ status_code repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 						uint32_t *re_type_out) {
 	(void)self;
 	uint32_t re_type = 0;
-	if (type == GGML_TYPE_IQ3_S && (d0 % 256) == 0 && (d1 % IQ3_S_REPACKED_ROWS) == 0) {
+	if (type == GGML_TYPE_F32) {
+		re_type = GGML_TYPE_F32_REPACKED;
+	} else if (type == GGML_TYPE_F16) {
+		re_type = GGML_TYPE_F16_REPACKED;
+	} else if (type == GGML_TYPE_BF16) {
+		re_type = GGML_TYPE_BF16_REPACKED;
+	} else if (type == GGML_TYPE_IQ3_S && (d0 % 256) == 0 && (d1 % IQ3_S_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_IQ3_S_REPACKED;
 	} else if (type == GGML_TYPE_IQ4_NL && (d0 % 32) == 0 && (d1 % IQ4_NL_REPACKED_ROWS) == 0) {
 		re_type = GGML_TYPE_IQ4_NL_REPACKED;
@@ -961,6 +973,11 @@ status_code repack_weight(backend *self, uint32_t type, const void *src, void *d
 						  int k) {
 	if (!src || !dst || n_rows <= 0 || k <= 0)
 		return ERR_INVALID_ARG;
+	if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+		size_t elem = type == GGML_TYPE_F32 ? sizeof(float) : sizeof(uint16_t);
+		memcpy(dst, src, (size_t)n_rows * (size_t)k * elem);
+		return OK;
+	}
 	repack_job job = {.src = src, .dst = dst, .k = k};
 	if (type == GGML_TYPE_Q8_0) {
 		job.rows_per_group = Q8_0_REPACKED_ROWS;

@@ -822,8 +822,11 @@ void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out
 		dequant_blocks_fn fn;
 	} plan[] = {
 		{GGML_TYPE_F32, dequant_f32_cells},
+		{GGML_TYPE_F32_REPACKED, dequant_f32_cells},
 		{GGML_TYPE_F16, dequant_f16_cells},
+		{GGML_TYPE_F16_REPACKED, dequant_f16_cells},
 		{GGML_TYPE_BF16, dequant_bf16_cells},
+		{GGML_TYPE_BF16_REPACKED, dequant_bf16_cells},
 		{GGML_TYPE_Q4_0, dequant_q4_0_row},
 		{GGML_TYPE_Q4_1, dequant_q4_1_row},
 		{GGML_TYPE_Q5_0, dequant_q5_0_row},
@@ -2782,10 +2785,17 @@ static void cpu_matmul_rows_worker(int begin, int end, int tid, void *ctx) {
 		cpu_matmul_qonly_cols(j, entry, W_sub, y_sub, n_sub);
 	} else if (j->w_type == GGML_TYPE_F32) {
 		matmul_f32_f32_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+	} else if (j->w_type == GGML_TYPE_F32_REPACKED) {
+		matmul_f32_f32_repacked_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k,
+									  j->n);
 	} else if (j->w_type == GGML_TYPE_F16) {
 		matmul_f16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+	} else if (j->w_type == GGML_TYPE_F16_REPACKED) {
+		matmul_f16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
 	} else if (j->w_type == GGML_TYPE_BF16) {
 		matmul_bf16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+	} else if (j->w_type == GGML_TYPE_BF16_REPACKED) {
+		matmul_bf16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
 	} else {
 		cpu_matmul_generic_block(j, W_sub, y_sub, n_sub);
 	}
@@ -2872,10 +2882,13 @@ static size_t cpu_matmul_w_row_stride(uint32_t w_type, int k) {
 	case GGML_TYPE_Q5_1_REPACKED:
 		return (size_t)(k / 32) * sizeof(q5_1_block);
 	case GGML_TYPE_F32:
+	case GGML_TYPE_F32_REPACKED:
 		return (size_t)k * sizeof(float);
 	case GGML_TYPE_F16:
+	case GGML_TYPE_F16_REPACKED:
 		return (size_t)k * sizeof(uint16_t);
 	case GGML_TYPE_BF16:
+	case GGML_TYPE_BF16_REPACKED:
 		return (size_t)k * sizeof(uint16_t);
 	default:
 
@@ -2965,12 +2978,15 @@ static void cpu_matmul_one(const void *restrict W, uint32_t w_type, const float 
 	}
 	switch (w_type) {
 	case GGML_TYPE_F32:
+	case GGML_TYPE_F32_REPACKED:
 		matmul_f32_f32(W, x, y, n, k);
 		break;
 	case GGML_TYPE_F16:
+	case GGML_TYPE_F16_REPACKED:
 		matmul_f16_f32(W, x, y, n, k);
 		break;
 	case GGML_TYPE_BF16:
+	case GGML_TYPE_BF16_REPACKED:
 		matmul_bf16_f32(W, x, y, n, k);
 		break;
 	default:
