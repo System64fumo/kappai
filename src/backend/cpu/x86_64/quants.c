@@ -50,6 +50,67 @@ static inline __m128 loadu_f16x4_to_ps_128(const uint16_t *p) {
 	return _mm_cvtph_ps(h);
 }
 
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+
+#define X86_ZMM_REPACKED 1
+
+static inline __m512i x86_bcast_xq2(__m256i x) {
+	return _mm512_inserti64x4(_mm512_castsi256_si512(x), x, 1);
+}
+
+static inline __m512i x86_bcast_xq4(__m128i x) {
+	return _mm512_broadcast_i32x4(x);
+}
+
+static inline int x86_sum128_s8(__m128i v) {
+	__m256i e =
+		_mm256_add_epi32(_mm256_cvtepi8_epi32(v), _mm256_cvtepi8_epi32(_mm_srli_si128(v, 8)));
+	return vreduce_add_epi32(e);
+}
+
+static inline int x86_sum256_s8(__m256i v) {
+	return x86_sum128_s8(_mm256_castsi256_si128(v)) + x86_sum128_s8(_mm256_extracti128_si256(v, 1));
+}
+
+static inline __m512i x86_shifted_tbl64(__m128i tbl) {
+	__m512i t = _mm512_broadcast_i32x4(tbl);
+	return _mm512_add_epi8(t, _mm512_set1_epi8(0x80));
+}
+
+static inline void x86_nib8_dots4(const uint8_t *qs4, __m512i tbl, __m256i xv, __m512i *dots_lo,
+								  __m512i *dots_hi) {
+	__m512i qv = _mm512_loadu_si512(qs4);
+	__m512i lo = _mm512_shuffle_epi8(tbl, _mm512_and_si512(qv, _mm512_set1_epi8(0x0F)));
+	__m512i hi = _mm512_shuffle_epi8(
+		tbl, _mm512_and_si512(_mm512_srli_epi16(qv, 4), _mm512_set1_epi8(0x0F)));
+	*dots_lo =
+		_mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, x86_bcast_xq4(_mm256_castsi256_si128(xv)));
+	*dots_hi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), hi,
+								   x86_bcast_xq4(_mm256_extracti128_si256(xv, 1)));
+}
+
+static inline void x86_fold_rows4(__m512i acc, __m128i *rows01, __m128i *rows23) {
+	__m512i t  = _mm512_add_epi32(acc, _mm512_shuffle_epi32(acc, 0x4E));
+	t		   = _mm512_add_epi32(t, _mm512_shuffle_epi32(t, 0xB1));
+	__m128i q0 = _mm512_extracti32x4_epi32(t, 0);
+	__m128i q1 = _mm512_extracti32x4_epi32(t, 1);
+	__m128i q2 = _mm512_extracti32x4_epi32(t, 2);
+	__m128i q3 = _mm512_extracti32x4_epi32(t, 3);
+	*rows01	   = _mm_shuffle_epi32(_mm_unpacklo_epi64(q0, q1), 0xD8);
+	*rows23	   = _mm_shuffle_epi32(_mm_unpacklo_epi64(q2, q3), 0xD8);
+}
+
+static inline void x86_fold_rows2(__m512i acc, __m128i *rows01) {
+	__m512i t  = _mm512_add_epi32(acc, _mm512_shuffle_epi32(acc, 0x4E));
+	t		   = _mm512_add_epi32(t, _mm512_shuffle_epi32(t, 0xB1));
+	t		   = _mm512_add_epi32(t, _mm512_shuffle_i32x4(t, t, 0xB1));
+	__m128i q0 = _mm512_extracti32x4_epi32(t, 0);
+	__m128i q2 = _mm512_extracti32x4_epi32(t, 2);
+	*rows01	   = _mm_shuffle_epi32(_mm_unpacklo_epi64(q0, q2), 0xD8);
+}
+
+#endif
+
 void dequant_iq3_s_row(const void *blocks, size_t n_blocks, float *dst) {
 	const iq3s_block *b = blocks;
 
@@ -395,7 +456,7 @@ void matmul_iq3_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 }
 #undef NR_IQ3S_REPACKED
 
-uint8_t iq3s_sign_pattern[256][8];
+static uint8_t iq3s_sign_pattern[256][8];
 
 static void __attribute__((constructor)) iq3s_sign_pattern_init(void) {
 	for (int byte = 0; byte < 256; byte++) {
@@ -1094,7 +1155,51 @@ static void matmul_q8_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_bloc
 	const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q8_0_block);
 	const uint8_t *Wb			  = w;
 	int			   i			  = 0;
-
+#if defined(X86_ZMM_REPACKED)
+	const size_t qs_off = Q8_0_REPACKED_ROWS * sizeof(uint16_t);
+	for (; i + MR <= n; i += MR) {
+		__m128		   acc_lo = _mm_setzero_ps();
+		__m128		   acc_hi = _mm_setzero_ps();
+		const uint8_t *group  = Wb + ((size_t)i * row_stride);
+		for (int bi = 0; bi < blocks_per_row; bi++) {
+			const uint8_t *blk = group + (size_t)bi * Q8_0_REPACKED_GROUP_BYTES;
+			__builtin_prefetch(blk + Q8_0_REPACKED_GROUP_BYTES, 0, 1);
+			const __m256i xv  = _mm256_loadu_si256((const __m256i *)(xq[bi].qs));
+			const __m128i cv  = _mm_set1_epi32(-(128 * x86_sum256_s8(xv)));
+			const __m512i s	  = _mm512_set1_epi8(0x80);
+			const __m512i xb  = x86_bcast_xq2(xv);
+			const __m512i d01 = _mm512_dpbusd_epi32(
+				_mm512_setzero_si512(), _mm512_xor_si512(_mm512_loadu_si512(blk + qs_off), s), xb);
+			const __m512i d23 =
+				_mm512_dpbusd_epi32(_mm512_setzero_si512(),
+									_mm512_xor_si512(_mm512_loadu_si512(blk + qs_off + 64), s), xb);
+			const __m512i d45 = _mm512_dpbusd_epi32(
+				_mm512_setzero_si512(), _mm512_xor_si512(_mm512_loadu_si512(blk + qs_off + 128), s),
+				xb);
+			const __m512i d67 = _mm512_dpbusd_epi32(
+				_mm512_setzero_si512(), _mm512_xor_si512(_mm512_loadu_si512(blk + qs_off + 192), s),
+				xb);
+			__m128i f01, f23, f45, f67;
+			x86_fold_rows2(d01, &f01);
+			x86_fold_rows2(d23, &f23);
+			x86_fold_rows2(d45, &f45);
+			x86_fold_rows2(d67, &f67);
+			const __m128i row_lo = _mm_add_epi32(_mm_blend_epi32(f01, f23, 0xC), cv);
+			const __m128i row_hi = _mm_add_epi32(_mm_blend_epi32(f45, f67, 0xC), cv);
+			const __m256  d_w	 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)blk));
+			const __m256  dwv	 = _mm256_mul_ps(d_w, _mm256_set1_ps(f16_to_f32_fast(xq[bi].d)));
+			acc_lo = _mm_fmadd_ps(_mm_cvtepi32_ps(row_lo), _mm256_castps256_ps128(dwv), acc_lo);
+			acc_hi = _mm_fmadd_ps(_mm_cvtepi32_ps(row_hi), _mm256_extractf128_ps(dwv, 1), acc_hi);
+		}
+		float lo[4], hi[4];
+		_mm_storeu_ps(lo, acc_lo);
+		_mm_storeu_ps(hi, acc_hi);
+		for (int r = 0; r < 4; r++) {
+			y[i + r]	 = lo[r];
+			y[i + 4 + r] = hi[r];
+		}
+	}
+#else
 	for (; i + MR <= n; i += MR) {
 		__m128 acc_lo = _mm_setzero_ps();
 		__m128 acc_hi = _mm_setzero_ps();
@@ -1186,6 +1291,7 @@ static void matmul_q8_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_bloc
 			y[i + 4 + r] = hi[r];
 		}
 	}
+#endif
 }
 
 static inline void matmul_4bit_repacked_row_accum(const uint8_t *group, int blocks_per_row,
@@ -2387,8 +2493,8 @@ void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 	}
 }
 
-static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
-											const q8_k_block *restrict xb) {
+static inline float q3_k_repacked_dot_block_avx2(const uint8_t *block, int r,
+												 const q8_k_block *restrict xb) {
 	const __m256i cmask = _mm256_set1_epi8(3);
 	const __m256i four	= _mm256_set1_epi8(4);
 	const __m256i zero	= _mm256_setzero_si256();
@@ -2434,7 +2540,7 @@ static void q3_k_repacked_q8_k_rows(const void *w, const q8_k_block *restrict xq
 			const uint8_t *block		  = dgroup + (size_t)bi * Q3_K_REPACKED_GROUP_BYTES;
 			const q8_k_block *restrict xb = &xq[bi];
 			for (int r = 0; r < Q3_K_REPACKED_ROWS; r++)
-				sumf[r] += q3_k_repacked_dot_block(block, r, xb);
+				sumf[r] += q3_k_repacked_dot_block_avx2(block, r, xb);
 		}
 		for (int r = 0; r < Q3_K_REPACKED_ROWS; r++) {
 			int row = g + r;
@@ -3498,6 +3604,134 @@ static inline float x86_cvt_bf16(uint16_t h) {
 
 X86_HALF_MATMUL(f16)
 X86_HALF_MATMUL(bf16)
+
+#define X86_DENSE_REP_BATCH(SUF, W_T)                                                              \
+	static inline void x86_dense_rep_##SUF##_4x2(const W_T *const rows[4], const float *x0,        \
+												 const float *x1, float *out, int k,               \
+												 int y_row_stride, int n_tail, int j_begin) {      \
+		__m256 acc[2][4][2];                                                                       \
+		for (int t = 0; t < 2; t++)                                                                \
+			for (int r = 0; r < n_tail; r++) {                                                     \
+				acc[t][r][0] = _mm256_setzero_ps();                                                \
+				acc[t][r][1] = _mm256_setzero_ps();                                                \
+			}                                                                                      \
+		int j = j_begin;                                                                           \
+		for (; j + 16 <= k; j += 16) {                                                             \
+			__m256 wv[4][2];                                                                       \
+			for (int r = 0; r < n_tail; r++) {                                                     \
+				wv[r][0] = x86_load_##SUF##x8(rows[r] + j);                                        \
+				wv[r][1] = x86_load_##SUF##x8(rows[r] + j + 8);                                    \
+			}                                                                                      \
+			for (int t = 0; t < 2; t++) {                                                          \
+				const float *xt	 = t == 0 ? x0 : x1;                                               \
+				__m256		 x0v = _mm256_loadu_ps(xt + j);                                        \
+				__m256		 x1v = _mm256_loadu_ps(xt + j + 8);                                    \
+				for (int r = 0; r < n_tail; r++) {                                                 \
+					acc[t][r][0] = _mm256_fmadd_ps(x0v, wv[r][0], acc[t][r][0]);                   \
+					acc[t][r][1] = _mm256_fmadd_ps(x1v, wv[r][1], acc[t][r][1]);                   \
+				}                                                                                  \
+			}                                                                                      \
+		}                                                                                          \
+		for (int t = 0; t < 2; t++)                                                                \
+			for (int r = 0; r < n_tail; r++)                                                       \
+				out[(size_t)t * y_row_stride + r] = x86_half_##SUF##_finish(                       \
+					acc[t][r][0], acc[t][r][1], t == 0 ? x0 : x1, rows[r], j, k);                  \
+	}                                                                                              \
+                                                                                                   \
+	void matmul_##SUF##_f32_repacked_batch(const void *restrict w, const float *restrict x,        \
+										   float *restrict y, int n, int k, int m,                 \
+										   int x_row_stride, int y_row_stride) {                   \
+		const W_T *Wb = (const W_T *)w;                                                            \
+		int		   mb = 0;                                                                         \
+		for (; mb + 2 <= m; mb += 2) {                                                             \
+			const float *x0 = x + (size_t)mb * x_row_stride;                                       \
+			const float *x1 = x0 + x_row_stride;                                                   \
+			int			 i	= 0;                                                                   \
+			for (; i + 4 <= n; i += 4) {                                                           \
+				const W_T *rows[4];                                                                \
+				for (int r = 0; r < 4; r++)                                                        \
+					rows[r] = Wb + (size_t)(i + r) * k;                                            \
+				x86_dense_rep_##SUF##_4x2(rows, x0, x1, y + (size_t)mb * y_row_stride + i, k,      \
+										  y_row_stride, 4, 0);                                     \
+			}                                                                                      \
+			if (i < n) {                                                                           \
+				const W_T *rows[4];                                                                \
+				int		   nr = n - i;                                                             \
+				for (int r = 0; r < nr; r++)                                                       \
+					rows[r] = Wb + (size_t)(i + r) * k;                                            \
+				x86_dense_rep_##SUF##_4x2(rows, x0, x1, y + (size_t)mb * y_row_stride + i, k,      \
+										  y_row_stride, nr, 0);                                    \
+			}                                                                                      \
+		}                                                                                          \
+		for (; mb < m; mb++)                                                                       \
+			matmul_##SUF##_f32(Wb, x + (size_t)mb * x_row_stride, y + (size_t)mb * y_row_stride,   \
+							   n, k);                                                              \
+	}
+
+X86_DENSE_REP_BATCH(f16, uint16_t)
+X86_DENSE_REP_BATCH(bf16, uint16_t)
+#undef X86_DENSE_REP_BATCH
+
+void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride) {
+	int mb = 0;
+	for (; mb + 2 <= m; mb += 2) {
+		const float *x0 = x + (size_t)mb * x_row_stride;
+		const float *x1 = x0 + x_row_stride;
+		int			 i	= 0;
+		for (; i + 4 <= n; i += 4) {
+			const float *rows[4];
+			for (int r = 0; r < 4; r++)
+				rows[r] = w + (size_t)(i + r) * k;
+			__m256 acc[2][4][2];
+			for (int t = 0; t < 2; t++)
+				for (int r = 0; r < 4; r++) {
+					acc[t][r][0] = _mm256_setzero_ps();
+					acc[t][r][1] = _mm256_setzero_ps();
+				}
+			int j = 0;
+			for (; j + 16 <= k; j += 16) {
+				__m256 wv[4][2];
+				for (int r = 0; r < 4; r++) {
+					wv[r][0] = _mm256_loadu_ps(rows[r] + j);
+					wv[r][1] = _mm256_loadu_ps(rows[r] + j + 8);
+				}
+				for (int t = 0; t < 2; t++) {
+					const float *xt	 = t == 0 ? x0 : x1;
+					__m256		 x0v = _mm256_loadu_ps(xt + j);
+					__m256		 x1v = _mm256_loadu_ps(xt + j + 8);
+					for (int r = 0; r < 4; r++) {
+						acc[t][r][0] = _mm256_fmadd_ps(x0v, wv[r][0], acc[t][r][0]);
+						acc[t][r][1] = _mm256_fmadd_ps(x1v, wv[r][1], acc[t][r][1]);
+					}
+				}
+			}
+			for (int t = 0; t < 2; t++)
+				for (int r = 0; r < 4; r++)
+					y[(size_t)mb * y_row_stride + (size_t)t * y_row_stride + i + r] =
+						x86_dot16_finish(acc[t][r][0], acc[t][r][1], t == 0 ? x0 : x1, rows[r], j,
+										 k);
+		}
+		for (; i < n; i++)
+			for (int t = 0; t < 2; t++) {
+				const float *xt	  = t == 0 ? x0 : x1;
+				const float *row  = w + (size_t)i * k;
+				__m256		 acc0 = _mm256_setzero_ps();
+				__m256		 acc1 = _mm256_setzero_ps();
+				int			 j	  = 0;
+				for (; j + 16 <= k; j += 16) {
+					acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + j), _mm256_loadu_ps(row + j), acc0);
+					acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xt + j + 8),
+										   _mm256_loadu_ps(row + j + 8), acc1);
+				}
+				y[(size_t)mb * y_row_stride + (size_t)t * y_row_stride + i] =
+					x86_dot16_finish(acc0, acc1, xt, row, j, k);
+			}
+	}
+	for (; mb < m; mb++)
+		matmul_f32_f32(w, x + (size_t)mb * x_row_stride, y + (size_t)mb * y_row_stride, n, k);
+}
 
 float dot_f32(const float *restrict a, const float *restrict b, int n) {
 	__m256 acc0 = _mm256_setzero_ps();

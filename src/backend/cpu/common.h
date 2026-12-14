@@ -45,6 +45,13 @@ typedef struct {
 	bool bf16;
 	bool avx2;
 	bool f16c;
+	bool avx512f;
+	bool avx512bw;
+	bool avx512dq;
+	bool avx512vl;
+	bool avx512vnni;
+	bool avx512bf16;
+	bool avx512fp16;
 } cpu_features;
 
 const cpu_features *cpu_features_get(void);

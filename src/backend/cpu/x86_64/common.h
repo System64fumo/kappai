@@ -8,6 +8,16 @@
 #include <stdint.h>
 #include <string.h>
 
+typedef enum {
+	CPU_VARIANT_AVX2 = 0,
+	CPU_VARIANT_AVX512,
+	CPU_VARIANT_COUNT,
+} cpu_variant;
+
+const char *cpu_variant_name(cpu_variant variant);
+cpu_variant cpu_variant_select(void);
+bool		cpu_variant_available(cpu_variant variant);
+
 static inline float f16_to_f32_fast(uint16_t h) {
 	__m128 v = _mm_cvtph_ps(_mm_set1_epi16((short)h));
 	return _mm_cvtss_f32(v);
@@ -22,6 +32,33 @@ static inline __m256 loadu_bf16x8_to_ps(const uint16_t *p) {
 	__m128i h = _mm_loadu_si128((const __m128i *)p);
 	return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
 }
+
+#if defined(__AVX512F__)
+static inline __m512 loadu_f16x16_to_ps(const uint16_t *p) {
+	return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(p)));
+}
+
+static inline __m512 loadu_bf16x16_to_ps(const uint16_t *p) {
+	__m256i h = _mm256_loadu_si256((const __m256i *)(p));
+	return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16));
+}
+
+static inline float vreduce_add_ps16(__m512 v) {
+	return _mm512_reduce_add_ps(v);
+}
+#endif
+
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+static inline __m256i dotprod_u8_s8_i32_vnni(__m256i a_u, __m256i b_s) {
+	return _mm256_dpbusd_epi32(_mm256_setzero_si256(), a_u, b_s);
+}
+
+static inline __m256i dotprod_s8_s8_i32_vnni(__m256i a, __m256i b) {
+	const __m256i a_abs	 = _mm256_abs_epi8(a);
+	const __m256i b_sign = _mm256_sign_epi8(b, a);
+	return _mm256_dpbusd_epi32(_mm256_setzero_si256(), a_abs, b_sign);
+}
+#endif
 
 static inline __m256 vround_away_ps(__m256 x) {
 	const __m256 sign_mask = _mm256_set1_ps(-0.0f);
@@ -130,23 +167,35 @@ static inline float vreduce_max_ps(__m256 v) {
 }
 
 static inline __m256i dotprod_u8_s8_i32(__m256i a_u, __m256i b_s) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+	return _mm256_dpbusd_epi32(_mm256_setzero_si256(), a_u, b_s);
+#else
 	__m256i prod = _mm256_maddubs_epi16(a_u, b_s);
 	return _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+#endif
 }
 
 static inline __m256i dotprod_s8_s8_i32(__m256i a, __m256i b) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+	return _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_abs_epi8(a), _mm256_sign_epi8(b, a));
+#else
 	const __m256i lo_clamp = _mm256_set1_epi8(-127);
 	const __m256i ac	   = _mm256_max_epi8(a, lo_clamp);
 	const __m256i bc	   = _mm256_max_epi8(b, lo_clamp);
 	const __m256i a_abs	   = _mm256_abs_epi8(ac);
 	const __m256i b_signed = _mm256_sign_epi8(bc, ac);
 	return _mm256_madd_epi16(_mm256_maddubs_epi16(a_abs, b_signed), _mm256_set1_epi16(1));
+#endif
 }
 
 static inline __m256i dotprod_s8_s8_i32_noclamp(__m256i a, __m256i b) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+	return _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_abs_epi8(a), _mm256_sign_epi8(b, a));
+#else
 	const __m256i a_abs	   = _mm256_abs_epi8(a);
 	const __m256i b_signed = _mm256_sign_epi8(b, a);
 	return _mm256_madd_epi16(_mm256_maddubs_epi16(a_abs, b_signed), _mm256_set1_epi16(1));
+#endif
 }
 
 static inline void vld16_s8_to_ps(const int8_t *p, __m256 *o0, __m256 *o1) {

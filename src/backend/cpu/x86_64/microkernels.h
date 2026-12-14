@@ -127,7 +127,8 @@ static inline float mk_x86_iq3_s_acc(const void *wb, const void *xb, float acc) 
 	return fmaf(f16_to_f32_fast(b->d) * x->d, (float)iq3s_block_dot(b, x->qs), acc);
 }
 
-extern uint8_t iq3s_sign_pattern[256][8];
+static uint8_t iq3s_sign_pattern_internal[256][8];
+#define iq3s_sign_pattern iq3s_sign_pattern_internal
 
 static inline __m128i iq_flip8_u64(uint64_t g, uint8_t signs) {
 	__m128i gv = _mm_cvtsi64_si128((long long)g);

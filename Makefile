@@ -195,8 +195,16 @@ else
   ifeq ($(CPU_ARCH),aarch64)
     $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call a64_cpu_objs),))
   else
-    X86_CPU_OBJS := $(call cpu_objs,$(CPU_ARCH))
-    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(DETECTED_ARCH_FLAGS)
+    X86_QUANT_VARIANTS   := avx2 avx512
+    X86_QUANT_FLAGS_avx2   := -mavx2 -mfma -mf16c -mprefer-vector-width=256
+    X86_QUANT_FLAGS_avx512 := $(X86_QUANT_FLAGS_avx2) -mavx512f -mavx512bw -mavx512dq -mavx512vl \
+                              -mavx512vnni
+    X86_BASE_FLAGS := $(X86_QUANT_FLAGS_avx2)
+    X86_CPU_OBJS := $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(CPU_ARCH)/core.o \
+                                   cpu/$(CPU_ARCH)/quants_dispatch.o) \
+                    $(foreach v,$(X86_QUANT_VARIANTS),\
+                      $(BACKEND_OBJ_DIR)/backend/cpu/$(CPU_ARCH)/quants_$(v).o)
+    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(X86_BASE_FLAGS)
     $(eval $(call add_backend,cpu_$(CPU_ARCH),$(X86_CPU_OBJS),))
   endif
   $(eval $(call use_backend,cpu_$(CPU_ARCH)))
@@ -541,6 +549,19 @@ $(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aar
 endef
 
 $(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
+
+define x86_quant_rule
+$(BACKEND_OBJ_DIR)/backend/cpu/x86_64/quants_$(1).o: $(SRC_DIR)/backend/cpu/x86_64/quants.c \
+		$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h $(CONFIG_FILE)
+	@mkdir -p $$(@D)
+	@echo "  CC(b)   $$< ($(1))"
+	@$$(CC) $$(BACKEND_CFLAGS) $$(X86_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
+		-include $$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h \
+		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
+
+endef
+
+$(foreach v,$(X86_QUANT_VARIANTS),$(eval $(call x86_quant_rule,$(v))))
 
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(TTS_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
                 $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
