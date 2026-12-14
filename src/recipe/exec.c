@@ -207,6 +207,30 @@ static status_code layer_run_step(layer_run *w, exec_ctx *ctx, const recipe_op *
 		}
 	}
 
+	if (rop->kind == OP_ADD && j + 1 < n_ops && rop->fuse_next) {
+		int fused = exec_add_norm(ctx, rop, &lops[j + 1]);
+		if (fused > 0) {
+			*advance = fused;
+			return OK;
+		}
+	}
+
+	if (rop->kind == OP_MATMUL_RESIDUAL && j + 1 < n_ops && rop->fuse_next) {
+		int fused = exec_matmul_residual_norm(ctx, rop, &lops[j + 1]);
+		if (fused > 0) {
+			*advance = fused;
+			return OK;
+		}
+	}
+
+	if (rop->kind == OP_ADD && j + 1 < n_ops && rop->fuse_next) {
+		int fused = exec_add_scale(ctx, rop, &lops[j + 1]);
+		if (fused > 0) {
+			*advance = fused;
+			return OK;
+		}
+	}
+
 	if (!step->fn)
 		return ERR_INVALID_ARG;
 	ctx->op		   = rop;

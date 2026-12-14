@@ -112,6 +112,13 @@ typedef struct {
 	int		 q8_class;
 } matmul_kernel;
 
+static const matmul_kernel *matmul_kernel_lookup(uint32_t w_type);
+static size_t				cpu_matmul_xq_row_stride(int q8_class, int k);
+static void cpu_quantize_class(const float *restrict xf, void *restrict dst, int k, int q8_class);
+static status_code cpu_matmul_batch_prequant(backend *self, const void *W, uint32_t w_type,
+											 const void *xq, size_t xq_row_stride, float *yf, int n,
+											 int k, int m);
+
 typedef struct cpu_matmul_job cpu_matmul_job;
 
 typedef void (*cpu_matmul_run_fn)(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
@@ -166,6 +173,7 @@ typedef struct {
 	size_t		 stride;
 	int			 activation;
 	int			 q8_class;
+	int			 fused;
 } cpu_ffn_actq_job;
 
 typedef struct {
@@ -1899,6 +1907,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->mem_total						 = cpu_mem_total;
 	out->cpu_info						 = cpu_info;
 	out->rmsnorm_batch					 = cpu_rmsnorm_batch;
+	out->rmsnorm_matmul_batch			 = cpu_rmsnorm_matmul_batch;
 	out->add_batch						 = cpu_add_batch;
 	out->layernorm_modulate				 = cpu_layernorm_modulate;
 	out->gated_add						 = cpu_gated_add;
@@ -1918,6 +1927,8 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->attention_swa_batch			 = cpu_attention_swa_batch;
 	out->rmsnorm_add					 = cpu_rmsnorm_add;
 	out->rmsnorm_add_batch				 = cpu_rmsnorm_add_batch;
+	out->rmsnorm_add_norm_batch			 = cpu_rmsnorm_add_norm_batch;
+	out->rmsnorm_preadd_batch			 = cpu_rmsnorm_preadd_batch;
 	out->scale_inplace					 = cpu_scale_inplace;
 	out->softcap						 = cpu_softcap;
 	out->split_qgate					 = cpu_split_qgate;
@@ -1926,6 +1937,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->ple_combine					 = cpu_ple_combine;
 	out->matmul_ffn_down				 = cpu_matmul_ffn_down;
 	out->matmul_ffn_down_batch			 = cpu_matmul_ffn_down_batch;
+	out->matmul_ffn_down_fused_batch	 = cpu_matmul_ffn_down_fused_batch;
 	out->kv_free						 = cpu_kv_free;
 	out->hc_init						 = cpu_hc_init_buf;
 	out->hc_pre							 = cpu_hc_pre_buf;
@@ -2119,6 +2131,159 @@ status_code cpu_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, b
 	cpu_rmsnorm_batch_job job = {
 		.x = cpu_ptr(x), .w = cpu_ptr(w), .y = cpu_ptr(y), .n = n, .eps = eps};
 	cpu_run_batch(p->pool, m, cpu_rmsnorm_batch_chunk, &job);
+	return OK;
+}
+
+typedef struct {
+	const float *x;
+	const float *w;
+	uint8_t		*xq;
+	size_t		 stride;
+	int			 k;
+	int			 m;
+	float		 eps;
+	int			 q8_class;
+} cpu_rmsnorm_quant_job;
+
+static void cpu_rmsnorm_quant_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rmsnorm_quant_job	   *j = ctx;
+	static _Thread_local float *row;
+	static _Thread_local size_t row_cap;
+	if (!row || row_cap < (size_t)j->k) {
+		row = xrealloc(row, (size_t)j->k * sizeof(float));
+		tlocal_register((void **)&row);
+		row_cap = (size_t)j->k;
+	}
+	for (int i = begin; i < end; i++) {
+		rmsnorm(j->x + (size_t)i * j->k, j->w, row, j->k, j->eps);
+		cpu_quantize_class(row, j->xq + (size_t)i * j->stride, j->k, j->q8_class);
+	}
+}
+
+status_code cpu_rmsnorm_matmul_batch(backend *self, const buffer *x, const buffer *norm_w,
+									 buffer *tmp, const buffer **w, const uint32_t *w_types,
+									 buffer **y, const int *n_list, int n_matmuls, int n, int k,
+									 float eps, int m) {
+	(void)tmp;
+	cpu_priv *p = self->priv;
+	if (m <= 0 || n_matmuls < 1 || n_matmuls > CPU_MATMUL_MULTI_MAX || n != k)
+		return ERR_INVALID_ARG;
+	int q8_class = 0;
+	for (int i = 0; i < n_matmuls; i++) {
+		const matmul_kernel *entry = matmul_kernel_lookup(w_types[i]);
+		int					 c	   = entry ? entry->q8_class : 0;
+		if (!c || (q8_class && c != q8_class))
+			return ERR_UNSUPPORTED;
+		q8_class = c;
+	}
+	size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
+	quant_scratch_ensure(&p->qscratch, (size_t)m * stride);
+	uint8_t				 *xq  = p->qscratch.q8_buf;
+	cpu_rmsnorm_quant_job job = {.x		   = cpu_ptr(x),
+								 .w		   = cpu_ptr(norm_w),
+								 .xq	   = xq,
+								 .stride   = stride,
+								 .k		   = k,
+								 .m		   = m,
+								 .eps	   = eps,
+								 .q8_class = q8_class};
+	if (p->pool && m >= 2 * CPU_QUANTIZE_MIN_ROWS_PER_THREAD)
+		tpool_parallel_for(p->pool, m, CPU_QUANTIZE_MIN_ROWS_PER_THREAD, cpu_rmsnorm_quant_chunk,
+						   &job);
+	else
+		cpu_rmsnorm_quant_chunk(0, m, -1, &job);
+
+	status_code s = OK;
+	for (int i = 0; i < n_matmuls && s == OK; i++)
+		s = cpu_matmul_batch_prequant(self, cpu_ptr(w[i]), w_types[i], xq, stride, cpu_ptr(y[i]),
+									  n_list[i], k, m);
+	return s;
+}
+
+typedef struct {
+	const float *x;
+	const float *residual;
+	const float *w;
+	float		*y;
+	int			 n;
+	float		 eps;
+} cpu_rmsnorm_preadd_job;
+
+static void cpu_rmsnorm_preadd_chunk(int begin, int end, int tid, void *ctx) {
+	(void)tid;
+	cpu_rmsnorm_preadd_job	   *j = ctx;
+	static _Thread_local float *row;
+	static _Thread_local size_t row_cap;
+	if (!row || row_cap < (size_t)j->n) {
+		row = xrealloc(row, (size_t)j->n * sizeof(float));
+		tlocal_register((void **)&row);
+		row_cap = (size_t)j->n;
+	}
+	for (int r = begin; r < end; r++) {
+		const float *xr = j->x + (size_t)r * j->n;
+		const float *rr = j->residual + (size_t)r * j->n;
+		for (int i = 0; i < j->n; i++)
+			row[i] = xr[i] + rr[i];
+		rmsnorm(row, j->w, j->y + (size_t)r * j->n, j->n, j->eps);
+	}
+}
+
+status_code cpu_rmsnorm_preadd_batch(backend *self, const buffer *x, const buffer *residual,
+									 const buffer *w, buffer *y, int n, float eps, int m) {
+	cpu_priv			  *p   = self->priv;
+	cpu_rmsnorm_preadd_job job = {.x		= cpu_ptr(x),
+								  .residual = cpu_ptr(residual),
+								  .w		= cpu_ptr(w),
+								  .y		= cpu_ptr(y),
+								  .n		= n,
+								  .eps		= eps};
+	cpu_run_batch(p->pool, m, cpu_rmsnorm_preadd_chunk, &job);
+	return OK;
+}
+
+typedef struct {
+	const float *x;
+	const float *w_add;
+	const float *residual;
+	float		*y_add;
+	const float *w_norm;
+	float		*y_norm;
+	int			 n;
+	float		 eps;
+	float		 out_scale;
+} cpu_rmsnorm_add_norm_job;
+
+static void cpu_rmsnorm_add_norm_chunk(int begin, int end, int tid, void *ctx) {
+	cpu_rmsnorm_add_norm_job *j = ctx;
+	for (int row = begin; row < end; row++) {
+		cpu_rmsnorm_add_batch_job add = {.x			= j->x + (size_t)row * j->n,
+										 .w			= j->w_add,
+										 .residual	= j->residual + (size_t)row * j->n,
+										 .y			= j->y_add + (size_t)row * j->n,
+										 .n			= j->n,
+										 .eps		= j->eps,
+										 .out_scale = j->out_scale};
+		cpu_rmsnorm_add_batch_chunk(row, row + 1, tid, &add);
+		rmsnorm(j->y_add + (size_t)row * j->n, j->w_norm, j->y_norm + (size_t)row * j->n, j->n,
+				j->eps);
+	}
+}
+
+status_code cpu_rmsnorm_add_norm_batch(backend *self, const buffer *x, const buffer *w_add,
+									   const buffer *residual, buffer *y_add, const buffer *w_norm,
+									   buffer *y_norm, int n, float eps, float out_scale, int m) {
+	cpu_priv				*p	 = self->priv;
+	cpu_rmsnorm_add_norm_job job = {.x		   = cpu_ptr(x),
+									.w_add	   = cpu_ptr(w_add),
+									.residual  = cpu_ptr(residual),
+									.y_add	   = cpu_ptr(y_add),
+									.w_norm	   = cpu_ptr(w_norm),
+									.y_norm	   = cpu_ptr(y_norm),
+									.n		   = n,
+									.eps	   = eps,
+									.out_scale = out_scale};
+	cpu_run_batch(p->pool, m, cpu_rmsnorm_add_norm_chunk, &job);
 	return OK;
 }
 
@@ -2411,10 +2576,10 @@ static void gdn_heads(int vh0, int vh1, const gdn_job *j, float *scratch) {
 
 			float qn = q_scale / sqrtf(j->eps + rmsnorm_sum_sq(q, kd));
 			float kn = 1.0f / sqrtf(j->eps + rmsnorm_sum_sq(k, kd));
-			memcpy(q_s, q, (size_t)kd * sizeof(float));
-			memcpy(k_s, k, (size_t)kd * sizeof(float));
-			scale_f32(q_s, qn, kd);
-			scale_f32(k_s, kn, kd);
+			for (int d = 0; d < kd; d++) {
+				q_s[d] = q[d] * qn;
+				k_s[d] = k[d] * kn;
+			}
 
 			memset(mem, 0, (size_t)vd * sizeof(float));
 			for (int d = 0; d < kd; d++)
@@ -3560,31 +3725,32 @@ static void ffn_actq_row(const float *g, const float *u, uint8_t *xq, int k, int
 static void cpu_ffn_actq_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
 	cpu_ffn_actq_job *j = ctx;
-	for (int i = begin; i < end; i++)
-		ffn_actq_row(j->g + (size_t)i * j->k, j->u + (size_t)i * j->k,
-					 j->xq + (size_t)i * j->stride, j->k, j->activation, j->q8_class);
+	for (int i = begin; i < end; i++) {
+		const float *g = j->g + (size_t)i * (j->fused ? 2 * j->k : j->k);
+		const float *u = j->fused ? g + j->k : j->u + (size_t)i * j->k;
+		ffn_actq_row(g, u, j->xq + (size_t)i * j->stride, j->k, j->activation, j->q8_class);
+	}
 }
 
-status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w_type,
-									  const buffer *gate, const buffer *up, buffer *y, int n, int k,
-									  int activation, int m) {
+static status_code cpu_matmul_ffn_down_impl(backend *self, const buffer *w, uint32_t w_type,
+											const buffer *gate, const buffer *up, buffer *y, int n,
+											int k, int activation, int m, int fused) {
 	cpu_priv *p = self->priv;
 	if (m <= 0)
 		return ERR_INVALID_ARG;
 	const matmul_kernel *entry	  = matmul_kernel_lookup(w_type);
 	int					 q8_class = entry ? entry->q8_class : 0;
-	if (m == 1 && !q8_class)
+	if (!fused && m == 1 && !q8_class)
 		return cpu_matmul_ffn_down(self, w, w_type, gate, up, y, n, k, activation);
 	const float *gate_f = cpu_ptr(gate);
-	const float *up_f	= cpu_ptr(up);
+	const float *up_f	= fused ? NULL : cpu_ptr(up);
 	const void	*W		= cpu_ptr(w);
 	float		*yf		= cpu_ptr(y);
 
 	if (q8_class) {
 		size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
 		quant_scratch_ensure(&p->qscratch, (size_t)m * stride);
-		uint8_t *xq		 = p->qscratch.q8_buf;
-		int		 cur_tid = tpool_current_tid();
+		uint8_t *xq = p->qscratch.q8_buf;
 		if (p->pool && m >= 2 * CPU_QUANTIZE_MIN_ROWS_PER_THREAD) {
 			cpu_ffn_actq_job job = {.g			= gate_f,
 									.u			= up_f,
@@ -3592,15 +3758,17 @@ status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w
 									.k			= k,
 									.stride		= stride,
 									.activation = activation,
-									.q8_class	= q8_class};
+									.q8_class	= q8_class,
+									.fused		= fused};
 			tpool_parallel_for(p->pool, m, CPU_QUANTIZE_MIN_ROWS_PER_THREAD, cpu_ffn_actq_chunk,
 							   &job);
 		} else {
-			for (int i = 0; i < m; i++)
-				ffn_actq_row(gate_f + (size_t)i * k, up_f + (size_t)i * k, xq + (size_t)i * stride,
-							 k, activation, q8_class);
+			for (int i = 0; i < m; i++) {
+				const float *g = gate_f + (size_t)i * (fused ? 2 * k : k);
+				const float *u = fused ? g + k : up_f + (size_t)i * k;
+				ffn_actq_row(g, u, xq + (size_t)i * stride, k, activation, q8_class);
+			}
 		}
-		(void)cur_tid;
 		return cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
 	}
 
@@ -3608,15 +3776,24 @@ status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w
 									   (size_t)m * (size_t)k * sizeof(float), 64);
 	if (grow_st != OK)
 		return grow_st;
-	float *act = p->residual_tmp;
-
-	cpu_ffn_down_act_args a		  = {.g = gate_f, .u = up_f, .o = act, .activation = activation};
-	int					  cur_tid = tpool_current_tid();
-	int					  total	  = m * k;
-	if (p->pool && total >= 2 * CPU_ELEMWISE_MIN_PER_THREAD) {
-		tpool_parallel_for(p->pool, total, CPU_ELEMWISE_MIN_PER_THREAD, cpu_ffn_down_act_chunk, &a);
+	float *act	   = p->residual_tmp;
+	int	   cur_tid = tpool_current_tid();
+	if (fused) {
+		for (int i = 0; i < m; i++) {
+			const float			 *g = gate_f + (size_t)i * 2 * k;
+			cpu_ffn_down_act_args a = {
+				.g = g, .u = g + k, .o = act + (size_t)i * k, .activation = activation};
+			cpu_ffn_down_act_chunk(0, k, cur_tid, &a);
+		}
 	} else {
-		cpu_ffn_down_act_chunk(0, total, cur_tid, &a);
+		cpu_ffn_down_act_args a		= {.g = gate_f, .u = up_f, .o = act, .activation = activation};
+		int					  total = m * k;
+		if (p->pool && total >= 2 * CPU_ELEMWISE_MIN_PER_THREAD) {
+			tpool_parallel_for(p->pool, total, CPU_ELEMWISE_MIN_PER_THREAD, cpu_ffn_down_act_chunk,
+							   &a);
+		} else {
+			cpu_ffn_down_act_chunk(0, total, cur_tid, &a);
+		}
 	}
 
 	buffer act_b = {0};
@@ -3624,6 +3801,18 @@ status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w
 	act_b.owner	 = self;
 	act_b.size	 = (size_t)m * (size_t)k * sizeof(float);
 	return cpu_matmul_batch(self, w, w_type, &act_b, y, n, k, m);
+}
+
+status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w_type,
+									  const buffer *gate, const buffer *up, buffer *y, int n, int k,
+									  int activation, int m) {
+	return cpu_matmul_ffn_down_impl(self, w, w_type, gate, up, y, n, k, activation, m, 0);
+}
+
+status_code cpu_matmul_ffn_down_fused_batch(backend *self, const buffer *w, uint32_t w_type,
+											const buffer *gate_up, buffer *y, int n, int k,
+											int activation, int m) {
+	return cpu_matmul_ffn_down_impl(self, w, w_type, gate_up, NULL, y, n, k, activation, m, 1);
 }
 
 cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffer *k,

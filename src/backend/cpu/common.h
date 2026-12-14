@@ -62,8 +62,8 @@ const char		   *cpu_arch_name(void);
 
 #define CPU_BACKEND_CAPS                                                                           \
 	(BCAP_IS_HOST | BCAP_MULTI_MATMUL | BCAP_ROPE_QK_FUSED | BCAP_MATMUL_RESIDUAL |                \
-	 BCAP_MATMUL_QONLY | BCAP_RMSNORM_ADD | BCAP_MATMUL_FFN_DOWN | BCAP_KV_QUANT_Q8_0 |            \
-	 BCAP_KV_POS_CAP | BCAP_KV_SHIFT | BCAP_MEM_BANDWIDTH)
+	 BCAP_MATMUL_QONLY | BCAP_RMSNORM_ADD | BCAP_RMSNORM_MATMUL | BCAP_MATMUL_FFN_DOWN |           \
+	 BCAP_KV_QUANT_Q8_0 | BCAP_KV_POS_CAP | BCAP_KV_SHIFT | BCAP_MEM_BANDWIDTH)
 
 #define CPU_BACKEND_REGISTER(name_str, ctor_fn, prio, desc_str, init_fn)                           \
 	static status_code ctor_fn(backend *out) {                                                     \
@@ -780,6 +780,10 @@ size_t		cpu_mem_available(backend *self);
 size_t		cpu_mem_total(backend *self);
 status_code cpu_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, buffer *y, int n,
 							  float eps, int m);
+status_code cpu_rmsnorm_matmul_batch(backend *self, const buffer *x, const buffer *norm_w,
+									 buffer *tmp, const buffer **w, const uint32_t *w_types,
+									 buffer **y, const int *n_list, int n_matmuls, int n, int k,
+									 float eps, int m);
 status_code cpu_add_batch(backend *self, buffer *x, const buffer *y, int n, int m);
 status_code cpu_layernorm_modulate(backend *self, const buffer *x, const buffer *scale, buffer *y,
 								   int rows, int dim, float eps);
@@ -813,6 +817,11 @@ status_code cpu_rmsnorm_add(backend *self, const buffer *x, const buffer *w, con
 status_code cpu_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
 								  const buffer *residual, buffer *y, int n, float eps,
 								  float out_scale, int m);
+status_code cpu_rmsnorm_add_norm_batch(backend *self, const buffer *x, const buffer *w_add,
+									   const buffer *residual, buffer *y_add, const buffer *w_norm,
+									   buffer *y_norm, int n, float eps, float out_scale, int m);
+status_code cpu_rmsnorm_preadd_batch(backend *self, const buffer *x, const buffer *residual,
+									 const buffer *w, buffer *y, int n, float eps, int m);
 status_code cpu_scale_inplace(backend *self, buffer *x, float scale, int n);
 status_code cpu_softcap(backend *self, buffer *x, float cap, int n);
 status_code cpu_split_qgate(backend *self, const buffer *mixed, buffer *q, buffer *gate,
@@ -828,6 +837,9 @@ status_code cpu_matmul_ffn_down(backend *self, const buffer *w, uint32_t w_type,
 status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w_type,
 									  const buffer *gate, const buffer *up, buffer *y, int n, int k,
 									  int activation, int m);
+status_code cpu_matmul_ffn_down_fused_batch(backend *self, const buffer *w, uint32_t w_type,
+											const buffer *gate_up, buffer *y, int n, int k,
+											int activation, int m);
 void		cpu_kv_free(backend *self, buffer *k, buffer *v);
 void		cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx);
 

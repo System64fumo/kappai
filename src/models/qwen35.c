@@ -32,9 +32,9 @@ static void qwen_append_full_attention(op_emitter *e, const model *m, int li) {
 			mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_ATTN_NORM, m->norm_eps, STAGE_RMSNORM));
 	OP_EMIT(e,
 			mk_matmul(RECIPE_SLOT_XB, RECIPE_SLOT_HYB_PROJ, WIDX_WQ, 2 * q_out, dim, STAGE_MATMUL));
-	OP_EMIT(e, mk_split_qgate(RECIPE_SLOT_HYB_PROJ, RECIPE_SLOT_Q, RECIPE_SLOT_HYB_GATE));
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB, RECIPE_SLOT_K, WIDX_WK, kv_out, dim, STAGE_MATMUL));
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB, RECIPE_SLOT_V, WIDX_WV, kv_out, dim, STAGE_MATMUL));
+	OP_EMIT(e, mk_split_qgate(RECIPE_SLOT_HYB_PROJ, RECIPE_SLOT_Q, RECIPE_SLOT_HYB_GATE));
 	OP_EMIT(e, mk_rmsnorm_per_head(RECIPE_SLOT_Q, WIDX_ATTN_Q_NORM, m->norm_eps, m->n_heads));
 	OP_EMIT(e, mk_rmsnorm_per_head(RECIPE_SLOT_K, WIDX_ATTN_K_NORM, m->norm_eps, m->n_kv_heads));
 	OP_EMIT(e, mk_partial_rope_qk(RECIPE_SLOT_Q, RECIPE_SLOT_K));

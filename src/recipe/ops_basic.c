@@ -17,6 +17,7 @@ typedef struct {
 	const buffer *w;
 	uint32_t	  wt;
 	int			  n, k, act;
+	int			  fused_gate_up;
 } ffn_down_args;
 
 typedef struct {
@@ -516,8 +517,12 @@ out:
 
 static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 	weight_ref	 *wref = exec_weight_ref(ctx, ctx->op->w_idx);
-	ffn_down_args g	   = {&wref->buf, wref->type, ctx->op->u.matmul_ffn_down.n,
-						  ctx->op->u.matmul_ffn_down.k, ctx->op->u.matmul_ffn_down.activation};
+	ffn_down_args g	   = {&wref->buf,
+						  wref->type,
+						  ctx->op->u.matmul_ffn_down.n,
+						  ctx->op->u.matmul_ffn_down.k,
+						  ctx->op->u.matmul_ffn_down.activation,
+						  ctx->op->u.matmul_ffn_down.fused_gate_up};
 	if (g.n == 0)
 		g.n = ctx->m->dim;
 	profile_weight_bytes(&ctx->s->prof, ctx->op->stage, g.wt, g.n, g.k);
@@ -526,6 +531,10 @@ static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 
 static status_code ffn_down_fused(exec_ctx *ctx, backend *a) {
 	ffn_down_args g = ffn_down_args_of(ctx);
+	if (g.fused_gate_up && a->matmul_ffn_down_fused_batch)
+		return a->matmul_ffn_down_fused_batch(a, g.w, g.wt, exec_slot(ctx, ctx->op->in[0]),
+											  exec_slot(ctx, ctx->op->out), g.n, g.k, g.act,
+											  ctx->rows.n_rows);
 	return a->matmul_ffn_down_batch(a, g.w, g.wt, exec_slot(ctx, ctx->op->in[0]),
 									exec_slot(ctx, ctx->op->in[1]), exec_slot(ctx, ctx->op->out),
 									g.n, g.k, g.act, ctx->rows.n_rows);
@@ -1150,6 +1159,69 @@ int exec_rmsnorm_add_norm(exec_ctx *ctx, const recipe_op *add, const recipe_op *
 		exec_slot(ctx, add->out), exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
 		ctx->m->dim, add->u.rmsnorm.eps, add->u.rmsnorm.out_scale, ctx->rows.n_rows);
 	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_add_scale(exec_ctx *ctx, const recipe_op *add, const recipe_op *scale) {
+	if (add->kind != OP_ADD || scale->kind != OP_SCALE || scale->in[0] != add->out)
+		return 0;
+	backend *a = exec_layer_backend(ctx);
+	if (!a->add_batch || !a->scale_inplace)
+		return 0;
+	profile		 *prof = &ctx->s->prof;
+	profile_scope ps   = profile_begin(prof, add->stage);
+	status_code	  st   = a->add_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+									  ctx->m->dim, ctx->rows.n_rows);
+	if (st == OK)
+		st = a->scale_inplace(a, exec_slot(ctx, add->in[0]), scale->u.scale.scale,
+							  ctx->m->dim * ctx->rows.n_rows);
+	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_matmul_residual_norm(exec_ctx *ctx, const recipe_op *mm, const recipe_op *norm) {
+	if (mm->kind != OP_MATMUL_RESIDUAL || norm->kind != OP_RMSNORM || norm->in[0] != mm->out ||
+		norm->w_idx == RECIPE_NO_WEIGHT)
+		return 0;
+	backend		 *a	   = exec_layer_backend(ctx);
+	weight_ref	 *wref = exec_weight_ref(ctx, mm->w_idx);
+	profile		 *prof = &ctx->s->prof;
+	profile_scope ps   = profile_begin(prof, mm->stage);
+	status_code	  st   = a->matmul_residual(a, &wref->buf, wref->type, exec_slot(ctx, mm->in[0]),
+											exec_slot(ctx, mm->in[1]), exec_slot(ctx, mm->out),
+											mm->u.matmul.n, mm->u.matmul.k);
+	if (st == OK) {
+		buffer *tmp = exec_slot(ctx, mm->out);
+		st = a->rmsnorm_batch(a, tmp, exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
+							  ctx->m->dim, norm->u.rmsnorm.eps, ctx->rows.n_rows);
+	}
+	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_add_norm(exec_ctx *ctx, const recipe_op *add, const recipe_op *norm) {
+	if (add->kind != OP_ADD || norm->kind != OP_RMSNORM || norm->in[0] != add->out)
+		return 0;
+	backend *a = exec_layer_backend(ctx);
+	if (a->rmsnorm_preadd_batch) {
+		profile		 *prof = &ctx->s->prof;
+		profile_scope ps   = profile_begin(prof, add->stage);
+		status_code	  st =
+			a->rmsnorm_preadd_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+									exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
+									ctx->m->dim, norm->u.rmsnorm.eps, ctx->rows.n_rows);
+		profile_end(prof, &ps);
+		return st == OK ? 2 : 0;
+	}
+	if (!a->add_batch || !a->rmsnorm_batch)
+		return 0;
+	status_code st = a->add_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+								  ctx->m->dim, ctx->rows.n_rows);
+	if (st != OK)
+		return 0;
+	st = a->rmsnorm_batch(a, exec_slot(ctx, add->in[0]), exec_weight(ctx, norm->w_idx),
+						  exec_slot(ctx, norm->out), ctx->m->dim, norm->u.rmsnorm.eps,
+						  ctx->rows.n_rows);
 	return st == OK ? 2 : 0;
 }
 

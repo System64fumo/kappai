@@ -307,6 +307,7 @@ typedef union {
 		int n;
 		int k;
 		int activation;
+		int fused_gate_up;
 	} matmul_ffn_down;
 	struct {
 		int n_heads;
