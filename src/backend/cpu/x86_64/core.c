@@ -881,6 +881,15 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 		int			 kvh   = h / j->n_groups;
 		const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
 		float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+		if (j->kv_f32) {
+			const float *k_slice =
+				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			const float *v_slice =
+				j->vlf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim,
+											 n_pos, j->scale, j->flash_attn, scores);
+			continue;
+		}
 		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 			const uint16_t *k16 =
 				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);

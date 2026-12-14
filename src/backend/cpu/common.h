@@ -102,7 +102,7 @@ typedef struct {
 	int			 head_dim_cached;
 	float		*cs;
 	size_t		 cs_cap;
-	int			 pos_cached;
+	int			 cs_rows;
 	float		 theta_cs_cached;
 	int			 head_dim_cs_cached;
 	const float *freq_factors_cached;
@@ -185,6 +185,7 @@ typedef struct {
 
 typedef struct {
 	const uint16_t *kl_base, *vl_base;
+	const float	   *klf_base, *vlf_base;
 	const float	   *qf;
 	float		   *outf;
 	int				n_groups, head_dim, hd_stride;
@@ -192,6 +193,8 @@ typedef struct {
 	int				n_keys;
 	int				decode_order;
 	int				group_rows;
+	int				group_kv;
+	int				kv_f32;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;
@@ -891,6 +894,9 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 									 int n_kv_heads_active, int m);
 status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 							   const float *freq_factors, float **cs_out);
+void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
+									  const float *qh, float *out_h, int head_dim, int n_pos,
+									  float scale, int flash_attn, float *scores);
 
 cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffer *k,
 									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,

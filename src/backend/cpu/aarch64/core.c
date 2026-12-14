@@ -758,6 +758,55 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 	scale_f32_vec(out_h, head_dim, inv);
 }
 
+static inline void accum_v_f32(float *restrict out_h, const float *restrict v, float weight,
+							   int head_dim) {
+	float32x4_t w_v = vdupq_n_f32(weight);
+	int			d	= 0;
+	for (; d + 16 <= head_dim; d += 16) {
+		vst1q_f32(out_h + d, vfmaq_f32(vld1q_f32(out_h + d), w_v, vld1q_f32(v + d)));
+		vst1q_f32(out_h + d + 4, vfmaq_f32(vld1q_f32(out_h + d + 4), w_v, vld1q_f32(v + d + 4)));
+		vst1q_f32(out_h + d + 8, vfmaq_f32(vld1q_f32(out_h + d + 8), w_v, vld1q_f32(v + d + 8)));
+		vst1q_f32(out_h + d + 12, vfmaq_f32(vld1q_f32(out_h + d + 12), w_v, vld1q_f32(v + d + 12)));
+	}
+	for (; d + 4 <= head_dim; d += 4)
+		vst1q_f32(out_h + d, vfmaq_f32(vld1q_f32(out_h + d), w_v, vld1q_f32(v + d)));
+	for (; d < head_dim; d++)
+		out_h[d] = fmaf(weight, v[d], out_h[d]);
+}
+
+static void cpu_attention_inner_f32(const float *restrict k_slice, const float *restrict v_slice,
+									int kv_stride, const float *qh, float *out_h, int head_dim,
+									int n_pos, float scale, int flash_attn,
+									float *restrict scores) {
+	if (flash_attn || scores == NULL) {
+		float M = -INFINITY;
+		float S = 0.0f;
+		float VKQ[HEAD_DIM_MAX] __attribute__((aligned(64)));
+		neon_zero_f32(VKQ, head_dim);
+		for (int t = 0; t < n_pos; t++) {
+			const float *kt = k_slice + ((size_t)t * kv_stride);
+			float		 ss = dot8(qh, kt, head_dim) * scale;
+			float		 vs = attn_softmax_step(ss, &M, &S, VKQ, head_dim);
+			accum_v_f32(VKQ, v_slice + ((size_t)t * kv_stride), vs, head_dim);
+		}
+		float S_inv = (S == 0.0f) ? 0.0f : 1.0f / S;
+		scale_store_f32_vec(out_h, VKQ, head_dim, S_inv);
+		return;
+	}
+
+	for (int t = 0; t < n_pos; t++)
+		scores[t] = dot8(qh, k_slice + ((size_t)t * kv_stride), head_dim) * scale;
+	float inv = softmax_masked(scores, n_pos);
+	if (n_pos == 0) {
+		neon_zero_f32(out_h, head_dim);
+		return;
+	}
+	neon_zero_f32(out_h, head_dim);
+	for (int t = 0; t < n_pos; t++)
+		accum_v_f32(out_h, v_slice + ((size_t)t * kv_stride), scores[t], head_dim);
+	scale_f32_vec(out_h, head_dim, inv);
+}
+
 static inline void vld1q_s8_to_f32x4(const int8_t *p, float32x4_t *o0, float32x4_t *o1,
 									 float32x4_t *o2, float32x4_t *o3) {
 	int8x16_t v	 = vld1q_s8(p);
@@ -1339,23 +1388,24 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 
 	if (can_recurse && p->pool && p->thread_scratch && n_heads > 1 &&
 		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK) {
-		cpu_attn_job job = {.kl_base	  = kl_base,
-							.vl_base	  = vl_base,
-							.qf			  = qf,
-							.outf		  = outf,
-							.n_groups	  = n_groups,
-							.head_dim	  = head_dim,
-							.hd_stride	  = hd_stride,
-							.n_pos		  = n_pos,
-							.flash_attn	  = flash_attn,
-							.n_heads	  = n_heads,
-							.decode_order = 1,
-							.group_kv	  = head_dim % 8 == 0 && n_groups > 1 &&
-											n_active >= tpool_n_threads(p->pool),
-							.scale		  = scale,
-							.kvh_stride	  = kvh_stride,
-							.p			  = p,
-							.kv_quant	  = KV_QUANT_F16};
+		cpu_attn_job job = {
+			.kl_base	  = kl_base,
+			.vl_base	  = vl_base,
+			.qf			  = qf,
+			.outf		  = outf,
+			.n_groups	  = n_groups,
+			.head_dim	  = head_dim,
+			.hd_stride	  = hd_stride,
+			.n_pos		  = n_pos,
+			.flash_attn	  = flash_attn,
+			.n_heads	  = n_heads,
+			.decode_order = 1,
+			.group_kv	  = head_dim % 8 == 0 && n_groups > 1 && n_heads % n_groups == 0 &&
+							(n_active >= tpool_n_threads(p->pool) || (n_pos >= 16 && n_pos <= 128)),
+			.scale		  = scale,
+			.kvh_stride	  = kvh_stride,
+			.p			  = p,
+			.kv_quant	  = KV_QUANT_F16};
 		tpool_parallel_for(p->pool, job.group_kv ? n_active : n_heads, 1, cpu_attn_head_chunk_neon,
 						   &job);
 		return OK;
@@ -1392,6 +1442,15 @@ static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scor
 	int			 kvh   = h / j->n_groups;
 	const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
 	float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+	if (j->kv_f32) {
+		const float *k_slice =
+			j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		const float *v_slice =
+			j->vlf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+		cpu_attention_inner_f32(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+								j->scale, j->flash_attn, scores);
+		return;
+	}
 	if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 		const uint16_t *k16 =
 			j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
@@ -1420,9 +1479,41 @@ static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scor
 	}
 }
 
+static void cpu_attn_row_group(cpu_attn_batch_job *j, int row, int kvh) {
+	int pos		   = j->pos_start + row;
+	int n_pos	   = j->n_keys > 0 ? j->n_keys : pos + 1;
+	int attn_start = 0;
+	if (j->sliding_window > 0 && n_pos > j->sliding_window) {
+		attn_start = n_pos - j->sliding_window;
+		n_pos	   = j->sliding_window;
+	}
+	cpu_kv_window_to_slots_base(j->kv_base, &attn_start, &n_pos);
+
+	const float *qh =
+		j->qf + (((size_t)row * j->n_heads) + (size_t)kvh * j->n_groups) * j->head_dim;
+	float *out_h = j->outf + (((size_t)row * j->n_heads) + (size_t)kvh * j->n_groups) * j->head_dim;
+	const uint16_t *k_slice =
+		j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+	const uint16_t *v_slice =
+		j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+	cpu_attention_decode_f16_gqa(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+								 j->n_heads, j->n_groups, j->scale);
+}
+
 void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
-	cpu_attn_batch_job *j			= ctx;
-	int					need_scores = j->pos_start + j->m;
+	cpu_attn_batch_job *j = ctx;
+	if (j->group_kv) {
+		int n_active = j->n_heads / j->n_groups;
+		for (int idx = begin; idx < end; idx++) {
+			int row	 = idx / n_active;
+			int kvh	 = idx % n_active;
+			int head = kvh * j->n_groups;
+			if (row < j->m && head < j->n_heads)
+				cpu_attn_row_group(j, row, kvh);
+		}
+		return;
+	}
+	int need_scores = j->pos_start + j->m;
 	if (j->kv_rows && (size_t)need_scores > j->kv_rows)
 		need_scores = (int)j->kv_rows;
 	float *scores = j->flash_attn ? NULL : cpu_grow_scores(j->p, tid, need_scores);
@@ -1461,6 +1552,9 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 	if (use_bitrev)
 		bitrev_perm = cpu_bitrev_perm_get(p, m_pow2);
 
+	int group_kv = p->kv_quant == KV_QUANT_F16 && n_groups > 1 && n_heads % n_groups == 0 &&
+				   !use_bitrev && m >= 16;
+
 	cpu_attn_batch_job job = {.kl_base		  = view.k_base,
 							  .vl_base		  = view.v_base,
 							  .qf			  = (const float *)cpu_ptr(q),
@@ -1480,9 +1574,10 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 							  .bitrev_perm	  = bitrev_perm,
 							  .kv_quant		  = p->kv_quant,
 							  .kv_rows		  = rows,
-							  .kv_base		  = base};
+							  .kv_base		  = base,
+							  .group_kv		  = group_kv};
 
-	int total		= use_bitrev ? (n_heads * m_pow2) : (n_heads * m);
+	int total		= group_kv ? (n_active * m) : use_bitrev ? (n_heads * m_pow2) : (n_heads * m);
 	int cur_tid		= tpool_current_tid();
 	int can_recurse = (cur_tid < 0);
 	if (can_recurse && p->pool && p->thread_scratch && total >= 2) {
