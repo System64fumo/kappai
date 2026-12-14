@@ -129,21 +129,21 @@ typedef void (*cpu_matmul_run_fn)(const cpu_matmul_job *j, const void *W_sub, fl
 
 struct cpu_matmul_job {
 	const void				 *W;
-	uint32_t				  w_type;
 	const void				 *xq;
 	const float				 *xf;
 	float					 *y;
-	int						  n, k, m;
-	size_t					  row_stride;
-	size_t					  xq_row_stride;
 	const float				 *bias;
 	const float				 *residual;
-	int						  group_rows;
 	const matmul_kernel		 *kernel;
 	const cpu_matmul_packing *packing;
 	const void				 *packed_xq;
-	size_t					  xq_row_stride_blocks;
 	cpu_matmul_run_fn		  run;
+	size_t					  row_stride;
+	size_t					  xq_row_stride;
+	size_t					  xq_row_stride_blocks;
+	int						  n, k, m;
+	uint16_t				  w_type;
+	uint16_t				  group_rows;
 };
 
 typedef struct {
@@ -153,12 +153,12 @@ typedef struct {
 } grouped_matmul_kernel;
 
 typedef struct {
-	int			 q8_class;
 	const float *xf;
-	int			 k;
 	size_t		 row_stride;
 	uint8_t		*xq;
 	void (*quantize)(const float *restrict, void *restrict, int);
+	int q8_class;
+	int k;
 } cpu_quantize_x_rows_job;
 
 typedef struct {
@@ -172,11 +172,9 @@ typedef struct {
 typedef struct {
 	const float *g, *u;
 	uint8_t		*xq;
-	int			 k;
 	size_t		 stride;
-	int			 activation;
-	int			 q8_class;
-	int			 fused;
+	int			 k, activation, q8_class;
+	bool		 fused;
 } cpu_ffn_actq_job;
 
 typedef struct {
@@ -1105,7 +1103,6 @@ void cpu_free(backend *self) {
 	for (int i = 0; i < 4; i++)
 		xfree(p->matmul_multi_scratch[i].q8_buf);
 
-	xfree(p->full_attn_kv.p);
 	xfree(p->attn_split.p);
 	xfree(p->mla_krot.buf);
 	xfree(p->residual_tmp);

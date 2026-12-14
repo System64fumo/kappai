@@ -214,7 +214,7 @@ _Static_assert(sizeof(q8_k_block) == 292, "");
 
 float f16_to_f32(uint16_t h);
 
-static inline void q3_k_repacked_unpack_scales(const uint8_t *src, int32_t out[16]) {
+static inline void q3_k_repacked_unpack_scales(const uint8_t *src, int8_t out[16]) {
 	const uint32_t kmask1 = 0x03030303;
 	const uint32_t kmask2 = 0x0f0f0f0f;
 	uint32_t	   aux[4];
@@ -226,12 +226,12 @@ static inline void q3_k_repacked_unpack_scales(const uint8_t *src, int32_t out[1
 	aux[1]				 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
 	const int8_t *scales = (const int8_t *)aux;
 	for (int i = 0; i < 16; i++)
-		out[i] = (int32_t)scales[i] - 32;
+		out[i] = (int8_t)(scales[i] - 32);
 }
 
 static inline float q3_k_dot_block(const uint8_t *hm, const uint8_t *qb, const uint8_t *scale_bytes,
 								   uint16_t d_raw, const q8_k_block *restrict xb) {
-	int32_t scales[16];
+	int8_t scales[16];
 	q3_k_repacked_unpack_scales(scale_bytes, scales);
 
 	int32_t total = 0;

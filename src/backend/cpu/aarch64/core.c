@@ -28,7 +28,7 @@
 #define ATTN_DEC_WG 64
 
 #define ATTN_DEC_GROUP_MAX MAX(2 * ATTN_DEC_WG, HEAD_DIM_MAX)
-#define ATTN_DEC_SPLIT_ROWS (256 + GQA_GROUP_SIZE)
+#define ATTN_DEC_MAX_SPLITS 64
 
 #define ATTN_DEC_PASS_HEADS 4
 
@@ -65,7 +65,7 @@ typedef struct {
 } mla_attn_job_neon;
 
 typedef struct {
-	float o_s[ATTN_DEC_SPLIT_ROWS * HEAD_DIM_MAX];
+	float o_s[ATTN_DEC_MAX_SPLITS * HEAD_DIM_MAX];
 	float o_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX];
 	float l_g[GQA_GROUP_SIZE][ATTN_DEC_GROUP_MAX / 2];
 	float l_s[GQA_GROUP_SIZE][ATTN_DEC_WG];
@@ -1451,7 +1451,7 @@ static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scor
 								j->scale, j->flash_attn, scores);
 		return;
 	}
-	if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
+	if (j->decode_order && j->p->kv_quant == KV_QUANT_F16) {
 		const uint16_t *k16 =
 			j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 		const uint16_t *v16 =
@@ -1460,7 +1460,7 @@ static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scor
 								 j->scale);
 		return;
 	}
-	if (j->kv_quant == KV_QUANT_Q8_0) {
+	if (j->p->kv_quant == KV_QUANT_Q8_0) {
 		const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)kvh * j->kvh_stride) +
 								 ((size_t)attn_start * (size_t)j->hd_stride);
 		const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)kvh * j->kvh_stride) +
@@ -1548,7 +1548,7 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 	while (m_pow2 < m)
 		m_pow2 <<= 1;
 
-	int *bitrev_perm = NULL;
+	uint32_t *bitrev_perm = NULL;
 	if (use_bitrev)
 		bitrev_perm = cpu_bitrev_perm_get(p, m_pow2);
 
@@ -1572,7 +1572,6 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 							  .kvh_stride	  = view.kvh_stride,
 							  .p			  = p,
 							  .bitrev_perm	  = bitrev_perm,
-							  .kv_quant		  = p->kv_quant,
 							  .kv_rows		  = rows,
 							  .kv_base		  = base,
 							  .group_kv		  = group_kv};

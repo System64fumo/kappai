@@ -870,8 +870,8 @@ static status_code model_repack_weight(backend *home, const void *src, void *dst
 }
 
 static void fill_expert_desc(struct expert_desc *ed, const void *gate_w, const void *up_w,
-							 const void *down_w, uint32_t gate_type, uint32_t up_type,
-							 uint32_t down_type, int gate_up_fused, uint64_t gate_off,
+							 const void *down_w, uint16_t gate_type, uint16_t up_type,
+							 uint16_t down_type, bool gate_up_fused, uint64_t gate_off,
 							 uint64_t up_off, uint64_t down_off) {
 	ed->gate_w		  = gate_w;
 	ed->up_w		  = up_w;

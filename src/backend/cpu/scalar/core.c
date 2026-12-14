@@ -533,7 +533,7 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 											 n_pos, j->scale, j->flash_attn, scores);
 			continue;
 		}
-		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
+		if (j->decode_order && j->p->kv_quant == KV_QUANT_F16) {
 			const uint16_t *k16 =
 				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 			const uint16_t *v16 =
@@ -542,7 +542,7 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 									 j->n_heads, j->scale);
 			continue;
 		}
-		if (j->kv_quant == KV_QUANT_Q8_0) {
+		if (j->p->kv_quant == KV_QUANT_Q8_0) {
 			const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)kvh * j->kvh_stride) +
 									 ((size_t)attn_start * (size_t)j->hd_stride);
 			const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)kvh * j->kvh_stride) +
@@ -579,7 +579,7 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 	while (m_pow2 < m)
 		m_pow2 <<= 1;
 
-	int *bitrev_perm = NULL;
+	uint32_t *bitrev_perm = NULL;
 	if (use_bitrev)
 		bitrev_perm = cpu_bitrev_perm_get(p, m_pow2);
 
@@ -600,7 +600,6 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 							  .kvh_stride	  = view.kvh_stride,
 							  .p			  = p,
 							  .bitrev_perm	  = bitrev_perm,
-							  .kv_quant		  = p->kv_quant,
 							  .kv_rows		  = rows,
 							  .kv_base		  = base};
 

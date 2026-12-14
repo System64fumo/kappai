@@ -125,10 +125,12 @@ typedef struct {
 	void *read_ctx;
 } tensor_desc;
 
-typedef enum {
+typedef uint8_t kv_quant_type;
+
+enum {
 	KV_QUANT_F16 = 0,
 	KV_QUANT_Q8_0,
-} kv_quant_type;
+};
 
 #define KV_Q8_0_BLOCK 32
 

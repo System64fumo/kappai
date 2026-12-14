@@ -2395,7 +2395,7 @@ static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
 
 	const uint8_t *hm = block + Q3_K_REPACKED_OFF_HM + (size_t)r * 32;
 	const uint8_t *qb = block + Q3_K_REPACKED_OFF_QS + (size_t)r * 64;
-	int32_t		   scl[16];
+	int8_t		   scl[16];
 	q3_k_repacked_unpack_scales(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scl);
 
 	__m256i dacc = zero;
