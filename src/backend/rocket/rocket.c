@@ -65,13 +65,29 @@ typedef struct {
 	int				   window;
 	int				   head_dim;
 	int				   q_dim;
+	uint16_t		  *q16_base;
+	uint16_t		  *scores16_base;
+	uint16_t		  *probs16_base;
+	uint16_t		  *out16_base;
+	float			  *den_base;
+	size_t			   q16_group;
+	size_t			   scores16_group;
+	size_t			   probs16_group;
+	size_t			   out16_group;
+	int				  *native_ok;
+	int				   native_pv;
 } attn_job;
 
 typedef struct {
-	float *q;
-	float *out;
-	float *scores;
-	float *probs;
+	float	 *q;
+	float	 *out;
+	float	 *scores;
+	float	 *probs;
+	uint16_t *q16;
+	uint16_t *scores16;
+	uint16_t *probs16;
+	uint16_t *out16;
+	float	 *den;
 } attn_head_buf;
 
 typedef struct {
@@ -215,6 +231,17 @@ void rkt_convert_to_f16(uint16_t *dst, const float *src, size_t n) {
 	}
 	for (; i < n; i++)
 		dst[i] = f32_to_f16_bits(src[i]);
+}
+
+void rkt_pack_a_f16_native_k8_m8(uint16_t *dst, const float *src, int m, int k, float scale) {
+	float32x4_t sv = vdupq_n_f32(scale);
+	for (int kg = 0; kg < k / 8; kg++)
+		for (int r = 0; r < m; r++) {
+			const float *in = src + (size_t)r * (size_t)k + (size_t)kg * 8;
+			float16x8_t	 h	= vcombine_f16(vcvt_f16_f32(vmulq_f32(vld1q_f32(in), sv)),
+										   vcvt_f16_f32(vmulq_f32(vld1q_f32(in + 4), sv)));
+			vst1q_u16(dst + ((size_t)kg * (size_t)m + (size_t)r) * 8, vreinterpretq_u16_f16(h));
+		}
 }
 
 void rkt_convert_to_f16_residual(uint16_t *dst, const uint16_t *hi, const float *src, size_t n) {
@@ -730,13 +757,11 @@ static status_code rms_dyn_sum(rkt_priv *p, const float *hi, const float *lo, in
 		return ERR_OUT_OF_MEMORY;
 	uint16_t *row = p->x16;
 	for (int r = 0; r < m; r++) {
-		for (int j = 0; j < k; j++)
-			row[j] = f32_to_f16_bits(hi[(size_t)r * k + j]);
+		rkt_convert_to_f16(row, hi + (size_t)r * k, (size_t)k);
 		weight_store_row_f16(p->rms_dyn, r, row);
 	}
 	for (int r = 0; r < m; r++) {
-		for (int j = 0; j < k; j++)
-			row[j] = f32_to_f16_bits(lo[(size_t)r * k + j]);
+		rkt_convert_to_f16(row, lo + (size_t)r * k, (size_t)k);
 		weight_store_row_f16(p->rms_dyn, m + r, row);
 	}
 	if (!rkt_flush_weight_rows(p, p->rms_dyn, 0, 2 * m))
@@ -900,7 +925,8 @@ static void rkt_buffer_free(backend *self, buffer *buf) {
 }
 
 static void rkt_synchronize(backend *self) {
-	(void)self;
+	rkt_priv *p = self->priv;
+	rkt_queue_sync(p);
 	rkt_native_settle();
 }
 
@@ -1443,6 +1469,8 @@ static status_code rkt_rope_qk_rows(backend *self, buffer *q, buffer *k, int n_h
 			s			= rkt_dense_matmul(p, w, 0, head_dim, p->rope_qk_tmp, p->rope_qk_tmp, rows);
 			p->no_split = 0;
 		}
+		if (s == OK)
+			s = rkt_queue_sync(p);
 		if (s == OK) {
 			memcpy(qf, p->rope_qk_tmp, (size_t)n_heads * head_dim * sizeof(float));
 			memcpy(kf, p->rope_qk_tmp + (size_t)n_heads * head_dim,
@@ -1576,6 +1604,8 @@ static status_code rmsnorm_inv_locked(rkt_priv *p, const float *xf, int n, float
 		if (s == OK)
 			s = rkt_dense_matmul(p, sum, 0, RKT_N_ALIGN, p->rms_prod, p->rms_sums, 2 * m);
 	}
+	if (s == OK)
+		s = rkt_queue_sync(p);
 	if (s != OK)
 		return s;
 	float inv_n = 1.0f / (float)n;
@@ -1950,7 +1980,8 @@ static status_code rkt_kv_alloc(backend *self, const kv_desc *desc, buffer *k_ou
 			int kv_tile = sl->pos_pad >= 4096	? RKT_ATTN_KV_TILE_MAX
 						  : sl->pos_pad >= 2048 ? 512
 												: RKT_ATTN_KV_TILE_MIN;
-			sl->v = kv_weight_build(p, sl->kvh * sl->hd_pad, sl->pos_pad, sl->pos_pad, kv_tile);
+			int v_rows	= sl->kvh * sl->hd_pad;
+			sl->v		= kv_weight_build(p, v_rows, sl->pos_pad, sl->pos_pad, kv_tile);
 			if (!sl->k || !sl->v)
 				s = ERR_OUT_OF_MEMORY;
 		}
@@ -2265,10 +2296,14 @@ static status_code rkt_attention_batch(backend *self, const buffer *q, const buf
 static attn_head_buf attn_head(const attn_job *j, float *ws, int i) {
 	float *q	  = ws + (size_t)i * j->group_floats;
 	float *scores = q + (size_t)2 * j->rows * j->q_dim;
-	return (attn_head_buf){.q	   = q,
-						   .out	   = q + (size_t)j->rows * j->q_dim,
-						   .scores = scores,
-						   .probs  = scores + (size_t)j->rows * j->span16};
+	return (attn_head_buf){
+		.q		  = q,
+		.out	  = q + (size_t)j->rows * j->q_dim,
+		.scores	  = scores,
+		.probs	  = scores + (size_t)j->rows * j->span16,
+		.q16	  = j->q16_base ? j->q16_base + (size_t)i * j->q16_group : NULL,
+		.scores16 = j->scores16_base ? j->scores16_base + (size_t)i * j->scores16_group : NULL,
+	};
 }
 
 static status_code attn_enqueue_scores(const attn_job *j, float *ws, int g0, int count) {
@@ -2295,12 +2330,48 @@ static status_code attn_enqueue_scores(const attn_job *j, float *ws, int g0, int
 					   (size_t)j->head_dim * sizeof(float));
 				memset(qrow + j->head_dim, 0, (size_t)(j->q_dim - j->head_dim) * sizeof(float));
 			}
-		status_code s = rkt_dense_matmul_enqueue(j->p, j->sl->k, g * j->sl->pos_pad, j->span16, b.q,
-												 b.scores, j->rows);
+		status_code s;
+		if (b.q16 && b.scores16) {
+			rkt_pack_a_f16_native_k8_m8(b.q16, b.q, j->rows, j->q_dim, j->scale);
+			s = rkt_dense_matmul_native_qk(j->p, j->sl->k, g * j->sl->pos_pad, j->span16, b.q16,
+										   b.scores16, j->rows);
+			if (s != OK)
+				return s;
+		} else {
+			s = rkt_dense_matmul_enqueue(j->p, j->sl->k, g * j->sl->pos_pad, j->span16, b.q,
+										 b.scores, j->rows);
+		}
 		if (s != OK)
 			return s;
 	}
 	return OK;
+}
+
+static void attn_scores_native_to_f32(const uint16_t *src, float *dst, int rows, int span16) {
+	for (int r = 0; r < rows; r++)
+		for (int t = 0; t < span16; t++)
+			dst[(size_t)r * span16 + t] = f16_bits_to_f32(
+				src[((size_t)(t / 8) * (size_t)rows + (size_t)r) * 8 + (size_t)(t % 8)]);
+}
+
+static void attn_probs_to_native(const float *probs, uint16_t *native, float *den, int rows,
+								 int native_span, int m, int n_groups, int pos_start, int window,
+								 int pos_pad) {
+	for (int row = 0; row < rows; row++) {
+		int r	 = row / n_groups;
+		int lim	 = pos_start + r + 1;
+		int t_lo = window > 0 ? lim - window : 0;
+		if (t_lo < 0)
+			t_lo = 0;
+		float d = 0.0f;
+		for (int t = 0; t < native_span; t++) {
+			float p = t >= t_lo && t < lim ? probs[(size_t)row * pos_pad + t] : 0.0f;
+			native[((size_t)(t / 8) * (size_t)rows + (size_t)row) * 8 + (size_t)(t % 8)] =
+				f32_to_f16_bits(p);
+			d += p;
+		}
+		den[row] = d;
+	}
 }
 
 static void attn_softmax_rows(int lo, int hi, int tid, void *arg) {
@@ -2308,9 +2379,18 @@ static void attn_softmax_rows(int lo, int hi, int tid, void *arg) {
 	const attn_sm_job *job = arg;
 	const attn_job	  *j   = job->j;
 	for (int i = lo; i < hi; i++) {
-		attn_head_buf b = attn_head(j, job->ws, i);
+		attn_head_buf b		   = attn_head(j, job->ws, i);
+		float		  sm_scale = j->scale;
+		if (b.scores16) {
+			attn_scores_native_to_f32(b.scores16, b.scores, j->rows, j->span16);
+			sm_scale = 1.0f;
+		}
 		attention_softmax(b.scores, b.probs, j->m, j->n_groups, j->span16, j->sl->pos_pad,
-						  j->pos_start, j->window, j->scale);
+						  j->pos_start, j->window, sm_scale);
+		if (b.probs16 && b.den)
+			attn_probs_to_native(b.probs, b.probs16, b.den, j->rows,
+								 rkt_align_up(j->sl->pos_pad, 8), j->m, j->n_groups, j->pos_start,
+								 j->window, j->sl->pos_pad);
 	}
 }
 
@@ -2321,8 +2401,14 @@ static status_code attn_enqueue_values(const attn_job *j, float *ws, int g0, int
 					   &job);
 	for (int i = 0; i < count; i++) {
 		attn_head_buf b = attn_head(j, ws, i);
-		status_code	  s = rkt_dense_matmul_enqueue_k(j->p, j->sl->v, (g0 + i) * j->sl->hd_pad,
-													 j->head_dim, b.probs, b.out, j->rows, j->span);
+		status_code	  s = ERR_UNSUPPORTED;
+		if (b.probs16 && b.out16) {
+			s = rkt_dense_matmul_native_pv(j->p, j->sl->v, (g0 + i) * j->sl->hd_pad, j->head_dim,
+										   b.probs16, b.out16, j->rows, j->span);
+		} else {
+			s = rkt_dense_matmul_enqueue_k(j->p, j->sl->v, (g0 + i) * j->sl->hd_pad, j->head_dim,
+										   b.probs, b.out, j->rows, j->span);
+		}
 		if (s != OK)
 			return s;
 	}
@@ -2332,11 +2418,28 @@ static status_code attn_enqueue_values(const attn_job *j, float *ws, int g0, int
 static void attn_copy_out(const attn_job *j, float *ws, int g0, int count) {
 	for (int i = 0; i < count; i++) {
 		attn_head_buf b = attn_head(j, ws, i);
-		for (int r = 0; r < j->m; r++)
-			memcpy(j->outf +
-					   ((size_t)r * j->n_heads + (size_t)(g0 + i) * j->n_groups) * j->head_dim,
-				   b.out + (size_t)r * j->n_groups * j->head_dim,
-				   (size_t)j->n_groups * (size_t)j->head_dim * sizeof(float));
+		if (b.out16 && b.den) {
+			for (int r = 0; r < j->m; r++) {
+				float *dst = j->outf + ((size_t)r * j->n_heads + (size_t)(g0 + i) * j->n_groups) *
+										   j->head_dim;
+				for (int h = 0; h < j->n_groups; h++) {
+					int	  row = r * j->n_groups + h;
+					float inv = b.den[row] > 0.0f ? 1.0f / b.den[row] : 0.0f;
+					for (int d = 0; d < j->head_dim; d++)
+						dst[(size_t)h * j->head_dim + d] =
+							f16_bits_to_f32(
+								b.out16[((size_t)(d / 8) * (size_t)j->rows + (size_t)row) * 8 +
+										(size_t)(d % 8)]) *
+							inv;
+				}
+			}
+		} else {
+			for (int r = 0; r < j->m; r++)
+				memcpy(j->outf +
+						   ((size_t)r * j->n_heads + (size_t)(g0 + i) * j->n_groups) * j->head_dim,
+					   b.out + (size_t)r * j->n_groups * j->head_dim,
+					   (size_t)j->n_groups * (size_t)j->head_dim * sizeof(float));
+		}
 	}
 }
 
@@ -2502,32 +2605,76 @@ static status_code rkt_attention_batch_inner(backend *self, const buffer *q, con
 	int	   batch		= (int)(RKT_ATTN_BATCH_FLOATS / group_floats);
 	batch				= batch < 1 ? 1 : batch > n_active ? n_active : batch;
 	int pipelined		= n_active > batch;
+	int native			= !pipelined && (M % 4 == 0) && head_dim == 64 && sl->hd == 64;
+	if (native) {
+		size_t q16_need	  = (size_t)n_active * (size_t)M * (size_t)sl->hd;
+		size_t score_span = (size_t)rkt_align_up(span16, 32);
+		if (score_span < 32)
+			score_span = 32;
+		size_t sc16_need   = (size_t)n_active * (size_t)M * score_span;
+		size_t native_span = (size_t)rkt_align_up(sl->pos_pad, 8);
+		size_t pr16_need   = (size_t)n_active * (size_t)M * native_span;
+		size_t out16_need  = (size_t)n_active * (size_t)M * (size_t)rkt_align_up(sl->hd, 32);
+		size_t den_need	   = (size_t)n_active * (size_t)M;
+		if (!rkt_ensure_capacity((void **)&p->attn_q16, &p->attn_q16_cap, q16_need,
+								 sizeof(uint16_t)) ||
+			!rkt_ensure_capacity((void **)&p->attn_scores16, &p->attn_scores16_cap, sc16_need,
+								 sizeof(uint16_t)) ||
+			!rkt_ensure_capacity((void **)&p->attn_probs16, &p->attn_probs16_cap, pr16_need,
+								 sizeof(uint16_t)) ||
+			!rkt_ensure_capacity((void **)&p->attn_out16, &p->attn_out16_cap, out16_need,
+								 sizeof(uint16_t)) ||
+			!rkt_ensure_capacity((void **)&p->attn_den, &p->attn_den_cap, den_need, sizeof(float)))
+			native = 0;
+	}
 	if (!rkt_ensure_capacity((void **)&p->attn_ws, &p->attn_ws_cap,
 							 group_floats * batch * (pipelined ? 2 : 1), sizeof(float)))
 		return ERR_OUT_OF_MEMORY;
 
-	attn_job job = {.p			  = p,
-					.sl			  = sl,
-					.qf			  = rkt_ptr(q),
-					.outf		  = rkt_ptr(out),
-					.group_floats = group_floats,
-					.scale		  = scale,
-					.n_active	  = n_active,
-					.n_heads	  = n_heads,
-					.n_groups	  = n_groups,
-					.m			  = m,
-					.rows		  = M,
-					.span		  = span,
-					.span16		  = span16,
-					.pos_start	  = pos_start,
-					.window		  = window,
-					.head_dim	  = head_dim,
-					.q_dim		  = sl->hd};
+	attn_job job = {.p				= p,
+					.sl				= sl,
+					.qf				= rkt_ptr(q),
+					.outf			= rkt_ptr(out),
+					.group_floats	= group_floats,
+					.scale			= scale,
+					.n_active		= n_active,
+					.n_heads		= n_heads,
+					.n_groups		= n_groups,
+					.m				= m,
+					.rows			= M,
+					.span			= span,
+					.span16			= span16,
+					.pos_start		= pos_start,
+					.window			= window,
+					.head_dim		= head_dim,
+					.q_dim			= sl->hd,
+					.q16_base		= native ? p->attn_q16 : NULL,
+					.scores16_base	= native ? p->attn_scores16 : NULL,
+					.probs16_base	= native ? p->attn_probs16 : NULL,
+					.out16_base		= native ? p->attn_out16 : NULL,
+					.den_base		= native ? p->attn_den : NULL,
+					.q16_group		= (size_t)M * (size_t)sl->hd,
+					.scores16_group = (size_t)M * (size_t)rkt_align_up(span16, 32),
+					.probs16_group	= (size_t)M * (size_t)rkt_align_up(sl->pos_pad, 8),
+					.out16_group	= (size_t)M * (size_t)rkt_align_up(sl->hd, 32),
+					.native_ok		= &native,
+					.native_pv =
+						native && (sl->v->n_kchunks == 1 || span <= sl->v->kchunks[0].k_len)};
 
 	pthread_mutex_lock(&p->lock);
 	status_code s = p->npu_failed ? ERR_COMPUTE_FAIL
 					: pipelined	  ? attn_run_pipelined(&job, batch)
 								  : attn_run_serial(&job, p->attn_ws, batch);
+	if (s != OK && native) {
+		rkt_queue_abort(p);
+		native			  = 0;
+		job.q16_base	  = NULL;
+		job.scores16_base = NULL;
+		job.probs16_base  = NULL;
+		job.out16_base	  = NULL;
+		job.den_base	  = NULL;
+		s				  = attn_run_serial(&job, p->attn_ws, batch);
+	}
 	if (s != OK) {
 		rkt_queue_abort(p);
 		if (!p->npu_failed) {
@@ -2701,6 +2848,7 @@ static void rkt_free(backend *self) {
 	rkt_priv *p = self->priv;
 	if (!p)
 		return;
+	rkt_queue_abort(p);
 	for (size_t i = 0; i < p->n_weights; i++)
 		destroy_weight(p, p->weights[i]);
 	if (p->combine_w)
@@ -2720,6 +2868,11 @@ static void rkt_free(backend *self) {
 	rkt_native_free(p);
 	xfree(p->x16);
 	xfree(p->y16);
+	xfree(p->attn_q16);
+	xfree(p->attn_scores16);
+	xfree(p->attn_probs16);
+	xfree(p->attn_out16);
+	xfree(p->attn_den);
 	xfree(p->res16);
 	xfree(p->x_chunk);
 	xfree(p->pad_scratch);
