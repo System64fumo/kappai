@@ -33,6 +33,8 @@ typedef struct {
 	struct {
 		pthread_t thread;
 		bool	  active;
+		bool	  prefilled;
+		int32_t	  reuse;
 	} idle;
 	struct {
 		int32_t *p;

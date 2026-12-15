@@ -1512,24 +1512,10 @@ static void test_arch_batch_vs_single(backend *ref, model_arch arch, const synth
 			snprintf(detail, sizeof(detail), "batch_nf=%d single_nf=%d", nf_batch, nf_single);
 			record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 		} else {
-			float max_diff = 0;
-			int	  max_idx  = 0;
-			for (int i = 0; i < cfg->vocab; i++) {
-				float d = fabsf(logits_batch[i] - logits_single[i]);
-				if (d > max_diff) {
-					max_diff = d;
-					max_idx	 = i;
-				}
-			}
 			snprintf(label, sizeof(label), "batch_vs_single[%s] logits", arch_name);
-			if (max_diff > 0.1f) {
-				snprintf(detail, sizeof(detail), "max_diff=%.4f at idx=%d (batch=%.4f single=%.4f)",
-						 max_diff, max_idx, logits_batch[max_idx], logits_single[max_idx]);
-				record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-			} else {
-				snprintf(detail, sizeof(detail), "max_diff=%.6f", max_diff);
-				record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
-			}
+			verdict v = classify_output("bits", logits_batch, logits_single, cfg->vocab, OK, detail,
+										sizeof(detail));
+			record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 		}
 	}
 
@@ -1587,14 +1573,9 @@ static void test_arch_chunked_prefill(backend *ref, model_arch arch, const synth
 		snprintf(detail, sizeof(detail), "status=%s", status_str(st));
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		float max_diff = 0;
-		for (int i = 0; i < cfg->vocab; i++) {
-			float d = fabsf(logits_whole[i] - logits_chunked[i]);
-			if (!(d <= max_diff))
-				max_diff = d;
-		}
-		snprintf(detail, sizeof(detail), "max_diff=%.6f", max_diff);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > 0.1f ? V_FAIL : V_PASS, detail);
+		verdict v = classify_output("bits", logits_whole, logits_chunked, cfg->vocab, OK, detail,
+									sizeof(detail));
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	xfree(logits_whole);
@@ -1613,33 +1594,6 @@ static void test_arch_batchable(backend *ref, model_arch arch, const synth_cfg *
 	record_result(OPFAM_ARCH_GENERATE, label, ok ? V_PASS : V_FAIL,
 				  ok ? "prefill and decode batchable" : "not batchable");
 	synth_model_free(sm);
-}
-
-static float max_row_diff(const float *a, const float *b, int n_rows, int vocab, int *worst_row,
-						  float *row_diffs) {
-	float max_diff = 0;
-	for (int row = 0; row < n_rows; row++) {
-		row_diffs[row] = 0;
-		for (int i = 0; i < vocab; i++) {
-			float d = fabsf(a[(size_t)row * vocab + i] - b[(size_t)row * vocab + i]);
-			if (d > row_diffs[row])
-				row_diffs[row] = d;
-		}
-		if (row_diffs[row] > max_diff) {
-			max_diff   = row_diffs[row];
-			*worst_row = row;
-		}
-	}
-	return max_diff;
-}
-
-static void format_row_diffs(char *detail, size_t cap, float max_diff, int worst_row,
-							 const float *row_diffs, int n_rows) {
-	int len = snprintf(detail, cap, "max_diff=%.6f row=%d rows=[", max_diff, worst_row);
-	for (int row = 0; row < n_rows && len < (int)cap; row++)
-		len += snprintf(detail + len, cap - (size_t)len, row ? " %.4f" : "%.4f", row_diffs[row]);
-	if (len < (int)cap)
-		snprintf(detail + len, cap - (size_t)len, "]");
 }
 
 static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, const synth_cfg *cfg,
@@ -1704,15 +1658,9 @@ static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, cons
 			   count_nonfinite(logits_single, n_seqs * vocab) > 0) {
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, "nonfinite logits");
 	} else {
-		float row_diffs[16];
-		float max_diff =
-			max_row_diff(logits_batch, logits_single, n_seqs, vocab, &worst_row, row_diffs);
-		format_row_diffs(detail, sizeof(detail), max_diff, worst_row, row_diffs, n_seqs);
-		float logit_scale = 0.0f;
-		for (int i = 0; i < n_seqs * vocab; i++)
-			logit_scale = fmaxf(logit_scale, fabsf(logits_single[i]));
-		float tol = fmaxf(0.1f, 1e-2f * logit_scale);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > tol ? V_FAIL : V_PASS, detail);
+		verdict v = classify_output("bits", logits_batch, logits_single, n_seqs * vocab, OK, detail,
+									sizeof(detail));
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	for (int i = 0; i < n_seqs; i++) {
@@ -1790,8 +1738,30 @@ static void test_arch_decode_needs_logits(backend *ref, model_arch arch, const s
 		snprintf(detail, sizeof(detail), "status=%s", status_str(st));
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f over %d flagged rows", max_diff, k);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > 1e-3f ? V_FAIL : V_PASS, detail);
+		verdict v	  = V_PASS;
+		int		ndiff = 0;
+		int		first = -1;
+		k			  = 0;
+		for (int i = 0; i < n_seqs; i++) {
+			if (!flags[i])
+				continue;
+			for (int vtx = 0; vtx < vocab; vtx++) {
+				uint32_t a, b;
+				memcpy(&a, &full[(size_t)i * vocab + vtx], sizeof(a));
+				memcpy(&b, &subset[(size_t)k * vocab + vtx], sizeof(b));
+				if (a != b) {
+					if (first < 0)
+						first = vtx;
+					ndiff++;
+				}
+			}
+			k++;
+		}
+		if (ndiff)
+			v = V_FAIL;
+		snprintf(detail, sizeof(detail), "%d bit diffs over %d flagged rows, first=%d", ndiff, k,
+				 first);
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	for (int i = 0; i < n_seqs; i++)
@@ -1884,12 +1854,12 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 	if (st != OK) {
 		snprintf(detail, sizeof(detail), "status=%d", st);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.02f * ref_max) {
-		snprintf(detail, sizeof(detail), "max_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
+	} else if (ref_max == 0.0f || worst > 0.0f) {
+		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
 				 ref_max, worst_step);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f ref_max=%.2f", worst, ref_max);
+		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
@@ -1953,12 +1923,12 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 	if (st != OK) {
 		snprintf(detail, sizeof(detail), "status=%d", st);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.02f * ref_max) {
-		snprintf(detail, sizeof(detail), "max_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
+	} else if (ref_max == 0.0f || worst > 0.0f) {
+		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
 				 ref_max, worst_step);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f ref_max=%.2f", worst, ref_max);
+		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
@@ -2031,9 +2001,8 @@ static void test_arch_error_compounding(backend *ref, backend *tgt, const synth_
 
 		int		at;
 		float	max_abs = max_abs_diff_at(logits_ref, logits_tgt, cfg.vocab, &at);
-		float	ratio = max_combined_ratio_at(logits_ref, logits_tgt, cfg.vocab, ATOL_LOOSE * 10.0f,
-											  RTOL_LOOSE, NULL);
-		verdict v	  = (ratio <= 1.0f) ? V_PASS : V_FAIL;
+		float	ratio	= max_abs > 0.0f ? INFINITY : 0.0f;
+		verdict v		= max_abs > 0.0f ? V_FAIL : V_PASS;
 
 		if (v != V_PASS) {
 			if (!header_shown) {

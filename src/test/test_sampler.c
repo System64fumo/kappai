@@ -26,12 +26,15 @@ static void draw_set_run(draw_set *ds, uint64_t seed, const float *logits, int v
 	if (ndraws > N_DRAWS)
 		ndraws = N_DRAWS;
 	memset(ds->seen, 0, sizeof(ds->seen));
-	ds->n = ndraws;
+	ds->n	   = ndraws;
+	float *buf = xmalloc((size_t)vocab * sizeof(float));
 	for (int i = 0; i < ndraws; i++) {
-		ds->draws[i] = sampler_sample(&s, logits, vocab);
+		memcpy(buf, logits, (size_t)vocab * sizeof(float));
+		ds->draws[i] = sampler_sample(&s, buf, vocab);
 		if (ds->draws[i] >= 0 && ds->draws[i] < 16)
 			ds->seen[ds->draws[i]]++;
 	}
+	xfree(buf);
 	sampler_free(&s);
 }
 

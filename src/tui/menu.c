@@ -123,7 +123,7 @@ static void menu_draw(menu_state *m) {
 				attr);
 	}
 	if (m->n > shown) {
-		char pos[16];
+		char pos[32];
 		snprintf(pos, sizeof(pos), "(%d/%d)", m->sel + 1, m->n);
 		ui_center(y + list_rows, pos, ui_attr(UI_DIM));
 	}

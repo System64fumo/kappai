@@ -706,6 +706,8 @@ void context_free(context *c) {
 
 void context_reset_session(context *c) {
 	context_idle_prefill_wait(c);
+	c->idle.prefilled	 = false;
+	c->idle.reuse		 = 0;
 	c->samp.recent_count = 0;
 	c->samp.recent_head	 = 0;
 	c->device_hist_valid = false;
@@ -1676,8 +1678,9 @@ static void context_debug_print_feed(context *c, const char *phase, const int32_
 			pos_start + n_tokens, preview);
 }
 
-prefill_result context_prefill_tokens(context *c, const int32_t *tokens, int n_tokens,
-									  const char *phase, bool quiet) {
+static prefill_result context_prefill_tokens_internal(context *c, const int32_t *tokens,
+													  int n_tokens, const char *phase, bool quiet,
+													  bool observe_tokens) {
 	prefill_result result = {0};
 	monitor_setup_cb(c, phase, 0, n_tokens);
 	context_debug_print_feed(c, phase, tokens, n_tokens, c->kv.n_pos);
@@ -1687,10 +1690,16 @@ prefill_result context_prefill_tokens(context *c, const int32_t *tokens, int n_t
 	uint64_t t_end = time_us();
 	result.us	   = t_end - t_start;
 	result.tps	   = n_tokens > 0 ? n_tokens * 1.0e6 / (double)result.us : 0.0;
-	for (int i = 0; i < n_tokens; i++)
-		sampler_observe(&c->samp, tokens[i]);
+	if (observe_tokens)
+		for (int i = 0; i < n_tokens; i++)
+			sampler_observe(&c->samp, tokens[i]);
 	monitor_emit_prefill(&c->monitor, n_tokens, result.us / 1000, result.tps);
 	return result;
+}
+
+prefill_result context_prefill_tokens(context *c, const int32_t *tokens, int n_tokens,
+									  const char *phase, bool quiet) {
+	return context_prefill_tokens_internal(c, tokens, n_tokens, phase, quiet, true);
 }
 
 static void print_metrics(const char *spec, double pp, double tg, double ttft_ms,
@@ -1902,6 +1911,12 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 
 	kv_reuse_plan plan;
 	int32_t		  reuse = context_reuse_prefix(c, ids, n, &plan);
+	if (c->idle.prefilled) {
+		if (reuse > c->idle.reuse)
+			for (int32_t i = c->idle.reuse; i < reuse; i++)
+				sampler_observe(&c->samp, ids[i]);
+		c->idle.prefilled = false;
+	}
 
 	assistant_capture_ud acap = {0};
 	acap.on_token			  = on_token;
@@ -2067,19 +2082,21 @@ static void *idle_prefill_thread(void *arg) {
 	if (reuse >= header_count || c->interrupt)
 		goto out;
 
-	int32_t kv_saved = c->kv.n_pos, fed_saved = c->fed_ids.n;
+	if (reuse < c->fed_ids.n && c->m.arch_info && c->m.arch_info->is_hybrid_recurrent)
+		goto out;
+	c->idle.prefilled		  = false;
 	int32_t sync_saved_tok	  = c->sync_tok;
 	char   *sync_saved_render = c->sync_render;
 	c->sync_render			  = NULL;
 	c->sync_tok				  = 0;
-	if (reuse < c->fed_ids.n && !(c->m.arch_info && c->m.arch_info->is_hybrid_recurrent))
+	if (reuse < c->fed_ids.n)
 		context_rewind(c, reuse);
 
 	int			   to_prefill = header_count - reuse;
-	prefill_result pf		  = context_prefill_tokens(c, ids + reuse, to_prefill, "idle", true);
-	if (pf.rc < 0) {
-		c->kv.n_pos	   = kv_saved;
-		c->fed_ids.n   = fed_saved;
+	prefill_result pf =
+		context_prefill_tokens_internal(c, ids + reuse, to_prefill, "idle", true, false);
+	if (pf.rc < 0 || c->kv.n_pos != header_count || c->fed_ids.n != header_count) {
+		context_rewind(c, reuse);
 		c->sync_render = sync_saved_render;
 		c->sync_tok	   = sync_saved_tok;
 		if (pf.rc == ERR_COMPUTE_FAIL)
@@ -2089,6 +2106,8 @@ static void *idle_prefill_thread(void *arg) {
 
 	xfree(sync_saved_render);
 	sync_set(c, header, header_bytes, header_count);
+	c->idle.reuse	  = reuse;
+	c->idle.prefilled = true;
 	DEBUG("idle-prefill: %d tokens [%d..%d)", to_prefill, reuse, header_count);
 
 out:

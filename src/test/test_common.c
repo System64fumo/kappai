@@ -427,11 +427,6 @@ float max_combined_ratio_at(const float *a, const float *b, int n, float atol, f
 
 verdict classify_output(const char *tol_kind, const float *y_ref, const float *y_got, int n,
 						status_code tgt_status, char *detail, size_t detail_sz) {
-	static int bits_env = -1;
-	if (bits_env < 0)
-		bits_env = getenv("KAPPAI_TEST_BITS") != NULL;
-	if (bits_env && tol_kind && strcmp(tol_kind, "loose") == 0)
-		tol_kind = "bits";
 	if (tgt_status == ERR_UNSUPPORTED) {
 		snprintf(detail, detail_sz, "missing native implementation");
 		return V_SKIP;
@@ -457,7 +452,7 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 		return V_FAIL;
 	}
 
-	if (tol_kind && strcmp(tol_kind, "bits") == 0) {
+	if (!tol_kind || strcmp(tol_kind, "kv_quant") != 0) {
 		int ndiff = 0;
 		int first = -1;
 		for (int i = 0; i < n; i++) {

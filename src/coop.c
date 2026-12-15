@@ -590,6 +590,7 @@ static status_code coop_run_lanes(coop *k, coop_board *b) {
 }
 
 static void coop_release_board(coop *k, coop_board *b) {
+	(void)k;
 	for (int i = 0; i < b->n_ranges; i++) {
 		for (int layer = 0; layer < b->n_layers; layer++) {
 			xfree(b->ranges[i].stage[layer]);

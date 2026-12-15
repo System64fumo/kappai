@@ -430,7 +430,7 @@ void dequant_row_dispatch(uint32_t type, const void *src, int n_elems, float *ds
 
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
-float rmsnorm_sum_sq(const float *x, int n);
+double rmsnorm_sum_sq(const float *x, int n);
 
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,

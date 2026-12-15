@@ -286,26 +286,28 @@ static void arena_track(jinja_value *v) {
 	a->vals[a->n++] = v;
 }
 
+static jinja_value *jinja_value_alloc(jinja_value_type type) {
+	jinja_value *v = xcalloc(1, sizeof(*v));
+	v->type		   = type;
+	return v;
+}
+
 jinja_value *jinja_none(void) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_NONE;
+	jinja_value *v = jinja_value_alloc(JV_NONE);
 	arena_track(v);
 	return v;
 }
 
 jinja_value *jinja_bool(int b) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_BOOL;
+	jinja_value *v = jinja_value_alloc(JV_BOOL);
 	v->as.b		   = !!b;
 	arena_track(v);
 	return v;
 }
 
 jinja_value *jinja_int(int64_t n) {
-	jinja_value *v			 = xmalloc(sizeof(*v));
-	v->type					 = JV_INT;
-	v->as.integer.value		 = n;
-	v->as.integer.text_ready = false;
+	jinja_value *v		= jinja_value_alloc(JV_INT);
+	v->as.integer.value = n;
 	arena_track(v);
 	return v;
 }
@@ -357,8 +359,7 @@ static jinja_dict_entry *jinja_dict_find(jinja_value *d, const char *key) {
 }
 
 jinja_value *jinja_float(double n) {
-	jinja_value *v		 = xmalloc(sizeof(*v));
-	v->type				 = JV_FLOAT;
+	jinja_value *v		 = jinja_value_alloc(JV_FLOAT);
 	v->as.floating.value = n;
 	for (int precision = 1; precision <= 17; precision++) {
 		snprintf(v->as.floating.text, sizeof(v->as.floating.text), "%.*g", precision, n);
@@ -375,16 +376,14 @@ jinja_value *jinja_float(double n) {
 }
 
 jinja_value *jinja_string(const char *s) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_STRING;
+	jinja_value *v = jinja_value_alloc(JV_STRING);
 	v->as.s		   = xstrdup(s ? s : "");
 	arena_track(v);
 	return v;
 }
 
 static jinja_value *jinja_string_n(const char *s, size_t n) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_STRING;
+	jinja_value *v = jinja_value_alloc(JV_STRING);
 	v->as.s		   = xmalloc(n + 1);
 	if (n)
 		memcpy(v->as.s, s, n);
@@ -394,31 +393,20 @@ static jinja_value *jinja_string_n(const char *s, size_t n) {
 }
 
 static jinja_value *jinja_string_take(char *s) {
-	jinja_value *v = xmalloc(sizeof(*v));
-	v->type		   = JV_STRING;
+	jinja_value *v = jinja_value_alloc(JV_STRING);
 	v->as.s		   = s ? s : xstrdup("");
 	arena_track(v);
 	return v;
 }
 
 jinja_value *jinja_dict(void) {
-	jinja_value *v		= xmalloc(sizeof(*v));
-	v->type				= JV_DICT;
-	v->as.dict			= NULL;
-	v->dict_buckets		= NULL;
-	v->dict_buckets_cap = 0;
-	v->dict_n			= 0;
-	v->dict_tail		= NULL;
+	jinja_value *v = jinja_value_alloc(JV_DICT);
 	arena_track(v);
 	return v;
 }
 
 jinja_value *jinja_list(void) {
-	jinja_value *v	 = xmalloc(sizeof(*v));
-	v->type			 = JV_LIST;
-	v->as.list.items = NULL;
-	v->as.list.n	 = 0;
-	v->as.list.cap	 = 0;
+	jinja_value *v = jinja_value_alloc(JV_LIST);
 	arena_track(v);
 	return v;
 }
@@ -2930,8 +2918,7 @@ static void exec_stmt(eval_ctx *ctx, stmt_node *s, str_builder *out) {
 		return;
 	}
 	case ST_MACRO: {
-		jinja_value *mval = xmalloc(sizeof(*mval));
-		mval->type		  = JV_MACRO;
+		jinja_value *mval = jinja_value_alloc(JV_MACRO);
 		mval->as.macro	  = s;
 		arena_track(mval);
 		scope_assign(ctx->sc, s->macro_name, mval);

@@ -1331,7 +1331,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		(size_t)st->n_kv_layers * (size_t)ctx * (size_t)st->n_kv_heads * (size_t)st->head_dim * 4;
 	char line[96];
 	char sz[32];
-	char frac[24];
+	char frac[64];
 	char ctx_s[16], max_ctx_s[16];
 	editor_format_ctx(ctx, ctx_s, sizeof(ctx_s));
 	editor_format_ctx(max_ctx, max_ctx_s, sizeof(max_ctx_s));
@@ -1371,7 +1371,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		bool   over		  = base_known && assigned > base;
 		size_t avail	  = over ? 0 : (base_known ? base - assigned : 0);
 
-		char title[48];
+		char title[128];
 		char devices[96];
 		hcs_format_devices_subset(&st->sc.hcs, st->pool_devices[p], st->pool_n[p], devices,
 								  sizeof(devices));
@@ -1911,7 +1911,7 @@ static void editor_remove_hcs_device(editor_state *st) {
 		dst->experts	  = src->experts;
 		dst->has_priority = src->has_priority;
 		dst->priority	  = src->priority;
-		snprintf(dst->pins, sizeof(dst->pins), "%s", src->pins);
+		memmove(dst->pins, src->pins, sizeof(dst->pins));
 	}
 	memmove(&h->devices[idx], &h->devices[idx + 1],
 			(size_t)(h->n_devices - idx - 1) * sizeof(h->devices[0]));

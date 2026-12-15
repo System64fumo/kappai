@@ -278,7 +278,7 @@ static void iq4b_rp_rows_range(const void *w, const q8_k_block *restrict xq, flo
 					else
 						tot += sc[ib] * (s0 + s1);
 				}
-				acc[r] += f16_to_f32(dd[r]) * dx * factor * (float)tot;
+				acc[r] = fmaf((factor * f16_to_f32(dd[r])) * dx, (float)tot, acc[r]);
 			}
 		}
 		for (int r = 0; r < IQ4_XS_REPACKED_ROWS; r++) {
@@ -839,12 +839,12 @@ float softmax_masked(float *restrict scores, int n_valid) {
 	for (int i = 1; i < n_valid; i++)
 		if (scores[i] > mx)
 			mx = scores[i];
-	float sum = 0.0f;
+	double sum = 0.0;
 	for (int i = 0; i < n_valid; i++) {
 		scores[i] = num_expf(scores[i] - mx);
-		sum += scores[i];
+		sum += (double)scores[i];
 	}
-	return sum == 0.0f ? 0.0f : 1.0f / sum;
+	return sum == 0.0 ? 0.0f : (float)(1.0 / sum);
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,

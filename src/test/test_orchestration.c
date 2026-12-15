@@ -125,16 +125,33 @@ static void make_prompt(char *buf, int n) {
 
 typedef struct {
 	int32_t	 ids[128];
+	uint64_t logit_hash[128];
 	int		 n;
 	char	 text[512];
 	context *c;
 	int		 stop_after;
 } gen_capture;
 
+static uint64_t logits_hash(const float *logits, int n) {
+	uint64_t h = 1469598103934665603ULL;
+	for (int i = 0; i < n; i++) {
+		uint32_t bits;
+		memcpy(&bits, &logits[i], sizeof(bits));
+		h ^= bits;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
 static void gen_capture_cb(int32_t id, const char *piece, int pn, void *ud) {
 	gen_capture *cap = (gen_capture *)ud;
-	if (cap->n < (int)ARRAY_LEN(cap->ids))
+	if (cap->n < (int)ARRAY_LEN(cap->ids)) {
+		if (cap->c) {
+			const float *logits		= compute_logits_host_view(&cap->c->scratch);
+			cap->logit_hash[cap->n] = logits ? logits_hash(logits, cap->c->m.vocab_size) : 0;
+		}
 		cap->ids[cap->n++] = id;
+	}
 	if (pn > 0) {
 		size_t len = strlen(cap->text);
 		if (len + (size_t)pn < sizeof(cap->text)) {
@@ -986,6 +1003,87 @@ static void t_no_mmap_tensor_range_reads(void) {
 	backend_destroy(be);
 }
 
+static void t_mmap_off_two_turn_matches_mmap_on(void) {
+	config base		 = config_defaults();
+	base.device		 = "cpu0";
+	base.model		 = synth_chat_model_path;
+	base.repack		 = "all";
+	base.flash_attn	 = true;
+	base.ctx_size	 = 400;
+	base.seed		 = 7;
+	config cfg_off	 = base;
+	cfg_off.use_mmap = false;
+	config cfg_on	 = base;
+	cfg_on.use_mmap	 = true;
+
+	gguf_ctx preparsed;
+	int		 have_preparsed = loader_load_metadata(&preparsed, synth_chat_model_path) == OK;
+	if (have_preparsed)
+		cfg_off.preparsed_gguf = &preparsed;
+	context off = {0}, on = {0};
+	int		ok =
+		have_preparsed && context_init(&off, &cfg_off) == OK && context_init(&on, &cfg_on) == OK;
+	if (have_preparsed)
+		gguf_free(&preparsed);
+	if (ok) {
+		context_reset(&off);
+		context_reset(&on);
+		off.debug_forward = true;
+		on.debug_forward  = true;
+		ok				  = engine_prepare_system(&off, NULL, true) == OK &&
+							engine_prepare_system(&on, NULL, true) == OK;
+	}
+	if (ok) {
+		context_idle_prefill_start(&off);
+		context_idle_prefill_start(&on);
+	}
+	gen_capture	   cap_off = {0}, cap_on = {0};
+	sampler_params sp;
+	greedy_params(&sp);
+	int			first_tok_diff	 = -1;
+	int			first_logit_diff = -1;
+	uint64_t	diff_hash_off = 0, diff_hash_on = 0;
+	int			gen_off = 0, gen_on = 0;
+	const char *prompts[2] = {"hello there", "tell me something interesting"};
+	for (int turn = 0; ok && turn < 2; turn++) {
+		context_idle_prefill_wait(&off);
+		context_idle_prefill_wait(&on);
+		memset(&cap_off, 0, sizeof(cap_off));
+		memset(&cap_on, 0, sizeof(cap_on));
+		cap_off.c = &off;
+		cap_on.c  = &on;
+		gen_off	  = context_chat_turn(&off, "user", prompts[turn], true, 6, &sp, gen_capture_cb,
+									  &cap_off, "");
+		gen_on	  = context_chat_turn(&on, "user", prompts[turn], true, 6, &sp, gen_capture_cb,
+									  &cap_on, "");
+		if (gen_off != 6 || gen_on != 6 || cap_off.n != cap_on.n)
+			ok = 0;
+		for (int i = 0; i < cap_off.n && i < cap_on.n; i++) {
+			if (cap_off.ids[i] != cap_on.ids[i] && first_tok_diff < 0)
+				first_tok_diff = turn * 6 + i;
+			if (cap_off.logit_hash[i] != cap_on.logit_hash[i] && first_logit_diff < 0) {
+				first_logit_diff = turn * 6 + i;
+				diff_hash_off	 = cap_off.logit_hash[i];
+				diff_hash_on	 = cap_on.logit_hash[i];
+			}
+		}
+		if (turn == 0) {
+			context_idle_prefill_start(&off);
+			context_idle_prefill_start(&on);
+		}
+	}
+	ok = ok && first_tok_diff < 0 && first_logit_diff < 0;
+	char detail[192];
+	snprintf(detail, sizeof(detail),
+			 "off=%d on=%d first_tok_diff=%d first_logit_diff=%d hash_off=%016llx hash_on=%016llx",
+			 gen_off, gen_on, first_tok_diff, first_logit_diff, (unsigned long long)diff_hash_off,
+			 (unsigned long long)diff_hash_on);
+	record_result(OPFAM_ORCHESTRATION, "mmap_off_two_turn_matches_mmap_on", ok ? V_PASS : V_FAIL,
+				  detail);
+	context_free(&off);
+	context_free(&on);
+}
+
 static void t_shared_memory_roundtrip(void) {
 	backend	  *host = NULL, *dev = NULL;
 	backend	  *members[2];
@@ -1146,6 +1244,7 @@ void run_orchestration_tests(void) {
 	t_engine_exit_code_context_full();
 	t_tied_embedding_flow();
 	t_no_mmap_tensor_range_reads();
+	t_mmap_off_two_turn_matches_mmap_on();
 	t_shared_memory_roundtrip();
 	t_shared_store_cpu_prefill();
 }

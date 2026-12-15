@@ -1849,7 +1849,7 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 						  "bit-identical to the uncompacted run across all steps");
 	} else {
 		char	detail[320];
-		verdict v  = classify_output(ref_all ? "kv_quant" : "loose", y_ref, y_worst, n, s_worst,
+		verdict v  = classify_output(ref_all ? "bits" : "kv_quant", y_ref, y_worst, n, s_worst,
 									 detail, sizeof(detail));
 		int		dl = (int)strlen(detail);
 		snprintf(detail + dl, sizeof(detail) - dl, " |prefill %d +%d dec, worst pos=%d", n_prefill,
@@ -5340,6 +5340,23 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 			for (int m = 1; m <= 8; m += 7)
 				test_op_matmul_batch_repack(ref, tgt, qt, batch_shapes[sh][0], batch_shapes[sh][1],
 											m);
+		for (int m = 2; m <= 7; m++)
+			test_op_matmul_batch_repack(ref, tgt, qt, 64, 256, m);
+	}
+	static const struct {
+		uint32_t type;
+		int		 n, k, m;
+	} repack_tail_shapes[] = {
+		{GGML_TYPE_IQ4_NL, 1536, 1536, 6},	{GGML_TYPE_IQ4_NL, 1536, 1536, 17},
+		{GGML_TYPE_IQ4_NL, 1536, 6144, 17}, {GGML_TYPE_IQ4_NL, 2048, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 17},
+	};
+	for (size_t i = 0; i < sizeof(repack_tail_shapes) / sizeof(repack_tail_shapes[0]); i++) {
+		const qtype_info *qt = rs_qtype(repack_tail_shapes[i].type);
+		if (!qt)
+			continue;
+		test_op_matmul_batch_repack(ref, tgt, qt, repack_tail_shapes[i].n, repack_tail_shapes[i].k,
+									repack_tail_shapes[i].m);
 	}
 	for (int qi = 0; qi < QTYPES_N; qi++) {
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 256, 256, 2);
@@ -5433,7 +5450,13 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 			for (int m = 1; m <= 8; m += 7)
 				test_op_matmul_ffn_down_batch_quant(ref, tgt, qt, ffn_shapes[sh][0],
 													ffn_shapes[sh][1], m);
+		for (int m = 2; m <= 7; m++)
+			test_op_matmul_ffn_down_batch_quant(ref, tgt, qt, 64, 256, m);
 	}
+	if (rs_qtype(GGML_TYPE_IQ4_NL))
+		test_op_matmul_ffn_down_batch_quant(ref, tgt, rs_qtype(GGML_TYPE_IQ4_NL), 1536, 6144, 17);
+	if (rs_qtype(GGML_TYPE_Q5_K))
+		test_op_matmul_ffn_down_batch_quant(ref, tgt, rs_qtype(GGML_TYPE_Q5_K), 512, 1536, 17);
 	flush_family(OPFAM_MATMUL_FFN_DOWN);
 
 	test_op_ffn_activate(ref, tgt, 256);

@@ -1284,10 +1284,9 @@ rp_panel_group4_impl(const rp_panel_desc *d, const rp_panel_cache *c, const uint
 		q8_transpose_x4(xql, lane_x);
 		q8_transpose_x4(xqh, lane_x + 4);
 		for (int r = 0; r < 8; r += 4) {
-			int32x4_t		  sums[4];
-			const float32x4_t dw = vld1q_f32(c->d_w + (size_t)bi * 8 + r);
-			const float32x4_t mw =
-				has_m ? vld1q_f32(c->m_w + (size_t)bi * 8 + r) : vdupq_n_f32(0.0f);
+			int32x4_t	 sums[4];
+			const float *dw = c->d_w + (size_t)bi * 8 + r;
+			const float *mw = has_m ? c->m_w + (size_t)bi * 8 + r : NULL;
 			q4_dot_x4_lane_rows(c->lo + (size_t)bi * 8 + r, c->hi + (size_t)bi * 8 + r, lane_x,
 								sums);
 			for (int rr = 0; rr < 4; rr++) {
@@ -1295,10 +1294,9 @@ rp_panel_group4_impl(const rp_panel_desc *d, const rp_panel_cache *c, const uint
 				if (corr_scale)
 					sumi4 = vsubq_s32(sumi4, corr4);
 				if (has_m)
-					acc_row[r + rr] = vfmaq_n_f32(acc_row[r + rr], xs_vec, vgetq_lane_f32(mw, rr));
+					acc_row[r + rr] = vfmaq_n_f32(acc_row[r + rr], xs_vec, mw[rr]);
 				acc_row[r + rr] =
-					vfmaq_f32(acc_row[r + rr], vmulq_n_f32(xd_vec, vgetq_lane_f32(dw, rr)),
-							  vcvtq_f32_s32(sumi4));
+					vfmaq_f32(acc_row[r + rr], vmulq_n_f32(xd_vec, dw[rr]), vcvtq_f32_s32(sumi4));
 			}
 		}
 #else
@@ -1419,11 +1417,7 @@ static int rp_panel_matmul(const rp_panel_desc *d, const void *w, const uint8_t 
 	static _Thread_local rp_panel_cache cache = {0};
 	size_t bpb = 2 * 8 * sizeof(int8x16_t) + 8 * sizeof(float) + (d->has_m ? 8 * sizeof(float) : 0);
 	int	   chunk = bpr;
-	if ((size_t)bpr * bpb > L1D_SIZE_BYTES * 3 / 4) {
-		chunk = (int)((L1D_SIZE_BYTES / 2) / bpb);
-		if (chunk < 8)
-			chunk = MIN(8, bpr);
-	}
+	(void)bpb;
 	if (!rp_panel_cache_reserve(&cache, chunk))
 		return 0;
 	const size_t   row_stride = (size_t)bpr * d->native_bytes;
@@ -2146,9 +2140,9 @@ void matmul_q4_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 
 					const int32x4_t	  sumi4	 = q4_dot_x4_sumi4(lo, hi, xq_lo, xq_hi);
 					const float32x4_t sumi_f = vcvtq_f32_s32(sumi4);
-					const float32x4_t scaled = vmulq_n_f32(vmulq_f32(xd_vec, sumi_f), d_w);
+					const float32x4_t dwv	 = vmulq_n_f32(xd_vec, d_w);
 
-					acc_row[r] = vaddq_f32(acc_row[r], scaled);
+					acc_row[r] = vfmaq_f32(acc_row[r], dwv, sumi_f);
 				}
 			}
 
@@ -5253,9 +5247,9 @@ iq4b_rp_group4_impl(const iq4_xs_rp_cache *c, const q8_k_block *xq, size_t xq_st
 		}
 		const float32x4_t xd_vec = vld1q_f32(xd);
 		for (int r = 0; r < 8; r++) {
-			float32x4_t dx = vmulq_n_f32(xd_vec, c->d_w[(size_t)bi * 8 + r]);
-			dx			   = vmulq_n_f32(dx, factor);
-			acc_row[r]	   = vaddq_f32(acc_row[r], vmulq_f32(dx, vcvtq_f32_s32(iacc[r])));
+			float		fd = factor * c->d_w[(size_t)bi * 8 + r];
+			float32x4_t dx = vmulq_n_f32(xd_vec, fd);
+			acc_row[r]	   = vfmaq_f32(acc_row[r], dx, vcvtq_f32_s32(iacc[r]));
 		}
 	}
 	store_acc_row_mr_nr(acc_row, y, y_stride, 0, 0, 4, add);
@@ -5325,7 +5319,8 @@ iq4b_rp_rows_range_impl(const void *w, const q8_k_block *restrict xq, float *res
 											sc[ib]);
 					}
 				}
-				acc[r] += f16_to_f32(dp[r]) * dx * factor * (float)vaddvq_s32(tot_v);
+				float d = f16_to_f32(dp[r]);
+				acc[r]	= fmaf((factor * d) * dx, (float)vaddvq_s32(tot_v), acc[r]);
 			}
 		}
 		for (int r = 0; r < IQ4_XS_REPACKED_ROWS; r++) {
@@ -6177,10 +6172,6 @@ static void native_x_release(void *p, int owned) {
 		g_native_x_busy = 0;
 }
 
-static float native_reduce_f32x4(float32x4_t a, float32x4_t b) {
-	return vaddvq_f32(vaddq_f32(a, b));
-}
-
 static void native_convert_f16(const float *x, uint16_t *hi, uint16_t *lo, int k) {
 	int j = 0;
 	for (; j + 4 <= k; j += 4) {
@@ -6221,90 +6212,6 @@ static void native_convert_bf16(const float *x, uint16_t *hi, uint16_t *lo, int 
 		uint32_t hbits = (uint32_t)h << 16;
 		memcpy(&hf, &hbits, sizeof(hf));
 		lo[j] = native_bf16_round(v - hf);
-	}
-}
-
-static void native_dot_f16_rows(const uint16_t *hi, const uint16_t *lo, const uint16_t *Wb,
-								int row0, int rows, int k, float *out) {
-	float32x4_t		a[4][2];
-	const uint16_t *p[4];
-	for (int r = 0; r < 4; r++) {
-		p[r]	= Wb + (size_t)(row0 + (r < rows ? r : rows - 1)) * k;
-		a[r][0] = vdupq_n_f32(0.0f);
-		a[r][1] = vdupq_n_f32(0.0f);
-	}
-	int j = 0;
-	for (; j + 16 <= k; j += 16) {
-		const uint16x8_t x0h = vld1q_u16(hi + j);
-		const uint16x8_t x1h = vld1q_u16(hi + j + 8);
-		const uint16x8_t x0l = vld1q_u16(lo + j);
-		const uint16x8_t x1l = vld1q_u16(lo + j + 8);
-		for (int r = 0; r < rows; r++) {
-			__builtin_prefetch(p[r] + j + 128, 0, 2);
-			const uint16x8_t w0 = vld1q_u16(p[r] + j);
-			const uint16x8_t w1 = vld1q_u16(p[r] + j + 8);
-			a[r][0]				= a64_fmlalq_f32(a[r][0], x0h, w0);
-			a[r][0]				= a64_fmlalq_f32(a[r][0], x0l, w0);
-			a[r][1]				= a64_fmlalq_f32(a[r][1], x1h, w1);
-			a[r][1]				= a64_fmlalq_f32(a[r][1], x1l, w1);
-		}
-	}
-	for (; j + 8 <= k; j += 8) {
-		const uint16x8_t x0h = vld1q_u16(hi + j);
-		const uint16x8_t x0l = vld1q_u16(lo + j);
-		for (int r = 0; r < rows; r++) {
-			const uint16x8_t w0 = vld1q_u16(p[r] + j);
-			a[r][0]				= a64_fmlalq_f32(a[r][0], x0h, w0);
-			a[r][0]				= a64_fmlalq_f32(a[r][0], x0l, w0);
-		}
-	}
-	for (int r = 0; r < rows; r++) {
-		float sum = native_reduce_f32x4(a[r][0], a[r][1]);
-		for (int jj = j; jj < k; jj++)
-			sum = fmaf(f16_to_f32(hi[jj]) + f16_to_f32(lo[jj]), f16_to_f32(p[r][jj]), sum);
-		out[r] = sum;
-	}
-}
-
-static void native_dot_bf16_rows(const uint16_t *hi, const uint16_t *lo, const uint16_t *Wb,
-								 int row0, int rows, int k, float *out) {
-	float32x4_t		a[4][2];
-	const uint16_t *p[4];
-	for (int r = 0; r < 4; r++) {
-		p[r]	= Wb + (size_t)(row0 + (r < rows ? r : rows - 1)) * k;
-		a[r][0] = vdupq_n_f32(0.0f);
-		a[r][1] = vdupq_n_f32(0.0f);
-	}
-	int j = 0;
-	for (; j + 16 <= k; j += 16) {
-		const uint16x8_t x0h = vld1q_u16(hi + j);
-		const uint16x8_t x1h = vld1q_u16(hi + j + 8);
-		const uint16x8_t x0l = vld1q_u16(lo + j);
-		const uint16x8_t x1l = vld1q_u16(lo + j + 8);
-		for (int r = 0; r < rows; r++) {
-			__builtin_prefetch(p[r] + j + 128, 0, 2);
-			const uint16x8_t w0 = vld1q_u16(p[r] + j);
-			const uint16x8_t w1 = vld1q_u16(p[r] + j + 8);
-			a[r][0]				= a64_bfdotq_f32(a[r][0], x0h, w0);
-			a[r][0]				= a64_bfdotq_f32(a[r][0], x0l, w0);
-			a[r][1]				= a64_bfdotq_f32(a[r][1], x1h, w1);
-			a[r][1]				= a64_bfdotq_f32(a[r][1], x1l, w1);
-		}
-	}
-	for (; j + 8 <= k; j += 8) {
-		const uint16x8_t x0h = vld1q_u16(hi + j);
-		const uint16x8_t x0l = vld1q_u16(lo + j);
-		for (int r = 0; r < rows; r++) {
-			const uint16x8_t w0 = vld1q_u16(p[r] + j);
-			a[r][0]				= a64_bfdotq_f32(a[r][0], x0h, w0);
-			a[r][0]				= a64_bfdotq_f32(a[r][0], x0l, w0);
-		}
-	}
-	for (int r = 0; r < rows; r++) {
-		float sum = native_reduce_f32x4(a[r][0], a[r][1]);
-		for (int jj = j; jj < k; jj++)
-			sum = fmaf(bf16_to_f32(hi[jj]) + bf16_to_f32(lo[jj]), bf16_to_f32(p[r][jj]), sum);
-		out[r] = sum;
 	}
 }
 
@@ -6476,54 +6383,11 @@ DEFINE_DENSE_NATIVE_BATCH(dense_f16_batch_native, matmul_f16_f32, native_convert
 DEFINE_DENSE_NATIVE_BATCH(dense_bf16_batch_native, matmul_bf16_f32, native_convert_bf16,
 						  a64_bfdotq_f32, bf16_to_f32)
 
-static void a64_dense_f16_m1(const void *w, const float *x, float *y, int n, int k) {
-	int		  owned;
-	uint16_t *xb = native_x_acquire((size_t)k * 2, &owned);
-	if (!xb) {
-		const uint16_t *Wf = w;
-		for (int i = 0; i < n; i++) {
-			float sum = 0.0f;
-			for (int j = 0; j < k; j++)
-				sum = fmaf(x[j], f16_to_f32(Wf[(size_t)i * k + j]), sum);
-			y[i] = sum;
-		}
-		return;
-	}
-	native_convert_f16(x, xb, xb + k, k);
-	const uint16_t *Wb = w;
-	for (int i = 0; i < n; i += 4)
-		native_dot_f16_rows(xb, xb + k, Wb, i, MIN(4, n - i), k, y + i);
-	native_x_release(xb, owned);
-}
-
-static void a64_dense_bf16_m1(const void *w, const float *x, float *y, int n, int k) {
-	int		  owned;
-	uint16_t *xb = native_x_acquire((size_t)k * 2, &owned);
-	if (!xb) {
-		const uint16_t *Wf = w;
-		for (int i = 0; i < n; i++) {
-			float sum = 0.0f;
-			for (int j = 0; j < k; j++)
-				sum = fmaf(x[j], bf16_to_f32(Wf[(size_t)i * k + j]), sum);
-			y[i] = sum;
-		}
-		return;
-	}
-	native_convert_bf16(x, xb, xb + k, k);
-	const uint16_t *Wb = w;
-	for (int i = 0; i < n; i += 4)
-		native_dot_bf16_rows(xb, xb + k, Wb, i, MIN(4, n - i), k, y + i);
-	native_x_release(xb, owned);
-}
 MK_A64_MATMUL_F16(matmul_f16_f32_neon, neon_dot16_finish_f16, dot16_f16)
 
 void matmul_f16_f32(const void *restrict w, const float *restrict x, float *restrict y, int n,
 					int k) {
-	const cpu_features *f = cpu_features_get();
-	if (f->fp16 && f->fp16fml)
-		a64_dense_f16_m1(w, x, y, n, k);
-	else
-		matmul_f16_f32_neon(w, x, y, n, k);
+	matmul_f16_f32_neon(w, x, y, n, k);
 }
 
 void matmul_f16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y, int n,
@@ -6742,181 +6606,67 @@ static inline float f32_identity(float v) {
 		*(w0)		  = vreinterpretq_f32_u32(vshll_n_u16(b_, 16));                                \
 	} while (0)
 
-#define DEFINE_DENSE_DOT_BATCH(fn, single, warg, wtype, load4, to_f32)                             \
+#define DEFINE_DENSE_DOT_BATCH(fn, single, warg, wtype, load4, to_f32, finish)                     \
 	static void fn(warg w, const float *restrict x, float *restrict y, int n, int k, int m,        \
 				   int x_row_stride, int y_row_stride) {                                           \
 		const wtype *Wb = w;                                                                       \
-		if (m < DENSE_DOT_TILE || (k & 7) != 0) {                                                  \
-			for (int t = 0; t < m; t++)                                                            \
-				single(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);       \
-			return;                                                                                \
-		}                                                                                          \
-		const size_t l1		= L1D_SIZE_BYTES;                                                      \
-		int			 k_tile = l1 ? (int)((l1 / 2) / (DENSE_DOT_TILE * sizeof(float))) : 512;       \
-		k_tile &= ~7;                                                                              \
-		if (k_tile < 64)                                                                           \
-			k_tile = 64;                                                                           \
-		if (k_tile > k)                                                                            \
-			k_tile = k;                                                                            \
-		int	   xt_owned;                                                                           \
-		float *xt = dense_xt_acquire((size_t)DENSE_DOT_TILE * k_tile, &xt_owned);                  \
-		if (!xt) {                                                                                 \
+		if (m < DENSE_DOT_TILE) {                                                                  \
 			for (int t = 0; t < m; t++)                                                            \
 				single(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);       \
 			return;                                                                                \
 		}                                                                                          \
 		for (int tb = 0; tb < m; tb += DENSE_DOT_TILE) {                                           \
 			int tc = MIN(DENSE_DOT_TILE, m - tb);                                                  \
-			for (int kb = 0; kb < k; kb += k_tile) {                                               \
-				int kc = MIN(k_tile, k - kb);                                                      \
-				for (int t = 0; t < DENSE_DOT_TILE; t++)                                           \
-					for (int jj = 0; jj < kc; jj++)                                                \
-						xt[(size_t)t * k_tile + jj] =                                              \
-							t < tc ? x[(size_t)(tb + t) * x_row_stride + kb + jj] : 0.0f;          \
-				for (int ib = 0; ib + DENSE_DOT_ROWS <= n; ib += DENSE_DOT_ROWS) {                 \
-					const wtype *r0	  = Wb + (size_t)(ib + 0) * k;                                 \
-					const wtype *r1	  = Wb + (size_t)(ib + 1) * k;                                 \
-					float32x4_t	 a00a = vdupq_n_f32(0.0f), a00b = a00a;                            \
-					float32x4_t	 a01a = a00a, a01b = a00a;                                         \
-					float32x4_t	 a10a = a00a, a10b = a00a;                                         \
-					float32x4_t	 a11a = a00a, a11b = a00a;                                         \
-					float32x4_t	 a20a = a00a, a20b = a00a;                                         \
-					float32x4_t	 a21a = a00a, a21b = a00a;                                         \
-					float32x4_t	 a30a = a00a, a30b = a00a;                                         \
-					float32x4_t	 a31a = a00a, a31b = a00a;                                         \
-					int			 j = 0;                                                            \
-					for (; j + 8 <= kc; j += 8) {                                                  \
-						if ((j & 15) == 0) {                                                       \
-							PREFETCH(r0 + kb + j + PF_ELEMS(128));                                 \
-							PREFETCH(r1 + kb + j + PF_ELEMS(128));                                 \
-						}                                                                          \
-						float32x4_t wv;                                                            \
-						float32x4_t x0 = vld1q_f32(xt + (size_t)0 * k_tile + j);                   \
-						float32x4_t x1 = vld1q_f32(xt + (size_t)1 * k_tile + j);                   \
-						float32x4_t x2 = vld1q_f32(xt + (size_t)2 * k_tile + j);                   \
-						float32x4_t x3 = vld1q_f32(xt + (size_t)3 * k_tile + j);                   \
-						load4(r0 + kb + j, &wv);                                                   \
-						a00a = vfmaq_f32(a00a, wv, x0);                                            \
-						a10a = vfmaq_f32(a10a, wv, x1);                                            \
-						a20a = vfmaq_f32(a20a, wv, x2);                                            \
-						a30a = vfmaq_f32(a30a, wv, x3);                                            \
-						load4(r1 + kb + j, &wv);                                                   \
-						a01a = vfmaq_f32(a01a, wv, x0);                                            \
-						a11a = vfmaq_f32(a11a, wv, x1);                                            \
-						a21a = vfmaq_f32(a21a, wv, x2);                                            \
-						a31a = vfmaq_f32(a31a, wv, x3);                                            \
-						x0	 = vld1q_f32(xt + (size_t)0 * k_tile + j + 4);                         \
-						x1	 = vld1q_f32(xt + (size_t)1 * k_tile + j + 4);                         \
-						x2	 = vld1q_f32(xt + (size_t)2 * k_tile + j + 4);                         \
-						x3	 = vld1q_f32(xt + (size_t)3 * k_tile + j + 4);                         \
-						load4(r0 + kb + j + 4, &wv);                                               \
-						a00b = vfmaq_f32(a00b, wv, x0);                                            \
-						a10b = vfmaq_f32(a10b, wv, x1);                                            \
-						a20b = vfmaq_f32(a20b, wv, x2);                                            \
-						a30b = vfmaq_f32(a30b, wv, x3);                                            \
-						load4(r1 + kb + j + 4, &wv);                                               \
-						a01b = vfmaq_f32(a01b, wv, x0);                                            \
-						a11b = vfmaq_f32(a11b, wv, x1);                                            \
-						a21b = vfmaq_f32(a21b, wv, x2);                                            \
-						a31b = vfmaq_f32(a31b, wv, x3);                                            \
+			int ib = 0;                                                                            \
+			for (; ib + DENSE_DOT_ROWS <= n; ib += DENSE_DOT_ROWS) {                               \
+				const wtype *rows[DENSE_DOT_ROWS];                                                 \
+				for (int r = 0; r < DENSE_DOT_ROWS; r++)                                           \
+					rows[r] = Wb + (size_t)(ib + r) * k;                                           \
+				float32x4_t acc[DENSE_DOT_ROWS][DENSE_DOT_TILE][4];                                \
+				for (int r = 0; r < DENSE_DOT_ROWS; r++)                                           \
+					for (int t = 0; t < DENSE_DOT_TILE; t++)                                       \
+						for (int q = 0; q < 4; q++)                                                \
+							acc[r][t][q] = vdupq_n_f32(0.0f);                                      \
+				int j = 0;                                                                         \
+				for (; j + 16 <= k; j += 16) {                                                     \
+					float32x4_t xv[DENSE_DOT_TILE][4];                                             \
+					for (int t = 0; t < tc; t++) {                                                 \
+						const float *xp = x + (size_t)(tb + t) * x_row_stride;                     \
+						for (int q = 0; q < 4; q++)                                                \
+							xv[t][q] = vld1q_f32(xp + j + (4 * q));                                \
 					}                                                                              \
-					for (; j + 4 <= kc; j += 4) {                                                  \
-						float32x4_t wv;                                                            \
-						float32x4_t x0 = vld1q_f32(xt + (size_t)0 * k_tile + j);                   \
-						float32x4_t x1 = vld1q_f32(xt + (size_t)1 * k_tile + j);                   \
-						float32x4_t x2 = vld1q_f32(xt + (size_t)2 * k_tile + j);                   \
-						float32x4_t x3 = vld1q_f32(xt + (size_t)3 * k_tile + j);                   \
-						load4(r0 + kb + j, &wv);                                                   \
-						a00a = vfmaq_f32(a00a, wv, x0);                                            \
-						a10a = vfmaq_f32(a10a, wv, x1);                                            \
-						a20a = vfmaq_f32(a20a, wv, x2);                                            \
-						a30a = vfmaq_f32(a30a, wv, x3);                                            \
-						load4(r1 + kb + j, &wv);                                                   \
-						a01a = vfmaq_f32(a01a, wv, x0);                                            \
-						a11a = vfmaq_f32(a11a, wv, x1);                                            \
-						a21a = vfmaq_f32(a21a, wv, x2);                                            \
-						a31a = vfmaq_f32(a31a, wv, x3);                                            \
-					}                                                                              \
-					if (tc > 0) {                                                                  \
-						float s0 = vaddvq_f32(a00a) + vaddvq_f32(a00b);                            \
-						float s1 = vaddvq_f32(a01a) + vaddvq_f32(a01b);                            \
-						for (int jj = j; jj < kc; jj++) {                                          \
-							s0 = fmaf(xt[(size_t)0 * k_tile + jj], to_f32(r0[kb + jj]), s0);       \
-							s1 = fmaf(xt[(size_t)0 * k_tile + jj], to_f32(r1[kb + jj]), s1);       \
-						}                                                                          \
-						float *yp = y + (size_t)(tb + 0) * y_row_stride + ib;                      \
-						if (kb == 0) {                                                             \
-							yp[0] = s0;                                                            \
-							yp[1] = s1;                                                            \
-						} else {                                                                   \
-							yp[0] += s0;                                                           \
-							yp[1] += s1;                                                           \
-						}                                                                          \
-					}                                                                              \
-					if (tc > 1) {                                                                  \
-						float s0 = vaddvq_f32(a10a) + vaddvq_f32(a10b);                            \
-						float s1 = vaddvq_f32(a11a) + vaddvq_f32(a11b);                            \
-						for (int jj = j; jj < kc; jj++) {                                          \
-							s0 = fmaf(xt[(size_t)1 * k_tile + jj], to_f32(r0[kb + jj]), s0);       \
-							s1 = fmaf(xt[(size_t)1 * k_tile + jj], to_f32(r1[kb + jj]), s1);       \
-						}                                                                          \
-						float *yp = y + (size_t)(tb + 1) * y_row_stride + ib;                      \
-						if (kb == 0) {                                                             \
-							yp[0] = s0;                                                            \
-							yp[1] = s1;                                                            \
-						} else {                                                                   \
-							yp[0] += s0;                                                           \
-							yp[1] += s1;                                                           \
-						}                                                                          \
-					}                                                                              \
-					if (tc > 2) {                                                                  \
-						float s0 = vaddvq_f32(a20a) + vaddvq_f32(a20b);                            \
-						float s1 = vaddvq_f32(a21a) + vaddvq_f32(a21b);                            \
-						for (int jj = j; jj < kc; jj++) {                                          \
-							s0 = fmaf(xt[(size_t)2 * k_tile + jj], to_f32(r0[kb + jj]), s0);       \
-							s1 = fmaf(xt[(size_t)2 * k_tile + jj], to_f32(r1[kb + jj]), s1);       \
-						}                                                                          \
-						float *yp = y + (size_t)(tb + 2) * y_row_stride + ib;                      \
-						if (kb == 0) {                                                             \
-							yp[0] = s0;                                                            \
-							yp[1] = s1;                                                            \
-						} else {                                                                   \
-							yp[0] += s0;                                                           \
-							yp[1] += s1;                                                           \
-						}                                                                          \
-					}                                                                              \
-					if (tc > 3) {                                                                  \
-						float s0 = vaddvq_f32(a30a) + vaddvq_f32(a30b);                            \
-						float s1 = vaddvq_f32(a31a) + vaddvq_f32(a31b);                            \
-						for (int jj = j; jj < kc; jj++) {                                          \
-							s0 = fmaf(xt[(size_t)3 * k_tile + jj], to_f32(r0[kb + jj]), s0);       \
-							s1 = fmaf(xt[(size_t)3 * k_tile + jj], to_f32(r1[kb + jj]), s1);       \
-						}                                                                          \
-						float *yp = y + (size_t)(tb + 3) * y_row_stride + ib;                      \
-						if (kb == 0) {                                                             \
-							yp[0] = s0;                                                            \
-							yp[1] = s1;                                                            \
-						} else {                                                                   \
-							yp[0] += s0;                                                           \
-							yp[1] += s1;                                                           \
+					for (int r = 0; r < DENSE_DOT_ROWS; r++) {                                     \
+						PREFETCH(rows[r] + j + PF_ELEMS(128));                                     \
+						for (int q = 0; q < 4; q++) {                                              \
+							float32x4_t wv;                                                        \
+							load4(rows[r] + j + (4 * q), &wv);                                     \
+							for (int t = 0; t < tc; t++)                                           \
+								acc[r][t][q] = vfmaq_f32(acc[r][t][q], wv, xv[t][q]);              \
 						}                                                                          \
 					}                                                                              \
 				}                                                                                  \
+				for (int t = 0; t < tc; t++) {                                                     \
+					const float *xp = x + (size_t)(tb + t) * x_row_stride;                         \
+					for (int r = 0; r < DENSE_DOT_ROWS; r++) {                                     \
+						y[(size_t)(tb + t) * y_row_stride + ib + r] =                              \
+							finish(acc[r][t][0], acc[r][t][1], acc[r][t][2], acc[r][t][3], xp,     \
+								   rows[r], j, k);                                                 \
+					}                                                                              \
+				}                                                                                  \
 			}                                                                                      \
-			for (int it = n & ~(DENSE_DOT_ROWS - 1); it < n; it++)                                 \
+			for (; ib < n; ib++)                                                                   \
 				for (int t = 0; t < tc; t++)                                                       \
-					single(Wb + (size_t)it * k, x + (size_t)(tb + t) * x_row_stride,               \
-						   y + (size_t)(tb + t) * y_row_stride + it, 1, k);                        \
+					single(Wb + (size_t)ib * k, x + (size_t)(tb + t) * x_row_stride,               \
+						   y + (size_t)(tb + t) * y_row_stride + ib, 1, k);                        \
 		}                                                                                          \
-		dense_xt_release(xt, xt_owned);                                                            \
 	}
 
 DEFINE_DENSE_DOT_BATCH(dense_f16_batch_generic, matmul_f16_f32, const void *restrict, uint16_t,
-					   DENSE_LOAD4_F16, f16_to_f32)
+					   DENSE_LOAD4_F16, f16_to_f32, neon_dot16_finish_f16)
 DEFINE_DENSE_DOT_BATCH(dense_bf16_batch_generic, matmul_bf16_f32, const void *restrict, uint16_t,
-					   DENSE_LOAD4_BF16, bf16_to_f32)
+					   DENSE_LOAD4_BF16, bf16_to_f32, neon_dot16_finish_bf16)
 DEFINE_DENSE_DOT_BATCH(dense_f32_batch_generic, matmul_f32_f32, const float *restrict, float,
-					   DENSE_LOAD4_F32, f32_identity)
+					   DENSE_LOAD4_F32, f32_identity, neon_dot16_finish)
 void matmul_bf16_f32_neon(const void *restrict w, const float *restrict x, float *restrict y, int n,
 						  int k) {
 	const uint16_t *Wb = w;
@@ -7007,11 +6757,7 @@ void matmul_bf16_f32_neon(const void *restrict w, const float *restrict x, float
 }
 void matmul_bf16_f32(const void *restrict w, const float *restrict x, float *restrict y, int n,
 					 int k) {
-	const cpu_features *f = cpu_features_get();
-	if (f->bf16)
-		a64_dense_bf16_m1(w, x, y, n, k);
-	else
-		matmul_bf16_f32_neon(w, x, y, n, k);
+	matmul_bf16_f32_neon(w, x, y, n, k);
 }
 
 #define F32_ROW_PREFETCH_FLOATS 128
@@ -7090,21 +6836,13 @@ void matmul_f32_f32(const float *restrict w, const float *restrict x, float *res
 void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
 								   float *restrict y, int n, int k, int m, int x_row_stride,
 								   int y_row_stride) {
-	const cpu_features *f = cpu_features_get();
-	if (f->fp16 && f->fp16fml)
-		dense_f16_batch_native(w, x, y, n, k, m, x_row_stride, y_row_stride);
-	else
-		dense_f16_batch_generic(w, x, y, n, k, m, x_row_stride, y_row_stride);
+	dense_f16_batch_generic(w, x, y, n, k, m, x_row_stride, y_row_stride);
 }
 
 void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
 									float *restrict y, int n, int k, int m, int x_row_stride,
 									int y_row_stride) {
-	const cpu_features *f = cpu_features_get();
-	if (f->bf16)
-		dense_bf16_batch_native(w, x, y, n, k, m, x_row_stride, y_row_stride);
-	else
-		dense_bf16_batch_generic(w, x, y, n, k, m, x_row_stride, y_row_stride);
+	dense_bf16_batch_generic(w, x, y, n, k, m, x_row_stride, y_row_stride);
 }
 
 void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
@@ -7224,7 +6962,7 @@ float softmax_masked(float *restrict scores, int n_valid) {
 			mx = scores[i];
 
 	float32x4_t mx_vec = vdupq_n_f32(mx);
-	float		sum	   = 0.0f;
+	double		sum	   = 0.0;
 	i				   = 0;
 	for (; i + 16 <= n_valid; i += 16) {
 		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
@@ -7232,18 +6970,18 @@ float softmax_masked(float *restrict scores, int n_valid) {
 		vst1q_f32(scores + i + 8, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 8), mx_vec)));
 		vst1q_f32(scores + i + 12, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 12), mx_vec)));
 		for (int j = 0; j < 16; j++)
-			sum += scores[i + j];
+			sum += (double)scores[i + j];
 	}
 	for (; i + 4 <= n_valid; i += 4) {
 		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
 		for (int j = 0; j < 4; j++)
-			sum += scores[i + j];
+			sum += (double)scores[i + j];
 	}
 	for (; i < n_valid; i++) {
 		scores[i] = num_expf(scores[i] - mx);
-		sum += scores[i];
+		sum += (double)scores[i];
 	}
-	return sum == 0.0f ? 0.0f : 1.0f / sum;
+	return sum == 0.0 ? 0.0f : (float)(1.0 / sum);
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,
@@ -7828,8 +7566,7 @@ static void matmul_qk_repacked_i8mm(const qk_repacked_layout *l, const void *w,
 					memcpy(bsum[c], xrow[c][bi].bsums, sizeof(bsum[c]));
 				}
 
-				const uint8_t *dblk = group + (size_t)bi * l->group_bytes;
-				int32x4_t	   iacc[4][2], minacc[4][2];
+				int32x4_t iacc[4][2], minacc[4][2];
 				for (int p = 0; p < 4; p++)
 					for (int cp = 0; cp < 2; cp++) {
 						iacc[p][cp]	  = vdupq_n_s32(0);

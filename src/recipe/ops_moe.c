@@ -601,6 +601,8 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 	float_buf_ensure(&bs->moe_gather_x, (size_t)n_rows * dim);
 	float_buf_ensure(&bs->moe_exp_act, (size_t)n_rows * I);
 	float_buf_ensure(&bs->moe_exp_y, (size_t)n_rows * dim);
+	float *slot_out = float_buf_ensure(&ctx->s->moe.all_outs, (size_t)n_rows * K * dim);
+	memset(slot_out, 0, (size_t)n_rows * K * dim * sizeof(float));
 
 	for (int i = 0; i < n_union; i++) {
 		int				 u	  = bs->moe_union_order[i];
@@ -648,7 +650,7 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 		for (int c = 0; c < cnt; c++) {
 			float		 w = bs->moe_router_w[(size_t)rows[c] * K + kidx[c]];
 			const float *y = Y + (size_t)c * dim;
-			float		*o = out + (size_t)rows[c] * dim;
+			float		*o = slot_out + ((size_t)rows[c] * K + kidx[c]) * dim;
 			if (ds == 1.0f) {
 				for (int d = 0; d < dim; d++)
 					o[d] += w * y[d];
@@ -656,6 +658,14 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 				for (int d = 0; d < dim; d++)
 					o[d] += w * (ds * y[d]);
 			}
+		}
+	}
+	for (int row = 0; row < n_rows; row++) {
+		float *o = out + (size_t)row * dim;
+		for (int k = 0; k < K; k++) {
+			const float *e = slot_out + ((size_t)row * K + k) * dim;
+			for (int d = 0; d < dim; d++)
+				o[d] += e[d];
 		}
 	}
 	return OK;

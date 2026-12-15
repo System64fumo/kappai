@@ -27,62 +27,95 @@ static inline float num_bits_f32(uint32_t u) {
 }
 
 static inline float num_exp_poly(float r) {
-	float t	 = 1.0f / 5040.0f;
-	t		 = fmaf(r, t, 1.0f / 720.0f);
-	t		 = fmaf(r, t, 1.0f / 120.0f);
-	t		 = fmaf(r, t, 1.0f / 24.0f);
-	t		 = fmaf(r, t, 1.0f / 6.0f);
-	t		 = fmaf(r, t, 0.5f);
-	float r2 = r * r;
-	return fmaf(r2, t, r);
-}
-
-static inline float num_exp_split(float x, float *pow2n) {
-	float xc = fminf(fmaxf(x, -NUM_EXP_LIMIT), NUM_EXP_LIMIT);
-	float n	 = rintf(xc * NUM_INV_LN2);
-	float r	 = fmaf(-n, NUM_LN2_HI, xc);
-	r		 = fmaf(-n, NUM_LN2_LO, r);
-	*pow2n	 = num_bits_f32((uint32_t)((int32_t)n + 127) << 23);
-	return num_exp_poly(r);
+	const float c0 = 0x1.ffffecp-1f;
+	const float c1 = 0x1.fffdb6p-2f;
+	const float c2 = 0x1.555e66p-3f;
+	const float c3 = 0x1.573e2ep-5f;
+	const float c4 = 0x1.0e4020p-7f;
+	float		u  = r * r;
+	float		p  = fmaf(c2, r, c1);
+	float		q  = fmaf(c4, r, c3);
+	p			   = fmaf(q, u, p);
+	return fmaf(p, u, c0 * r);
 }
 
 static inline float num_expf(float x) {
-	float pow2n;
-	float em1 = num_exp_split(x, &pow2n);
-	return fmaf(pow2n, em1, pow2n);
+	const float r = 0x1.8p23f;
+	float		z = fmaf(x, 0x1.715476p+0f, r);
+	float		n = z - r;
+	float		b = fmaf(-n, 0x1.62e4p-1f, x);
+	b			  = fmaf(-n, 0x1.7f7d1cp-20f, b);
+	uint32_t e	  = num_f32_bits(z) << 23;
+	float	 k	  = num_bits_f32(e + num_f32_bits(1.0f));
+	if (fabsf(n) <= 126.0f)
+		return fmaf(k, num_exp_poly(b), k);
+	uint32_t d	= (n <= 0.0f) ? 0x82000000u : 0u;
+	float	 s1 = num_bits_f32(d + 0x7f000000u);
+	float	 s2 = num_bits_f32(e - d);
+	float	 j	= num_exp_poly(b);
+	if (fabsf(n) > 192.0f)
+		return s1 * s1;
+	return fmaf(s2, j, s2) * s1;
 }
 
 static inline float num_expm1f(float x) {
-	float pow2n;
-	float em1 = num_exp_split(x, &pow2n);
-	return fmaf(pow2n, em1, pow2n - 1.0f);
+	return expm1f(x);
 }
 
 static inline float num_tanhf(float x) {
-	float a	  = fminf(fabsf(x), NUM_TANH_LIMIT);
-	float em1 = num_expm1f(a + a);
-	float t	  = em1 / (em1 + 2.0f);
-	return copysignf(t, x);
+	return tanhf(x);
 }
 
 static inline float num_sigmoidf(float x) {
-	float e = num_expf(-fabsf(x));
-	return (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+	return 1.0f / (1.0f + expf(-x));
 }
 
 static inline float num_silu(float x) {
 	return x / (1.0f + num_expf(-x));
 }
 
+extern float		   num_gelu_table[1u << 16];
+static inline uint16_t num_f32_to_f16(float f);
+
 static inline float num_gelu_tanh(float x) {
-	float x2	= x * x;
-	float inner = (x * fmaf(x2, 0.044715f, 1.0f)) * 0.7978845608028654f;
-	return (x * 0.5f) * (1.0f + num_tanhf(inner));
+	if (x <= -10.0f)
+		return 0.0f;
+	if (x >= 10.0f)
+		return x;
+	return num_gelu_table[num_f32_to_f16(x)];
 }
 
-static inline float num_rms_scale(float sum_sq, int n, float eps) {
-	float v = sum_sq / (float)n + eps;
+static inline float num_rms_scale(double sum_sq, int n, float eps) {
+	float mean = (float)(sum_sq / (double)n);
+	float v	   = mean + eps;
 	return v > 0.0f ? 1.0f / sqrtf(v) : 0.0f;
+}
+
+static inline float num_f16_to_f32(uint16_t h) {
+	uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+	uint32_t exp  = (h >> 10) & 0x1Fu;
+	uint32_t mant = h & 0x3FFu;
+	uint32_t bits;
+	if (exp == 0) {
+		if (mant == 0) {
+			bits = sign;
+		} else {
+			int e = -14;
+			while ((mant & 0x400u) == 0) {
+				mant <<= 1;
+				e--;
+			}
+			mant &= 0x3FFu;
+			bits = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+		}
+	} else if (exp == 31) {
+		bits = sign | 0x7F800000u | (mant << 13);
+	} else {
+		bits = sign | ((exp + 112u) << 23) | (mant << 13);
+	}
+	float f;
+	memcpy(&f, &bits, sizeof(f));
+	return f;
 }
 
 static inline uint16_t num_f32_to_f16(float f) {

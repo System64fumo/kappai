@@ -1971,7 +1971,7 @@ void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h) {
 	float M = -INFINITY;
 	float S = 0.0f;
 	memset(VKQ_latent, 0, (size_t)a->kv_lora * sizeof(float));
-	for (int t = 0; t < a->n_pos; t++) {
+	for (uint32_t t = 0; t < a->n_pos; t++) {
 		const float *latent	  = a->layer_c + ((size_t)t * a->total_dim);
 		const float *k_pe_rot = a->k_pe_rot_all + ((size_t)t * a->qk_rope);
 
@@ -2074,17 +2074,17 @@ void cpu_mla_abs_head(const cpu_mla_abs_args *a, int h, float *sc, float *lat) {
 	const int	 R	= a->kv_lora;
 	const float *qa = a->q_abs + (size_t)h * R;
 	float		 mx = -INFINITY;
-	for (int t = 0; t < a->n_pos; t++) {
+	for (uint32_t t = 0; t < a->n_pos; t++) {
 		sc[t] = dot_f32(qa, a->cache + (size_t)t * R, R) * a->scale;
 		mx	  = fmaxf(mx, sc[t]);
 	}
 	float sum = 0.0f;
-	for (int t = 0; t < a->n_pos; t++) {
+	for (uint32_t t = 0; t < a->n_pos; t++) {
 		sc[t] = num_expf(sc[t] - mx);
 		sum += sc[t];
 	}
 	memset(lat, 0, (size_t)R * sizeof(float));
-	for (int t = 0; t < a->n_pos; t++) {
+	for (uint32_t t = 0; t < a->n_pos; t++) {
 		const float *kv = a->cache + (size_t)t * R;
 		float		 p	= sc[t] / sum;
 		for (int r = 0; r < R; r++)
@@ -2096,21 +2096,23 @@ void cpu_mla_abs_head(const cpu_mla_abs_args *a, int h, float *sc, float *lat) {
 		o[d] = dot_f32(vb + (size_t)d * R, lat, R);
 }
 
-float rmsnorm_sum_sq(const float *x, int n) {
-	float lane[NUM_RMS_LANES];
-	int	  used = n < NUM_RMS_LANES ? n : NUM_RMS_LANES;
-	for (int l = 0; l < used; l++)
-		lane[l] = 0.0f;
-	int full = n - (n % NUM_RMS_LANES);
-	for (int i = 0; i < full; i += NUM_RMS_LANES)
-		for (int l = 0; l < NUM_RMS_LANES; l++)
-			lane[l] = fmaf(x[i + l], x[i + l], lane[l]);
-	for (int l = 0; full + l < n; l++)
-		lane[l] = fmaf(x[full + l], x[full + l], lane[l]);
-	for (int s = NUM_RMS_LANES / 2; s > 0; s >>= 1)
-		for (int l = 0; l < s && l + s < used; l++)
-			lane[l] += lane[l + s];
-	return lane[0];
+double rmsnorm_sum_sq(const float *x, int n) {
+	double sum = 0.0;
+	for (int i = 0; i < n; i++)
+		sum += (double)(x[i] * x[i]);
+	return sum;
+}
+
+float num_gelu_table[1u << 16];
+
+__attribute__((constructor)) static void num_gelu_table_init(void) {
+	for (uint32_t i = 0; i < (1u << 16); i++) {
+		float x = num_f16_to_f32((uint16_t)i);
+		float y =
+			0.5f * x *
+			(1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
+		num_gelu_table[i] = num_f16_to_f32(num_f32_to_f16(y));
+	}
 }
 
 status_code cpu_rmsnorm(backend *self, const buffer *x, const buffer *w, buffer *y, int n,
@@ -2706,7 +2708,7 @@ status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 			return grow_st;
 	}
 
-	if (!config_valid || p->rope_cs.cs_rows <= pos) {
+	if (!config_valid || p->rope_cs.cs_rows <= (uint32_t)pos) {
 		for (int row = config_valid ? p->rope_cs.cs_rows : 0; row <= pos; row++)
 			rope_cs_fill(p->rope_cs.cs + (size_t)row * row_elems, half, row, theta_scale,
 						 freq_factors);
@@ -2876,17 +2878,42 @@ static void cpu_matmul_run_packing(const cpu_matmul_job *j, const void *W_sub, f
 static void cpu_matmul_run_qonly(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
 								 int n_sub, int begin);
 static void cpu_matmul_run_f32(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-							   int begin);
+							   int begin) {
+	(void)begin;
+	matmul_f32_f32_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
 static void cpu_matmul_run_f32_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										int n_sub, int begin);
+										int n_sub, int begin) {
+	(void)begin;
+	matmul_f32_f32_repacked_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k,
+								  j->n);
+}
+
 static void cpu_matmul_run_f16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-							   int begin);
+							   int begin) {
+	(void)begin;
+	matmul_f16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
 static void cpu_matmul_run_f16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										int n_sub, int begin);
+										int n_sub, int begin) {
+	(void)begin;
+	matmul_f16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
 static void cpu_matmul_run_bf16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-								int begin);
+								int begin) {
+	(void)begin;
+	matmul_bf16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
 static void cpu_matmul_run_bf16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										 int n_sub, int begin);
+										 int n_sub, int begin) {
+	(void)begin;
+	matmul_bf16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
+}
+
 static void cpu_matmul_run_generic(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
 								   int n_sub, int begin);
 
@@ -2968,8 +2995,26 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 	}
 }
 
+static bool cpu_matmul_qonly_cols_single(uint32_t w_type) {
+	switch (w_type) {
+	case GGML_TYPE_IQ2_XXS:
+	case GGML_TYPE_IQ2_S:
+	case GGML_TYPE_IQ3_XXS:
+	case GGML_TYPE_IQ4_XS:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void cpu_matmul_qonly_cols(const cpu_matmul_job *j, const matmul_kernel *entry,
 								  const void *W_sub, float *y_sub, int n_sub) {
+	if (cpu_matmul_qonly_cols_single(j->w_type)) {
+		for (int t = 0; t < j->m; t++)
+			entry->qonly(W_sub, (const uint8_t *)j->xq + ((size_t)t * j->xq_row_stride),
+						 j->xq_row_stride_blocks, y_sub + ((size_t)t * j->n), j->n, n_sub, j->k, 1);
+		return;
+	}
 	const int block = cpu_matmul_col_block(j->xq_row_stride, j->m);
 	for (int t = 0; t < j->m; t += block) {
 		int cols = j->m - t < block ? j->m - t : block;
@@ -2988,43 +3033,6 @@ static void cpu_matmul_run_qonly(const cpu_matmul_job *j, const void *W_sub, flo
 								 int n_sub, int begin) {
 	(void)begin;
 	cpu_matmul_qonly_cols(j, j->kernel, W_sub, y_sub, n_sub);
-}
-
-static void cpu_matmul_run_f32(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-							   int begin) {
-	(void)begin;
-	matmul_f32_f32_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-}
-
-static void cpu_matmul_run_f32_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										int n_sub, int begin) {
-	(void)begin;
-	matmul_f32_f32_repacked_batch((const float *)W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k,
-								  j->n);
-}
-
-static void cpu_matmul_run_f16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-							   int begin) {
-	(void)begin;
-	matmul_f16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-}
-
-static void cpu_matmul_run_f16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										int n_sub, int begin) {
-	(void)begin;
-	matmul_f16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-}
-
-static void cpu_matmul_run_bf16(const cpu_matmul_job *j, const void *W_sub, float *y_sub, int n_sub,
-								int begin) {
-	(void)begin;
-	matmul_bf16_f32_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
-}
-
-static void cpu_matmul_run_bf16_repacked(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
-										 int n_sub, int begin) {
-	(void)begin;
-	matmul_bf16_f32_repacked_batch(W_sub, j->xf, y_sub, n_sub, j->k, j->m, j->k, j->n);
 }
 
 static void cpu_matmul_run_generic(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
@@ -3785,9 +3793,8 @@ static status_code cpu_matmul_ffn_down_impl(backend *self, const buffer *w, uint
 	float		*yf		= cpu_ptr(y);
 
 	if (q8_class) {
-		size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
-		quant_scratch_ensure(&p->qscratch, (size_t)m * stride);
-		uint8_t *xq = p->qscratch.q8_buf;
+		size_t	 stride = cpu_matmul_xq_row_stride(q8_class, k);
+		uint8_t *xq		= xmalloc_aligned((size_t)m * stride, 64);
 		if (p->pool && m >= 2 * CPU_QUANTIZE_MIN_ROWS_PER_THREAD) {
 			cpu_ffn_actq_job job = {.g			= gate_f,
 									.u			= up_f,
@@ -3806,7 +3813,9 @@ static status_code cpu_matmul_ffn_down_impl(backend *self, const buffer *w, uint
 				ffn_actq_row(g, u, xq + (size_t)i * stride, k, activation, q8_class);
 			}
 		}
-		return cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
+		status_code st = cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
+		xfree(xq);
+		return st;
 	}
 
 	status_code grow_st = cpu_buf_grow((void **)&p->residual_tmp, &p->residual_tmp_cap,
@@ -4124,13 +4133,14 @@ status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head
 	cpu_priv	*p		  = self->priv;
 	const float *cs_table = NULL;
 	if (freq_factors) {
-		int	   half		  = head_dim / 2;
-		size_t row_elems  = (size_t)half * 2;
-		size_t need_elems = (size_t)m * row_elems;
-		bool cache_valid  = p->rope_cs.batch_cs && p->rope_cs.batch_head_dim == head_dim &&
-							p->rope_cs.batch_pos_start == pos_start && p->rope_cs.batch_rows == m &&
-							p->rope_cs.batch_theta == self->rope_theta &&
-							p->rope_cs.batch_freq_factors == freq_factors;
+		int	   half		   = head_dim / 2;
+		size_t row_elems   = (size_t)half * 2;
+		size_t need_elems  = (size_t)m * row_elems;
+		bool   cache_valid = p->rope_cs.batch_cs && p->rope_cs.batch_head_dim == head_dim &&
+							 p->rope_cs.batch_pos_start == (uint32_t)pos_start &&
+							 p->rope_cs.batch_rows == (uint32_t)m &&
+							 p->rope_cs.batch_theta == self->rope_theta &&
+							 p->rope_cs.batch_freq_factors == freq_factors;
 		if ((size_t)p->rope_cs.batch_cs_cap < need_elems * sizeof(float)) {
 			status_code grow_st =
 				cpu_buf_grow((void **)&p->rope_cs.batch_cs, &p->rope_cs.batch_cs_cap,

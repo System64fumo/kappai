@@ -1180,8 +1180,8 @@ int exec_add_scale(exec_ctx *ctx, const recipe_op *add, const recipe_op *scale) 
 }
 
 int exec_matmul_residual_norm(exec_ctx *ctx, const recipe_op *mm, const recipe_op *norm) {
-	if (mm->kind != OP_MATMUL_RESIDUAL || norm->kind != OP_RMSNORM || norm->in[0] != mm->out ||
-		norm->w_idx == RECIPE_NO_WEIGHT)
+	if (ctx->rows.n_rows != 1 || mm->kind != OP_MATMUL_RESIDUAL || norm->kind != OP_RMSNORM ||
+		norm->in[0] != mm->out || norm->w_idx == RECIPE_NO_WEIGHT)
 		return 0;
 	backend		 *a	   = exec_layer_backend(ctx);
 	weight_ref	 *wref = exec_weight_ref(ctx, mm->w_idx);
