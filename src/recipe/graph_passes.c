@@ -70,6 +70,16 @@ static int graph_remove_dead_nodes(cg_graph *g) {
 	int		*stack = xmalloc((size_t)g->n_nodes * sizeof(int));
 	int		 top   = 0;
 
+	for (int v = 0; v < g->n_values; v++)
+		g->values[v].n_uses = 0;
+	for (int i = 0; i < g->n_nodes; i++) {
+		cg_node *n = &g->nodes[i];
+		if (n->kind == OP_NONE)
+			continue;
+		for (int j = 0; j < n->n_in; j++)
+			g->values[n->in[j]].n_uses++;
+	}
+
 	for (int c = 0; c < g->n_carry; c++) {
 		int producer = g->values[g->carry[c].out].producer;
 		if (producer != CG_NONE && g->nodes[producer].kind != OP_NONE && !live[producer]) {
@@ -78,7 +88,13 @@ static int graph_remove_dead_nodes(cg_graph *g) {
 		}
 	}
 	for (int i = 0; i < g->n_nodes; i++) {
-		if (g->nodes[i].kind == OP_NONE || !g->nodes[i].state_writes || live[i])
+		cg_node *n = &g->nodes[i];
+		if (n->kind == OP_NONE || live[i])
+			continue;
+		int sink = 1;
+		for (int j = 0; j < n->n_out && sink; j++)
+			sink = g->values[n->out[j]].n_uses == 0;
+		if (!n->state_writes && !sink)
 			continue;
 		live[i]		 = 1;
 		stack[top++] = i;

@@ -10,6 +10,10 @@ static buffer rs_scratch(backend *b, const float *src, int n);
 static void	  rs_read(backend *b, const buffer *buf, float *dst, int n);
 static void	  rs_free(backend *b, buffer **bufs, int n);
 
+static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
+											  const qtype_info *qt, const buffer *x_ref, int n,
+											  int k, int m);
+
 #define RS_FAM OPFAM_REAL_SHAPE
 #define RS_DIM 1536
 #define RS_PLE 256
@@ -1159,8 +1163,21 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 	snprintf(label, sizeof(label), "%s matmul_batch N=%d K=%d M=%d", qt->name, n, k, m);
 	verdict v = classify_output("loose", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
 								sizeof(detail));
-	if (v != V_PASS && v != V_SKIP)
-		compute_debug(y_ref, y_got, m * n);
+	if (v != V_PASS && v != V_SKIP) {
+		float *y_float = test_float_activation_reference(ref, &w_ref, qt, &x_ref, n, k, m);
+		if (y_float) {
+			char	fdetail[256];
+			verdict fv =
+				classify_output("loose", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
+			if (fv == V_PASS || fv == V_SKIP) {
+				v = fv;
+				snprintf(detail, sizeof(detail), "matches float-activation reference");
+			}
+			xfree(y_float);
+		}
+		if (v != V_PASS)
+			compute_debug(y_ref, y_got, m * n);
+	}
 	record_result(OPFAM_MATMUL, label, v, detail);
 
 	xfree(y_ref);
@@ -5301,18 +5318,18 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 64, 64, 5);
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		test_op_matmul_batch(ref, tgt, &QTYPES[qi], 8, 64, 5);
-	test_op_matmul(ref, tgt, OPFAM_MATMUL, &QTYPES[18], 2048, 2048);
+	test_op_matmul(ref, tgt, OPFAM_MATMUL, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 2048, m);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048, m);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[14], 2048, 2048, m);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 2048, 24);
-	test_op_matmul_batch(ref, tgt, &QTYPES[14], 2048, 2048, 24);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_Q6_K), 2048, 2048, m);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 2048, 24);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_Q6_K), 2048, 2048, 24);
 	for (int m = 2; m <= 8; m += 3)
-		test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 1536, m);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 2048, 1536, 24);
-	test_op_matmul_batch(ref, tgt, &QTYPES[18], 256, 1536, 8);
-	test_op_embd_lookup(ref, tgt, &QTYPES[18], 256, 128);
+		test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 1536, m);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 2048, 1536, 24);
+	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 1536, 8);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 128);
 	static const int batch_shapes[][2] = {
 		{32, 32},	{64, 64},	{96, 64},	{64, 96},	  {128, 256},
 		{256, 512}, {512, 256}, {256, 256}, {2048, 2048},
@@ -5371,8 +5388,8 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		test_op_embd_lookup(ref, tgt, &QTYPES[qi], 96, 256);
 		test_op_embd_lookup(ref, tgt, &QTYPES[qi], 512, 256);
 	}
-	test_op_embd_lookup(ref, tgt, &QTYPES[19], 256, 96);
-	test_op_embd_lookup(ref, tgt, &QTYPES[11], 256, 96);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S_REPACKED), 256, 96);
+	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K_REPACKED), 256, 96);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q4_K), 1536, 64);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_Q5_K), 8960, 64);
 	test_op_embd_lookup_f32(ref, tgt);

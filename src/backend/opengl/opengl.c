@@ -38,6 +38,9 @@
 #define GL_MLA_MAX_LORA 1024
 #define GL_KDA_L2_EPS 1e-6f
 #define GL_COMPUTE_BARRIER_BITS (GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT)
+#ifndef GL_CONTEXT_LOST
+#define GL_CONTEXT_LOST 0x0507
+#endif
 #define GL_ATTENTION_MAX_HEAD_DIM 512
 #define GL_MLA_MAX_QK_HEAD 512
 #define GL_MLA_MAX_KV_LORA 512
@@ -345,6 +348,15 @@ typedef struct {
 } gl_access;
 
 typedef struct {
+	gl_buf *stage;
+	gl_buf *src;
+	size_t	offset;
+	size_t	size;
+	int		write;
+	int		valid;
+} gl_staged;
+
+typedef struct {
 	int		 valid;
 	gl_buf	*src;
 	GLuint	 src_name;
@@ -396,6 +408,7 @@ struct gl_priv {
 	GLuint		  current_program;
 	gl_binding	  bound[GL_MAX_BINDINGS];
 	gl_access	  access[GL_MAX_BINDINGS];
+	gl_staged	  staged[GL_MAX_BINDINGS];
 	unsigned	  access_mask;
 	gl_access	  pending[GL_MAX_PENDING_ACCESSES];
 	int			  n_pending;
@@ -902,9 +915,11 @@ static void gl_bind_range(gl_priv *p, int binding, GLuint name, size_t offset, s
 	if (current->name == name && current->offset == offset && current->size == size)
 		return;
 	*current = (gl_binding){name, offset, size};
-	if (offset % gl_ssbo_align(p))
+	if (offset % gl_ssbo_align(p)) {
 		ERROR("gl: binding %d offset %zu violates SSBO alignment %zu (size %zu)", binding, offset,
 			  gl_ssbo_align(p), size);
+		return;
+	}
 	if (offset == 0 && size == 0)
 		glBindBufferBase(GL_SHADER_STORAGE_BUFFER, (GLuint)binding, name);
 	else
@@ -917,9 +932,131 @@ static void gl_bind_raw(gl_priv *p, int binding, GLuint name, size_t offset, siz
 	gl_bind_range(p, binding, name, offset, size, size, write);
 }
 
+static gl_buf *gl_buf_alloc_ex(gl_priv *p, size_t size, GLenum usage, const void *initial_data,
+							   bool keep_host_mirror, const tensor_desc *src_desc);
+static gl_buf *gl_scratch_pool_take(gl_priv *p, size_t size);
+static void	   gl_scratch_pool_release(gl_priv *p, gl_buf *b);
+static void	   gl_buf_sync_to_device(gl_buf *b);
+static void	   gl_finish(gl_priv *p);
+static void	   gl_barrier(gl_priv *p);
+
+static void gl_stage_flush_one(gl_priv *p, int binding) {
+	gl_staged *st = &p->staged[binding];
+	if (!st->valid)
+		return;
+	gl_buf *stage  = st->stage;
+	gl_buf *src	   = st->src;
+	size_t	offset = st->offset;
+	size_t	size   = st->size;
+	int		write  = st->write;
+	memset(st, 0, sizeof(*st));
+	if (write && stage && src) {
+		gl_finish(p);
+		void *tmp = xmalloc(size ? size : 1);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, stage->name);
+		void *ptr =
+			glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)size, GL_MAP_READ_BIT);
+		if (ptr) {
+			memcpy(tmp, ptr, size);
+			glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+		} else {
+			ERROR("gl: staging readback map(%zu bytes) failed (glErr=0x%04x)", size,
+				  (unsigned)glGetError());
+		}
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+		if (!ptr) {
+			xfree(tmp);
+			gl_scratch_pool_release(p, stage);
+			return;
+		}
+		if (src->host_mirror)
+			memcpy(src->host_mirror + offset, tmp, size);
+		if (src->name) {
+			glBindBuffer(GL_SHADER_STORAGE_BUFFER, src->name);
+			glBufferSubData(GL_SHADER_STORAGE_BUFFER, (GLintptr)offset, (GLsizeiptr)size, tmp);
+			glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+		}
+		xfree(tmp);
+		src->device_dirty = 1;
+		src->host_dirty	  = 0;
+		gl_barrier(p);
+	}
+	if (stage)
+		gl_scratch_pool_release(p, stage);
+}
+
+static void gl_stage_flush_src(gl_priv *p, gl_buf *src) {
+	for (int i = 0; i < GL_MAX_BINDINGS; i++)
+		if (p->staged[i].valid && p->staged[i].write && p->staged[i].src == src)
+			gl_stage_flush_one(p, i);
+}
+
+static void gl_stage_drop_src(gl_priv *p, gl_buf *src) {
+	for (int i = 0; i < GL_MAX_BINDINGS; i++) {
+		gl_staged *st = &p->staged[i];
+		if (st->valid && st->src == src) {
+			gl_buf *stage = st->stage;
+			memset(st, 0, sizeof(*st));
+			if (stage)
+				gl_scratch_pool_release(p, stage);
+		}
+	}
+}
+
+static void gl_stage_flush_writes(gl_priv *p) {
+	for (int i = 0; i < GL_MAX_BINDINGS; i++)
+		if (p->staged[i].valid && p->staged[i].write)
+			gl_stage_flush_one(p, i);
+}
+
 static void gl_bind_ssbo_access(int binding, const buffer *b, int write) {
-	gl_buf *gb = as_glbuf(b);
-	gl_bind_range(gb->owner, binding, gb->name, b->offset, b->offset ? b->size : 0, b->size, write);
+	gl_buf	*gb = as_glbuf(b);
+	gl_priv *p	= gb->owner;
+	gl_stage_flush_src(p, gb);
+	if (b->offset % gl_ssbo_align(p) == 0) {
+		gl_bind_range(p, binding, gb->name, b->offset, b->offset ? b->size : 0, b->size, write);
+		return;
+	}
+	gl_stage_flush_one(p, binding);
+	size_t	align = gl_ssbo_align(p);
+	size_t	need  = ALIGN_UP(b->size ? b->size : 1, align);
+	gl_buf *stage = gl_scratch_pool_take(p, need);
+	if (!stage) {
+		stage = gl_buf_alloc_ex(p, need, GL_DYNAMIC_COPY, NULL, true, NULL);
+		if (stage)
+			stage->scratch = 1;
+	}
+	if (!stage || !stage->host_mirror) {
+		ERROR("gl: could not stage unaligned slice binding %d (offset %zu, size %zu)", binding,
+			  b->offset, b->size);
+		if (stage)
+			gl_scratch_pool_release(p, stage);
+		return;
+	}
+	stage->device_dirty = 0;
+	memset(stage->host_mirror, 0, stage->size_bytes);
+	if (gb->host_mirror && !gb->device_dirty) {
+		memcpy(stage->host_mirror, gb->host_mirror + b->offset, b->size);
+	} else {
+		gl_finish(p);
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, gb->name);
+		void *ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, (GLintptr)b->offset,
+									 (GLsizeiptr)b->size, GL_MAP_READ_BIT);
+		if (ptr) {
+			memcpy(stage->host_mirror, ptr, b->size);
+			glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+		} else {
+			ERROR("gl: staging fill map(%zu bytes at %zu) failed (glErr=0x%04x)", b->size,
+				  b->offset, (unsigned)glGetError());
+		}
+		glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+	}
+	stage->host_dirty = 1;
+	gl_buf_sync_to_device(stage);
+	p->staged[binding] = (gl_staged){stage, gb, b->offset, b->size, write, 1};
+	if (write)
+		stage->device_dirty = 1;
+	gl_bind_range(p, binding, stage->name, 0, b->size, b->size, write);
 }
 
 static void gl_bind_ssbo(int binding, const buffer *b) {
@@ -1065,10 +1202,12 @@ static void gl_launch(gl_priv *p, GLuint groups_x, GLuint groups_y, GLuint group
 	p->access_mask = 0;
 	if (p->n_pending + GL_MAX_BINDINGS > GL_MAX_PENDING_ACCESSES) {
 		gl_dispatch_barrier(p);
+		gl_stage_flush_writes(p);
 		return;
 	}
 	for (unsigned m = mask; m; m &= m - 1)
 		gl_record_pending(p, &p->access[__builtin_ctz(m)]);
+	gl_stage_flush_writes(p);
 }
 
 static void gl_forget_buffer_name(gl_priv *p, GLuint name) {
@@ -1271,7 +1410,10 @@ static void gl_buf_sync_to_device(gl_buf *b) {
 }
 
 static void gl_buf_sync_to_host(gl_buf *b) {
-	if (!b || !b->device_dirty)
+	if (!b)
+		return;
+	gl_stage_flush_src(b->owner, b);
+	if (!b->device_dirty)
 		return;
 	if (!b->host_mirror)
 		return;
@@ -1324,6 +1466,8 @@ static void gl_buffer_sync_to_device(const buffer *b) {
 static void gl_buf_free(gl_priv *p, gl_buf *b) {
 	if (!b)
 		return;
+	gl_stage_flush_src(p, b);
+	gl_stage_drop_src(p, b);
 	gl_xq_cache_invalidate(p, b);
 	gl_buf_unregister(p, b);
 	if (b->name) {
@@ -1934,6 +2078,8 @@ static void gl_free(backend *self) {
 		self->priv = NULL;
 		return;
 	}
+	for (int i = 0; i < GL_MAX_BINDINGS; i++)
+		gl_stage_flush_one(p, i);
 
 	DEBUG("gl: totals: %llu dispatches, %llu barriers, %llu flushes, %llu finishes, %llu readbacks",
 		  (unsigned long long)p->stats.dispatches, (unsigned long long)p->stats.barriers,
@@ -2431,12 +2577,17 @@ static void gl_release_thread(backend *self) {
 static void gl_synchronize(backend *self) {
 	gl_priv *p = self->priv;
 	GL_ENTER_VOID(p);
+	gl_stage_flush_writes(p);
+	gl_log_stale_errors("synchronize");
 	gl_finish(p);
-	GLenum err = glGetError();
-	if (err != GL_NO_ERROR && !p->device_lost) {
-		WARN("gl: glFinish returned glErr=0x%04x; marking device as lost", (unsigned)err);
-		p->device_lost = 1;
-		return;
+	GLenum err;
+	while ((err = glGetError()) != GL_NO_ERROR) {
+		if (err == GL_CONTEXT_LOST) {
+			WARN("gl: GL_CONTEXT_LOST reported by a completed dispatch; marking device as lost");
+			p->device_lost = 1;
+		} else {
+			ERROR("gl: completed dispatch returned glErr=0x%04x", (unsigned)err);
+		}
 	}
 }
 
@@ -3928,7 +4079,7 @@ static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 static int gl_matmul_type_native(backend *self, uint32_t w_type) {
 	const gl_priv *p = self->priv;
 	for (int i = 0; i < GL_PIPE_COUNT; i++)
-		if (p->pipes[i].w_type == w_type)
+		if (p->pipes[i].w_type == w_type && p->pipes[i].program)
 			return 1;
 	return 0;
 }

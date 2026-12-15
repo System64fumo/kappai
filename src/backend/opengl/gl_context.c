@@ -93,7 +93,6 @@ status_code gl_render_node_identity(int node_index, char *out, size_t cap) {
 	int fd = open_render_node_fd(node_index);
 	if (fd < 0)
 		return ERR_UNSUPPORTED;
-	int			drm_index = node_index;
 	struct stat st;
 	status_code s = ERR_UNSUPPORTED;
 	if (fstat(fd, &st) == 0) {

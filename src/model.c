@@ -862,8 +862,8 @@ void model_repack_table_build(model *m) {
 	m->repack_table_valid = true;
 }
 
-static status_code model_repack_weight(backend *home, const void *src, void *dst, uint32_t type,
-									   int n_rows, int k) {
+static status_code host_repack_weight(backend *home, const void *src, void *dst, uint32_t type,
+									  int n_rows, int k) {
 	if (!home || !home->repack_weight)
 		return ERR_UNSUPPORTED;
 	return home->repack_weight(home, type, src, dst, n_rows, k);
@@ -937,7 +937,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 				mem_store_release_alloc(m->mem_store, a);
 				return s;
 			}
-			s = model_repack_weight(home, host_ptr, host, type, n_rows, k);
+			s = host_repack_weight(home, host_ptr, host, type, n_rows, k);
 			if (s == OK && dst_rows > (size_t)n_rows)
 				memset((uint8_t *)host + dst_row_bytes * (size_t)n_rows, 0,
 					   dst_row_bytes * (dst_rows - (size_t)n_rows));
@@ -955,7 +955,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 		}
 
 		void	   *repacked = xmalloc_huge(logical_total);
-		status_code prs		 = model_repack_weight(home, host_ptr, repacked, type, n_rows, k);
+		status_code prs		 = host_repack_weight(home, host_ptr, repacked, type, n_rows, k);
 		if (prs != OK) {
 			xfree(repacked);
 			return prs;
@@ -988,10 +988,16 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 	return upload_tensor_to(m, host_ptr, NULL, type, n_dims, d0, d1, wc, target_backend, out, 0);
 }
 
-static void dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *type,
-								  size_t row_len, size_t n_rows) {
+static status_code dequant_base_row(void *ctx, uint32_t type, const void *src, int n_elems,
+									float *dst) {
+	backend *dq = ctx;
+	return dq->dequant_row(dq, type, src, n_elems, dst);
+}
+
+static status_code dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *type,
+										 size_t row_len, size_t n_rows) {
 	if (*type == GGML_TYPE_F32)
-		return;
+		return OK;
 	backend *dq = (backend *)dev;
 	if (!dq || !dq->dequant_row) {
 		backend_report_host_fallback(dev, "weight_dequant", HFB_WEIGHT_TYPE,
@@ -1001,14 +1007,26 @@ static void dequant_weight_to_f32(const backend *dev, const void **w, uint32_t *
 		dq = backend_host();
 	}
 	if (!dq || !dq->dequant_row)
-		return;
+		return ERR_UNSUPPORTED;
 	size_t		   row_bytes = ggml_row_size(*type, row_len);
 	float		  *f32_buf	 = xmalloc(n_rows * row_len * sizeof(float));
 	const uint8_t *src		 = *w;
-	for (size_t r = 0; r < n_rows; r++)
-		dq->dequant_row(dq, *type, src + (r * row_bytes), (int)row_len, f32_buf + (r * row_len));
+	for (size_t r = 0; r < n_rows; r++) {
+		status_code s;
+		if (repack_supported(*type))
+			s = repack_row_f32(dq, dequant_base_row, *type, *w, (int)r, (int)row_len,
+							   f32_buf + (r * row_len));
+		else
+			s = dq->dequant_row(dq, *type, src + (r * row_bytes), (int)row_len,
+								f32_buf + (r * row_len));
+		if (s != OK) {
+			xfree(f32_buf);
+			return s;
+		}
+	}
 	*w	  = f32_buf;
 	*type = GGML_TYPE_F32;
+	return OK;
 }
 
 static int dequant_ref_to_host_f32(model *m, weight_ref *ref, size_t row_len, size_t n_rows,
@@ -1021,8 +1039,8 @@ static int dequant_ref_to_host_f32(model *m, weight_ref *ref, size_t row_len, si
 		void *copy = xmalloc(bytes);
 		memcpy(copy, orig, bytes);
 		ref->host_ptr = copy;
-	} else {
-		dequant_weight_to_f32(dev, &ref->host_ptr, &ref->type, row_len, n_rows);
+	} else if (dequant_weight_to_f32(dev, &ref->host_ptr, &ref->type, row_len, n_rows) != OK) {
+		return 0;
 	}
 	release_original_weight_data(m, orig, bytes);
 	return 1;
@@ -1125,14 +1143,13 @@ static status_code upload_fused_gate_up_repack(model *m, const void *gate_w, con
 	size_t half_dst		 = dst_row_bytes * (size_t)intermediate;
 
 	void	   *repacked = xmalloc_huge(half_dst * 2);
-	status_code prs =
-		model_repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
+	status_code prs = host_repack_weight(home, gate_w, repacked, type, (int)intermediate, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
-	prs = model_repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
-							  (int)dim);
+	prs = host_repack_weight(home, up_w, (uint8_t *)repacked + half_dst, type, (int)intermediate,
+							 (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
@@ -1205,20 +1222,20 @@ static status_code upload_fused_qkv_repack(model *m, const layer_weights *L, int
 
 	void	   *repacked = xmalloc_huge(total_dst);
 	uint8_t	   *dst		 = repacked;
-	status_code prs = model_repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
+	status_code prs = host_repack_weight(home, L->wq.host_ptr, dst, type, (int)q_rows, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)q_rows * dst_row_bytes;
-	prs = model_repack_weight(home, L->wk.host_ptr, dst, type, (int)kv_rows, (int)dim);
+	prs = host_repack_weight(home, L->wk.host_ptr, dst, type, (int)kv_rows, (int)dim);
 	if (prs != OK) {
 		xfree(repacked);
 		return prs;
 	}
 	dst += (size_t)kv_rows * dst_row_bytes;
 	if (has_own_v) {
-		prs = model_repack_weight(home, L->wv.host_ptr, dst, type, (int)kv_rows, (int)dim);
+		prs = host_repack_weight(home, L->wv.host_ptr, dst, type, (int)kv_rows, (int)dim);
 		if (prs != OK) {
 			xfree(repacked);
 			return prs;
@@ -1277,9 +1294,11 @@ static status_code upload_one_to(model *m, gguf_tensor *owned, weight_ref *ref, 
 			ref->host_ptr	  = NULL;
 			return OK;
 		}
-		const void *orig = ref->host_ptr;
-		dequant_weight_to_f32(target, &ref->host_ptr, &ref->type, ref->dequant_cols,
-							  ref->dequant_rows);
+		const void *orig	   = ref->host_ptr;
+		status_code ds_dequant = dequant_weight_to_f32(target, &ref->host_ptr, &ref->type,
+													   ref->dequant_cols, ref->dequant_rows);
+		if (ds_dequant != OK)
+			return ds_dequant;
 		release_original_weight_data(m, orig, bytes);
 	}
 	return upload_tensor_to(m, ref->host_ptr, owned, ref->type, ndims, d0, d1, wc, target,

@@ -80,9 +80,30 @@ static hcs_config two_devices(const char *a, int layers_a, const char *b, int la
 	return h;
 }
 
+static int hcs_device_available(const char *name) {
+	char names[BACKEND_MAX][BACKEND_DEVICE_NAME_MAX];
+	int	 n = backend_enum_devices(names, BACKEND_MAX);
+	for (int i = 0; i < n; i++)
+		if (strcmp(names[i], name) == 0)
+			return 1;
+	return 0;
+}
+
 static void test_layer_map(void) {
 	int n_layers = 0, n_experts = 0, n_kv_layers = 0;
 	int probe_rc = model_probe_shape(synth_chat_model_path, &n_layers, &n_experts, &n_kv_layers);
+
+	if (!hcs_device_available("opengl0") || !hcs_device_available("vulkan0")) {
+		record_result(OPFAM_HCS, "map.host_listed_first_runs_last", V_SKIP,
+					  "opengl0/vulkan0 unavailable");
+		record_result(OPFAM_HCS, "map.host_listed_last_runs_last", V_SKIP,
+					  "opengl0/vulkan0 unavailable");
+		record_result(OPFAM_HCS, "map.accelerators_keep_listing_order", V_SKIP,
+					  "opengl0/vulkan0 unavailable");
+		return;
+	}
+	int uma_gl = backend_device_uma("opengl0");
+	int uma_vk = backend_device_uma("vulkan0");
 
 	hcs_config h = two_devices("cpu_scalar0", 1, "opengl0", HCS_COUNT_ALL);
 	int		   held[HCS_MAX_DEVICES];
@@ -93,18 +114,27 @@ static void test_layer_map(void) {
 
 	config cfg = config_defaults();
 	hcs_materialize(&h, synth_chat_model_path, &cfg);
-	ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-		 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 && cfg.layer_counts[0] == n_layers - 1 &&
-		 cfg.layer_counts[1] == 1 && strcmp(cfg.device, "opengl0") == 0;
-	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s", cfg.n_layer_devices,
-			   cfg.device);
+	if (uma_gl)
+		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "cpu_scalar0") == 0 &&
+			 cfg.layer_counts[0] == n_layers && strcmp(cfg.device, "cpu_scalar0") == 0;
+	else
+		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
+			 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 &&
+			 cfg.layer_counts[0] == n_layers - 1 && cfg.layer_counts[1] == 1 &&
+			 strcmp(cfg.device, "opengl0") == 0;
+	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s uma=%d", cfg.n_layer_devices,
+			   cfg.device, uma_gl);
 
 	h	= two_devices("opengl0", HCS_COUNT_ALL, "cpu_scalar0", 1);
 	cfg = config_defaults();
 	hcs_materialize(&h, synth_chat_model_path, &cfg);
-	ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-		 cfg.layer_counts[0] == n_layers - 1;
-	record_hcs("map.host_listed_last_runs_last", ok, "n=%d", cfg.n_layer_devices);
+	if (uma_gl)
+		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
+			 cfg.layer_counts[0] == n_layers;
+	else
+		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
+			 cfg.layer_counts[0] == n_layers - 1;
+	record_hcs("map.host_listed_last_runs_last", ok, "n=%d uma=%d", cfg.n_layer_devices, uma_gl);
 
 	h.devices[1].layers = 0;
 	cfg					= config_defaults();
@@ -117,9 +147,14 @@ static void test_layer_map(void) {
 	h.devices[2] = single_device("cpu_scalar0", HCS_TASKS_ALL, 0, HCS_COUNT_UNSET).devices[0];
 	cfg			 = config_defaults();
 	hcs_materialize(&h, synth_chat_model_path, &cfg);
-	ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "vulkan0") == 0 &&
-		 strcmp(cfg.layer_devices[1], "opengl0") == 0;
-	record_hcs("map.accelerators_keep_listing_order", ok, "n=%d", cfg.n_layer_devices);
+	if (uma_vk)
+		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "vulkan0") == 0 &&
+			 cfg.layer_counts[0] == n_layers;
+	else
+		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "vulkan0") == 0 &&
+			 strcmp(cfg.layer_devices[1], "opengl0") == 0;
+	record_hcs("map.accelerators_keep_listing_order", ok, "n=%d uma=%d", cfg.n_layer_devices,
+			   uma_vk);
 }
 
 static void test_cpu_clusters(void) {

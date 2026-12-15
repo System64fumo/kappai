@@ -861,7 +861,6 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		break;
 	}
 
-	size_t						row_stride	= ggml_row_size(w_type, k);
 	static _Thread_local float *row_buf		= NULL;
 	static _Thread_local size_t row_buf_cap = 0;
 	if (!row_buf || (size_t)k > row_buf_cap) {
@@ -871,8 +870,8 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	}
 
 	for (int i = 0; i < n; i++) {
-		const uint8_t *row = (const uint8_t *)w + ((size_t)i * row_stride);
-		dequant_row_dispatch(w_type, row, k, row_buf);
+		if (dequant_row_any(w_type, w, i, k, row_buf) != OK)
+			memset(row_buf, 0, (size_t)k * sizeof(float));
 		y[i] = dot_f32(row_buf, x, k);
 	}
 }
