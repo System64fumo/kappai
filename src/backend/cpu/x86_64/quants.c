@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("tune=native")
+#endif
+
 #define MR 8
 #include "microkernels.h"
 static void q4_1_repacked_rows_range(const void *w, const q8_1_block *restrict xq,
@@ -2493,6 +2497,21 @@ void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 	}
 }
 
+static inline void q3_k_scales_i32(const uint8_t *src, int32_t out[16]) {
+	const uint32_t kmask1 = 0x03030303;
+	const uint32_t kmask2 = 0x0f0f0f0f;
+	uint32_t	   aux[4];
+	memcpy(aux, src, 12);
+	uint32_t tmp = aux[2];
+	aux[2]		 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+	aux[3]		 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+	aux[0]		 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+	aux[1]		 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+	const int8_t *scales = (const int8_t *)aux;
+	for (int i = 0; i < 16; i++)
+		out[i] = (int32_t)scales[i] - 32;
+}
+
 static inline float q3_k_repacked_dot_block_avx2(const uint8_t *block, int r,
 												 const q8_k_block *restrict xb) {
 	const __m256i cmask = _mm256_set1_epi8(3);
@@ -2501,8 +2520,8 @@ static inline float q3_k_repacked_dot_block_avx2(const uint8_t *block, int r,
 
 	const uint8_t *hm = block + Q3_K_REPACKED_OFF_HM + (size_t)r * 32;
 	const uint8_t *qb = block + Q3_K_REPACKED_OFF_QS + (size_t)r * 64;
-	int8_t		   scl[16];
-	q3_k_repacked_unpack_scales(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scl);
+	int32_t		   scl[16];
+	q3_k_scales_i32(block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12, scl);
 
 	__m256i dacc = zero;
 	for (int half = 0; half < 2; half++) {
