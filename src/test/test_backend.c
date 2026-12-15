@@ -982,12 +982,17 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 	ref->buffer_write_f32(ref, &w_ref, w, n * k);
 	ref->buffer_write_f32(ref, &g_ref, g, m * k);
 	ref->buffer_write_f32(ref, &u_ref, u, m * k);
-	for (int row = 0; row < m; row++) {
-		buffer gr = g_ref, ur = u_ref, yr = y_ref;
-		gr.offset += (size_t)row * (size_t)k * sizeof(float);
-		ur.offset += (size_t)row * (size_t)k * sizeof(float);
-		yr.offset += (size_t)row * (size_t)n * sizeof(float);
-		ref->matmul_ffn_down(ref, &w_ref, GGML_TYPE_F32, &gr, &ur, &yr, n, k, activation);
+	if (ref->matmul_ffn_down_batch) {
+		ref->matmul_ffn_down_batch(ref, &w_ref, GGML_TYPE_F32, &g_ref, &u_ref, &y_ref, n, k,
+								   activation, m);
+	} else {
+		for (int row = 0; row < m; row++) {
+			buffer gr = g_ref, ur = u_ref, yr = y_ref;
+			gr.offset += (size_t)row * (size_t)k * sizeof(float);
+			ur.offset += (size_t)row * (size_t)k * sizeof(float);
+			yr.offset += (size_t)row * (size_t)n * sizeof(float);
+			ref->matmul_ffn_down(ref, &w_ref, GGML_TYPE_F32, &gr, &ur, &yr, n, k, activation);
+		}
 	}
 	if (ref->synchronize)
 		ref->synchronize(ref);
@@ -1447,7 +1452,7 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &out_ref);
 	ref->buffer_write_f32(ref, &q_ref, q, n);
 	ref->attention(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads, head_dim,
-				   n_ctx, 0, scale, n_kv_heads);
+				   n_ctx, flash, scale, n_kv_heads);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
 	float *y_ref = xmalloc((size_t)n * sizeof(float));
@@ -1585,7 +1590,7 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 	xfree(kbuf);
 	xfree(vbuf);
 	ref->attention_swa(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads,
-					   head_dim, n_ctx, 0, scale, sliding_window, n_kv_heads);
+					   head_dim, n_ctx, flash, scale, sliding_window, n_kv_heads);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
 	float *y_ref = xmalloc((size_t)n * sizeof(float));
@@ -3550,7 +3555,10 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 		ref->buffer_free(ref, &yt);
 	}
 	snprintf(label, sizeof(label), "%s batch-vs-single N=%d K=%d M=%d", qt->name, n, k, m);
-	test_parity_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m, "loose");
+	if (qt->type == GGML_TYPE_F32 || qt->type == GGML_TYPE_F32_REPACKED)
+		test_batch_consistency_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m);
+	else
+		test_parity_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m, "loose");
 
 	if (tgt->matmul_batch) {
 		buffer w_tgt = {0}, xb_tgt = {0}, yb_tgt = {0};
@@ -3624,7 +3632,7 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 	ref->buffer_alloc_scratch(ref, (size_t)n * (size_t)m * sizeof(float), &yb_ref);
 	ref->buffer_write_f32(ref, &qb_ref, q, n * m);
 	ref->attention_batch(ref, &qb_ref, &kc_ref, &vc_ref, &yb_ref, 0, pos_start, n_heads, n_kv_heads,
-						 head_dim, n_ctx, 0, scale, n_kv_heads, m);
+						 head_dim, n_ctx, flash, scale, n_kv_heads, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
 	float *y_batch = xmalloc((size_t)n * (size_t)m * sizeof(float));
@@ -3637,7 +3645,7 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 		ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &yt);
 		ref->buffer_write_f32(ref, &qt, q + (size_t)t * n, n);
 		ref->attention(ref, &qt, &kc_ref, &vc_ref, &yt, 0, pos_start + t, n_heads, n_kv_heads,
-					   head_dim, n_ctx, 0, scale, n_kv_heads);
+					   head_dim, n_ctx, flash, scale, n_kv_heads);
 		if (ref->synchronize)
 			ref->synchronize(ref);
 		ref->buffer_read_f32(ref, &yt, y_single + (size_t)t * n, n);

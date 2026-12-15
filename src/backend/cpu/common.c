@@ -545,7 +545,7 @@ void dequant_q8_0_repacked_row(const void *repacked_buf, size_t n_blocks, float 
 
 static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *restrict xq,
 											   float *restrict y, int row_begin, int row_end, int k,
-											   const int8_t *values) {
+											   const int8_t *values, int unfused) {
 	const int	   blocks_per_row = k / 32;
 	const size_t   group_bytes	  = (size_t)Q4_0_REPACKED_ROWS * sizeof(q4_0_block);
 	const uint8_t *wb			  = w;
@@ -569,7 +569,16 @@ static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *
 					sumi += (int32_t)values[row_qs[j] & 0xF] * (int32_t)xq8[j];
 					sumi += (int32_t)values[row_qs[j] >> 4] * (int32_t)xq8[j + 16];
 				}
-				sumf[r] = fmaf(f16_to_f32(d_w[r]) * d_xq, (float)sumi, sumf[r]);
+				float d = f16_to_f32(d_w[r]) * d_xq;
+				if (unfused) {
+					float pr = d * (float)sumi;
+#if defined(__aarch64__) && !defined(CPU_SCALAR_GENERIC)
+					__asm__ volatile("" : "+w"(pr));
+#endif
+					sumf[r] = sumf[r] + pr;
+				} else {
+					sumf[r] = fmaf(d, (float)sumi, sumf[r]);
+				}
 			}
 		}
 		for (int r = 0; r < Q4_0_REPACKED_ROWS; r++) {
@@ -583,7 +592,7 @@ static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *
 void matmul_iq4_nl_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 													float *restrict y, int row_begin, int row_end,
 													int k) {
-	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, kvalues_iq4nl);
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, kvalues_iq4nl, 1);
 }
 
 MATMUL_Q8_F32(iq4_nl_repacked_q8, q8_0_block, 32, quantize_q8_0,
@@ -648,9 +657,10 @@ void matmul_q4_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 			for (int r = 0; r < Q4_K_REPACKED_ROWS; r++) {
 				const uint8_t *se	= dblk + Q4_K_REPACKED_OFF_SE + (size_t)r * 12;
 				const uint8_t *qb	= qss + (size_t)r * 128;
-				float		   d	= f16_to_f32(ds[r]);
-				float		   dmin = f16_to_f32(ms[r]);
-				int32_t		   sumi = 0, summ = 0;
+				float		   d	= xb->d * f16_to_f32(ds[r]);
+				float		   dmin = xb->d * f16_to_f32(ms[r]);
+				float		   acc	= sumf[r];
+				int32_t		   summ = 0;
 				int			   is = 0, ib = 0;
 				for (int g = 0; g < 4; g++) {
 					uint8_t s0, m0, s1, m1;
@@ -662,14 +672,18 @@ void matmul_q4_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 						dot0 += (int32_t)(qg[l] & 0xF) * (int32_t)xb->qs[g * 64 + l];
 						dot1 += (int32_t)(qg[l] >> 4) * (int32_t)xb->qs[g * 64 + 32 + l];
 					}
-					sumi += (s0 * dot0) + (s1 * dot1);
+					acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 					summ += m0 * (int)(xb->bsums[ib] + xb->bsums[ib + 1]);
 					ib += 2;
 					summ += m1 * (int)(xb->bsums[ib] + xb->bsums[ib + 1]);
 					ib += 2;
 					is += 2;
 				}
-				sumf[r] = fmaf(xb->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), sumf[r]);
+				float prod = (float)summ * dmin;
+#if defined(__aarch64__) && !defined(CPU_SCALAR_GENERIC)
+				__asm__ volatile("" : "+w"(prod));
+#endif
+				sumf[r] = acc - prod;
 			}
 		}
 		for (int r = 0; r < Q4_K_REPACKED_ROWS; r++) {
@@ -704,9 +718,10 @@ void matmul_q5_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 				const uint8_t *se	= dblk + Q5_K_REPACKED_OFF_SE + (size_t)r * 16;
 				const uint8_t *qh	= qhs + (size_t)r * 32;
 				const uint8_t *qb	= qss + (size_t)r * 128;
-				float		   d	= f16_to_f32(ds[r]);
-				float		   dmin = f16_to_f32(ms[r]);
-				int32_t		   sumi = 0, summ = 0;
+				float		   d	= xb->d * f16_to_f32(ds[r]);
+				float		   dmin = xb->d * f16_to_f32(ms[r]);
+				float		   acc	= sumf[r];
+				int32_t		   summ = 0;
 				int			   is = 0, ib = 0;
 				uint8_t		   u1 = 1, u2 = 2;
 				for (int g = 0; g < 4; g++) {
@@ -720,7 +735,7 @@ void matmul_q5_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 						dot0 += (int32_t)((qg[l] & 0xF) + hi0) * (int32_t)xb->qs[g * 64 + l];
 						dot1 += (int32_t)((qg[l] >> 4) + hi1) * (int32_t)xb->qs[g * 64 + 32 + l];
 					}
-					sumi += (s0 * dot0) + (s1 * dot1);
+					acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 					summ += m0 * (int)(xb->bsums[ib] + xb->bsums[ib + 1]);
 					ib += 2;
 					summ += m1 * (int)(xb->bsums[ib] + xb->bsums[ib + 1]);
@@ -729,7 +744,11 @@ void matmul_q5_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 					u1 <<= 2;
 					u2 <<= 2;
 				}
-				sumf[r] = fmaf(xb->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), sumf[r]);
+				float prod = (float)summ * dmin;
+#if defined(__aarch64__) && !defined(CPU_SCALAR_GENERIC)
+				__asm__ volatile("" : "+w"(prod));
+#endif
+				sumf[r] = acc - prod;
 			}
 		}
 		for (int r = 0; r < Q5_K_REPACKED_ROWS; r++) {
@@ -810,7 +829,7 @@ void matmul_q6_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 void matmul_q4_0_repacked_q8_qonly_f32_rows_range(const void *w, const q8_0_block *restrict xq,
 												  float *restrict y, int row_begin, int row_end,
 												  int k) {
-	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, q4_0_repacked_values);
+	matmul_4bit_repacked_q8_rows_range(w, xq, y, row_begin, row_end, k, q4_0_repacked_values, 0);
 }
 
 MATMUL_Q8_F32(q4_0_repacked_q8, q8_0_block, 32, quantize_q8_0, matmul_q4_0_repacked_q8_qonly_f32)
@@ -1968,8 +1987,8 @@ void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h) {
 		float s						  = a->rope_sin[k];
 		float x						  = q_h[a->qk_nope + (2 * k)];
 		float y						  = q_h[a->qk_nope + (2 * k) + 1];
-		q_h[a->qk_nope + (2 * k)]	  = fmaf(-y, s, x * c);
-		q_h[a->qk_nope + (2 * k) + 1] = fmaf(y, c, x * s);
+		q_h[a->qk_nope + (2 * k)]	  = fmaf(x, c, -(y * s));
+		q_h[a->qk_nope + (2 * k) + 1] = fmaf(x, s, y * c);
 	}
 
 	for (int i = 0; i < a->kv_lora; i++)
@@ -2115,10 +2134,9 @@ float num_gelu_table[1u << 16];
 
 __attribute__((constructor)) static void num_gelu_table_init(void) {
 	for (uint32_t i = 0; i < (1u << 16); i++) {
-		float x = num_f16_to_f32((uint16_t)i);
-		float y =
-			0.5f * x *
-			(1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
+		float x		= num_f16_to_f32((uint16_t)i);
+		float inner = fmaf(0.044715f * x, x, 1.0f);
+		float y		= 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * inner));
 		num_gelu_table[i] = num_f16_to_f32(num_f32_to_f16(y));
 	}
 }
@@ -2697,7 +2715,7 @@ status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 	if (p->rope_cs.theta_cached == theta && p->rope_cs.head_dim_cached == head_dim) {
 		theta_scale = p->rope_cs.theta_scale;
 	} else {
-		theta_scale				   = pow((double)theta, -2.0 / (double)head_dim);
+		theta_scale				   = (double)powf(theta, -2.0f / (float)head_dim);
 		p->rope_cs.theta_scale	   = theta_scale;
 		p->rope_cs.theta_cached	   = theta;
 		p->rope_cs.head_dim_cached = head_dim;
@@ -3869,6 +3887,55 @@ status_code cpu_matmul_ffn_down_fused_batch(backend *self, const buffer *w, uint
 	return cpu_matmul_ffn_down_impl(self, w, w_type, gate_up, NULL, y, n, k, activation, m, 1);
 }
 
+static float attn_flash_dot_f16_f32(const float *q, const uint16_t *k, int n) {
+	double sumf = 0.0;
+	float  tx[64];
+	int	   i = 0;
+	for (; i + 64 <= n; i += 64) {
+		for (int j = 0; j < 64; j++)
+			tx[j] = f16_to_f32(k[i + j]);
+		sumf += (double)num_dot_f32(q + i, tx, 64);
+	}
+	if (i < n) {
+		int nr = n - i;
+		for (int j = 0; j < nr; j++)
+			tx[j] = f16_to_f32(k[i + j]);
+		sumf += (double)num_dot_f32(q + i, tx, nr);
+	}
+	return (float)sumf;
+}
+
+void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
+								   const float *qh, float *out_h, int head_dim, int n_pos,
+								   float scale) {
+	float M = -INFINITY;
+	float S = 0.0f;
+	float VKQ[HEAD_DIM_MAX];
+	memset(VKQ, 0, (size_t)head_dim * sizeof(float));
+	for (int t = 0; t < n_pos; t++) {
+		const uint16_t *kt	 = k_slice + ((size_t)t * kv_stride);
+		const uint16_t *vt	 = v_slice + ((size_t)t * kv_stride);
+		float			s	 = attn_flash_dot_f16_f32(qh, kt, head_dim) * scale;
+		float			Mold = M;
+		float			ms	 = 1.0f;
+		float			vs	 = 1.0f;
+		if (s > M) {
+			M  = s;
+			ms = expf(Mold - M);
+			for (int d = 0; d < head_dim; d++)
+				VKQ[d] *= ms;
+		} else {
+			vs = expf(s - M);
+		}
+		for (int d = 0; d < head_dim; d++)
+			VKQ[d] = fmaf(f16_to_f32(vt[d]), vs, VKQ[d]);
+		S = fmaf(S, ms, vs);
+	}
+	float S_inv = S == 0.0f ? 0.0f : 1.0f / S;
+	for (int d = 0; d < head_dim; d++)
+		out_h[d] = VKQ[d] * S_inv;
+}
+
 void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
 									  const float *qh, float *out_h, int head_dim, int n_pos,
 									  float scale, int flash_attn, float *scores) {
@@ -4158,7 +4225,7 @@ status_code cpu_rope_ext_batch(backend *self, buffer *vec, int n_heads, int head
 			cache_valid = 0;
 		}
 		if (!cache_valid) {
-			double theta_scale = pow((double)self->rope_theta, -2.0 / (double)head_dim);
+			double theta_scale = (double)powf(self->rope_theta, -2.0f / (float)head_dim);
 			for (int r = 0; r < m; r++)
 				rope_cs_fill(p->rope_cs.batch_cs + (size_t)r * row_elems, half, pos_start + r,
 							 theta_scale, freq_factors);

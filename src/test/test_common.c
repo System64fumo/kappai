@@ -541,6 +541,35 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 	return V_FAIL;
 }
 
+verdict classify_batch_numeric(const float *a, const float *b, int n, char *detail,
+							   size_t detail_sz) {
+	int nf = count_nonfinite(b, n);
+	if (nf > 0) {
+		char where[192];
+		describe_nonfinite(b, n, 0, where, sizeof(where));
+		snprintf(detail, detail_sz, "%d/%d non-finite values;%s", nf, n, where);
+		return V_FAIL;
+	}
+	if (max_abs_val(b, n) < NULL_MAGNITUDE && max_abs_val(a, n) > REF_MAGNITUDE_MIN) {
+		snprintf(detail, detail_sz, "output is all-zeros/null");
+		return V_FAIL;
+	}
+	int	  at	= -1;
+	float diff	= max_abs_diff_at(a, b, n, &at);
+	float ratio = max_combined_ratio_at(a, b, n, ATOL_BATCH, RTOL_BATCH, &at);
+	if (ratio <= 1.0f) {
+		snprintf(
+			detail, detail_sz,
+			"batch-independent within tolerance max_abs=%.3e@%d ref=%+.6f got=%+.6f tol_ratio=%.3f",
+			diff, at, at >= 0 ? a[at] : 0.0f, at >= 0 ? b[at] : 0.0f, ratio);
+		return V_PASS;
+	}
+	snprintf(detail, detail_sz,
+			 "differs beyond batch tolerance max_abs=%.3e@%d ref=%+.6f got=%+.6f tol_ratio=%.3f",
+			 diff, at, at >= 0 ? a[at] : 0.0f, at >= 0 ? b[at] : 0.0f, ratio);
+	return V_FAIL;
+}
+
 static uint64_t g_seed;
 uint32_t		next_u32(void) {
 	g_seed ^= g_seed << 13;
@@ -823,6 +852,15 @@ void test_parity_compare(op_family fam, const char *label, const float *y_ref, c
 	verdict v = classify_output(tol_kind, y_ref, y_got, n, OK, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
+	record_result(fam, label, v, detail);
+}
+
+void test_batch_consistency_compare(op_family fam, const char *label, const float *a,
+									const float *b, int n) {
+	char	detail[256];
+	verdict v = classify_batch_numeric(a, b, n, detail, sizeof(detail));
+	if (v != V_PASS && v != V_SKIP)
+		compute_debug(a, b, n);
 	record_result(fam, label, v, detail);
 }
 

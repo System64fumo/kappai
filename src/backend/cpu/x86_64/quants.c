@@ -2497,11 +2497,11 @@ static inline void q3_k_scales_i32(const uint8_t *src, int32_t out[16]) {
 	const uint32_t kmask2 = 0x0f0f0f0f;
 	uint32_t	   aux[4];
 	memcpy(aux, src, 12);
-	uint32_t tmp = aux[2];
-	aux[2]		 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-	aux[3]		 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-	aux[0]		 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-	aux[1]		 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+	uint32_t tmp		 = aux[2];
+	aux[2]				 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+	aux[3]				 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+	aux[0]				 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+	aux[1]				 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
 	const int8_t *scales = (const int8_t *)aux;
 	for (int i = 0; i < 16; i++)
 		out[i] = (int32_t)scales[i] - 32;
@@ -3761,7 +3761,7 @@ float dot_f32(const float *restrict a, const float *restrict b, int n) {
 }
 
 void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
-	float  ss	   = rmsnorm_sum_sq(x, n);
+	double ss	   = rmsnorm_sum_sq(x, n);
 	float  scale   = num_rms_scale(ss, n, eps);
 	__m128 scale_v = _mm_set1_ps(scale);
 	int	   i	   = 0;
@@ -3783,7 +3783,7 @@ void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
 }
 
 void rmsnorm_noweight(const float *x, float *y, int n, float eps) {
-	float  ss	   = rmsnorm_sum_sq(x, n);
+	double ss	   = rmsnorm_sum_sq(x, n);
 	float  scale   = num_rms_scale(ss, n, eps);
 	__m128 scale_v = _mm_set1_ps(scale);
 	int	   i	   = 0;
@@ -3804,7 +3804,7 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	for (int h = 0; h < n_heads; h++) {
 		const float *xh		 = x + ((size_t)h * head_dim);
 		float		*yh		 = y + ((size_t)h * head_dim);
-		float		 ss		 = rmsnorm_sum_sq(xh, head_dim);
+		double		 ss		 = rmsnorm_sum_sq(xh, head_dim);
 		float		 scale	 = num_rms_scale(ss, head_dim, eps);
 		__m128		 scale_v = _mm_set1_ps(scale);
 		int			 j		 = 0;

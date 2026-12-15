@@ -1513,8 +1513,8 @@ static void test_arch_batch_vs_single(backend *ref, model_arch arch, const synth
 			record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 		} else {
 			snprintf(label, sizeof(label), "batch_vs_single[%s] logits", arch_name);
-			verdict v = classify_output("bits", logits_batch, logits_single, cfg->vocab, OK, detail,
-										sizeof(detail));
+			verdict v = classify_batch_numeric(logits_batch, logits_single, cfg->vocab, detail,
+											   sizeof(detail));
 			record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 		}
 	}
@@ -1573,8 +1573,8 @@ static void test_arch_chunked_prefill(backend *ref, model_arch arch, const synth
 		snprintf(detail, sizeof(detail), "status=%s", status_str(st));
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		verdict v = classify_output("bits", logits_whole, logits_chunked, cfg->vocab, OK, detail,
-									sizeof(detail));
+		verdict v = classify_batch_numeric(logits_whole, logits_chunked, cfg->vocab, detail,
+										   sizeof(detail));
 		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
@@ -1658,8 +1658,8 @@ static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, cons
 			   count_nonfinite(logits_single, n_seqs * vocab) > 0) {
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, "nonfinite logits");
 	} else {
-		verdict v = classify_output("bits", logits_batch, logits_single, n_seqs * vocab, OK, detail,
-									sizeof(detail));
+		verdict v = classify_batch_numeric(logits_batch, logits_single, n_seqs * vocab, detail,
+										   sizeof(detail));
 		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 

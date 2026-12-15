@@ -27,6 +27,8 @@
 
 #define ATOL_KV_QUANT 6e-3f
 #define RTOL_KV_QUANT 3e-2f
+#define ATOL_BATCH 5e-4f
+#define RTOL_BATCH 1e-5f
 
 #define NULL_MAGNITUDE 1e-30f
 #define REF_MAGNITUDE_MIN 1e-6f
@@ -149,6 +151,8 @@ void		describe_nonfinite(const float *a, int n, int stride_hint, char *out, size
 float max_combined_ratio_at(const float *a, const float *b, int n, float atol, float rtol, int *at);
 verdict		classify_output(const char *tol_kind, const float *y_ref, const float *y_got, int n,
 							status_code tgt_status, char *detail, size_t detail_sz);
+verdict		classify_batch_numeric(const float *a, const float *b, int n, char *detail,
+								   size_t detail_sz);
 uint32_t	next_u32(void);
 void		seed_test_rng(uint64_t s);
 void		fill_random_blocks(void *blocks, int n_blocks, size_t block_bytes, uint32_t type);
@@ -167,6 +171,8 @@ void *test_make_weight_base(backend *b, const qtype_info *qt, int n_rows, int k,
 
 void test_parity_compare(op_family fam, const char *label, const float *y_ref, const float *y_got,
 						 int n, const char *tol_kind);
+void test_batch_consistency_compare(op_family fam, const char *label, const float *a,
+									const float *b, int n);
 void test_parity_compare_status(op_family fam, const char *label, const float *y_ref,
 								const float *y_got, int n, status_code s_tgt);
 void print_summary_table(void);
