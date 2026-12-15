@@ -700,6 +700,119 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 	tgt->buffer_free(tgt, &vc_tgt);
 }
 
+static status_code rope_ext_cache_apply(backend *be, buffer *vb, const float *x, float *y,
+										int n_heads, int head_dim, int pos, const float *cos_v,
+										const float *sin_v, const float *ff, int n) {
+	status_code st = be->buffer_write_f32(be, vb, x, n);
+	if (st == OK)
+		st = be->rope_ext(be, vb, n_heads, head_dim, pos, cos_v, sin_v, ff);
+	if (st == OK && be->synchronize)
+		be->synchronize(be);
+	if (st == OK)
+		st = be->buffer_read_f32(be, vb, y, n);
+	return st;
+}
+
+static verdict rope_ext_cache_probe(backend *be, char *detail, size_t detail_sz) {
+	if (!be->rope_ext) {
+		snprintf(detail, detail_sz, "backend has no native rope_ext");
+		return V_SKIP;
+	}
+	const int n_heads = 8, head_dim = 512, half = head_dim / 2;
+	const int pos_low = 7, pos_high = 64, n = n_heads * head_dim;
+	const int n_ctx	  = pos_high + 1;
+	float	 *x		  = xmalloc((size_t)n * sizeof(float));
+	float	 *y_first = xmalloc((size_t)n * sizeof(float));
+	float	 *y_grown = xmalloc((size_t)n * sizeof(float));
+	float	 *y_reuse = xmalloc((size_t)n * sizeof(float));
+	float	 *ff	  = xmalloc((size_t)half * sizeof(float));
+	float	 *cos_v	  = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float	 *sin_v	  = xmalloc((size_t)n_ctx * half * sizeof(float));
+	seed_test_rng(0x5A17C0DEULL + (uint64_t)head_dim * 131 + (uint64_t)pos_high);
+	fill_random_f32(x, n, 1.0f);
+	for (int j = 0; j < half; j++) {
+		ff[j]	= 1.0f + (0.013f * (float)j);
+		float c = cosf(((float)j * 0.0511f) + 0.2f);
+		float s = sinf(((float)j * 0.0511f) + 0.2f);
+		for (int p = 0; p < n_ctx; p++) {
+			cos_v[(p * half) + j] = c;
+			sin_v[(p * half) + j] = s;
+		}
+	}
+	be->rope_theta = 10000.0f;
+	be->rope_neox  = 0;
+	buffer		vb = {0};
+	status_code st = be->buffer_alloc_scratch(be, (size_t)n * sizeof(float), &vb);
+	verdict		v  = V_FAIL;
+	if (st != OK) {
+		snprintf(detail, detail_sz, "buffer alloc failed: %s", status_str(st));
+		goto out;
+	}
+	st = rope_ext_cache_apply(be, &vb, x, y_first, n_heads, head_dim, pos_low, cos_v, sin_v, ff, n);
+	if (st == OK)
+		st = rope_ext_cache_apply(be, &vb, x, y_grown, n_heads, head_dim, pos_high, cos_v, sin_v,
+								  ff, n);
+	if (st == OK)
+		st = rope_ext_cache_apply(be, &vb, x, y_reuse, n_heads, head_dim, pos_low, cos_v, sin_v, ff,
+								  n);
+	if (st != OK) {
+		snprintf(detail, detail_sz, "rope_ext failed: %s", status_str(st));
+		goto out;
+	}
+	if (max_abs_val(y_grown, n) < 1e-6f) {
+		snprintf(detail, detail_sz, "rope_ext output is all-zero after cache growth");
+		goto out;
+	}
+	v = classify_output("loose", y_first, y_reuse, n, OK, detail, detail_sz);
+	if (v != V_PASS && v != V_SKIP)
+		compute_debug(y_first, y_reuse, n);
+out:
+	if (vb.handle)
+		be->buffer_free(be, &vb);
+	xfree(x);
+	xfree(y_first);
+	xfree(y_grown);
+	xfree(y_reuse);
+	xfree(ff);
+	xfree(cos_v);
+	xfree(sin_v);
+	return v;
+}
+
+static void test_rope_ext_cache_reuse(backend *ref, backend *tgt) {
+	backend *fresh_ref = NULL;
+	backend *fresh_tgt = NULL;
+	char	 detail[320];
+	char	 ref_detail[256];
+	char	 tgt_detail[256];
+	verdict	 ref_v = V_SKIP;
+	verdict	 tgt_v = V_SKIP;
+	if (backend_create(ref->name, ref->device_index, &fresh_ref) == OK)
+		ref_v = rope_ext_cache_probe(fresh_ref, ref_detail, sizeof(ref_detail));
+	if (backend_create(tgt->name, tgt->device_index, &fresh_tgt) == OK)
+		tgt_v = rope_ext_cache_probe(fresh_tgt, tgt_detail, sizeof(tgt_detail));
+	verdict v = V_PASS;
+	if (ref_v == V_FAIL || tgt_v == V_FAIL) {
+		v = V_FAIL;
+		if (ref_v == V_FAIL && tgt_v == V_FAIL)
+			snprintf(detail, sizeof(detail), "reference: %s; target: %s", ref_detail, tgt_detail);
+		else if (ref_v == V_FAIL)
+			snprintf(detail, sizeof(detail), "reference: %s", ref_detail);
+		else
+			snprintf(detail, sizeof(detail), "target: %s", tgt_detail);
+	} else if (ref_v == V_SKIP || tgt_v == V_SKIP) {
+		v = V_SKIP;
+		snprintf(detail, sizeof(detail), "%s", ref_v == V_SKIP ? ref_detail : tgt_detail);
+	} else {
+		snprintf(detail, sizeof(detail), "cached rows survive cache growth on both backends");
+	}
+	record_result(OPFAM_ROPE_EXT, "rope_ext cached-row reuse after cache growth", v, detail);
+	if (fresh_ref)
+		backend_destroy(fresh_ref);
+	if (fresh_tgt)
+		backend_destroy(fresh_tgt);
+}
+
 static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 	if (!tgt->add_inplace) {
 		char label[96];
@@ -5443,6 +5556,7 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_rope_ext(ref, tgt, 1, 512, 300, 1);
 	test_op_rope_ext(ref, tgt, 8, 256, 300, 0);
 	test_op_rope_ext(ref, tgt, 1, 256, 1000, 0);
+	test_rope_ext_cache_reuse(ref, tgt);
 	flush_family(OPFAM_ROPE_EXT);
 
 	test_op_add_inplace(ref, tgt, 256);

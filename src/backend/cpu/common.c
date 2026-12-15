@@ -2729,9 +2729,14 @@ status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 	if (!config_valid)
 		p->rope_cs.cs_rows = 0;
 	if ((size_t)p->rope_cs.cs_cap < need) {
-		status_code grow_st = cpu_buf_grow((void **)&p->rope_cs.cs, &p->rope_cs.cs_cap, need, 1);
-		if (grow_st != OK)
-			return grow_st;
+		size_t new_cap = p->rope_cs.cs_cap ? p->rope_cs.cs_cap * 2 : need;
+		if (new_cap < need)
+			new_cap = need;
+		float *grown = xrealloc(p->rope_cs.cs, new_cap);
+		if (!grown)
+			return ERR_OUT_OF_MEMORY;
+		p->rope_cs.cs	  = grown;
+		p->rope_cs.cs_cap = new_cap;
 	}
 
 	if (!config_valid || p->rope_cs.cs_rows <= (uint32_t)pos) {
