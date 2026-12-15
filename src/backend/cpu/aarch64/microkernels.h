@@ -142,7 +142,10 @@ static inline float mk_a64_iq4_nl_acc(const void *wb, const void *xb, float acc)
 	const int8x16_t lo	= vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, vandq_u8(q, vdupq_n_u8(0x0F))));
 	const int8x16_t hi	= vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, vshrq_n_u8(q, 4)));
 	const int32x4_t dot = q5_dot(lo, hi, vld1q_s8(x->qs), vld1q_s8(x->qs + 16));
-	return fmaf(f16_to_f32_fast(b->d) * f16_to_f32_fast(x->d), (float)vaddvq_s32(dot), acc);
+	float			d	= f16_to_f32_fast(b->d) * f16_to_f32_fast(x->d);
+	float			pr	= d * (float)vaddvq_s32(dot);
+	__asm__ volatile("" : "+w"(pr));
+	return acc + pr;
 }
 
 static inline int32x4_t q6_k_group_accum(int32x4_t sum, int8x16_t w, const int8_t *q8, int scale) {
@@ -194,14 +197,13 @@ static inline int8x16_t q5_k_with_high_bit(uint8x16_t nibbles, uint8x16_t qh, ui
 static inline float mk_a64_q4_k_acc(const void *wb, const void *xb, float acc) {
 	const q4_k_block *b		 = wb;
 	const q8_k_block *x		 = xb;
-	const float		  d		 = f16_to_f32_fast(b->d);
-	const float		  dmin	 = f16_to_f32_fast(b->dmin);
+	const float		  d		 = x->d * f16_to_f32_fast(b->d);
+	const float		  dmin	 = x->d * f16_to_f32_fast(b->dmin);
 	const uint8_t	 *qbytes = b->qs;
 	const uint8_t	 *sc	 = b->scales;
 	const int8_t	 *xq8	 = x->qs;
 	const int16_t	 *bs	 = x->bsums;
 	const uint8x16_t  m0f	 = vdupq_n_u8(0x0F);
-	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
 	int				  ib	 = 0;
@@ -225,21 +227,23 @@ static inline float mk_a64_q4_k_acc(const void *wb, const void *xb, float acc) {
 		const int32_t dot1 =
 			vaddvq_s32(dotprod2_s8(vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)), vld1q_s8(xq1),
 								   vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)), vld1q_s8(xq1 + 16)));
-		sumi += (s0 * dot0) + (s1 * dot1);
+		acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		summ += m1 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		is += 2;
 	}
-	return fmaf(x->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), acc);
+	float prod = (float)summ * dmin;
+	__asm__ volatile("" : "+w"(prod));
+	return acc - prod;
 }
 
 static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 	const q5_k_block *b		 = wb;
 	const q8_k_block *x		 = xb;
-	const float		  d		 = f16_to_f32_fast(b->d);
-	const float		  dmin	 = f16_to_f32_fast(b->dmin);
+	const float		  d		 = x->d * f16_to_f32_fast(b->d);
+	const float		  dmin	 = x->d * f16_to_f32_fast(b->dmin);
 	const uint8_t	 *qbytes = b->qs;
 	const uint8_t	 *qh	 = b->qh;
 	const uint8_t	 *sc	 = b->scales;
@@ -248,7 +252,6 @@ static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 	const uint8x16_t  m0f	 = vdupq_n_u8(0x0F);
 	const uint8x16_t  qh0	 = vld1q_u8(qh);
 	const uint8x16_t  qh1	 = vld1q_u8(qh + 16);
-	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
 	int				  ib	 = 0;
@@ -274,7 +277,7 @@ static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 		const int32_t dot1 = vaddvq_s32(
 			dotprod2_s8(q5_k_with_high_bit(vshrq_n_u8(q0, 4), qh0, u2), vld1q_s8(xq1),
 						q5_k_with_high_bit(vshrq_n_u8(q1, 4), qh1, u2), vld1q_s8(xq1 + 16)));
-		sumi += (s0 * dot0) + (s1 * dot1);
+		acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		summ += m1 * (int)(bs[ib] + bs[ib + 1]);
@@ -283,7 +286,9 @@ static inline float mk_a64_q5_k_acc(const void *wb, const void *xb, float acc) {
 		u1 <<= 2;
 		u2 <<= 2;
 	}
-	return fmaf(x->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), acc);
+	float prod = (float)summ * dmin;
+	__asm__ volatile("" : "+w"(prod));
+	return acc - prod;
 }
 
 static inline int32_t iq3s_block_dot(const iq3s_block *b, const int8_t *restrict q8);
@@ -527,6 +532,20 @@ static inline void mk_a64_repacked_compute(const int8x16_t lo[8], const int8x16_
 	*acc_hi = vfmaq_f32(*acc_hi, vmulq_f32(d_w1, d_xq_v), vcvtq_f32_s32(sumi_hi));
 }
 
+static inline void mk_a64_repacked_compute_unfused(const int8x16_t lo[8], const int8x16_t hi[8],
+												   int8x16_t xl, int8x16_t xh, int32x4_t corr,
+												   const uint16_t *d_ptr, float d_xq,
+												   float32x4_t *acc_lo, float32x4_t *acc_hi) {
+	int32x4_t sumi_lo, sumi_hi;
+	mk_a64_repacked_sumi(lo, hi, xl, xh, corr, &sumi_lo, &sumi_hi);
+	const uint16x8_t d_w_u16 = vld1q_u16(d_ptr);
+	float32x4_t		 d_w0	 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(d_w_u16)));
+	float32x4_t		 d_w1	 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(d_w_u16)));
+	float32x4_t		 d_xq_v	 = vdupq_n_f32(d_xq);
+	*acc_lo					 = vmlaq_f32(*acc_lo, vmulq_f32(d_w0, d_xq_v), vcvtq_f32_s32(sumi_lo));
+	*acc_hi					 = vmlaq_f32(*acc_hi, vmulq_f32(d_w1, d_xq_v), vcvtq_f32_s32(sumi_hi));
+}
+
 static inline void q4_0_repacked_block_accum(const uint8_t *blk, float d_xq, const int8_t *xq_qs,
 											 float32x4_t *acc_lo, float32x4_t *acc_hi) {
 	const int8x16_t xl	   = vld1q_s8(xq_qs);
@@ -556,8 +575,8 @@ static inline void iq4_nl_repacked_block_accum(const uint8_t *blk, const uint8x1
 		lo[r]			   = vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, vandq_u8(q, lo_mask)));
 		hi[r]			   = vreinterpretq_s8_u8(vqtbl1q_u8(kvalues_u, vshrq_n_u8(q, 4)));
 	}
-	mk_a64_repacked_compute(lo, hi, xl, xh, vdupq_n_s32(0), (const uint16_t *)blk, d_xq, acc_lo,
-							acc_hi);
+	mk_a64_repacked_compute_unfused(lo, hi, xl, xh, vdupq_n_s32(0), (const uint16_t *)blk, d_xq,
+									acc_lo, acc_hi);
 }
 static inline void iq3_s_repacked_unpack_group(const uint8_t *idx_ptr, uint8x16_t tbl,
 											   int8x16_t *out0, int8x16_t *out1) {
@@ -647,14 +666,14 @@ static inline float mk_a64_quantize_q8_32(const float *x, int8_t *qs, int32_t *s
 	*d16_out	   = f32_to_f16(d);
 
 	const float32x4_t id_v = vdupq_n_f32(id);
-	int32x4_t		  q0   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v0, id_v)));
-	int32x4_t		  q1   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v1, id_v)));
-	int32x4_t		  q2   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v2, id_v)));
-	int32x4_t		  q3   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v3, id_v)));
-	int32x4_t		  q4   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v4, id_v)));
-	int32x4_t		  q5   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v5, id_v)));
-	int32x4_t		  q6   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v6, id_v)));
-	int32x4_t		  q7   = vcvtq_s32_f32(vrndaq_f32(vmulq_f32(v7, id_v)));
+	int32x4_t		  q0   = vcvtnq_s32_f32(vmulq_f32(v0, id_v));
+	int32x4_t		  q1   = vcvtnq_s32_f32(vmulq_f32(v1, id_v));
+	int32x4_t		  q2   = vcvtnq_s32_f32(vmulq_f32(v2, id_v));
+	int32x4_t		  q3   = vcvtnq_s32_f32(vmulq_f32(v3, id_v));
+	int32x4_t		  q4   = vcvtnq_s32_f32(vmulq_f32(v4, id_v));
+	int32x4_t		  q5   = vcvtnq_s32_f32(vmulq_f32(v5, id_v));
+	int32x4_t		  q6   = vcvtnq_s32_f32(vmulq_f32(v6, id_v));
+	int32x4_t		  q7   = vcvtnq_s32_f32(vmulq_f32(v7, id_v));
 	int32x4_t		  s0   = vaddq_s32(q0, q1);
 	int32x4_t		  s1   = vaddq_s32(q2, q3);
 	int32x4_t		  s2   = vaddq_s32(q4, q5);
@@ -764,7 +783,7 @@ static inline int cpu_has_llc(void) {
 			y[i] = dot_fn(x, Wb + ((size_t)i * k), k);                                             \
 	}
 
-#define MK_A64_I8MM_COL_TILES(NC, loop, avec_cache, d_cache)                                       \
+#define MK_A64_I8MM_COL_TILES(NC, loop, avec_cache, d_cache, unfused)                              \
 	loop {                                                                                         \
 		float32x4_t facc[MR / 2][NC / 2];                                                          \
 		for (int p = 0; p < MR / 2; p++)                                                           \
@@ -807,7 +826,7 @@ static inline int cpu_has_llc(void) {
 					s			= vmmlaq_s32(s, avec[1], bvec[cp][1]);                             \
 					s			= vmmlaq_s32(s, avec[2], bvec[cp][2]);                             \
 					s			= vmmlaq_s32(s, avec[3], bvec[cp][3]);                             \
-					facc[p][cp] = vfmaq_f32(facc[p][cp], vcvtq_f32_s32(s), vmulq_f32(srow, dcol)); \
+					facc[p][cp] = i8mm_finish_plain(facc[p][cp], s, srow, dcol, unfused);          \
 				}                                                                                  \
 			}                                                                                      \
 		}                                                                                          \
@@ -825,7 +844,7 @@ static inline int cpu_has_llc(void) {
 		}                                                                                          \
 	}
 
-#define MK_A64_REPACKED_I8MM(fn, row_fn, group_bytes, decode_fn)                                   \
+#define MK_A64_REPACKED_I8MM(fn, row_fn, group_bytes, decode_fn, unfused)                          \
 	static void fn(const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,      \
 				   float *restrict y, int y_row_stride, int n, int k, int m) {                     \
 		const int	   blocks_per_row = k / 32;                                                    \
@@ -865,9 +884,10 @@ static inline int cpu_has_llc(void) {
 			}                                                                                      \
 			int t = 0;                                                                             \
 			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + I8MM_NR <= m; t += I8MM_NR), avec_cache,     \
-								  d_cache)                                                         \
-			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + 3 == m; t += 3), avec_cache, d_cache)        \
-			MK_A64_I8MM_COL_TILES(2, for (; t + 2 <= m; t += 2), avec_cache, d_cache)              \
+								  d_cache, unfused)                                                \
+			MK_A64_I8MM_COL_TILES(I8MM_NR, for (; t + 3 == m; t += 3), avec_cache, d_cache,        \
+								  unfused)                                                         \
+			MK_A64_I8MM_COL_TILES(2, for (; t + 2 <= m; t += 2), avec_cache, d_cache, unfused)     \
 			for (; t < m; t++)                                                                     \
 				row_fn(group, xq + ((size_t)t * xq_row_stride_blocks),                             \
 					   y + ((size_t)t * y_row_stride) + i, MR, k);                                 \

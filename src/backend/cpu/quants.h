@@ -655,20 +655,50 @@ static inline float num_dot_f32_f16(const float *a, const uint16_t *b, int n) {
 	float lane[NUM_DOT_LANES] = {0};
 	for (int d = 0; d < n; d++)
 		lane[d & (NUM_DOT_LANES - 1)] = fmaf(a[d], f16_to_f32(b[d]), lane[d & (NUM_DOT_LANES - 1)]);
-	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+	for (int s = NUM_DOT_LANES / 2; s >= 4; s >>= 1)
 		for (int l = 0; l < s; l++)
 			lane[l] += lane[l + s];
-	return lane[0];
+	return (lane[0] + lane[1]) + (lane[2] + lane[3]);
 }
 
 static inline float num_dot_f32(const float *a, const float *b, int n) {
 	float lane[NUM_DOT_LANES] = {0};
 	for (int d = 0; d < n; d++)
 		lane[d & (NUM_DOT_LANES - 1)] = fmaf(a[d], b[d], lane[d & (NUM_DOT_LANES - 1)]);
-	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+	for (int s = NUM_DOT_LANES / 2; s >= 4; s >>= 1)
 		for (int l = 0; l < s; l++)
 			lane[l] += lane[l + s];
-	return lane[0];
+	return (lane[0] + lane[1]) + (lane[2] + lane[3]);
+}
+
+static inline float num_dot_f32_sgemm4(const float *a, const float *b, int n) {
+	float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+	for (int i = 0; i < n; i += 4) {
+		acc0 = fmaf(a[i], b[i], acc0);
+		acc1 = fmaf(a[i + 1], b[i + 1], acc1);
+		acc2 = fmaf(a[i + 2], b[i + 2], acc2);
+		acc3 = fmaf(a[i + 3], b[i + 3], acc3);
+	}
+	return (acc0 + acc1) + (acc2 + acc3);
+}
+
+static inline uint16_t num_f32_to_bf16_llama(float f) {
+	uint32_t u = num_f32_bits(f);
+	if ((u & 0x7fffffffu) > 0x7f800000u)
+		return (uint16_t)((u >> 16) | 64u);
+	u += 0x7fffu + ((u >> 16) & 1u);
+	return (uint16_t)(u >> 16);
+}
+
+static inline float num_dot_bf16_llama(const float *a, const uint16_t *b, int n) {
+	double sum = 0.0;
+	for (int i = 0; i < n; i++) {
+		uint16_t ah = num_f32_to_bf16_llama(a[i]);
+		float	 af = num_bits_f32((uint32_t)ah << 16);
+		float	 bf = num_bits_f32((uint32_t)b[i] << 16);
+		sum += (double)(af * bf);
+	}
+	return (float)sum;
 }
 
 static inline float num_dot_f32_bf16(const float *a, const uint16_t *b, int n) {
@@ -676,10 +706,10 @@ static inline float num_dot_f32_bf16(const float *a, const uint16_t *b, int n) {
 	for (int d = 0; d < n; d++)
 		lane[d & (NUM_DOT_LANES - 1)] =
 			fmaf(a[d], num_bits_f32((uint32_t)b[d] << 16), lane[d & (NUM_DOT_LANES - 1)]);
-	for (int s = NUM_DOT_LANES / 2; s > 0; s >>= 1)
+	for (int s = NUM_DOT_LANES / 2; s >= 4; s >>= 1)
 		for (int l = 0; l < s; l++)
 			lane[l] += lane[l + s];
-	return lane[0];
+	return (lane[0] + lane[1]) + (lane[2] + lane[3]);
 }
 
 static inline float attn_block_sum4(const float *w) {
@@ -717,7 +747,7 @@ static inline void rope_rotate_neox(float *v, int n_heads, int head_dim, int rop
 			float v0	 = vh[j];
 			float v1	 = vh[j + half];
 			vh[j]		 = fmaf(-v1, s, v0 * c);
-			vh[j + half] = fmaf(v1, c, v0 * s);
+			vh[j + half] = fmaf(v0, s, v1 * c);
 		}
 	}
 }
@@ -733,7 +763,7 @@ static inline void rope_rotate_rows(float *v, int n_heads, int row_stride, int h
 				float v0	 = vh[j];
 				float v1	 = vh[j + half];
 				vh[j]		 = fmaf(-v1, s, v0 * c);
-				vh[j + half] = fmaf(v1, c, v0 * s);
+				vh[j + half] = fmaf(v0, s, v1 * c);
 			}
 		}
 		return;
@@ -746,7 +776,7 @@ static inline void rope_rotate_rows(float *v, int n_heads, int row_stride, int h
 			float v0		= vh[2 * j];
 			float v1		= vh[(2 * j) + 1];
 			vh[2 * j]		= fmaf(-v1, s, v0 * c);
-			vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+			vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 		}
 	}
 }

@@ -1128,7 +1128,7 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 		const float *xr		  = j->x + ((size_t)row * n);
 		const float *rr		  = j->residual + ((size_t)row * n);
 		float		*yr		  = j->y + ((size_t)row * n);
-		float		 ss		  = rmsnorm_sum_sq(xr, n);
+		double		 ss		  = rmsnorm_sum_sq(xr, n);
 		float		 scale	  = num_rms_scale(ss, n, j->eps);
 		__m256		 scale_v  = _mm256_set1_ps(scale);
 		__m256		 oscale_v = _mm256_set1_ps(oscale);

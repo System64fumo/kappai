@@ -60,7 +60,7 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 			float v0		= vh[2 * j];
 			float v1		= vh[(2 * j) + 1];
 			vh[2 * j]		= fmaf(-v1, s, v0 * c);
-			vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+			vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 		}
 	}
 }
@@ -120,12 +120,12 @@ void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 						float v0	  = vh[jj];
 						float v1	  = vh[jj + half];
 						vh[jj]		  = fmaf(-v1, s, v0 * c);
-						vh[jj + half] = fmaf(v1, c, v0 * s);
+						vh[jj + half] = fmaf(v0, s, v1 * c);
 					} else {
 						float v0		 = vh[2 * jj];
 						float v1		 = vh[(2 * jj) + 1];
 						vh[2 * jj]		 = fmaf(-v1, s, v0 * c);
-						vh[(2 * jj) + 1] = fmaf(v1, c, v0 * s);
+						vh[(2 * jj) + 1] = fmaf(v0, s, v1 * c);
 					}
 				}
 			}
@@ -317,8 +317,12 @@ static void cpu_attn_head_chunk(int begin, int end, int tid, void *ctx) {
 		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 			const uint16_t *k16 = j->kl_base + ((size_t)kvh * j->kvh_stride);
 			const uint16_t *v16 = j->vl_base + ((size_t)kvh * j->kvh_stride);
-			cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
-									 j->n_heads, j->scale);
+			if (j->flash_attn)
+				cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+											  j->n_pos, j->scale);
+			else
+				cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
+										 j->n_heads, j->scale);
 			continue;
 		}
 		if (j->kv_quant == KV_QUANT_Q8_0) {
@@ -358,8 +362,12 @@ static void cpu_attn_kvh_chunk(int begin, int end, int tid, void *ctx) {
 			if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 				const uint16_t *k16 = j->kl_base + ((size_t)kvh * j->kvh_stride);
 				const uint16_t *v16 = j->vl_base + ((size_t)kvh * j->kvh_stride);
-				cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
-										 j->n_heads, j->scale);
+				if (j->flash_attn)
+					cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+												  j->n_pos, j->scale);
+				else
+					cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+											 j->n_pos, j->n_heads, j->scale);
 				continue;
 			}
 			if (j->kv_quant == KV_QUANT_Q8_0) {
@@ -487,10 +495,14 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 
 		const float *qh	   = qf + ((size_t)h * head_dim);
 		float		*out_h = outf + ((size_t)h * head_dim);
-		if (p->kv_quant == KV_QUANT_F16)
-			cpu_attention_decode_f16(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos,
-									 n_heads, scale);
-		else
+		if (p->kv_quant == KV_QUANT_F16) {
+			if (flash_attn)
+				cpu_attention_flash_f16_llama(k_slice, v_slice, hd_stride, qh, out_h, head_dim,
+											  n_pos, scale);
+			else
+				cpu_attention_decode_f16(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos,
+										 n_heads, scale);
+		} else
 			cpu_attention_inner(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos, scale,
 								flash_attn, scores);
 	}
@@ -524,6 +536,15 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 		int			 kvh   = h / j->n_groups;
 		const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
 		float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+		if (j->p->kv_quant == KV_QUANT_F16 && !j->kv_f32 && j->flash_attn) {
+			const uint16_t *k16 =
+				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			const uint16_t *v16 =
+				j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+										  j->scale);
+			continue;
+		}
 		if (j->kv_f32) {
 			const float *k_slice =
 				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
@@ -728,8 +749,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 			float s			 = t_rope_sin[j];
 			float a			 = k_pe[2 * j];
 			float b			 = k_pe[(2 * j) + 1];
-			dst[2 * j]		 = fmaf(-b, s, a * c);
-			dst[(2 * j) + 1] = fmaf(b, c, a * s);
+			dst[2 * j]		 = fmaf(a, c, -(b * s));
+			dst[(2 * j) + 1] = fmaf(a, s, b * c);
 		}
 		p->mla_krot.n_pos_cached = n_pos;
 	} else {
@@ -744,8 +765,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 				float s			 = t_rope_sin[j];
 				float a			 = k_pe[2 * j];
 				float b			 = k_pe[(2 * j) + 1];
-				dst[2 * j]		 = fmaf(-b, s, a * c);
-				dst[(2 * j) + 1] = fmaf(b, c, a * s);
+				dst[2 * j]		 = fmaf(a, c, -(b * s));
+				dst[(2 * j) + 1] = fmaf(a, s, b * c);
 			}
 		}
 		p->mla_krot.layer_c_cached	 = layer_c;
@@ -797,10 +818,13 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 		const float *xr	   = j->x + ((size_t)row * j->n);
 		const float *rr	   = j->residual + ((size_t)row * j->n);
 		float		*yr	   = j->y + ((size_t)row * j->n);
-		float		 ss	   = rmsnorm_sum_sq(xr, j->n);
+		double		 ss	   = rmsnorm_sum_sq(xr, j->n);
 		float		 scale = num_rms_scale(ss, j->n, j->eps);
-		for (int i = 0; i < j->n; i++)
-			yr[i] = fmaf(xr[i] * scale, j->w[i], rr[i]) * j->out_scale;
+		for (int i = 0; i < j->n; i++) {
+			float nw = (xr[i] * scale) * j->w[i];
+			__asm__ volatile("" : "+w"(nw));
+			yr[i] = (rr[i] + nw) * j->out_scale;
+		}
 	}
 }
 

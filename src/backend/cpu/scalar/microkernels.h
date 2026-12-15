@@ -47,7 +47,10 @@ static inline float scalar_iq4_nl_dot(const void *wb, const void *xb, int8_t *sc
 		sumi0 += (int)xq8[j] * (int)kvalues_iq4nl[qs[j] & 0xF];
 		sumi1 += (int)xq8[j + 16] * (int)kvalues_iq4nl[qs[j] >> 4];
 	}
-	return fmaf(f16_to_f32(blk->d) * f16_to_f32(xblk->d), (float)(sumi0 + sumi1), acc);
+	float d	 = f16_to_f32(blk->d) * f16_to_f32(xblk->d);
+	float pr = d * (float)(sumi0 + sumi1);
+	__asm__ volatile("" : "+w"(pr));
+	return acc + pr;
 }
 
 static inline float scalar_q4_1_dot(const void *wb, const void *xb, int8_t *scratch, float acc) {
@@ -147,13 +150,12 @@ static inline float scalar_q4_k_dot(const void *wb, const void *xb, int8_t *scra
 	(void)scratch;
 	const q4_k_block *blk	 = wb;
 	const q8_k_block *xblk	 = xb;
-	const float		  d		 = f16_to_f32(blk->d);
-	const float		  dmin	 = f16_to_f32(blk->dmin);
+	const float		  d		 = xblk->d * f16_to_f32(blk->d);
+	const float		  dmin	 = xblk->d * f16_to_f32(blk->dmin);
 	const uint8_t	 *qbytes = blk->qs;
 	const uint8_t	 *sc	 = blk->scales;
 	const int8_t	 *xq8	 = xblk->qs;
 	const int16_t	 *bs	 = xblk->bsums;
-	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
 	int				  ib	 = 0;
@@ -176,28 +178,29 @@ static inline float scalar_q4_k_dot(const void *wb, const void *xb, int8_t *scra
 			dot0 += (int32_t)(byte & 0xF) * (int32_t)xq0[l];
 			dot1 += (int32_t)(byte >> 4) * (int32_t)xq1[l];
 		}
-		sumi += (s0 * dot0) + (s1 * dot1);
+		acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		summ += m1 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		is += 2;
 	}
-	return fmaf(xblk->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), acc);
+	float prod = (float)summ * dmin;
+	__asm__ volatile("" : "+w"(prod));
+	return acc - prod;
 }
 
 static inline float scalar_q5_k_dot(const void *wb, const void *xb, int8_t *scratch, float acc) {
 	(void)scratch;
 	const q5_k_block *blk	 = wb;
 	const q8_k_block *xblk	 = xb;
-	const float		  d		 = f16_to_f32(blk->d);
-	const float		  dmin	 = f16_to_f32(blk->dmin);
+	const float		  d		 = xblk->d * f16_to_f32(blk->d);
+	const float		  dmin	 = xblk->d * f16_to_f32(blk->dmin);
 	const uint8_t	 *qbytes = blk->qs;
 	const uint8_t	 *qh	 = blk->qh;
 	const uint8_t	 *sc	 = blk->scales;
 	const int8_t	 *xq8	 = xblk->qs;
 	const int16_t	 *bs	 = xblk->bsums;
-	int32_t			  sumi	 = 0;
 	int32_t			  summ	 = 0;
 	int				  is	 = 0;
 	int				  ib	 = 0;
@@ -224,7 +227,7 @@ static inline float scalar_q5_k_dot(const void *wb, const void *xb, int8_t *scra
 			dot0 += (int32_t)((byte & 0xF) + hi0) * (int32_t)xq0[l];
 			dot1 += (int32_t)((byte >> 4) + hi1) * (int32_t)xq1[l];
 		}
-		sumi += (s0 * dot0) + (s1 * dot1);
+		acc = fmaf(d, (float)((s0 * dot0) + (s1 * dot1)), acc);
 		summ += m0 * (int)(bs[ib] + bs[ib + 1]);
 		ib += 2;
 		summ += m1 * (int)(bs[ib] + bs[ib + 1]);
@@ -233,7 +236,9 @@ static inline float scalar_q5_k_dot(const void *wb, const void *xb, int8_t *scra
 		u1 <<= 2;
 		u2 <<= 2;
 	}
-	return fmaf(xblk->d, fmaf(d, (float)sumi, -(dmin * (float)summ)), acc);
+	float prod = (float)summ * dmin;
+	__asm__ volatile("" : "+w"(prod));
+	return acc - prod;
 }
 
 static inline void iq3s_unpack_i8_generic(const iq3s_block *b, int8_t *a) {

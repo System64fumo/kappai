@@ -907,6 +907,10 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 									 int n_kv_heads_active, int m);
 status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 							   const float *freq_factors, float **cs_out);
+void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
+								   const float *qh, float *out_h, int head_dim, int n_pos,
+								   float scale);
+
 void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
 									  const float *qh, float *out_h, int head_dim, int n_pos,
 									  float scale, int flash_attn, float *scores);

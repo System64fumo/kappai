@@ -612,7 +612,7 @@ static void quantize_q8_32block(const float *x, uint16_t *d_out, int8_t *qs_out,
 	*d_out		= f32_to_f16(d);
 	int32_t sum = 0;
 	for (int j = 0; j < 32; j++) {
-		int v = (int)roundf(x[j] * id);
+		int v = (int)lrintf(x[j] * id);
 		if (v > 127)
 			v = 127;
 		if (v < -127)
@@ -662,7 +662,9 @@ void quantize_q8_k(const float *x, q8_k_block *y, int n) {
 		}
 		float iscale = -127.0f / max;
 		for (int j = 0; j < 256; j++) {
-			int v = (int)roundf(iscale * x[j]);
+			float	 val  = fmaf(iscale, x[j], 12582912.0f);
+			uint32_t bits = num_f32_bits(val);
+			int		 v	  = (int)(bits & 0x7FFFFFu) - 0x400000;
 			if (v > 127)
 				v = 127;
 			if (v < -127)
@@ -731,7 +733,7 @@ void matmul_bf16_f32(const void *restrict w, const float *restrict x, float *res
 					 int k) {
 	const uint16_t *wb = w;
 	for (int i = 0; i < n; i++)
-		y[i] = num_dot_f32_bf16(x, wb + ((size_t)i * k), k);
+		y[i] = num_dot_bf16_llama(x, wb + ((size_t)i * k), k);
 }
 
 static void matmul_f32_row_thunk(const void *w, const float *restrict x, float *restrict y, int n,
@@ -766,6 +768,13 @@ void matmul_bf16_f32_batch(const void *restrict w, const float *restrict x, floa
 
 void matmul_f32_f32_batch(const float *restrict w, const float *restrict x, float *restrict y,
 						  int n, int k, int m, int x_row_stride, int y_row_stride) {
+	if (m >= 2 && k % 4 == 0) {
+		for (int t = 0; t < m; t++)
+			for (int i = 0; i < n; i++)
+				y[(size_t)t * y_row_stride + i] =
+					num_dot_f32_sgemm4(w + ((size_t)i * k), x + ((size_t)t * x_row_stride), k);
+		return;
+	}
 	matmul_panel_batch(w, x, y, n, k, m, x_row_stride, y_row_stride, (size_t)k * sizeof(float),
 					   matmul_f32_row_thunk);
 }
@@ -806,15 +815,15 @@ float dot_f32(const float *restrict a, const float *restrict b, int n) {
 }
 
 void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
-	float ss	= rmsnorm_sum_sq(x, n);
-	float scale = num_rms_scale(ss, n, eps);
+	double ss	 = rmsnorm_sum_sq(x, n);
+	float  scale = num_rms_scale(ss, n, eps);
 	for (int i = 0; i < n; i++)
 		y[i] = x[i] * scale * w[i];
 }
 
 void rmsnorm_noweight(const float *x, float *y, int n, float eps) {
-	float ss	= rmsnorm_sum_sq(x, n);
-	float scale = num_rms_scale(ss, n, eps);
+	double ss	 = rmsnorm_sum_sq(x, n);
+	float  scale = num_rms_scale(ss, n, eps);
 	for (int i = 0; i < n; i++)
 		y[i] = x[i] * scale;
 }
@@ -824,7 +833,7 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	for (int h = 0; h < n_heads; h++) {
 		const float *xh	   = x + ((size_t)h * head_dim);
 		float		*yh	   = y + ((size_t)h * head_dim);
-		float		 ss	   = rmsnorm_sum_sq(xh, head_dim);
+		double		 ss	   = rmsnorm_sum_sq(xh, head_dim);
 		float		 scale = num_rms_scale(ss, head_dim, eps);
 		for (int j = 0; j < head_dim; j++)
 			yh[j] = xh[j] * scale * w[j];

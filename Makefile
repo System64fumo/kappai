@@ -564,7 +564,7 @@ endef
 $(foreach v,$(X86_QUANT_VARIANTS),$(eval $(call x86_quant_rule,$(v))))
 
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(TTS_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
-                $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
+                $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d) $(BACKEND_OBJS:.o=.o.d)) $(OUT_DIR)/kappai-monitor.d
 
 config:
 	@mkdir -p $(OUT_DIR)

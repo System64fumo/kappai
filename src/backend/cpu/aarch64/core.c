@@ -201,10 +201,10 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 				float32x4_t	  v1a = t0.val[1];
 				float32x4_t	  v0b = t1.val[0];
 				float32x4_t	  v1b = t1.val[1];
-				float32x4_t	  ra0 = vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0);
-				float32x4_t	  rb0 = vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0);
-				float32x4_t	  ra1 = vfmsq_f32(vmulq_f32(v0b, c1), v1b, s1);
-				float32x4_t	  rb1 = vfmaq_f32(vmulq_f32(v0b, s1), v1b, c1);
+				float32x4_t	  ra0 = vfmaq_f32(vmulq_f32(v0a, c0), vnegq_f32(v1a), s0);
+				float32x4_t	  rb0 = vfmaq_f32(vmulq_f32(v1a, c0), v0a, s0);
+				float32x4_t	  ra1 = vfmaq_f32(vmulq_f32(v0b, c1), vnegq_f32(v1b), s1);
+				float32x4_t	  rb1 = vfmaq_f32(vmulq_f32(v1b, c1), v0b, s1);
 				float32x4x2_t z0  = vzipq_f32(ra0, rb0);
 				float32x4x2_t z1  = vzipq_f32(ra1, rb1);
 				vst1q_f32(vh + 2 * j, z0.val[0]);
@@ -218,7 +218,7 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 				float v0		= vh[2 * j];
 				float v1		= vh[(2 * j) + 1];
 				vh[2 * j]		= fmaf(-v1, s, v0 * c);
-				vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+				vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 			}
 			return;
 		}
@@ -236,10 +236,10 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 				float32x4_t	  v1a = pa0.val[1];
 				float32x4_t	  v0b = pa1.val[0];
 				float32x4_t	  v1b = pa1.val[1];
-				float32x4_t	  ra0 = vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0);
-				float32x4_t	  ra1 = vfmsq_f32(vmulq_f32(v0b, c1), v1b, s1);
-				float32x4_t	  rb0 = vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0);
-				float32x4_t	  rb1 = vfmaq_f32(vmulq_f32(v0b, s1), v1b, c1);
+				float32x4_t	  ra0 = vfmaq_f32(vmulq_f32(v0a, c0), vnegq_f32(v1a), s0);
+				float32x4_t	  ra1 = vfmaq_f32(vmulq_f32(v0b, c1), vnegq_f32(v1b), s1);
+				float32x4_t	  rb0 = vfmaq_f32(vmulq_f32(v1a, c0), v0a, s0);
+				float32x4_t	  rb1 = vfmaq_f32(vmulq_f32(v1b, c1), v0b, s1);
 				float32x4x2_t ro0 = {{ra0, rb0}};
 				float32x4x2_t ro1 = {{ra1, rb1}};
 				vst2q_f32(vh + 2 * j, ro0);
@@ -254,7 +254,7 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 				float  v0		= vh[2 * j];
 				float  v1		= vh[(2 * j) + 1];
 				vh[2 * j]		= fmaf(-v1, s, v0 * c);
-				vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+				vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 			}
 		}
 	}
@@ -267,8 +267,9 @@ static void cpu_rope_cs_one_neon(float *vh, int half, const float *cs, int neox)
 			float32x4x2_t cos_sin = vld2q_f32(cs + (2 * j));
 			float32x4_t	  v0	  = vld1q_f32(vh + j);
 			float32x4_t	  v1	  = vld1q_f32(vh + j + half);
-			vst1q_f32(vh + j, vfmsq_f32(vmulq_f32(v0, cos_sin.val[0]), v1, cos_sin.val[1]));
-			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v0, cos_sin.val[1]), v1, cos_sin.val[0]));
+			vst1q_f32(vh + j,
+					  vfmaq_f32(vmulq_f32(v0, cos_sin.val[0]), vnegq_f32(v1), cos_sin.val[1]));
+			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v1, cos_sin.val[0]), v0, cos_sin.val[1]));
 		}
 		for (; j < half; j++) {
 			float c		 = cs[2 * j];
@@ -276,7 +277,7 @@ static void cpu_rope_cs_one_neon(float *vh, int half, const float *cs, int neox)
 			float v0	 = vh[j];
 			float v1	 = vh[j + half];
 			vh[j]		 = fmaf(-v1, s, v0 * c);
-			vh[j + half] = fmaf(v1, c, v0 * s);
+			vh[j + half] = fmaf(v0, s, v1 * c);
 		}
 		return;
 	}
@@ -284,10 +285,10 @@ static void cpu_rope_cs_one_neon(float *vh, int half, const float *cs, int neox)
 		float32x4x2_t cos_sin = vld2q_f32(cs + (2 * j));
 		float32x4x2_t pair	  = vld2q_f32(vh + (2 * j));
 		float32x4x2_t rotated;
-		rotated.val[0] =
-			vfmsq_f32(vmulq_f32(pair.val[0], cos_sin.val[0]), pair.val[1], cos_sin.val[1]);
+		rotated.val[0] = vfmaq_f32(vmulq_f32(pair.val[0], cos_sin.val[0]), vnegq_f32(pair.val[1]),
+								   cos_sin.val[1]);
 		rotated.val[1] =
-			vfmaq_f32(vmulq_f32(pair.val[0], cos_sin.val[1]), pair.val[1], cos_sin.val[0]);
+			vfmaq_f32(vmulq_f32(pair.val[1], cos_sin.val[0]), pair.val[0], cos_sin.val[1]);
 		vst2q_f32(vh + (2 * j), rotated);
 	}
 	for (; j < half; j++) {
@@ -296,7 +297,7 @@ static void cpu_rope_cs_one_neon(float *vh, int half, const float *cs, int neox)
 		float v0		= vh[2 * j];
 		float v1		= vh[(2 * j) + 1];
 		vh[2 * j]		= fmaf(-v1, s, v0 * c);
-		vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+		vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 	}
 }
 
@@ -353,10 +354,10 @@ static void rope_rotate_neox_dim_neon(float *v, int n_heads, int head_dim, int h
 			float32x4_t v0b = vld1q_f32(vh + j + 4);
 			float32x4_t v1a = vld1q_f32(vh + j + half);
 			float32x4_t v1b = vld1q_f32(vh + j + half + 4);
-			vst1q_f32(vh + j, vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0));
-			vst1q_f32(vh + j + 4, vfmsq_f32(vmulq_f32(v0b, c1), v1b, s1));
-			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0));
-			vst1q_f32(vh + j + half + 4, vfmaq_f32(vmulq_f32(v0b, s1), v1b, c1));
+			vst1q_f32(vh + j, vfmaq_f32(vmulq_f32(v0a, c0), vnegq_f32(v1a), s0));
+			vst1q_f32(vh + j + 4, vfmaq_f32(vmulq_f32(v0b, c1), vnegq_f32(v1b), s1));
+			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v1a, c0), v0a, s0));
+			vst1q_f32(vh + j + half + 4, vfmaq_f32(vmulq_f32(v1b, c1), v0b, s1));
 		}
 	}
 	for (; j + 4 <= half; j += 4) {
@@ -366,8 +367,8 @@ static void rope_rotate_neox_dim_neon(float *v, int n_heads, int head_dim, int h
 			float	   *vh	= v + ((size_t)h * head_dim);
 			float32x4_t v0a = vld1q_f32(vh + j);
 			float32x4_t v1a = vld1q_f32(vh + j + half);
-			vst1q_f32(vh + j, vfmsq_f32(vmulq_f32(v0a, c0), v1a, s0));
-			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v0a, s0), v1a, c0));
+			vst1q_f32(vh + j, vfmaq_f32(vmulq_f32(v0a, c0), vnegq_f32(v1a), s0));
+			vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(v1a, c0), v0a, s0));
 		}
 	}
 	for (; j < half; j++) {
@@ -378,7 +379,7 @@ static void rope_rotate_neox_dim_neon(float *v, int n_heads, int head_dim, int h
 			float  v0	 = vh[j];
 			float  v1	 = vh[j + half];
 			vh[j]		 = fmaf(-v1, s, v0 * c);
-			vh[j + half] = fmaf(v1, c, v0 * s);
+			vh[j + half] = fmaf(v0, s, v1 * c);
 		}
 	}
 }
@@ -1379,6 +1380,17 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 	kl_base += (size_t)attn_start * hd_stride;
 	vl_base += (size_t)attn_start * hd_stride;
 
+	if (flash_attn && p->kv_quant == KV_QUANT_F16) {
+		for (int h = 0; h < n_heads; h++) {
+			int kvh = h / n_groups;
+			cpu_attention_flash_f16_llama(kl_base + ((size_t)kvh * kvh_stride),
+										  vl_base + ((size_t)kvh * kvh_stride), hd_stride,
+										  qf + ((size_t)h * head_dim),
+										  outf + ((size_t)h * head_dim), head_dim, n_pos, scale);
+		}
+		return OK;
+	}
+
 	if (0 && p->kv_quant == KV_QUANT_F16 && n_active == 1 && n_groups == n_heads && n_pos >= 128 &&
 		can_recurse && p->pool && tpool_n_threads(p->pool) > 1 &&
 		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK &&
@@ -1455,8 +1467,12 @@ static void cpu_attn_row_head(cpu_attn_batch_job *j, int row, int h, float *scor
 			j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 		const uint16_t *v16 =
 			j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-		cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos, j->n_heads,
-								 j->scale);
+		if (j->flash_attn)
+			cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+										  j->scale);
+		else
+			cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+									 j->n_heads, j->scale);
 		return;
 	}
 	if (j->p->kv_quant == KV_QUANT_Q8_0) {
@@ -1619,7 +1635,7 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 		const float *rr = j->residual + ((size_t)row * n);
 		float		*yr = j->y + ((size_t)row * n);
 
-		float		ss		 = rmsnorm_sum_sq(xr, n);
+		double		ss		 = rmsnorm_sum_sq(xr, n);
 		float		scale	 = num_rms_scale(ss, n, j->eps);
 		float32x4_t scale_v	 = vdupq_n_f32(scale);
 		float32x4_t oscale_v = vdupq_n_f32(oscale);
@@ -1630,10 +1646,10 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 			float32x4_t t1 = vmulq_f32(vld1q_f32(xr + i + 4), scale_v);
 			float32x4_t t2 = vmulq_f32(vld1q_f32(xr + i + 8), scale_v);
 			float32x4_t t3 = vmulq_f32(vld1q_f32(xr + i + 12), scale_v);
-			t0 = vmulq_f32(vfmaq_f32(vld1q_f32(rr + i), t0, vld1q_f32(w + i)), oscale_v);
-			t1 = vmulq_f32(vfmaq_f32(vld1q_f32(rr + i + 4), t1, vld1q_f32(w + i + 4)), oscale_v);
-			t2 = vmulq_f32(vfmaq_f32(vld1q_f32(rr + i + 8), t2, vld1q_f32(w + i + 8)), oscale_v);
-			t3 = vmulq_f32(vfmaq_f32(vld1q_f32(rr + i + 12), t3, vld1q_f32(w + i + 12)), oscale_v);
+			t0 = vmulq_f32(vmlaq_f32(vld1q_f32(rr + i), t0, vld1q_f32(w + i)), oscale_v);
+			t1 = vmulq_f32(vmlaq_f32(vld1q_f32(rr + i + 4), t1, vld1q_f32(w + i + 4)), oscale_v);
+			t2 = vmulq_f32(vmlaq_f32(vld1q_f32(rr + i + 8), t2, vld1q_f32(w + i + 8)), oscale_v);
+			t3 = vmulq_f32(vmlaq_f32(vld1q_f32(rr + i + 12), t3, vld1q_f32(w + i + 12)), oscale_v);
 			vst1q_f32(yr + i, t0);
 			vst1q_f32(yr + i + 4, t1);
 			vst1q_f32(yr + i + 8, t2);
@@ -1642,10 +1658,13 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 		for (; i + 4 <= n; i += 4) {
 			float32x4_t t = vmulq_f32(vld1q_f32(xr + i), scale_v);
 			vst1q_f32(yr + i,
-					  vmulq_f32(vfmaq_f32(vld1q_f32(rr + i), t, vld1q_f32(w + i)), oscale_v));
+					  vmulq_f32(vmlaq_f32(vld1q_f32(rr + i), t, vld1q_f32(w + i)), oscale_v));
 		}
-		for (; i < n; i++)
-			yr[i] = fmaf(xr[i] * scale, w[i], rr[i]) * oscale;
+		for (; i < n; i++) {
+			float nw = (xr[i] * scale) * w[i];
+			__asm__ volatile("" : "+w"(nw));
+			yr[i] = (rr[i] + nw) * oscale;
+		}
 	}
 }
 
@@ -1817,8 +1836,8 @@ void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {
 		float32x4x2_t pa  = vld2q_f32(k_pe + 2 * jj);
 		float32x4_t	  c	  = vld1q_f32(t_rope_cos + jj);
 		float32x4_t	  s	  = vld1q_f32(t_rope_sin + jj);
-		float32x4_t	  re  = vfmsq_f32(vmulq_f32(pa.val[0], c), pa.val[1], s);
-		float32x4_t	  im  = vfmaq_f32(vmulq_f32(pa.val[0], s), pa.val[1], c);
+		float32x4_t	  re  = vfmaq_f32(vnegq_f32(vmulq_f32(pa.val[1], s)), pa.val[0], c);
+		float32x4_t	  im  = vfmaq_f32(vmulq_f32(pa.val[1], c), pa.val[0], s);
 		float32x4x2_t out = {.val = {re, im}};
 		vst2q_f32(dst + 2 * jj, out);
 	}
@@ -1827,8 +1846,8 @@ void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {
 		float s			  = t_rope_sin[jj];
 		float a			  = k_pe[2 * jj];
 		float b			  = k_pe[(2 * jj) + 1];
-		dst[2 * jj]		  = fmaf(-b, s, a * c);
-		dst[(2 * jj) + 1] = fmaf(b, c, a * s);
+		dst[2 * jj]		  = fmaf(a, c, -(b * s));
+		dst[(2 * jj) + 1] = fmaf(a, s, b * c);
 	}
 }
 

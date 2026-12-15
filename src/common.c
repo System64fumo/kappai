@@ -761,24 +761,18 @@ double rope_freq_factor(const float *freq_factors, int j) {
 
 void rope_cs_row(float *cos_out, float *sin_out, int stride, int half, double pos,
 				 double theta_scale, const float *freq_factors) {
-	double base_freq = 1.0;
-	for (int j = 0; j < half; j++, base_freq *= theta_scale) {
-		double ff = rope_freq_factor(freq_factors, j);
-		if (ff <= 0.0) {
+	const float theta_step = (float)theta_scale;
+	float		theta	   = (float)pos;
+	for (int j = 0; j < half; j++, theta *= theta_step) {
+		float ff = freq_factors ? freq_factors[j] : 1.0f;
+		if (ff == 0.0f || ff >= 1e10f) {
 			cos_out[(size_t)j * stride] = 1.0f;
 			sin_out[(size_t)j * stride] = 0.0f;
 			continue;
 		}
-		double angle = base_freq * ff * pos;
-#if defined(__GLIBC__)
-		double c, s;
-		sincos(angle, &s, &c);
-#else
-		double c = cos(angle);
-		double s = sin(angle);
-#endif
-		cos_out[(size_t)j * stride] = (float)c;
-		sin_out[(size_t)j * stride] = (float)s;
+		float angle					= theta / ff;
+		cos_out[(size_t)j * stride] = cosf(angle);
+		sin_out[(size_t)j * stride] = sinf(angle);
 	}
 }
 
