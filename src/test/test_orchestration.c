@@ -32,7 +32,7 @@ void synth_apply_config(void) {
 	*((config *)config_get()) = cfg;
 }
 
-void synth_suite_common_init(void) {
+void synth_suite_env_init(void) {
 	static int done = 0;
 	if (done)
 		return;
@@ -43,6 +43,15 @@ void synth_suite_common_init(void) {
 	const char *tmpdir = getenv("TMPDIR");
 	snprintf(synth_fixture_dir, sizeof(synth_fixture_dir), "%s/kappai_test_fixtures",
 			 tmpdir && *tmpdir ? tmpdir : "/tmp");
+}
+
+void synth_suite_common_init(void) {
+	static int done = 0;
+	if (done)
+		return;
+	done = 1;
+
+	synth_suite_env_init();
 
 	tsg_llama_spec ls = {.dim		   = 64,
 						 .n_heads	   = 4,
@@ -116,16 +125,33 @@ static void make_prompt(char *buf, int n) {
 
 typedef struct {
 	int32_t	 ids[128];
+	uint64_t logit_hash[128];
 	int		 n;
 	char	 text[512];
 	context *c;
 	int		 stop_after;
 } gen_capture;
 
+static uint64_t logits_hash(const float *logits, int n) {
+	uint64_t h = 1469598103934665603ULL;
+	for (int i = 0; i < n; i++) {
+		uint32_t bits;
+		memcpy(&bits, &logits[i], sizeof(bits));
+		h ^= bits;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
 static void gen_capture_cb(int32_t id, const char *piece, int pn, void *ud) {
 	gen_capture *cap = (gen_capture *)ud;
-	if (cap->n < (int)ARRAY_LEN(cap->ids))
+	if (cap->n < (int)ARRAY_LEN(cap->ids)) {
+		if (cap->c) {
+			const float *logits		= compute_logits_host_view(&cap->c->scratch);
+			cap->logit_hash[cap->n] = logits ? logits_hash(logits, cap->c->m.vocab_size) : 0;
+		}
 		cap->ids[cap->n++] = id;
+	}
 	if (pn > 0) {
 		size_t len = strlen(cap->text);
 		if (len + (size_t)pn < sizeof(cap->text)) {
@@ -303,7 +329,7 @@ static void t_chunked_vs_unchunked(void) {
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
 	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
-	memcpy(lg_orch, c.scratch.logits_host, (size_t)c.m.vocab_size * sizeof(float));
+	memcpy(lg_orch, compute_logits_host_view(&c.scratch), (size_t)c.m.vocab_size * sizeof(float));
 
 	ref_eng r;
 	ref_load(&r, synth_chat_model_path, 1200);
@@ -333,7 +359,7 @@ static void t_chunked_vs_unchunked(void) {
 			OK)
 			break;
 		c.kv.n_pos++;
-		tok			  = sampler_argmax(c.scratch.logits_host, c.m.vocab_size);
+		tok			  = sampler_argmax(compute_logits_host_view(&c.scratch), c.m.vocab_size);
 		chain_orch[i] = tok;
 	}
 	ref_eng r3;
@@ -425,7 +451,7 @@ static void t_batch_boundary_lengths(void) {
 				r.kv.n_pos += n;
 				maxdiff = 0;
 				for (int i = 0; i < t.m.vocab_size; i++) {
-					float d = fabsf(t.scratch.logits_host[i] - r.logits[i]);
+					float d = fabsf(compute_logits_host_view(&t.scratch)[i] - r.logits[i]);
 					if (d > maxdiff)
 						maxdiff = d;
 				}
@@ -480,12 +506,12 @@ static void t_batch_boundary_lengths(void) {
 			r.kv.n_pos += n;
 			float maxdiff = 0;
 			for (int i = 0; i < t.m.vocab_size; i++) {
-				float d = fabsf(t.scratch.logits_host[i] - r.logits[i]);
+				float d = fabsf(compute_logits_host_view(&t.scratch)[i] - r.logits[i]);
 				if (d > maxdiff)
 					maxdiff = d;
 			}
 			if (pf.rc != n || rst != OK || maxdiff > 2e-3f ||
-				count_nonfinite(t.scratch.logits_host, t.m.vocab_size) > 0) {
+				count_nonfinite(compute_logits_host_view(&t.scratch), t.m.vocab_size) > 0) {
 				all_ok = 0;
 				if (maxdiff > worst)
 					worst = maxdiff;
@@ -596,7 +622,7 @@ static void t_prefix_reuse_accounting(void) {
 					if (owner && owner->buffer_read_f32)
 						have = owner->buffer_read_f32(owner, lslot, eng_lg, c.m.vocab_size) == OK;
 					if (!have)
-						memcpy(eng_lg, c.scratch.logits_host,
+						memcpy(eng_lg, compute_logits_host_view(&c.scratch),
 							   (size_t)c.m.vocab_size * sizeof(float));
 					float fworst = 0;
 					for (int k = 0; k < KF; k++) {
@@ -977,6 +1003,87 @@ static void t_no_mmap_tensor_range_reads(void) {
 	backend_destroy(be);
 }
 
+static void t_mmap_off_two_turn_matches_mmap_on(void) {
+	config base		 = config_defaults();
+	base.device		 = "cpu0";
+	base.model		 = synth_chat_model_path;
+	base.repack		 = "all";
+	base.flash_attn	 = true;
+	base.ctx_size	 = 400;
+	base.seed		 = 7;
+	config cfg_off	 = base;
+	cfg_off.use_mmap = false;
+	config cfg_on	 = base;
+	cfg_on.use_mmap	 = true;
+
+	gguf_ctx preparsed;
+	int		 have_preparsed = loader_load_metadata(&preparsed, synth_chat_model_path) == OK;
+	if (have_preparsed)
+		cfg_off.preparsed_gguf = &preparsed;
+	context off = {0}, on = {0};
+	int		ok =
+		have_preparsed && context_init(&off, &cfg_off) == OK && context_init(&on, &cfg_on) == OK;
+	if (have_preparsed)
+		gguf_free(&preparsed);
+	if (ok) {
+		context_reset(&off);
+		context_reset(&on);
+		off.debug_forward = true;
+		on.debug_forward  = true;
+		ok				  = engine_prepare_system(&off, NULL, true) == OK &&
+							engine_prepare_system(&on, NULL, true) == OK;
+	}
+	if (ok) {
+		context_idle_prefill_start(&off);
+		context_idle_prefill_start(&on);
+	}
+	gen_capture	   cap_off = {0}, cap_on = {0};
+	sampler_params sp;
+	greedy_params(&sp);
+	int			first_tok_diff	 = -1;
+	int			first_logit_diff = -1;
+	uint64_t	diff_hash_off = 0, diff_hash_on = 0;
+	int			gen_off = 0, gen_on = 0;
+	const char *prompts[2] = {"hello there", "tell me something interesting"};
+	for (int turn = 0; ok && turn < 2; turn++) {
+		context_idle_prefill_wait(&off);
+		context_idle_prefill_wait(&on);
+		memset(&cap_off, 0, sizeof(cap_off));
+		memset(&cap_on, 0, sizeof(cap_on));
+		cap_off.c = &off;
+		cap_on.c  = &on;
+		gen_off	  = context_chat_turn(&off, "user", prompts[turn], true, 6, &sp, gen_capture_cb,
+									  &cap_off, "");
+		gen_on	  = context_chat_turn(&on, "user", prompts[turn], true, 6, &sp, gen_capture_cb,
+									  &cap_on, "");
+		if (gen_off != 6 || gen_on != 6 || cap_off.n != cap_on.n)
+			ok = 0;
+		for (int i = 0; i < cap_off.n && i < cap_on.n; i++) {
+			if (cap_off.ids[i] != cap_on.ids[i] && first_tok_diff < 0)
+				first_tok_diff = turn * 6 + i;
+			if (cap_off.logit_hash[i] != cap_on.logit_hash[i] && first_logit_diff < 0) {
+				first_logit_diff = turn * 6 + i;
+				diff_hash_off	 = cap_off.logit_hash[i];
+				diff_hash_on	 = cap_on.logit_hash[i];
+			}
+		}
+		if (turn == 0) {
+			context_idle_prefill_start(&off);
+			context_idle_prefill_start(&on);
+		}
+	}
+	ok = ok && first_tok_diff < 0 && first_logit_diff < 0;
+	char detail[192];
+	snprintf(detail, sizeof(detail),
+			 "off=%d on=%d first_tok_diff=%d first_logit_diff=%d hash_off=%016llx hash_on=%016llx",
+			 gen_off, gen_on, first_tok_diff, first_logit_diff, (unsigned long long)diff_hash_off,
+			 (unsigned long long)diff_hash_on);
+	record_result(OPFAM_ORCHESTRATION, "mmap_off_two_turn_matches_mmap_on", ok ? V_PASS : V_FAIL,
+				  detail);
+	context_free(&off);
+	context_free(&on);
+}
+
 static void t_shared_memory_roundtrip(void) {
 	backend	  *host = NULL, *dev = NULL;
 	backend	  *members[2];
@@ -1110,7 +1217,8 @@ static void t_shared_store_cpu_prefill(void) {
 		rc2				  = r2.rc;
 		diff			  = 0;
 		for (int i = 0; i < one.m.vocab_size; i++) {
-			float d = fabsf(one.scratch.logits_host[i] - two.scratch.logits_host[i]);
+			float d = fabsf(compute_logits_host_view(&one.scratch)[i] -
+							compute_logits_host_view(&two.scratch)[i]);
 			if (d > diff)
 				diff = d;
 		}
@@ -1136,6 +1244,7 @@ void run_orchestration_tests(void) {
 	t_engine_exit_code_context_full();
 	t_tied_embedding_flow();
 	t_no_mmap_tensor_range_reads();
+	t_mmap_off_two_turn_matches_mmap_on();
 	t_shared_memory_roundtrip();
 	t_shared_store_cpu_prefill();
 }

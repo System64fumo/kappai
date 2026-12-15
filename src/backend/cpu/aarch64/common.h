@@ -77,7 +77,12 @@ static inline float32x4_t silu_mul_vec4(float32x4_t g, float32x4_t u) {
 }
 
 static inline float32x4_t gelu_mul_vec4(float32x4_t g, float32x4_t u) {
-	return vmulq_f32(vgeluq_f32(g), u);
+	float gs[4], us[4], out[4];
+	vst1q_f32(gs, g);
+	vst1q_f32(us, u);
+	for (int i = 0; i < 4; i++)
+		out[i] = num_gelu_tanh(gs[i]) * us[i];
+	return vld1q_f32(out);
 }
 
 static inline void store_i8x16_scaled(int8x16_t v, float *dst, float32x4_t d) {

@@ -402,6 +402,37 @@ int rkt_emit_matmul_f16_out16(uint64_t *ops, int m, int k, int n, uint32_t in_dm
 	return n_ops;
 }
 
+int rkt_emit_matmul_f16_native_out16(uint64_t *ops, int m, int k, int n, uint32_t in_dma,
+									 uint32_t w_dma, uint32_t out_dma) {
+	int align_out = n < 32 ? 32 : (n + 31) & ~31;
+	int n_ops	  = rkt_emit_matmul_f16(ops, m, k, align_out, in_dma, w_dma, out_dma);
+	if (!n_ops)
+		return 0;
+
+	set_op(ops, n_ops, OP_REG_CNA, CNA_CONV_CON2, 2u << 4);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_DATA_SIZE0, pack((uint32_t)m, 1));
+	set_op(ops, n_ops, OP_REG_CNA, CNA_DATA_SIZE2, (uint32_t)m);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_WEIGHT_SIZE0, (uint32_t)(k * 2 * align_out));
+	set_op(ops, n_ops, OP_REG_CNA, CNA_WEIGHT_SIZE2, (1u << 24) | (1u << 16) | (uint32_t)align_out);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_CBUF_CON1, ((uint32_t)m * (uint32_t)k + 31u) / 32u);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_DMA_CON1, 0x200u);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_DMA_CON2, 0x10000000u - (uint32_t)m * 3u);
+	set_op(ops, n_ops, OP_REG_CNA, CNA_FC_DATA_SIZE0, pack((uint32_t)m, 1));
+	set_op(ops, n_ops, OP_REG_CORE, CORE_MISC_CFG, 2u << 8);
+	set_op(ops, n_ops, OP_REG_CORE, CORE_DATAOUT_SIZE_0, (uint32_t)m - 1u);
+	set_op(ops, n_ops, OP_REG_CORE, CORE_DATAOUT_SIZE_1, (uint32_t)align_out - 1u);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_DATA_FORMAT,
+		   ((uint32_t)PREC_FLOAT16 << 29) | ((uint32_t)PREC_FLOAT16 << 26) | PREC_FLOAT16);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_DATA_CUBE_WIDTH, (uint32_t)m - 1u);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_DATA_CUBE_HEIGHT, 0);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_DATA_CUBE_CHANNEL, (uint32_t)align_out - 1u);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_BS_OW_CFG, (1u << 8) | (1u << 5) | (1u << 2) | (1u << 1));
+	set_op(ops, n_ops, OP_REG_DPU, DPU_WDMA_SIZE_1, (uint32_t)m - 1u);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_OUT_CVT_SCALE, (1u << 16) | 1u);
+	set_op(ops, n_ops, OP_REG_DPU, DPU_SURFACE_ADD, ((uint32_t)m * 32u) & 0xFFFFFFFu);
+	return n_ops;
+}
+
 int rkt_emit_lut_upload(uint64_t *ops, int table, int start, const uint16_t *words, int count,
 						uint32_t in_dma, uint32_t w_dma, uint32_t out_dma) {
 	if (count < 1 || count > RKT_LUT_UPLOAD_CHUNK)

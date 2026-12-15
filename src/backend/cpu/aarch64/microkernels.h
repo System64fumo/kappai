@@ -774,6 +774,10 @@ static inline int cpu_has_llc(void) {
 		for (int c = 0; c < NC; c++)                                                               \
 			xrow[c] = xq + ((size_t)MIN(t + c, m - 1) * xq_row_stride_blocks);                     \
 		for (int bi = 0; bi < blocks_per_row; bi++) {                                              \
+			if (bi + 4 < blocks_per_row)                                                           \
+				for (int c = 0; c < NC; c++)                                                       \
+					__builtin_prefetch((const char *)xrow[c] + (bi + 4) * sizeof(q8_0_block), 0,   \
+									   3);                                                         \
 			int8x16_t xq_lo[NC];                                                                   \
 			int8x16_t xq_hi[NC];                                                                   \
 			float	  xd[NC];                                                                      \

@@ -135,7 +135,9 @@ static void collect_value_conflicts(interference *x, const cg_graph *g, const cg
 
 static int node_local_scratch(op_kind kind) {
 	return kind == OP_MATMUL || kind == OP_MATMUL_MULTI || kind == OP_MATMUL_RESIDUAL ||
-		   kind == OP_MATMUL_FFN_DOWN;
+		   kind == OP_MATMUL_FFN_DOWN || kind == OP_MLA_Q_PROJ || kind == OP_MLA_KV_PROJ ||
+		   kind == OP_MLA_QKV_PROJ_FUSED || kind == OP_MOE_ROUTER || kind == OP_MOE_SHARED ||
+		   kind == OP_MOE_EXPERTS;
 }
 
 static int collect_hidden_uses(const cg_graph *g, hidden_use *uses) {
@@ -145,8 +147,10 @@ static int collect_hidden_uses(const cg_graph *g, hidden_use *uses) {
 		for (int section = 0; section < CG_SECTION_COUNT; section++)
 			spans[slot][section] = (cg_range){.start = INT_MAX, .end = -1};
 	for (int i = 0; i < g->n_nodes; i++) {
-		const cg_node *node	  = &g->nodes[i];
-		uint32_t	   hidden = recipe_op_batch_extra_mask(node->kind);
+		const cg_node *node = &g->nodes[i];
+		if (node->scratch < RECIPE_SLOT_MAX)
+			uses[n_uses++] = (hidden_use){.slot = node->scratch, .range = {.start = i, .end = i}};
+		uint32_t hidden = recipe_op_batch_extra_mask(node->kind);
 		for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++) {
 			if (!((hidden >> slot) & 1u))
 				continue;
@@ -212,6 +216,48 @@ static int can_join(const mem_plan *p, const interference *x, uint8_t slot, uint
 	return 1;
 }
 
+static int groups_compatible(const mem_plan *p, const interference *x, uint8_t a, uint8_t b) {
+	if (!aliasable(x, a) || !aliasable(x, b))
+		return 0;
+	for (int i = 0; i < RECIPE_SLOT_MAX; i++) {
+		if (!p->planned[i] || p->rep[i] != a)
+			continue;
+		for (int j = 0; j < RECIPE_SLOT_MAX; j++)
+			if (p->planned[j] && p->rep[j] == b && x->conflict[i][j])
+				return 0;
+	}
+	return 1;
+}
+
+static void merge_groups(mem_plan *p, uint8_t from, uint8_t to) {
+	for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
+		if (p->rep[slot] == from)
+			p->rep[slot] = to;
+}
+
+static void merge_slot_groups(mem_plan *p, const interference *x) {
+	if (!x)
+		return;
+	for (;;) {
+		int merged = 0;
+		for (int a = 0; a < RECIPE_SLOT_MAX && !merged; a++) {
+			if (!p->planned[a] || p->rep[a] != a || !aliasable(x, a))
+				continue;
+			for (int b = a + 1; b < RECIPE_SLOT_MAX; b++) {
+				if (!p->planned[b] || p->rep[b] != b || !aliasable(x, b))
+					continue;
+				if (!groups_compatible(p, x, a, b))
+					continue;
+				merge_groups(p, b, a);
+				merged = 1;
+				break;
+			}
+		}
+		if (!merged)
+			break;
+	}
+}
+
 static int order_slots(const mem_plan *p, uint8_t *order) {
 	int n = 0;
 	for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++) {
@@ -240,6 +286,7 @@ static void group_slots(mem_plan *p, const interference *x) {
 			break;
 		}
 	}
+	merge_slot_groups(p, x);
 	for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++) {
 		if (!p->planned[slot])
 			continue;
@@ -294,9 +341,19 @@ void mem_plan_free(mem_plan *p) {
 	xfree(p);
 }
 
+size_t mem_plan_row_bytes(const mem_plan *p) {
+	if (!p)
+		return 0;
+	size_t bytes = 0;
+	for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
+		if (p->planned[slot] && p->rep[slot] == slot)
+			bytes += p->group_row_elems[slot] * sizeof(float);
+	return bytes;
+}
+
 int mem_rows_bucket(int n_rows) {
 	if (n_rows > 64)
-		return (n_rows + 63) & ~63;
+		return (n_rows + 15) & ~15;
 	int bucket = 1;
 	while (bucket < n_rows)
 		bucket <<= 1;

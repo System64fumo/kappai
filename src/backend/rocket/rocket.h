@@ -29,7 +29,7 @@
 #define RKT_TILE_ROWS 16
 #define RKT_TILE_COLS 32
 
-#define RKT_QUANT_NTILE 2048
+#define RKT_QUANT_NTILE 4096
 #define RKT_QUANT_HILO_MAX_K 512
 #define RKT_MAX_FUSE 8
 #define RKT_QUANT_MAX_CHILDREN RKT_MAX_FUSE
@@ -42,7 +42,7 @@
 
 #define RKT_MAX_JOB_WEIGHT_BYTES ((size_t)12582912)
 #define RKT_LUT_CHUNK 64
-#define RKT_LUT_BLOCK_ROWS 32
+#define RKT_LUT_BLOCK_ROWS 96
 #define RKT_LUT_BLOCKS_PER_CORE 32
 #define RKT_LUT_UPLOAD_TASKS (RKT_LUT_ENTRIES / RKT_LUT_UPLOAD_CHUNK)
 #define RKT_LUT_TASKS_PER_CORE (RKT_LUT_UPLOAD_TASKS + 2 * RKT_LUT_BLOCKS_PER_CORE)
@@ -165,6 +165,8 @@ typedef struct {
 	int				  accumulate;
 	int				  epi;
 	float			  epi_cap;
+	int				  native_a;
+	int				  native_d;
 	float			 *y;
 	uint16_t		 *y16;
 	int				  y16_stride;
@@ -194,6 +196,8 @@ typedef struct {
 	uint32_t epi_cap_bits;
 	uint32_t out16;
 	uint32_t ew_dma;
+	uint32_t native_a;
+	uint32_t native_d;
 } stream_key;
 
 typedef struct {
@@ -219,11 +223,18 @@ typedef struct {
 } rkt_core_queue;
 
 typedef struct {
-	int			   valid;
-	int			   bank;
-	int			   n_active;
-	int			   active[RKT_MAX_CORES];
-	rkt_core_queue queue[RKT_MAX_CORES];
+	uintptr_t lo;
+	uintptr_t hi;
+} rkt_pending_range;
+
+typedef struct {
+	int				  valid;
+	int				  bank;
+	int				  n_active;
+	int				  active[RKT_MAX_CORES];
+	int				  n_out;
+	rkt_pending_range out[RKT_MAX_TASKS * RKT_MAX_CORES];
+	rkt_core_queue	  queue[RKT_MAX_CORES];
 } rkt_pending;
 
 typedef struct rkt_lut_state rkt_lut_state;
@@ -265,6 +276,18 @@ typedef struct {
 	rkt_pending			 pending[RKT_QUEUE_BANKS];
 	uint16_t			*x16;
 	const uint16_t		*x_src;
+	uint16_t			*attn_q16;
+	size_t				 attn_q16_cap;
+	uint16_t			*attn_scores16;
+	size_t				 attn_scores16_cap;
+	uint16_t			*attn_probs16;
+	size_t				 attn_probs16_cap;
+	uint16_t			*attn_out16;
+	size_t				 attn_out16_cap;
+	float				*attn_den;
+	size_t				 attn_den_cap;
+	int					 attn_native_a;
+	int					 attn_native_d;
 	size_t				 x16_cap;
 	int					 epi_kind;
 	float				 epi_cap;
@@ -301,6 +324,8 @@ typedef struct {
 	size_t				 quant_s_act_cap;
 	uint16_t			*x_chunk;
 	size_t				 x_chunk_cap;
+	uint8_t				*pad_scratch;
+	size_t				 pad_scratch_cap;
 	rkt_weight		   **weights;
 	size_t				 n_weights;
 	size_t				 cap_weights;
@@ -445,10 +470,13 @@ static inline void *rkt_ptr_raw(const buffer *b) {
 	return (char *)b->handle + b->offset;
 }
 
+void rkt_queue_settle_ptr(void *ptr);
+
 static inline void *rkt_ptr(const buffer *b) {
 	void *ptr = rkt_ptr_raw(b);
 	if (ptr == rkt_native_key)
 		rkt_native_settle();
+	rkt_queue_settle_ptr(ptr);
 	return ptr;
 }
 
@@ -541,6 +569,10 @@ status_code rkt_dense_matmul_enqueue_f16(rkt_priv *p, const rkt_weight *w, int r
 										 const float *x, uint16_t *y16, int y16_stride, int m);
 status_code rkt_dense_matmul_native(rkt_priv *p, const rkt_weight *w, int row0, int n, float *y,
 									int m);
+status_code rkt_dense_matmul_native_qk(rkt_priv *p, const rkt_weight *w, int row0, int n,
+									   const uint16_t *a16, uint16_t *y16, int m);
+status_code rkt_dense_matmul_native_pv(rkt_priv *p, const rkt_weight *w, int row0, int n,
+									   const uint16_t *a16, uint16_t *y16, int m, int k_used);
 status_code rkt_lut_activate_native_mul(rkt_priv *p, rkt_lut_state *a, rkt_lut_kind kind,
 										const uint16_t *gate16, const uint16_t *up16,
 										uint16_t *out16, int out_stride, int n, int m);
@@ -551,6 +583,7 @@ void		rkt_pack_ew_operand(uint16_t *dst, const uint16_t *src, int m, int channel
 void		rkt_convert_to_bf16(uint16_t *dst, const float *src, size_t n);
 void		rkt_convert_to_f16(uint16_t *dst, const float *src, size_t n);
 void rkt_convert_to_f16_residual(uint16_t *dst, const uint16_t *hi, const float *src, size_t n);
+void rkt_pack_a_f16_native_k8_m8(uint16_t *dst, const float *src, int m, int k, float scale);
 void rkt_tile_input_esz(uint8_t *dst, const uint8_t *src, int m, int k, int esz);
 int	 rkt_weight_esz(const rkt_weight *w);
 int	 rkt_max_batch_rows(int k_len, int esz);

@@ -18,6 +18,8 @@ typedef struct {
 	json_object *tool_calls;
 	char		*tool_call_id;
 	char		*name;
+	char		*hash_src;
+	jinja_value *jinja_cache;
 } chat_message;
 
 typedef struct {

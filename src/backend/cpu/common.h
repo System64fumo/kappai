@@ -45,6 +45,13 @@ typedef struct {
 	bool bf16;
 	bool avx2;
 	bool f16c;
+	bool avx512f;
+	bool avx512bw;
+	bool avx512dq;
+	bool avx512vl;
+	bool avx512vnni;
+	bool avx512bf16;
+	bool avx512fp16;
 } cpu_features;
 
 const cpu_features *cpu_features_get(void);
@@ -56,12 +63,14 @@ const char		   *cpu_arch_name(void);
 
 #define ATTN_BITREV_MIN_M 8
 
+#define ATTN_POOL_MIN_WORK 65536
+
 #define HC_SUPPORTED 4
 
 #define CPU_BACKEND_CAPS                                                                           \
 	(BCAP_IS_HOST | BCAP_MULTI_MATMUL | BCAP_ROPE_QK_FUSED | BCAP_MATMUL_RESIDUAL |                \
-	 BCAP_MATMUL_QONLY | BCAP_RMSNORM_ADD | BCAP_MATMUL_FFN_DOWN | BCAP_KV_QUANT_Q8_0 |            \
-	 BCAP_KV_POS_CAP | BCAP_KV_SHIFT | BCAP_MEM_BANDWIDTH)
+	 BCAP_MATMUL_QONLY | BCAP_RMSNORM_ADD | BCAP_RMSNORM_MATMUL | BCAP_MATMUL_FFN_DOWN |           \
+	 BCAP_KV_QUANT_Q8_0 | BCAP_KV_POS_CAP | BCAP_KV_SHIFT | BCAP_MEM_BANDWIDTH)
 
 #define CPU_BACKEND_REGISTER(name_str, ctor_fn, prio, desc_str, init_fn)                           \
 	static status_code ctor_fn(backend *out) {                                                     \
@@ -86,24 +95,31 @@ typedef struct {
 	float		*buf;
 	size_t		 cap;
 	const float *layer_c_cached;
-	int			 layer_cached;
-	int			 total_dim_cached;
-	int			 kv_lora_cached;
-	int			 qk_rope_cached;
-	int			 half_rope_cached;
-	int			 n_pos_cached;
+	uint16_t	 layer_cached;
+	uint16_t	 total_dim_cached;
+	uint16_t	 kv_lora_cached;
+	uint16_t	 qk_rope_cached;
+	uint16_t	 half_rope_cached;
+	uint32_t	 n_pos_cached;
 } cpu_mla_krot_cache;
 
 typedef struct {
 	double		 theta_scale;
 	double		 theta_cached;
-	int			 head_dim_cached;
+	uint16_t	 head_dim_cached;
 	float		*cs;
 	size_t		 cs_cap;
-	int			 pos_cached;
+	uint32_t	 cs_rows;
 	float		 theta_cs_cached;
-	int			 head_dim_cs_cached;
+	uint16_t	 head_dim_cs_cached;
 	const float *freq_factors_cached;
+	float		*batch_cs;
+	size_t		 batch_cs_cap;
+	uint16_t	 batch_head_dim;
+	uint32_t	 batch_pos_start;
+	uint32_t	 batch_rows;
+	float		 batch_theta;
+	const float *batch_freq_factors;
 } cpu_rope_cs_cache;
 
 typedef struct {
@@ -116,44 +132,44 @@ typedef struct {
 
 typedef struct {
 	quant_scratch			  qscratch;
+	kv_quant_type			  kv_quant;
+	uint16_t				  kv_n_layers;
+	uint16_t				  n_threads;
+	uint32_t				  bitrev_perm_cap;
 	const cpu_matmul_packing *matmul_packing;
 	tpool_chunk_fn			  shortconv_centered_chunk;
 	void					 *matmul_packed;
 	size_t					  matmul_packed_cap;
 
-	void		 *xq8_buf;
-	size_t		  xq8_buf_cap;
-	float		 *scores;
-	size_t		  scores_cap;
-	size_t		  scores_want;
-	kv_quant_type kv_quant;
+	void  *xq8_buf;
+	size_t xq8_buf_cap;
+	float *scores;
+	size_t scores_cap;
+	size_t scores_want;
 
 	size_t *kv_pos_cap;
 	size_t *kv_base_pos;
 
 	size_t *kv_layer_off;
 	size_t	kv_k_bytes;
-	int		kv_n_layers;
 
 	float *residual_tmp;
 	size_t residual_tmp_cap;
 
-	int *bitrev_perm_cache;
-	int	 bitrev_perm_cap;
+	uint32_t *bitrev_perm_cache;
 
-	float_buf		   full_attn_kv;
+	float_buf		   attn_split;
 	cpu_mla_krot_cache mla_krot;
 	cpu_rope_cs_cache  rope_cs;
 
 	tpool			   *pool;
-	int					n_threads;
 	cpu_thread_scratch *thread_scratch;
 
 	quant_scratch matmul_multi_scratch[4];
 } cpu_priv;
 
 typedef struct {
-	int			hd_stride;
+	uint16_t	hd_stride;
 	size_t		kvh_stride;
 	const void *k_base;
 	const void *v_base;
@@ -163,10 +179,12 @@ typedef struct {
 	const uint16_t *kl_base, *vl_base;
 	const float	   *qf;
 	float		   *outf;
-	int				n_groups, head_dim, hd_stride, n_pos, flash_attn;
-	int				n_heads;
-	int				decode_order;
-	int				group_kv;
+	uint16_t		n_groups, head_dim, hd_stride;
+	uint32_t		n_pos;
+	bool			flash_attn;
+	uint16_t		n_heads;
+	bool			decode_order;
+	bool			group_kv;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;
@@ -175,18 +193,20 @@ typedef struct {
 
 typedef struct {
 	const uint16_t *kl_base, *vl_base;
+	const float	   *klf_base, *vlf_base;
 	const float	   *qf;
 	float		   *outf;
-	int				n_groups, head_dim, hd_stride;
-	int				n_heads, pos_start, m, sliding_window, flash_attn;
-	int				n_keys;
-	int				decode_order;
-	int				group_rows;
+	uint16_t		n_groups, head_dim, hd_stride;
+	uint16_t		n_heads;
+	uint32_t		pos_start, m, sliding_window, n_keys;
+	bool			flash_attn;
+	bool			decode_order;
+	bool			group_kv;
+	bool			kv_f32;
 	float			scale;
 	size_t			kvh_stride;
 	cpu_priv	   *p;
-	const int	   *bitrev_perm;
-	kv_quant_type	kv_quant;
+	const uint32_t *bitrev_perm;
 	size_t			kv_rows, kv_base;
 } cpu_attn_batch_job;
 
@@ -204,7 +224,8 @@ typedef struct {
 	const float *k_pe_rot_all;
 	const float *rope_cos_base;
 	const float *rope_sin_base;
-	int			 qk_head, qk_rope, qk_nope, v_head, kv_lora, n_pos, half_rope, pos;
+	uint16_t	 qk_head, qk_rope, qk_nope, v_head, kv_lora, half_rope;
+	uint32_t	 n_pos, pos;
 	float		 scale;
 } cpu_mla_job;
 
@@ -216,7 +237,8 @@ typedef struct {
 	const float *v_b_h;
 	const float *layer_c;
 	const float *k_pe_rot_all;
-	int			 qk_head, qk_nope, qk_rope, kv_lora, v_head, total_dim, n_pos;
+	uint16_t	 qk_head, qk_nope, qk_rope, kv_lora, v_head, total_dim;
+	uint32_t	 n_pos;
 	float		 scale;
 } cpu_mla_head_args;
 
@@ -225,7 +247,8 @@ typedef struct {
 	const float *cache;
 	const float *v_b;
 	float		*out;
-	int			 n_pos, kv_lora, v_head;
+	uint16_t	 kv_lora, v_head;
+	uint32_t	 n_pos;
 	float		 scale;
 } cpu_mla_abs_args;
 
@@ -234,10 +257,10 @@ typedef struct {
 	float		*k_pe_rot_all;
 	const float *rope_cos_base;
 	const float *rope_sin_base;
-	int			 total_dim;
-	int			 kv_lora;
-	int			 qk_rope;
-	int			 half_rope;
+	uint16_t	 total_dim;
+	uint16_t	 kv_lora;
+	uint16_t	 qk_rope;
+	uint16_t	 half_rope;
 } cpu_mla_krot_job;
 
 typedef struct {
@@ -249,37 +272,41 @@ typedef struct {
 
 typedef struct {
 	float		*vec;
-	int			 n_heads, head_dim, pos_start;
+	uint16_t	 n_heads, head_dim;
+	uint32_t	 pos_start;
 	const float *rope_cos_base, *rope_sin_base;
-	int			 rope_neox;
+	bool		 rope_neox;
 } cpu_rope_batch_job;
 
 typedef struct {
 	float		*q, *k;
-	int			 n_heads, n_kv_heads, head_dim, pos_start;
+	uint16_t	 n_heads, n_kv_heads, head_dim;
+	uint32_t	 pos_start;
 	const float *rope_cos_base, *rope_sin_base;
-	int			 rope_neox;
+	bool		 rope_neox;
 } cpu_rope_qk_batch_job;
 
 typedef struct {
 	float		*base;
-	int			 n_heads, head_dim, row_stride, pos_start;
+	uint16_t	 n_heads, head_dim;
+	uint32_t	 row_stride, pos_start;
 	float		 theta;
-	int			 neox;
+	bool		 neox;
 	const float *freq_factors;
 	const float *cos_base, *sin_base;
+	const float *cs_table;
 } cpu_rope_ext_batch_job;
 
 typedef struct {
 	float		*x;
 	const float *y;
-	int			 n;
+	uint32_t	 n;
 } cpu_add_batch_job;
 
 typedef struct {
 	const float *x, *w, *residual;
 	float		*y;
-	int			 n;
+	uint32_t	 n;
 	float		 eps;
 	float		 out_scale;
 } cpu_rmsnorm_add_batch_job;
@@ -287,7 +314,7 @@ typedef struct {
 typedef struct {
 	const float *g, *u;
 	float		*o;
-	int			 n;
+	uint32_t	 n;
 	int			 activation;
 } cpu_ffn_act_batch_job;
 
@@ -300,20 +327,20 @@ typedef struct {
 typedef struct {
 	const float *mixed;
 	float		*q, *gate;
-	int			 n_heads, head_dim;
+	uint16_t	 n_heads, head_dim;
 } cpu_split_qgate_job;
 
 typedef struct {
 	float		*out;
 	const float *gate;
-	int			 n;
+	uint32_t	 n;
 } cpu_attn_output_gate_job;
 
 typedef struct {
 	float		*q, *k;
 	const float *cos_base, *sin_base;
-	int			 qn, kn, half, rope_dim, n_heads, n_kv_heads, head_dim;
-	int			 pos0;
+	uint16_t	 qn, kn, half, rope_dim, n_heads, n_kv_heads, head_dim;
+	uint32_t	 pos0;
 } cpu_partial_rope_qk_job;
 
 typedef struct {
@@ -613,12 +640,12 @@ static inline void cpu_kv_put_f16_head(uint16_t *kd, uint16_t *vd, const float *
 	f32_to_f16_row(vfh, vd, head_dim);
 }
 
-static inline int *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
-	if (p->bitrev_perm_cap == m_pow2 && p->bitrev_perm_cache)
+static inline uint32_t *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
+	if (p->bitrev_perm_cap == (uint32_t)m_pow2 && p->bitrev_perm_cache)
 		return p->bitrev_perm_cache;
 	xfree(p->bitrev_perm_cache);
-	p->bitrev_perm_cache = xmalloc((size_t)m_pow2 * sizeof(int));
-	p->bitrev_perm_cap	 = m_pow2;
+	p->bitrev_perm_cache = xmalloc((size_t)m_pow2 * sizeof(uint32_t));
+	p->bitrev_perm_cap	 = (uint32_t)m_pow2;
 	unsigned bits		 = 0;
 	while ((1u << bits) < (unsigned)m_pow2)
 		bits++;
@@ -628,7 +655,7 @@ static inline int *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
 			rev = (rev << 1) | (tmp & 1u);
 			tmp >>= 1;
 		}
-		p->bitrev_perm_cache[r] = (int)rev;
+		p->bitrev_perm_cache[r] = rev;
 	}
 	return p->bitrev_perm_cache;
 }
@@ -769,6 +796,10 @@ size_t		cpu_mem_available(backend *self);
 size_t		cpu_mem_total(backend *self);
 status_code cpu_rmsnorm_batch(backend *self, const buffer *x, const buffer *w, buffer *y, int n,
 							  float eps, int m);
+status_code cpu_rmsnorm_matmul_batch(backend *self, const buffer *x, const buffer *norm_w,
+									 buffer *tmp, const buffer **w, const uint32_t *w_types,
+									 buffer **y, const int *n_list, int n_matmuls, int n, int k,
+									 float eps, int m);
 status_code cpu_add_batch(backend *self, buffer *x, const buffer *y, int n, int m);
 status_code cpu_layernorm_modulate(backend *self, const buffer *x, const buffer *scale, buffer *y,
 								   int rows, int dim, float eps);
@@ -802,6 +833,11 @@ status_code cpu_rmsnorm_add(backend *self, const buffer *x, const buffer *w, con
 status_code cpu_rmsnorm_add_batch(backend *self, const buffer *x, const buffer *w,
 								  const buffer *residual, buffer *y, int n, float eps,
 								  float out_scale, int m);
+status_code cpu_rmsnorm_add_norm_batch(backend *self, const buffer *x, const buffer *w_add,
+									   const buffer *residual, buffer *y_add, const buffer *w_norm,
+									   buffer *y_norm, int n, float eps, float out_scale, int m);
+status_code cpu_rmsnorm_preadd_batch(backend *self, const buffer *x, const buffer *residual,
+									 const buffer *w, buffer *y, int n, float eps, int m);
 status_code cpu_scale_inplace(backend *self, buffer *x, float scale, int n);
 status_code cpu_softcap(backend *self, buffer *x, float cap, int n);
 status_code cpu_split_qgate(backend *self, const buffer *mixed, buffer *q, buffer *gate,
@@ -817,6 +853,9 @@ status_code cpu_matmul_ffn_down(backend *self, const buffer *w, uint32_t w_type,
 status_code cpu_matmul_ffn_down_batch(backend *self, const buffer *w, uint32_t w_type,
 									  const buffer *gate, const buffer *up, buffer *y, int n, int k,
 									  int activation, int m);
+status_code cpu_matmul_ffn_down_fused_batch(backend *self, const buffer *w, uint32_t w_type,
+											const buffer *gate_up, buffer *y, int n, int k,
+											int activation, int m);
 void		cpu_kv_free(backend *self, buffer *k, buffer *v);
 void		cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx);
 
@@ -868,6 +907,9 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 									 int n_kv_heads_active, int m);
 status_code cpu_rope_cs_cached(cpu_priv *p, int head_dim, int pos, float theta,
 							   const float *freq_factors, float **cs_out);
+void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
+									  const float *qh, float *out_h, int head_dim, int n_pos,
+									  float scale, int flash_attn, float *scores);
 
 cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffer *k,
 									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,

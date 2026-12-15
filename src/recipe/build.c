@@ -150,6 +150,36 @@ static int layers_share_geom(const model *m) {
 	return 1;
 }
 
+static void recipe_defer_layout_after_matmul(recipe_op *ops, int n_ops) {
+	for (int i = 1; i + 1 < n_ops; i++) {
+		if (ops[i].kind != OP_SPLIT_QGATE && ops[i].kind != OP_SPLIT_QKV)
+			continue;
+		const recipe_op *prev = &ops[i - 1];
+		if (prev->kind != OP_MATMUL || prev->in[0] != ops[i].in[0])
+			continue;
+		int j = i + 1;
+		while (j < n_ops && ops[j].kind == OP_MATMUL && ops[j].in[0] == prev->in[0] &&
+			   ops[j].u.matmul.k == prev->u.matmul.k)
+			j++;
+		if (j <= i + 1)
+			continue;
+		recipe_op deferred = ops[i];
+		memmove(&ops[i], &ops[i + 1], (size_t)(j - i - 1) * sizeof(*ops));
+		ops[j - 1] = deferred;
+		i		   = j - 2;
+	}
+}
+
+static void recipe_defer_layout_ops(model_recipe *r, const struct model *m) {
+	if (r->per_layer_ops) {
+		for (int li = 0; li < m->n_layers; li++)
+			recipe_defer_layout_after_matmul(&r->per_layer_ops[(size_t)li * r->layer.n_ops],
+											 r->layer.n_ops);
+	} else {
+		recipe_defer_layout_after_matmul(r->layer.ops, r->layer.n_ops);
+	}
+}
+
 static void recipe_specialize_geometry(model_recipe *r, const model *m) {
 	const int n_ops = r->layer.n_ops;
 	if (m->n_layers < 1 || n_ops < 1)
@@ -205,15 +235,20 @@ model_recipe *recipe_build(const struct model *m) {
 		cap_resolve(m->backend, m, OP_PLE_BUILD, NULL, 1).impl == CAP_NATIVE;
 
 	recipe_specialize_geometry(r, m);
-
-	graph_optimize_recipe(r, m);
+	recipe_defer_layout_ops(r, m);
 
 	if (recipe_check_backend_capabilities(r, m) != OK) {
 		recipe_free(r);
 		return NULL;
 	}
 
-	r->graphs = graph_set_build(r, m, m->n_layers);
+	r->graphs = graph_set_build_raw(r, m, m->n_layers);
+	if (!r->graphs) {
+		recipe_free(r);
+		return NULL;
+	}
+	graph_optimize_set(r->graphs, r, m);
+	graph_set_finalize(r->graphs, r, m);
 	graph_set_validate(r->graphs);
 	graph_set_check_weights(r->graphs, m);
 	if (exec_plan_build(r, m) != OK) {

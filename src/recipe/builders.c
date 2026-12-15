@@ -53,13 +53,23 @@ recipe_op mk_copy_k_to_v(uint8_t k_slot, uint8_t v_slot) {
 
 void recipe_build_layers(model_recipe *r, const model *m, int cap, const char *arch_name,
 						 void (*append_layer)(op_emitter *, const model *, int)) {
-	r->layer.ops	 = xcalloc((size_t)cap, sizeof(recipe_op));
-	r->layer.n_ops	 = cap;
-	r->per_layer_ops = xcalloc((size_t)m->n_layers * cap, sizeof(recipe_op));
-	int max_ops		 = 0;
+	r->layer.ops		   = xcalloc((size_t)cap, sizeof(recipe_op));
+	r->layer.n_ops		   = cap;
+	r->per_layer_ops	   = xcalloc((size_t)m->n_layers * cap, sizeof(recipe_op));
+	int		   max_ops	   = 0;
+	int		   first_count = 0;
+	recipe_op *first_row   = NULL;
 	for (int li = 0; li < m->n_layers; li++) {
-		op_emitter e = op_emitter_make(r->per_layer_ops + (size_t)li * cap, cap, arch_name);
+		recipe_op *row = r->per_layer_ops + (size_t)li * cap;
+		op_emitter e   = op_emitter_make(row, cap, arch_name);
 		append_layer(&e, m, li);
+		if (li == 0) {
+			first_row	= row;
+			first_count = e.count;
+		} else if (e.count == first_count && first_count > 0 &&
+				   memcmp(row, first_row, (size_t)first_count * sizeof(recipe_op)) == 0) {
+			memcpy(row, first_row, (size_t)first_count * sizeof(recipe_op));
+		}
 		if (e.count > max_ops)
 			max_ops = e.count;
 	}

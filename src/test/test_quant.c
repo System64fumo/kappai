@@ -611,8 +611,7 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 			worst_max_abs = row_max;
 			worst_row	  = row;
 		}
-		float ratio = max_combined_ratio_at(ref_row, tgt_row, dim, ATOL_LOOSE, RTOL_LOOSE, NULL);
-		if (ratio > 1.0f)
+		if (memcmp(ref_row, tgt_row, (size_t)dim * sizeof(float)) != 0)
 			n_failing_rows++;
 	}
 

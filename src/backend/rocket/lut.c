@@ -41,13 +41,25 @@ static double lut_eval(rkt_lut_kind kind, double x) {
 	return x / (1.0 + exp(-x));
 }
 
+static float rkt_gelu_f32(float x) {
+	if (x <= -10.0f)
+		return 0.0f;
+	if (x >= 10.0f)
+		return x;
+	float xf = f16_bits_to_f32(f32_to_f16_bits(x));
+	float y =
+		0.5f * xf *
+		(1.0f + tanhf(0.79788456080286535587989211986876f * xf * (1.0f + 0.044715f * xf * xf)));
+	return f16_bits_to_f32(f32_to_f16_bits(y));
+}
+
 static float lut_eval_f32(rkt_lut_kind kind, float x) {
 	if (kind == RKT_LUT_TANH)
 		return num_tanhf(0.5f * x);
 	if (kind == RKT_LUT_SIGMOID)
 		return 1.0f / (1.0f + num_expf(-x));
 	if (kind == RKT_LUT_GELU_TANH || kind == RKT_LUT_GELU_GATE)
-		return num_gelu_tanh(x);
+		return rkt_gelu_f32(x);
 	return num_silu(x);
 }
 

@@ -1066,6 +1066,7 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	a->server_port	  = sc->server_port;
 	a->server_slots	  = sc->server_slots > 0 ? sc->server_slots : 4;
 	a->server_api_key = sc->api_key[0] ? sc->api_key : NULL;
+	cfg->server_slots = a->server_slots;
 }
 
 void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, diffusion_params *p,

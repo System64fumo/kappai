@@ -695,7 +695,7 @@ int mtp_decode_loop(context *c, int												max_tokens,
 	int32_t	   d[MTP_MAX_DRAFT];
 	int32_t	   toks[MTP_MAX_DRAFT + 1];
 
-	int32_t cur		= mtp_sample_row(c, c->scratch.logits_host);
+	int32_t cur		= mtp_sample_row(c, compute_logits_host_view(&c->scratch));
 	bool	have_d0 = false;
 	int32_t d0		= 0;
 	float	d0_prob = 0.0f;

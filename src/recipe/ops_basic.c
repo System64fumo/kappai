@@ -17,6 +17,7 @@ typedef struct {
 	const buffer *w;
 	uint32_t	  wt;
 	int			  n, k, act;
+	int			  fused_gate_up;
 } ffn_down_args;
 
 typedef struct {
@@ -79,7 +80,15 @@ status_code recipe_slot_write_commit(const exec_ctx *ctx, uint8_t idx, const flo
 
 static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int kv_out,
 									   int kv_stride, int n_rows, float_buf *stage) {
+	if (n_rows <= 0 || kv_out <= 0)
+		return OK;
+	bool contiguous = kv_stride == kv_out;
 	if (a->copy_buffer && kb->owner == vb->owner) {
+		if (contiguous) {
+			buffer krows = buffer_rows(kb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			buffer vrows = buffer_rows(vb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			return a->copy_buffer(a, &krows, &vrows, n_rows * kv_out);
+		}
 		for (int row = 0; row < n_rows; row++) {
 			buffer		krow = batch_row_view(kb, row, kv_stride);
 			buffer		vrow = batch_row_view(vb, row, kv_stride);
@@ -89,8 +98,19 @@ static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int k
 		}
 		return OK;
 	}
-	ensure_sync(a);
+	if (!buffer_is_host_resident(kb) || !buffer_is_host_resident(vb))
+		ensure_sync(a);
 	if (!kb->host_ptr || !vb->host_ptr) {
+		if (contiguous) {
+			size_t total = (size_t)n_rows * (size_t)kv_out;
+			float_buf_ensure_nocopy(stage, total, 64);
+			buffer		krows = buffer_rows(kb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			buffer		vrows = buffer_rows(vb, 0, n_rows, (size_t)kv_stride * sizeof(float));
+			status_code st	  = kb->owner->buffer_read_f32(kb->owner, &krows, stage->p, (int)total);
+			if (st == OK)
+				st = vb->owner->buffer_write_f32(vb->owner, &vrows, stage->p, (int)total);
+			return st;
+		}
 		float_buf_ensure_nocopy(stage, (size_t)kv_out, 64);
 		float	   *tmp = stage->p;
 		status_code st	= OK;
@@ -102,6 +122,11 @@ static status_code copy_k_to_v_buffers(backend *a, buffer *kb, buffer *vb, int k
 				st = vb->owner->buffer_write_f32(vb->owner, &vrow, tmp, kv_out);
 		}
 		return st;
+	}
+	if (contiguous) {
+		size_t total = (size_t)n_rows * (size_t)kv_out * sizeof(float);
+		memcpy((char *)vb->host_ptr + vb->offset, (const char *)kb->host_ptr + kb->offset, total);
+		return OK;
 	}
 	for (int row = 0; row < n_rows; row++) {
 		const float *k =
@@ -492,8 +517,12 @@ out:
 
 static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 	weight_ref	 *wref = exec_weight_ref(ctx, ctx->op->w_idx);
-	ffn_down_args g	   = {&wref->buf, wref->type, ctx->op->u.matmul_ffn_down.n,
-						  ctx->op->u.matmul_ffn_down.k, ctx->op->u.matmul_ffn_down.activation};
+	ffn_down_args g	   = {&wref->buf,
+						  wref->type,
+						  ctx->op->u.matmul_ffn_down.n,
+						  ctx->op->u.matmul_ffn_down.k,
+						  ctx->op->u.matmul_ffn_down.activation,
+						  ctx->op->u.matmul_ffn_down.fused_gate_up};
 	if (g.n == 0)
 		g.n = ctx->m->dim;
 	profile_weight_bytes(&ctx->s->prof, ctx->op->stage, g.wt, g.n, g.k);
@@ -502,6 +531,10 @@ static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 
 static status_code ffn_down_fused(exec_ctx *ctx, backend *a) {
 	ffn_down_args g = ffn_down_args_of(ctx);
+	if (g.fused_gate_up && a->matmul_ffn_down_fused_batch)
+		return a->matmul_ffn_down_fused_batch(a, g.w, g.wt, exec_slot(ctx, ctx->op->in[0]),
+											  exec_slot(ctx, ctx->op->out), g.n, g.k, g.act,
+											  ctx->rows.n_rows);
 	return a->matmul_ffn_down_batch(a, g.w, g.wt, exec_slot(ctx, ctx->op->in[0]),
 									exec_slot(ctx, ctx->op->in[1]), exec_slot(ctx, ctx->op->out),
 									g.n, g.k, g.act, ctx->rows.n_rows);
@@ -868,21 +901,33 @@ status_code op_softcap(exec_ctx *ctx) {
 }
 
 status_code op_logits_readback(exec_ctx *ctx) {
-	if (!ctx->logits_out)
+	if (!ctx->logits_out) {
+		ctx->s->logits_view = NULL;
 		return OK;
-	buffer *logits = exec_slot(ctx, ctx->op->in[0]);
+	}
+	buffer *logits		= exec_slot(ctx, ctx->op->in[0]);
+	ctx->s->logits_view = NULL;
+	bool primary_synced = false;
 	if (ctx->m->final_logit_softcap > 0.0f) {
 		backend *owner = logits->owner ? logits->owner : ctx->m->backend;
 		backend *t	   = owner->softcap ? owner : backend_host();
 		if (!t || !t->softcap)
 			return ERR_UNSUPPORTED;
 		ensure_sync(owner);
+		primary_synced = owner == ctx->m->backend;
 		status_code st = t->softcap(t, logits, ctx->m->final_logit_softcap,
 									ctx->rows.n_rows * model_output_size(ctx->m));
 		if (st != OK)
 			return st;
 	}
-	ensure_sync(ctx->m->backend);
+	if (!primary_synced)
+		ensure_sync(ctx->m->backend);
+	float *view = logits->host_ptr ? (float *)((char *)logits->host_ptr + logits->offset)
+								   : (buffer_is_host_resident(logits) ? buffer_f32(logits) : NULL);
+	if (view && ctx->logits_out == ctx->s->logits_host) {
+		ctx->s->logits_view = view;
+		return OK;
+	}
 	return logits->owner->buffer_read_f32(logits->owner, logits, ctx->logits_out,
 										  ctx->rows.n_rows * model_output_size(ctx->m));
 }
@@ -1114,6 +1159,69 @@ int exec_rmsnorm_add_norm(exec_ctx *ctx, const recipe_op *add, const recipe_op *
 		exec_slot(ctx, add->out), exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
 		ctx->m->dim, add->u.rmsnorm.eps, add->u.rmsnorm.out_scale, ctx->rows.n_rows);
 	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_add_scale(exec_ctx *ctx, const recipe_op *add, const recipe_op *scale) {
+	if (add->kind != OP_ADD || scale->kind != OP_SCALE || scale->in[0] != add->out)
+		return 0;
+	backend *a = exec_layer_backend(ctx);
+	if (!a->add_batch || !a->scale_inplace)
+		return 0;
+	profile		 *prof = &ctx->s->prof;
+	profile_scope ps   = profile_begin(prof, add->stage);
+	status_code	  st   = a->add_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+									  ctx->m->dim, ctx->rows.n_rows);
+	if (st == OK)
+		st = a->scale_inplace(a, exec_slot(ctx, add->in[0]), scale->u.scale.scale,
+							  ctx->m->dim * ctx->rows.n_rows);
+	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_matmul_residual_norm(exec_ctx *ctx, const recipe_op *mm, const recipe_op *norm) {
+	if (ctx->rows.n_rows != 1 || mm->kind != OP_MATMUL_RESIDUAL || norm->kind != OP_RMSNORM ||
+		norm->in[0] != mm->out || norm->w_idx == RECIPE_NO_WEIGHT)
+		return 0;
+	backend		 *a	   = exec_layer_backend(ctx);
+	weight_ref	 *wref = exec_weight_ref(ctx, mm->w_idx);
+	profile		 *prof = &ctx->s->prof;
+	profile_scope ps   = profile_begin(prof, mm->stage);
+	status_code	  st   = a->matmul_residual(a, &wref->buf, wref->type, exec_slot(ctx, mm->in[0]),
+											exec_slot(ctx, mm->in[1]), exec_slot(ctx, mm->out),
+											mm->u.matmul.n, mm->u.matmul.k);
+	if (st == OK) {
+		buffer *tmp = exec_slot(ctx, mm->out);
+		st = a->rmsnorm_batch(a, tmp, exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
+							  ctx->m->dim, norm->u.rmsnorm.eps, ctx->rows.n_rows);
+	}
+	profile_end(prof, &ps);
+	return st == OK ? 2 : 0;
+}
+
+int exec_add_norm(exec_ctx *ctx, const recipe_op *add, const recipe_op *norm) {
+	if (add->kind != OP_ADD || norm->kind != OP_RMSNORM || norm->in[0] != add->out)
+		return 0;
+	backend *a = exec_layer_backend(ctx);
+	if (a->rmsnorm_preadd_batch) {
+		profile		 *prof = &ctx->s->prof;
+		profile_scope ps   = profile_begin(prof, add->stage);
+		status_code	  st =
+			a->rmsnorm_preadd_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+									exec_weight(ctx, norm->w_idx), exec_slot(ctx, norm->out),
+									ctx->m->dim, norm->u.rmsnorm.eps, ctx->rows.n_rows);
+		profile_end(prof, &ps);
+		return st == OK ? 2 : 0;
+	}
+	if (!a->add_batch || !a->rmsnorm_batch)
+		return 0;
+	status_code st = a->add_batch(a, exec_slot(ctx, add->in[0]), exec_slot(ctx, add->in[1]),
+								  ctx->m->dim, ctx->rows.n_rows);
+	if (st != OK)
+		return 0;
+	st = a->rmsnorm_batch(a, exec_slot(ctx, add->in[0]), exec_weight(ctx, norm->w_idx),
+						  exec_slot(ctx, norm->out), ctx->m->dim, norm->u.rmsnorm.eps,
+						  ctx->rows.n_rows);
 	return st == OK ? 2 : 0;
 }
 

@@ -278,7 +278,7 @@ static void iq4b_rp_rows_range(const void *w, const q8_k_block *restrict xq, flo
 					else
 						tot += sc[ib] * (s0 + s1);
 				}
-				acc[r] += f16_to_f32(dd[r]) * dx * factor * (float)tot;
+				acc[r] = fmaf((factor * f16_to_f32(dd[r])) * dx, (float)tot, acc[r]);
 			}
 		}
 		for (int r = 0; r < IQ4_XS_REPACKED_ROWS; r++) {
@@ -341,6 +341,15 @@ MATMUL_ROWS_ROW(q6_k_repacked_q8_k, q8_k_block, matmul_q6_k_repacked_q8_k_qonly_
 MATMUL_QONLY_PANEL(q6_k_repacked_q8_k, q8_k_block,
 				   (((size_t)k / 256) * (Q6_K_REPACKED_GROUP_BYTES / Q6_K_REPACKED_ROWS)),
 				   Q6_K_REPACKED_ROWS, matmul_q6_k_repacked_q8_k_qonly_f32_row)
+
+MATMUL_ROWS_ROW(q3_k_q8_k, q8_k_block, q3_k_q8_k_rows_generic)
+
+MATMUL_QONLY_F32(q3_k_q8_k, q8_k_block, q3_k_block, matmul_q3_k_q8_k_qonly_f32_row, 256)
+
+MATMUL_ROWS_ROW(q3_k_repacked_q8_k, q8_k_block, q3_k_repacked_q8_k_rows_generic)
+
+MATMUL_QONLY_PANEL(q3_k_repacked_q8_k, q8_k_block, (((size_t)k / 256) * Q3_K_REPACKED_ROW_BYTES),
+				   Q3_K_REPACKED_ROWS, matmul_q3_k_repacked_q8_k_qonly_f32_row)
 
 MATMUL_ROWS_ROW(q4_0_repacked_q8, q8_0_block, matmul_q4_0_repacked_q8_qonly_f32_rows_range)
 
@@ -774,6 +783,24 @@ void matmul_f16_f32_batch(const void *restrict w, const float *restrict x, float
 		matmul_f16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
 }
 
+void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride) {
+	matmul_f32_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
+}
+
+void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride) {
+	matmul_f16_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
+}
+
+void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+									float *restrict y, int n, int k, int m, int x_row_stride,
+									int y_row_stride) {
+	matmul_bf16_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
+}
+
 float dot_f32(const float *restrict a, const float *restrict b, int n) {
 	return num_dot_f32(a, b, n);
 }
@@ -804,19 +831,19 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	}
 }
 
-void softmax_masked(float *restrict scores, int n_valid) {
+float softmax_masked(float *restrict scores, int n_valid) {
+	if (n_valid <= 0)
+		return 0.0f;
 	float mx = scores[0];
 	for (int i = 1; i < n_valid; i++)
 		if (scores[i] > mx)
 			mx = scores[i];
-	float sum = 0.0f;
+	double sum = 0.0;
 	for (int i = 0; i < n_valid; i++) {
 		scores[i] = num_expf(scores[i] - mx);
-		sum += scores[i];
+		sum += (double)scores[i];
 	}
-	float inv = 1.0f / sum;
-	for (int i = 0; i < n_valid; i++)
-		scores[i] *= inv;
+	return sum == 0.0 ? 0.0f : (float)(1.0 / sum);
 }
 
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,

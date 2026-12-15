@@ -287,14 +287,34 @@ int ple_table_host_only(const struct model *m) {
 }
 
 static status_code ple_host_decode_row(const ple_build_plan *p, int token, float *ple_row) {
-	if (!p->m->layer_dims.per_layer_tok_embd.host_ptr) {
-		ERROR("ple_build: PLE host table is unavailable");
+	const weight_ref  *w = &p->m->layer_dims.per_layer_tok_embd;
+	const gguf_tensor *t = gguf_find_tensor(&p->m->gctx, "per_layer_token_embd.weight");
+	const uint8_t	  *embd;
+	uint8_t			  *raw	= NULL;
+	uint32_t		   type = w->type;
+	status_code		   st	= OK;
+
+	if (w->host_ptr && t && t->data == w->host_ptr) {
+		size_t row_stride = ggml_row_size(type, p->total_ple);
+		embd			  = (const uint8_t *)w->host_ptr + ((size_t)token * row_stride);
+	} else if (t) {
+		type			 = t->type;
+		size_t row_bytes = ggml_row_size(type, p->total_ple);
+		raw				 = xmalloc(row_bytes);
+		if (!raw)
+			return ERR_OUT_OF_MEMORY;
+		st = gguf_tensor_read_rows(&p->m->gctx, t, token, row_bytes, 1, raw);
+		if (st != OK) {
+			xfree(raw);
+			return st;
+		}
+		embd = raw;
+	} else {
+		ERROR("ple_build: PLE host table and source tensor are unavailable");
 		return ERR_UNSUPPORTED;
 	}
-	size_t row_stride	= ggml_row_size(p->m->layer_dims.per_layer_tok_embd.type, p->total_ple);
-	const uint8_t *embd = (const uint8_t *)p->m->layer_dims.per_layer_tok_embd.host_ptr +
-						  ((size_t)token * row_stride);
-	backend		  *dq	= (p->dev && p->dev->dequant_row) ? p->dev : NULL;
+
+	backend *dq = (p->dev && p->dev->dequant_row) ? p->dev : NULL;
 	if (!dq) {
 		ple_build_plan *mp = (ple_build_plan *)p;
 		if (!mp->host)
@@ -303,15 +323,38 @@ static status_code ple_host_decode_row(const ple_build_plan *p, int token, float
 	}
 	if (!dq || !dq->dequant_row) {
 		ERROR("ple_build: no backend available to dequantize the PLE host table");
+		xfree(raw);
 		return ERR_UNSUPPORTED;
 	}
-	status_code st =
-		dq->dequant_row(dq, p->m->layer_dims.per_layer_tok_embd.type, embd, p->total_ple, ple_row);
+	st = dq->dequant_row(dq, type, embd, p->total_ple, ple_row);
+	if (st != OK && !backend_has_cap(dq, BCAP_IS_HOST)) {
+		backend *host = backend_host();
+		st			  = host->dequant_row(host, type, embd, p->total_ple, ple_row);
+	}
+	xfree(raw);
 	if (st != OK)
 		return st;
 	for (int i = 0; i < p->total_ple; i++)
 		ple_row[i] *= p->n_embd_sqrt;
 	return OK;
+}
+
+static status_code ple_host_load_f32_row(model *m, const char *name, float *dst, int n) {
+	const gguf_tensor *t = gguf_find_tensor(&m->gctx, name);
+	if (!t)
+		return ERR_FORMAT;
+	size_t		row_bytes = ggml_row_size(t->type, (size_t)n);
+	uint8_t	   *raw		  = xmalloc(row_bytes);
+	status_code st =
+		raw ? gguf_tensor_read_rows(&m->gctx, t, 0, row_bytes, 1, raw) : ERR_OUT_OF_MEMORY;
+	if (st == OK) {
+		if (t->type == GGML_TYPE_F32)
+			memcpy(dst, raw, (size_t)n * sizeof(float));
+		else
+			st = backend_host()->dequant_row(backend_host(), t->type, raw, n, dst);
+	}
+	xfree(raw);
+	return st;
 }
 
 static status_code ple_norm_layers(backend *a, const buffer *norm_w, buffer *x, int n_layers,
@@ -328,21 +371,65 @@ static status_code ple_norm_layers(backend *a, const buffer *norm_w, buffer *x, 
 	return OK;
 }
 
-static void ple_host_project_row(const ple_build_plan *p, const float *inp_row, float *proj_row) {
-	host_matmul_generic(p->m->layer_dims.per_layer_model_proj.host_ptr,
-						p->m->layer_dims.per_layer_model_proj.type, inp_row, proj_row, p->total_ple,
-						p->dim);
+static status_code ple_host_project_row(const ple_build_plan *p, const float *inp_row,
+										float *proj_row) {
+	const gguf_tensor *t = gguf_find_tensor(&p->m->gctx, "per_layer_model_proj.weight");
+	if (!t)
+		return ERR_FORMAT;
+
+	backend *host = backend_host();
+	if (!host || !host->dequant_row)
+		return ERR_UNSUPPORTED;
+
+	const int	 dim	   = p->dim;
+	const size_t row_bytes = ggml_row_size(t->type, (size_t)dim);
+	if (row_bytes == 0)
+		return ERR_FORMAT;
+	int chunk = (int)((4u * 1024u * 1024u) / row_bytes);
+	if (chunk < 1)
+		chunk = 1;
+	if (chunk > p->total_ple)
+		chunk = p->total_ple;
+
+	uint8_t *raw = xmalloc(row_bytes * (size_t)chunk);
+	float	*f32 =
+		t->type == GGML_TYPE_F32 ? NULL : xmalloc((size_t)chunk * (size_t)dim * sizeof(float));
+	status_code st = (raw && (t->type == GGML_TYPE_F32 || f32)) ? OK : ERR_OUT_OF_MEMORY;
+	for (int row0 = 0; row0 < p->total_ple && st == OK; row0 += chunk) {
+		int n_rows = p->total_ple - row0 < chunk ? p->total_ple - row0 : chunk;
+		st		   = gguf_tensor_read_rows(&p->m->gctx, t, (uint64_t)row0, row_bytes, n_rows, raw);
+		if (st != OK)
+			break;
+		const void *w	= raw;
+		uint32_t	w_t = t->type;
+		if (t->type != GGML_TYPE_F32) {
+			for (int r = 0; r < n_rows; r++) {
+				st = host->dequant_row(host, t->type, raw + (size_t)r * row_bytes, dim,
+									   f32 + (size_t)r * dim);
+				if (st != OK)
+					break;
+			}
+			w	= f32;
+			w_t = GGML_TYPE_F32;
+		}
+		if (st == OK)
+			host_matmul_generic(w, w_t, inp_row, proj_row + row0, n_rows, dim);
+	}
+	xfree(raw);
+	xfree(f32);
+	return st;
 }
 
-static void ple_host_finish(const ple_build_plan *p, float *ple, float *proj, int n_rows) {
+static void ple_host_finish(const ple_build_plan *p, float *ple, float *proj, int n_rows,
+							const float *norm_w) {
 	ple_build_plan *mp = (ple_build_plan *)p;
 	if (!mp->host)
 		mp->host = backend_host();
 	backend *host	 = mp->host;
 	buffer proj_view = buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
 	host->scale_inplace(host, &proj_view, p->inv_sqrt_ple, n_rows * p->total_ple);
-	buffer w_view = buffer_host_view(host, (void *)p->m->layer_dims.per_layer_proj_norm_w.host_ptr,
-									 (size_t)p->n_embd_per_layer * sizeof(float));
+	buffer w_view =
+		buffer_host_view(host, (void *)norm_w, (size_t)p->n_embd_per_layer * sizeof(float));
 	for (int row = 0; row < n_rows; row++) {
 		buffer row_buf = buffer_host_view(host, proj + (size_t)row * p->total_ple,
 										  (size_t)p->total_ple * sizeof(float));
@@ -487,12 +574,30 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 		if (st != OK)
 			return st;
 
-		for (int row = 0; row < n_rows; row++)
-			ple_host_project_row(&plan, inpL_host + (size_t)row * dim,
-								 ple_proj + (size_t)row * total_ple);
+		for (int row = 0; row < n_rows; row++) {
+			st = ple_host_project_row(&plan, inpL_host + (size_t)row * dim,
+									  ple_proj + (size_t)row * total_ple);
+			if (st != OK)
+				return st;
+		}
 	}
 
-	ple_host_finish(&plan, ple, ple_proj, n_rows);
+	const float *norm_w	  = m->layer_dims.per_layer_proj_norm_w.host_ptr;
+	float		*norm_tmp = NULL;
+	if (!norm_w) {
+		norm_tmp = xmalloc((size_t)plan.n_embd_per_layer * sizeof(float));
+		if (!norm_tmp)
+			return ERR_OUT_OF_MEMORY;
+		st =
+			ple_host_load_f32_row(m, "per_layer_proj_norm.weight", norm_tmp, plan.n_embd_per_layer);
+		if (st != OK) {
+			xfree(norm_tmp);
+			return st;
+		}
+		norm_w = norm_tmp;
+	}
+	ple_host_finish(&plan, ple, ple_proj, n_rows, norm_w);
+	xfree(norm_tmp);
 
 	if (!a->buffer_write_f32) {
 		ERROR("ple_build: backend '%s' lacks buffer_write_f32; cannot upload host-built PLE",

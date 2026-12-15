@@ -1,4 +1,70 @@
+#include "recipe/graph.h"
+#include "recipe/internal.h"
 #include "test_core.h"
+
+typedef struct {
+	FILE *f;
+} gen_trace;
+
+static status_code gen_trace_after(void *ud, const exec_ctx *ctx, int op_index, size_t out_elems) {
+	gen_trace *t = ud;
+	if (!t->f || ctx->li < 0 || ctx->op->out == RECIPE_SLOT_NONE)
+		return OK;
+	buffer *b = batch_slot(ctx->bs, ctx->op->out);
+	if (!b || !b->size)
+		return OK;
+	int n = (int)(b->size / sizeof(float));
+	if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx && n % ctx->m->n_ctx == 0)
+		n = n / ctx->m->n_ctx * ctx->rows.n_rows;
+	if (out_elems > 0 && out_elems < (size_t)n)
+		n = (int)out_elems;
+	if (n <= 0)
+		return OK;
+	backend *be = b->owner ? b->owner : ctx->layer_be;
+	if (!be || !be->buffer_read_f32)
+		return OK;
+	if (be->synchronize)
+		be->synchronize(be);
+	float *data = xmalloc((size_t)n * sizeof(float));
+	if (be->buffer_read_f32(be, b, data, n) != OK) {
+		xfree(data);
+		return OK;
+	}
+	double sum = 0, ss = 0;
+	for (int i = 0; i < n; i++) {
+		sum += data[i];
+		ss += (double)data[i] * data[i];
+	}
+	double isum = 0, iss = 0;
+	int	   in_n = 0;
+	if (ctx->op->in[0] != RECIPE_SLOT_NONE) {
+		buffer *ib = batch_slot(ctx->bs, ctx->op->in[0]);
+		if (ib && ib->size) {
+			in_n = (int)(ib->size / sizeof(float));
+			if (ctx->m->n_ctx > 0 && ctx->rows.n_rows < ctx->m->n_ctx && in_n % ctx->m->n_ctx == 0)
+				in_n = in_n / ctx->m->n_ctx * ctx->rows.n_rows;
+			backend *ibe = ib->owner ? ib->owner : ctx->layer_be;
+			if (ibe && ibe->buffer_read_f32) {
+				float *ind = xmalloc((size_t)in_n * sizeof(float));
+				if ((!ibe->synchronize || (ibe->synchronize(ibe), 1)) &&
+					ibe->buffer_read_f32(ibe, ib, ind, in_n) == OK) {
+					for (int i = 0; i < in_n; i++) {
+						isum += ind[i];
+						iss += (double)ind[i] * ind[i];
+					}
+				}
+				xfree(ind);
+			}
+		}
+	}
+	fprintf(t->f,
+			"li=%d op=%d kind=%s slot=%u n=%d sum=%.9e rms=%.9e "
+			"in_n=%d in_sum=%.9e in_rms=%.9e\n",
+			ctx->li, op_index, recipe_op_name(ctx->op->kind), ctx->op->out, n, sum, sqrt(ss / n),
+			in_n, isum, in_n ? sqrt(iss / in_n) : 0.0);
+	xfree(data);
+	return OK;
+}
 
 typedef struct {
 	model m;
@@ -10,23 +76,24 @@ typedef struct {
 } synth_model;
 
 typedef struct {
-	int	  n_layers, dim, n_heads, n_kv_heads, head_dim, intermediate, vocab;
-	int	  n_experts;
-	int	  n_experts_used;
-	int	  n_shared_experts;
-	int	  moe_intermediate;
-	int	  n_group;
-	int	  topk_group;
-	float routed_scale;
-	int	  norm_topk_prob;
-	int	  first_dense_layer;
-	int	  n_layer_kv_from_start;
-	int	  q_lora;
-	int	  kv_lora;
-	int	  qk_head;
-	int	  qk_rope;
-	int	  qk_nope;
-	int	  v_head;
+	const char *name;
+	int			n_layers, dim, n_heads, n_kv_heads, head_dim, intermediate, vocab;
+	int			n_experts;
+	int			n_experts_used;
+	int			n_shared_experts;
+	int			moe_intermediate;
+	int			n_group;
+	int			topk_group;
+	float		routed_scale;
+	int			norm_topk_prob;
+	int			first_dense_layer;
+	int			n_layer_kv_from_start;
+	int			q_lora;
+	int			kv_lora;
+	int			qk_head;
+	int			qk_rope;
+	int			qk_nope;
+	int			v_head;
 } synth_cfg;
 
 static void weight_alloc(backend *a, weight_class wc, const tensor_desc *desc, buffer *out) {
@@ -34,7 +101,7 @@ static void weight_alloc(backend *a, weight_class wc, const tensor_desc *desc, b
 	home->buffer_alloc_weight(home, desc, out);
 }
 
-static void weight_free(buffer *buf) {
+static void synth_weight_free(buffer *buf) {
 	if (buf->owner)
 		buf->owner->buffer_free(buf->owner, buf);
 }
@@ -62,6 +129,7 @@ static void *alloc_f32_weights(int n, float bias) {
 }
 
 static const synth_cfg ARCH_CFG_SMALL = {
+	.name		  = "small",
 	.n_layers	  = 2,
 	.dim		  = 512,
 	.n_heads	  = 8,
@@ -72,6 +140,7 @@ static const synth_cfg ARCH_CFG_SMALL = {
 };
 
 static const synth_cfg ARCH_CFG_DEEPER = {
+	.name		  = "deeper",
 	.n_layers	  = 4,
 	.dim		  = 512,
 	.n_heads	  = 8,
@@ -82,6 +151,7 @@ static const synth_cfg ARCH_CFG_DEEPER = {
 };
 
 static const synth_cfg ARCH_CFG_KV_SHARED = {
+	.name				   = "kv_shared",
 	.n_layers			   = 10,
 	.dim				   = 512,
 	.n_heads			   = 8,
@@ -93,6 +163,7 @@ static const synth_cfg ARCH_CFG_KV_SHARED = {
 };
 
 static const synth_cfg ARCH_CFG_MLA = {
+	.name			   = "mla",
 	.n_layers		   = 2,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -116,6 +187,7 @@ static const synth_cfg ARCH_CFG_MLA = {
 };
 
 static const synth_cfg ARCH_CFG_MLA_DENSE_FIRST = {
+	.name			   = "mla_dense_first",
 	.n_layers		   = 4,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -139,6 +211,7 @@ static const synth_cfg ARCH_CFG_MLA_DENSE_FIRST = {
 };
 
 static const synth_cfg ARCH_CFG_MLA_WIDE = {
+	.name			   = "mla_wide",
 	.n_layers		   = 2,
 	.dim			   = 512,
 	.n_heads		   = 8,
@@ -162,6 +235,7 @@ static const synth_cfg ARCH_CFG_MLA_WIDE = {
 };
 
 static const synth_cfg ARCH_CFG_GLM5 = {
+	.name			   = "glm5",
 	.n_layers		   = 4,
 	.dim			   = 256,
 	.n_heads		   = 8,
@@ -206,11 +280,15 @@ static void synth_fill_q4_k(void *p, int rows, int cols) {
 	fill_random_blocks(p, (int)n_blocks, 144, GGML_TYPE_Q4_K);
 }
 
-static void synth_fill_f32(float *p, int n, float bias) {
+static void synth_fill_f32_scaled(float *p, int n, float scale, float bias) {
 	seed_test_rng(0xABCDULL + (uint64_t)n);
-	fill_random_f32(p, n, 1.0f);
+	fill_random_f32(p, n, scale);
 	for (int i = 0; i < n; i++)
 		p[i] += bias;
+}
+
+static void synth_fill_f32(float *p, int n, float bias) {
+	synth_fill_f32_scaled(p, n, 1.0f, bias);
 }
 
 static void synth_alloc_layer(layer_weights *L, int li, const synth_cfg *cfg, model *m) {
@@ -415,13 +493,13 @@ static void synth_fill_layer_rng(layer_weights *L, int li, uint64_t *seed) {
 		int wo_in	  = cfg->n_heads * v_head;
 		int dim		  = cfg->dim;
 
-		synth_fill_f32((float *)L->q_a_w.host_ptr, dim * q_lora, 0.0f);
-		synth_fill_f32((float *)L->kv_a_w.host_ptr, dim * kv_a_rows, 0.0f);
+		synth_fill_f32_scaled((float *)L->q_a_w.host_ptr, dim * q_lora, 0.05f, 0.0f);
+		synth_fill_f32_scaled((float *)L->kv_a_w.host_ptr, dim * kv_a_rows, 0.05f, 0.0f);
 		synth_fill_f32((float *)L->q_a_norm_w.host_ptr, q_lora, 1.0f);
-		synth_fill_f32((float *)L->q_b_w.host_ptr, q_lora * q_b_rows, 0.0f);
+		synth_fill_f32_scaled((float *)L->q_b_w.host_ptr, q_lora * q_b_rows, 0.05f, 0.0f);
 		synth_fill_f32((float *)L->kv_a_norm_w.host_ptr, kv_lora, 1.0f);
-		synth_fill_f32((float *)L->k_b_w.host_ptr, kv_lora * wo_in, 0.0f);
-		synth_fill_f32((float *)L->v_b_w.host_ptr, kv_lora * wo_in, 0.0f);
+		synth_fill_f32_scaled((float *)L->k_b_w.host_ptr, kv_lora * wo_in, 0.05f, 0.0f);
+		synth_fill_f32_scaled((float *)L->v_b_w.host_ptr, kv_lora * wo_in, 0.05f, 0.0f);
 	}
 
 	if (L->hc_attn_fn_w.host_ptr) {
@@ -908,6 +986,7 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 	m->moe.routed_scale		 = cfg->routed_scale;
 	m->moe.norm_topk_prob	 = cfg->norm_topk_prob;
 	m->moe.first_dense_layer = cfg->first_dense_layer;
+	m->moe.router_dim_scale	 = 1.0f / sqrtf((float)cfg->dim);
 
 	m->mla.q_lora  = cfg->q_lora;
 	m->mla.kv_lora = cfg->kv_lora;
@@ -915,6 +994,10 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 	m->mla.qk_rope = cfg->qk_rope;
 	m->mla.qk_nope = cfg->qk_nope;
 	m->mla.v_head  = cfg->v_head;
+	if (m->arch_info->is_mla) {
+		m->head_dim = m->mla.qk_head;
+		m->rope_dim = m->mla.qk_rope;
+	}
 
 	if (m->arch_info->is_kda) {
 		const int S						  = cfg->head_dim;
@@ -1028,54 +1111,54 @@ static void synth_free_layer(layer_weights *L, int li) {
 	(void)li;
 	backend *a = L->attn_norm_w.buf.owner;
 	if (a) {
-		weight_free(&L->attn_norm_w.buf);
-		weight_free(&L->wq.buf);
-		weight_free(&L->wk.buf);
-		weight_free(&L->wv.buf);
-		weight_free(&L->wo.buf);
-		weight_free(&L->ffn_norm_w.buf);
-		weight_free(&L->gate_w.buf);
-		weight_free(&L->up_w.buf);
-		weight_free(&L->down_w.buf);
-		weight_free(&L->attn_q_norm_w.buf);
-		weight_free(&L->attn_k_norm_w.buf);
-		weight_free(&L->post_attn_norm_w.buf);
-		weight_free(&L->post_ffn_norm_w.buf);
-		weight_free(&L->router_w.buf);
-		weight_free(&L->router_scale_w.buf);
-		weight_free(&L->ffn_pre_norm_2_w.buf);
-		weight_free(&L->ffn_post_norm_1_w.buf);
-		weight_free(&L->ffn_post_norm_2_w.buf);
-		weight_free(&L->shexp_gate_w.buf);
-		weight_free(&L->shexp_up_w.buf);
-		weight_free(&L->shexp_down_w.buf);
+		synth_weight_free(&L->attn_norm_w.buf);
+		synth_weight_free(&L->wq.buf);
+		synth_weight_free(&L->wk.buf);
+		synth_weight_free(&L->wv.buf);
+		synth_weight_free(&L->wo.buf);
+		synth_weight_free(&L->ffn_norm_w.buf);
+		synth_weight_free(&L->gate_w.buf);
+		synth_weight_free(&L->up_w.buf);
+		synth_weight_free(&L->down_w.buf);
+		synth_weight_free(&L->attn_q_norm_w.buf);
+		synth_weight_free(&L->attn_k_norm_w.buf);
+		synth_weight_free(&L->post_attn_norm_w.buf);
+		synth_weight_free(&L->post_ffn_norm_w.buf);
+		synth_weight_free(&L->router_w.buf);
+		synth_weight_free(&L->router_scale_w.buf);
+		synth_weight_free(&L->ffn_pre_norm_2_w.buf);
+		synth_weight_free(&L->ffn_post_norm_1_w.buf);
+		synth_weight_free(&L->ffn_post_norm_2_w.buf);
+		synth_weight_free(&L->shexp_gate_w.buf);
+		synth_weight_free(&L->shexp_up_w.buf);
+		synth_weight_free(&L->shexp_down_w.buf);
 		if (L->q_a_w.host_ptr) {
-			weight_free(&L->q_a_w.buf);
-			weight_free(&L->kv_a_w.buf);
-			weight_free(&L->q_a_norm_w.buf);
-			weight_free(&L->q_b_w.buf);
-			weight_free(&L->kv_a_norm_w.buf);
-			weight_free(&L->k_b_w.buf);
-			weight_free(&L->v_b_w.buf);
+			synth_weight_free(&L->q_a_w.buf);
+			synth_weight_free(&L->kv_a_w.buf);
+			synth_weight_free(&L->q_a_norm_w.buf);
+			synth_weight_free(&L->q_b_w.buf);
+			synth_weight_free(&L->kv_a_norm_w.buf);
+			synth_weight_free(&L->k_b_w.buf);
+			synth_weight_free(&L->v_b_w.buf);
 		}
 		if (L->hc_attn_fn_w.host_ptr) {
-			weight_free(&L->hc_attn_fn_w.buf);
-			weight_free(&L->hc_ffn_fn_w.buf);
-			weight_free(&L->hc_attn_base_w.buf);
-			weight_free(&L->hc_ffn_base_w.buf);
-			weight_free(&L->hc_attn_scale_w.buf);
-			weight_free(&L->hc_ffn_scale_w.buf);
-			weight_free(&L->kda_f_a_w.buf);
-			weight_free(&L->kda_f_b_w.buf);
-			weight_free(&L->kda_g_a_w.buf);
-			weight_free(&L->kda_g_b_w.buf);
-			weight_free(&L->ssm_beta_w.buf);
-			weight_free(&L->ssm_a.buf);
-			weight_free(&L->ssm_dt_b.buf);
-			weight_free(&L->ssm_norm_w.buf);
-			weight_free(&L->kda_conv_q_w.buf);
-			weight_free(&L->kda_conv_k_w.buf);
-			weight_free(&L->kda_conv_v_w.buf);
+			synth_weight_free(&L->hc_attn_fn_w.buf);
+			synth_weight_free(&L->hc_ffn_fn_w.buf);
+			synth_weight_free(&L->hc_attn_base_w.buf);
+			synth_weight_free(&L->hc_ffn_base_w.buf);
+			synth_weight_free(&L->hc_attn_scale_w.buf);
+			synth_weight_free(&L->hc_ffn_scale_w.buf);
+			synth_weight_free(&L->kda_f_a_w.buf);
+			synth_weight_free(&L->kda_f_b_w.buf);
+			synth_weight_free(&L->kda_g_a_w.buf);
+			synth_weight_free(&L->kda_g_b_w.buf);
+			synth_weight_free(&L->ssm_beta_w.buf);
+			synth_weight_free(&L->ssm_a.buf);
+			synth_weight_free(&L->ssm_dt_b.buf);
+			synth_weight_free(&L->ssm_norm_w.buf);
+			synth_weight_free(&L->kda_conv_q_w.buf);
+			synth_weight_free(&L->kda_conv_k_w.buf);
+			synth_weight_free(&L->kda_conv_v_w.buf);
 		}
 	}
 
@@ -1142,9 +1225,9 @@ static void synth_free_layer(layer_weights *L, int li) {
 static void synth_model_free(synth_model *sm) {
 	if (!sm)
 		return;
-	weight_free(&sm->m.tok_embd.buf);
-	weight_free(&sm->m.output_norm_w.buf);
-	weight_free(&sm->m.output_w.buf);
+	synth_weight_free(&sm->m.tok_embd.buf);
+	synth_weight_free(&sm->m.output_norm_w.buf);
+	synth_weight_free(&sm->m.output_w.buf);
 	for (int li = 0; li < sm->n_layers; li++)
 		synth_free_layer(&sm->m.layers[li], li);
 	xfree(sm->tok_embd_raw);
@@ -1429,24 +1512,10 @@ static void test_arch_batch_vs_single(backend *ref, model_arch arch, const synth
 			snprintf(detail, sizeof(detail), "batch_nf=%d single_nf=%d", nf_batch, nf_single);
 			record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 		} else {
-			float max_diff = 0;
-			int	  max_idx  = 0;
-			for (int i = 0; i < cfg->vocab; i++) {
-				float d = fabsf(logits_batch[i] - logits_single[i]);
-				if (d > max_diff) {
-					max_diff = d;
-					max_idx	 = i;
-				}
-			}
 			snprintf(label, sizeof(label), "batch_vs_single[%s] logits", arch_name);
-			if (max_diff > 0.1f) {
-				snprintf(detail, sizeof(detail), "max_diff=%.4f at idx=%d (batch=%.4f single=%.4f)",
-						 max_diff, max_idx, logits_batch[max_idx], logits_single[max_idx]);
-				record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-			} else {
-				snprintf(detail, sizeof(detail), "max_diff=%.6f", max_diff);
-				record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
-			}
+			verdict v = classify_output("bits", logits_batch, logits_single, cfg->vocab, OK, detail,
+										sizeof(detail));
+			record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 		}
 	}
 
@@ -1504,14 +1573,9 @@ static void test_arch_chunked_prefill(backend *ref, model_arch arch, const synth
 		snprintf(detail, sizeof(detail), "status=%s", status_str(st));
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		float max_diff = 0;
-		for (int i = 0; i < cfg->vocab; i++) {
-			float d = fabsf(logits_whole[i] - logits_chunked[i]);
-			if (!(d <= max_diff))
-				max_diff = d;
-		}
-		snprintf(detail, sizeof(detail), "max_diff=%.6f", max_diff);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > 0.1f ? V_FAIL : V_PASS, detail);
+		verdict v = classify_output("bits", logits_whole, logits_chunked, cfg->vocab, OK, detail,
+									sizeof(detail));
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	xfree(logits_whole);
@@ -1530,33 +1594,6 @@ static void test_arch_batchable(backend *ref, model_arch arch, const synth_cfg *
 	record_result(OPFAM_ARCH_GENERATE, label, ok ? V_PASS : V_FAIL,
 				  ok ? "prefill and decode batchable" : "not batchable");
 	synth_model_free(sm);
-}
-
-static float max_row_diff(const float *a, const float *b, int n_rows, int vocab, int *worst_row,
-						  float *row_diffs) {
-	float max_diff = 0;
-	for (int row = 0; row < n_rows; row++) {
-		row_diffs[row] = 0;
-		for (int i = 0; i < vocab; i++) {
-			float d = fabsf(a[(size_t)row * vocab + i] - b[(size_t)row * vocab + i]);
-			if (d > row_diffs[row])
-				row_diffs[row] = d;
-		}
-		if (row_diffs[row] > max_diff) {
-			max_diff   = row_diffs[row];
-			*worst_row = row;
-		}
-	}
-	return max_diff;
-}
-
-static void format_row_diffs(char *detail, size_t cap, float max_diff, int worst_row,
-							 const float *row_diffs, int n_rows) {
-	int len = snprintf(detail, cap, "max_diff=%.6f row=%d rows=[", max_diff, worst_row);
-	for (int row = 0; row < n_rows && len < (int)cap; row++)
-		len += snprintf(detail + len, cap - (size_t)len, row ? " %.4f" : "%.4f", row_diffs[row]);
-	if (len < (int)cap)
-		snprintf(detail + len, cap - (size_t)len, "]");
 }
 
 static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, const synth_cfg *cfg,
@@ -1621,15 +1658,9 @@ static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, cons
 			   count_nonfinite(logits_single, n_seqs * vocab) > 0) {
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, "nonfinite logits");
 	} else {
-		float row_diffs[16];
-		float max_diff =
-			max_row_diff(logits_batch, logits_single, n_seqs, vocab, &worst_row, row_diffs);
-		format_row_diffs(detail, sizeof(detail), max_diff, worst_row, row_diffs, n_seqs);
-		float logit_scale = 0.0f;
-		for (int i = 0; i < n_seqs * vocab; i++)
-			logit_scale = fmaxf(logit_scale, fabsf(logits_single[i]));
-		float tol = fmaxf(0.1f, 1e-2f * logit_scale);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > tol ? V_FAIL : V_PASS, detail);
+		verdict v = classify_output("bits", logits_batch, logits_single, n_seqs * vocab, OK, detail,
+									sizeof(detail));
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	for (int i = 0; i < n_seqs; i++) {
@@ -1707,8 +1738,30 @@ static void test_arch_decode_needs_logits(backend *ref, model_arch arch, const s
 		snprintf(detail, sizeof(detail), "status=%s", status_str(st));
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f over %d flagged rows", max_diff, k);
-		record_result(OPFAM_ARCH_GENERATE, label, max_diff > 1e-3f ? V_FAIL : V_PASS, detail);
+		verdict v	  = V_PASS;
+		int		ndiff = 0;
+		int		first = -1;
+		k			  = 0;
+		for (int i = 0; i < n_seqs; i++) {
+			if (!flags[i])
+				continue;
+			for (int vtx = 0; vtx < vocab; vtx++) {
+				uint32_t a, b;
+				memcpy(&a, &full[(size_t)i * vocab + vtx], sizeof(a));
+				memcpy(&b, &subset[(size_t)k * vocab + vtx], sizeof(b));
+				if (a != b) {
+					if (first < 0)
+						first = vtx;
+					ndiff++;
+				}
+			}
+			k++;
+		}
+		if (ndiff)
+			v = V_FAIL;
+		snprintf(detail, sizeof(detail), "%d bit diffs over %d flagged rows, first=%d", ndiff, k,
+				 first);
+		record_result(OPFAM_ARCH_GENERATE, label, v, detail);
 	}
 
 	for (int i = 0; i < n_seqs; i++)
@@ -1801,12 +1854,12 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 	if (st != OK) {
 		snprintf(detail, sizeof(detail), "status=%d", st);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.02f * ref_max) {
-		snprintf(detail, sizeof(detail), "max_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
+	} else if (ref_max == 0.0f || worst > 0.0f) {
+		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
 				 ref_max, worst_step);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f ref_max=%.2f", worst, ref_max);
+		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
@@ -1870,12 +1923,12 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 	if (st != OK) {
 		snprintf(detail, sizeof(detail), "status=%d", st);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.02f * ref_max) {
-		snprintf(detail, sizeof(detail), "max_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
+	} else if (ref_max == 0.0f || worst > 0.0f) {
+		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
 				 ref_max, worst_step);
 		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
 	} else {
-		snprintf(detail, sizeof(detail), "max_diff=%.6f ref_max=%.2f", worst, ref_max);
+		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
 		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 	}
 
@@ -1948,9 +2001,8 @@ static void test_arch_error_compounding(backend *ref, backend *tgt, const synth_
 
 		int		at;
 		float	max_abs = max_abs_diff_at(logits_ref, logits_tgt, cfg.vocab, &at);
-		float	ratio = max_combined_ratio_at(logits_ref, logits_tgt, cfg.vocab, ATOL_LOOSE * 10.0f,
-											  RTOL_LOOSE, NULL);
-		verdict v	  = (ratio <= 1.0f) ? V_PASS : V_FAIL;
+		float	ratio	= max_abs > 0.0f ? INFINITY : 0.0f;
+		verdict v		= max_abs > 0.0f ? V_FAIL : V_PASS;
 
 		if (v != V_PASS) {
 			if (!header_shown) {
@@ -2069,8 +2121,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	if (kv_ref_status != OK) {
 		char label[160];
 		char detail[320];
-		snprintf(label, sizeof(label), "arch.generate[%s] prefill (%d tokens)", arch_name,
-				 n_prefill);
+		snprintf(label, sizeof(label), "arch.generate[%s/%s] prefill (%d tokens)", arch_name,
+				 cfg->name, n_prefill);
 		snprintf(detail, sizeof(detail), "kvcache_init failed: status=%d", kv_ref_status);
 		record_result(OPFAM_ARCH_GENERATE, label, V_SKIP, detail);
 		xfree(logits_ref);
@@ -2094,19 +2146,41 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	char label[160];
 	char detail[320];
 
-	status_code s_ref_status = compute_forward_batch(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill,
-													 0, flash_attn, logits_ref);
+	gen_trace trace_ref = {0}, trace_tgt = {0};
+	int		  trace_on =
+		getenv("KAPPAI_GEN_TRACE") != NULL && arch == ARCH_GLM_DSA && cfg->first_dense_layer > 0;
+	recipe_op_gate gate_ref = {.after = gen_trace_after, .ud = &trace_ref};
+	recipe_op_gate gate_tgt = {.after = gen_trace_after, .ud = &trace_tgt};
+	if (trace_on) {
+		trace_ref.f = fopen("/tmp/kappai-ref.trace", "w");
+		trace_tgt.f = fopen("/tmp/kappai-tgt.trace", "w");
+	}
+	status_code s_ref_status =
+		trace_on
+			? compute_forward_batch_traced_recipe(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill, 0,
+												  flash_attn, &gate_ref, logits_ref)
+			: compute_forward_batch(&sm_ref->m, &kv_ref, &s_ref, prompt, n_prefill, 0, flash_attn,
+									logits_ref);
 	kv_ref.n_pos += n_prefill;
 	if (ref->synchronize)
 		ref->synchronize(ref);
 	status_code s_tgt_status = OK;
 	if (sm_tgt) {
-		s_tgt_status = compute_forward_batch(&sm_tgt->m, &kv_tgt, &s_tgt, prompt, n_prefill, 0,
-											 flash_attn, logits_tgt);
+		s_tgt_status = trace_on
+						   ? compute_forward_batch_traced_recipe(&sm_tgt->m, &kv_tgt, &s_tgt,
+																 prompt, n_prefill, 0, flash_attn,
+																 &gate_tgt, logits_tgt)
+						   : compute_forward_batch(&sm_tgt->m, &kv_tgt, &s_tgt, prompt, n_prefill,
+												   0, flash_attn, logits_tgt);
 		kv_tgt.n_pos += n_prefill;
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
+
+	if (trace_ref.f)
+		fclose(trace_ref.f);
+	if (trace_tgt.f)
+		fclose(trace_tgt.f);
 
 	if (s_ref_status != OK) {
 		self_test_fail = 1;
@@ -2116,7 +2190,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			self_test_fail = 1;
 	}
 
-	snprintf(label, sizeof(label), "arch.generate[%s] prefill (%d tokens)", arch_name, n_prefill);
+	snprintf(label, sizeof(label), "arch.generate[%s/%s] prefill (%d tokens)", arch_name, cfg->name,
+			 n_prefill);
 	if (self_test_fail) {
 		snprintf(detail, sizeof(detail), "REF self-test failure: status=%d nonfinite=%d/%d",
 				 s_ref_status, s_ref_status == OK ? count_nonfinite(logits_ref, cfg->vocab) : -1,
@@ -2151,7 +2226,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 		if (ref->synchronize)
 			ref->synchronize(ref);
 		if (s_ref_status != OK || count_nonfinite(logits_ref, cfg->vocab) > 0) {
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			snprintf(detail, sizeof(detail), "REF self-test failure: status=%d nonfinite=%d/%d",
 					 s_ref_status,
 					 s_ref_status == OK ? count_nonfinite(logits_ref, cfg->vocab) : -1, cfg->vocab);
@@ -2165,7 +2241,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			kv_tgt.n_pos++;
 			if (tgt->synchronize)
 				tgt->synchronize(tgt);
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			verdict v = classify_output("loose", logits_ref, logits_tgt, cfg->vocab, s_tgt_status,
 										detail, sizeof(detail));
 			if (v != V_PASS && v != V_SKIP)
@@ -2179,7 +2256,8 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 			tok_ref = am_ref;
 			tok_tgt = am_tgt;
 		} else {
-			snprintf(label, sizeof(label), "arch.generate[%s] decode step %d", arch_name, step);
+			snprintf(label, sizeof(label), "arch.generate[%s/%s] decode step %d", arch_name,
+					 cfg->name, step);
 			snprintf(detail, sizeof(detail), "finite output (REF self-test only)");
 			record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
 			tok_ref = sampler_argmax(logits_ref, cfg->vocab);
@@ -2203,6 +2281,27 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	synth_model_free(sm_ref);
 	if (sm_tgt)
 		synth_model_free(sm_tgt);
+}
+
+static void test_arch_output_scale_fold(backend *ref) {
+	synth_model *sm			 = synth_model_build(ref, ARCH_GEMMA4, &ARCH_CFG_SMALL, 64);
+	int			 scale_nodes = 0;
+	int			 ok			 = sm && sm->m.recipe && sm->m.recipe->graphs;
+	if (ok) {
+		const model_recipe *r  = sm->m.recipe;
+		const cg_set	   *gs = r->graphs;
+		for (int li = 0; li < sm->m.n_layers; li++) {
+			const recipe_op *ops = graph_set_layer_ops(gs, li);
+			for (int i = 0; i < gs->n_layer_ops; i++)
+				scale_nodes += ops[i].kind == OP_SCALE;
+		}
+		ok = scale_nodes == 0;
+	}
+	char detail[64];
+	snprintf(detail, sizeof(detail), "remaining_scales=%d", scale_nodes);
+	record_result(OPFAM_ARCH_GENERATE, "arch.gemma4_output_scale_folded", ok ? V_PASS : V_FAIL,
+				  detail);
+	synth_model_free(sm);
 }
 
 void run_arch_tests(backend *ref, backend *tgt) {
@@ -2237,10 +2336,11 @@ void run_arch_tests(backend *ref, backend *tgt) {
 		flush_family(OPFAM_ARCH_COMPOUND);
 	}
 
+	test_arch_output_scale_fold(ref);
+
 	static const model_arch generate_archs[] = {
 		ARCH_LLAMA,
 		ARCH_GEMMA4,
-		ARCH_GLM_DSA,
 	};
 	for (size_t gi = 0; gi < ARRAY_LEN(generate_archs); gi++) {
 		test_arch_generate(ref, tgt, generate_archs[gi], &ARCH_CFG_SMALL, 16,

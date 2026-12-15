@@ -1,5 +1,5 @@
-#ifndef CPU_TOPOLOGY_H
-#define CPU_TOPOLOGY_H
+#ifndef TOPOLOGY_H
+#define TOPOLOGY_H
 
 #include "config.h"
 

@@ -223,41 +223,26 @@ typedef struct {
 	int	 devices[HCS_MAX_DEVICES];
 	int	 n_devices;
 	bool host;
-	char identity[64];
 } hcs_pool_group;
 
 static int hcs_build_pools(const hcs_config *h, hcs_pool_group *pools) {
 	memset(pools, 0, sizeof(*pools) * HCS_MAX_DEVICES);
 	int n_pools = 0;
 	for (int i = 0; i < h->n_devices; i++) {
-		bool shares_host =
-			backend_device_is_host(h->devices[i].name) || backend_device_uma(h->devices[i].name);
-		int pool = -1;
+		bool shares_host = backend_device_is_host(h->devices[i].name);
+		int	 pool		 = -1;
 		if (shares_host) {
 			for (int p = 0; p < n_pools; p++)
 				if (pools[p].host) {
 					pool = p;
 					break;
 				}
-		} else {
-			char identity[64];
-			if (backend_device_identity(h->devices[i].name, identity, sizeof(identity)) == OK) {
-				for (int p = 0; p < n_pools; p++)
-					if (!pools[p].host && strcmp(pools[p].identity, identity) == 0) {
-						pool = p;
-						break;
-					}
-			}
 		}
 		if (pool < 0) {
 			if (n_pools >= HCS_MAX_DEVICES)
 				break;
-			pool					= n_pools++;
-			pools[pool].host		= shares_host;
-			pools[pool].identity[0] = '\0';
-			if (!shares_host)
-				backend_device_identity(h->devices[i].name, pools[pool].identity,
-										sizeof(pools[pool].identity));
+			pool			 = n_pools++;
+			pools[pool].host = shares_host;
 		}
 		pools[pool].devices[pools[pool].n_devices++] = i;
 	}

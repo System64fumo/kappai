@@ -6,6 +6,7 @@ CONFIG_FILE := $(OUT_DIR)/config.mk
 PKG_CONFIG ?= pkg-config
 GLSLC      ?= glslc
 OBJCOPY    ?= objcopy
+OBJDUMP    ?= objdump
 STRIP      ?= strip
 
 BUILD        ?= debug
@@ -121,7 +122,7 @@ objs = $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(1))
 LIB_SRCS := $(wildcard $(SRC_DIR)/*.c $(SRC_DIR)/recipe/*.c $(SRC_DIR)/models/*.c \
                        $(SRC_DIR)/moe/*.c $(SRC_DIR)/diffusion/*.c $(SRC_DIR)/tts/*.c \
                        $(SRC_DIR)/rpc/*.c $(SRC_DIR)/loader/*.c $(SRC_DIR)/monitor/monitor.c) \
-                       $(SRC_DIR)/backend/backend.c $(SRC_DIR)/backend/cpu/cpu_topology.c
+                       $(SRC_DIR)/backend/backend.c $(SRC_DIR)/backend/cpu/topology.c
 SERVER_SHARED  := $(OBJ_DIR)/server/openai.o $(OBJ_DIR)/server/task.o $(OBJ_DIR)/server/toolcall.o
 LIB_OBJS       := $(call objs,$(LIB_SRCS))
 CLI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/cli/*.c))
@@ -169,16 +170,20 @@ endef
 ARCH_OPT := $(if $(filter 1,$(CPU_ARCH_OPT)),$(filter aarch64 x86_64,$(CPU_ARCH)),)
 SCALAR_LIB := $(BACKEND_DIR)/libkappai_cpu_scalar$(SHLIB_SUFFIX)
 
-ifeq ($(CPU_ARCH),aarch64)
+SCALAR_FLAGS := -ffp-contract=off -fno-fast-math -fno-tree-vectorize
 SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common_scalar.o
+SCALAR_NN_OBJ     := $(BACKEND_OBJ_DIR)/backend/cpu/nn_ops_scalar.o
 $(SCALAR_COMMON_OBJ): $(SRC_DIR)/backend/cpu/common.c $(CONFIG_FILE)
 	@mkdir -p $(@D)
 	@echo "  CC(b)   $< (scalar)"
 	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
-else
-SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common.o
-endif
-SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(call backend_objs,cpu/nn_ops.o cpu/scalar/core.o cpu/scalar/quants.o)
+$(SCALAR_NN_OBJ): $(SRC_DIR)/backend/cpu/nn_ops.c $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (scalar)"
+	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
+SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(SCALAR_NN_OBJ) \
+               $(call backend_objs,cpu/scalar/core.o cpu/scalar/quants.o)
+$(SCALAR_OBJS): BACKEND_CFLAGS += $(SCALAR_FLAGS)
 
 $(eval $(call add_backend,cpu_scalar,$(SCALAR_OBJS),))
 $(eval $(call add_backend,rpc,$(call backend_objs,rpc/rpc.o),))
@@ -190,8 +195,16 @@ else
   ifeq ($(CPU_ARCH),aarch64)
     $(eval $(call add_backend,cpu_$(CPU_ARCH),$(call a64_cpu_objs),))
   else
-    X86_CPU_OBJS := $(call cpu_objs,$(CPU_ARCH))
-    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(DETECTED_ARCH_FLAGS)
+    X86_QUANT_VARIANTS   := avx2 avx512
+    X86_QUANT_FLAGS_avx2   := -mavx2 -mfma -mf16c -mprefer-vector-width=256
+    X86_QUANT_FLAGS_avx512 := $(X86_QUANT_FLAGS_avx2) -mavx512f -mavx512bw -mavx512dq -mavx512vl \
+                              -mavx512vnni
+    X86_BASE_FLAGS := $(X86_QUANT_FLAGS_avx2)
+    X86_CPU_OBJS := $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(CPU_ARCH)/core.o \
+                                   cpu/$(CPU_ARCH)/quants_dispatch.o) \
+                    $(foreach v,$(X86_QUANT_VARIANTS),\
+                      $(BACKEND_OBJ_DIR)/backend/cpu/$(CPU_ARCH)/quants_$(v).o)
+    $(X86_CPU_OBJS): BACKEND_CFLAGS += $(X86_BASE_FLAGS)
     $(eval $(call add_backend,cpu_$(CPU_ARCH),$(X86_CPU_OBJS),))
   endif
   $(eval $(call use_backend,cpu_$(CPU_ARCH)))
@@ -323,6 +336,10 @@ $(call vk,elementwise_batch,elementwise,-DBATCHED)
 $(call rms,,-DHAS_WEIGHT)
 $(call rms,_noweight,)
 $(call rms,_per_head,-DHAS_WEIGHT -DPER_HEAD)
+$(call rms,_sg,-DHAS_WEIGHT -DUSE_SUBGROUP)
+$(call rms,_noweight_sg,-DUSE_SUBGROUP)
+$(call rms,_per_head_sg,-DHAS_WEIGHT -DPER_HEAD -DUSE_SUBGROUP)
+$(call rms,_noweight_per_head_sg,-DPER_HEAD -DUSE_SUBGROUP)
 $(call rms,_add,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL)
 $(call rms,_sg_quant,-DHAS_WEIGHT -DUSE_SUBGROUP -DQUANT_OUT)
 $(call rms,_add_norm,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL -DNORM2 -DQUANT_OUT)
@@ -461,9 +478,18 @@ $(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 endif
 
 .PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-monitor
-.PHONY: config help clean format tidy shader-check
+.PHONY: config help clean format tidy shader-check spill-check
 
 shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
+
+spill-check: $(BACKEND_DIR)/libkappai_cpu_aarch64$(SHLIB_SUFFIX)
+	@$(OBJDUMP) -d $< | awk '\
+		/^[0-9a-f]+ <.*>:/ { f = $$2; gsub(/[<>:]/, "", f); next } \
+		/\[sp/ && /(^|[[:space:]])(stp|str)[[:space:]]+q/ { st[f]++ } \
+		/\[sp/ && /(^|[[:space:]])(ldp|ldr)[[:space:]]+q/ { ld[f]++ } \
+		END { for (f in st) printf "%6d %6d  %s\n", st[f], ld[f] + 0, f }' | \
+		sort -k1,1nr -k2,2nr | head -30 | \
+		awk 'BEGIN { print "  STACKQ   LOADQ  FUNCTION" } { print "  " $$0 }'
 
 all: backends kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server
 backends: $(BACKEND_LIBS)
@@ -486,9 +512,10 @@ $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
 
 kappai-monitor: $(OUT_DIR)/kappai-monitor
-$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(CONFIG_FILE)
+$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(CONFIG_FILE) | $(ENGINE)
 	@echo "  CC      $<"
-	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< -o $@ $(PKG_LIBS)
+	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< -o $@ \
+		$(ENGINE_LDFLAGS) $(PKG_LIBS)
 
 $(ENGINE): $(LIB_OBJS)
 	@echo "  LD      $@"
@@ -523,6 +550,19 @@ endef
 
 $(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
 
+define x86_quant_rule
+$(BACKEND_OBJ_DIR)/backend/cpu/x86_64/quants_$(1).o: $(SRC_DIR)/backend/cpu/x86_64/quants.c \
+		$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h $(CONFIG_FILE)
+	@mkdir -p $$(@D)
+	@echo "  CC(b)   $$< ($(1))"
+	@$$(CC) $$(BACKEND_CFLAGS) $$(X86_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
+		-include $$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h \
+		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
+
+endef
+
+$(foreach v,$(X86_QUANT_VARIANTS),$(eval $(call x86_quant_rule,$(v))))
+
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(TTS_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
                 $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d)) $(OUT_DIR)/kappai-monitor.d
 
@@ -540,7 +580,7 @@ help:
 	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-tts, kappai-rpc-server"
 	@echo "make kappai-test      backend regression tests"
 	@echo "make kappai-monitor   monitor viewer"
-	@echo "make clean | format | tidy"
+	@echo "make clean | format | tidy | spill-check"
 
 clean:
 	rm -rf $(OUT_DIR)

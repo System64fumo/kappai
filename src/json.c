@@ -5,35 +5,50 @@
 #include <string.h>
 
 void json_escape_append(str_builder *sb, const char *s, size_t n) {
+	size_t run = 0;
 	for (size_t i = 0; i < n; i++) {
-		unsigned char c = (unsigned char)s[i];
+		unsigned char c		  = (unsigned char)s[i];
+		const char	 *esc	  = NULL;
+		size_t		  esc_len = 0;
+		char		  buf[8];
 		switch (c) {
 		case '"':
-			sb_putb(sb, "\\\"", 2);
+			esc		= "\\\"";
+			esc_len = 2;
 			break;
 		case '\\':
-			sb_putb(sb, "\\\\", 2);
+			esc		= "\\\\";
+			esc_len = 2;
 			break;
 		case '\n':
-			sb_putb(sb, "\\n", 2);
+			esc		= "\\n";
+			esc_len = 2;
 			break;
 		case '\r':
-			sb_putb(sb, "\\r", 2);
+			esc		= "\\r";
+			esc_len = 2;
 			break;
 		case '\t':
-			sb_putb(sb, "\\t", 2);
+			esc		= "\\t";
+			esc_len = 2;
 			break;
 		default:
 			if (c < 0x20) {
-				char buf[8];
 				snprintf(buf, sizeof(buf), "\\u%04x", c);
-				sb_puts(sb, buf);
-			} else {
-				sb_putb(sb, (const char *)&c, 1);
+				esc		= buf;
+				esc_len = strlen(buf);
 			}
 			break;
 		}
+		if (!esc)
+			continue;
+		if (i > run)
+			sb_putb(sb, s + run, i - run);
+		sb_putb(sb, esc, esc_len);
+		run = i + 1;
 	}
+	if (n > run)
+		sb_putb(sb, s + run, n - run);
 }
 
 size_t json_escape_buf(const char *in, size_t in_len, char *out, size_t out_cap) {
@@ -106,6 +121,8 @@ void json_set_int(struct json_object *o, const char *key, int32_t val) {
 	json_object_object_add(o, key, json_object_new_int(val));
 }
 
+static _Thread_local struct json_tokener *g_json_tokener;
+
 struct json_object *json_parse_len_ex_code(const char *s, size_t len, size_t *used,
 										   enum json_tokener_error *code) {
 	if (len > (size_t)INT_MAX) {
@@ -113,14 +130,20 @@ struct json_object *json_parse_len_ex_code(const char *s, size_t len, size_t *us
 			*code = json_tokener_error_size;
 		return NULL;
 	}
-	struct json_tokener	   *tok		 = json_tokener_new();
-	struct json_object	   *obj		 = json_tokener_parse_ex(tok, s, (int)len);
-	enum json_tokener_error err_code = json_tokener_get_error(tok);
+	if (!g_json_tokener)
+		g_json_tokener = json_tokener_new();
+	if (!g_json_tokener) {
+		if (code)
+			*code = json_tokener_error_memory;
+		return NULL;
+	}
+	json_tokener_reset(g_json_tokener);
+	struct json_object	   *obj		 = json_tokener_parse_ex(g_json_tokener, s, (int)len);
+	enum json_tokener_error err_code = json_tokener_get_error(g_json_tokener);
 	if (code)
 		*code = err_code;
 	if (used)
-		*used = (size_t)json_tokener_get_parse_end(tok);
-	json_tokener_free(tok);
+		*used = (size_t)json_tokener_get_parse_end(g_json_tokener);
 	if (err_code != json_tokener_success && obj) {
 		json_object_put(obj);
 		obj = NULL;

@@ -193,8 +193,11 @@ void chat_template_clear_messages(chat_template_state *cts) {
 		xfree(cts->messages[i].reasoning_content);
 		xfree(cts->messages[i].tool_call_id);
 		xfree(cts->messages[i].name);
+		xfree(cts->messages[i].hash_src);
 		if (cts->messages[i].tool_calls)
 			json_object_put(cts->messages[i].tool_calls);
+		if (cts->messages[i].jinja_cache)
+			jinja_value_free_persistent(cts->messages[i].jinja_cache);
 	}
 	xfree(cts->messages);
 	cts->messages	  = NULL;
@@ -207,6 +210,20 @@ void chat_template_clear_messages(chat_template_state *cts) {
 
 void chat_template_set_tools(chat_template_state *cts, json_object *tools,
 							 const char *tool_choice) {
+	const char *new_choice = tools && (!tool_choice || strcmp(tool_choice, "none") != 0)
+								 ? (tool_choice ? tool_choice : "auto")
+								 : NULL;
+	const char *old_ser =
+		cts->tools ? json_object_to_json_string_ext(cts->tools, JSON_C_TO_STRING_PLAIN) : NULL;
+	const char *new_ser =
+		tools && new_choice ? json_object_to_json_string_ext(tools, JSON_C_TO_STRING_PLAIN) : NULL;
+	bool same_choice =
+		(!new_choice && !cts->tool_choice) ||
+		(new_choice && cts->tool_choice && strcmp(new_choice, cts->tool_choice) == 0);
+	bool same_tools =
+		(!old_ser && !new_ser) || (old_ser && new_ser && strcmp(old_ser, new_ser) == 0);
+	if (same_choice && same_tools)
+		return;
 	if (cts->tools) {
 		json_object_put(cts->tools);
 		cts->tools = NULL;
@@ -215,9 +232,9 @@ void chat_template_set_tools(chat_template_state *cts, json_object *tools,
 	cts->tool_choice = NULL;
 	xfree(cts->static_prefix_system);
 	cts->static_prefix_system = NULL;
-	if (tools && (!tool_choice || strcmp(tool_choice, "none") != 0)) {
+	if (new_choice) {
 		cts->tools		 = json_object_get(tools);
-		cts->tool_choice = xstrdup(tool_choice ? tool_choice : "auto");
+		cts->tool_choice = xstrdup(new_choice);
 	}
 	notify_render_replaced(cts);
 }
@@ -356,6 +373,25 @@ void chat_template_add_message(chat_template_state *cts, const char *role, const
 	chat_template_add_message_ex(cts, &m);
 }
 
+static char *message_hash_source(const chat_message *m) {
+	str_builder sb;
+	sb_init(&sb);
+	sb_puts(&sb, m->role ? m->role : "");
+	sb_putb(&sb, "\x1f", 1);
+	sb_puts(&sb, m->content ? m->content : "");
+	sb_puts(&sb, m->reasoning_content ? m->reasoning_content : "");
+	if (m->tool_calls)
+		sb_puts(&sb, json_object_to_json_string(m->tool_calls));
+	sb_putb(&sb, "\x1f", 1);
+	sb_puts(&sb, m->tool_call_id ? m->tool_call_id : "");
+	sb_putb(&sb, "\x1f", 1);
+	sb_puts(&sb, m->name ? m->name : "");
+	sb_putb(&sb, "\x1e", 1);
+	char *out = xstrdup(sb.p ? sb.p : "");
+	sb_free(&sb);
+	return out;
+}
+
 void chat_template_add_message_ex(chat_template_state *cts, const chat_message *msg) {
 	arr_reserve((void **)&(cts->messages), (cts->n_messages), &(cts->cap_messages),
 				sizeof(*(cts->messages)));
@@ -370,6 +406,7 @@ void chat_template_add_message_ex(chat_template_state *cts, const chat_message *
 	dst->tool_calls		   = msg->tool_calls ? json_object_get(msg->tool_calls) : NULL;
 	dst->tool_call_id	   = msg->tool_call_id ? xstrdup(msg->tool_call_id) : NULL;
 	dst->name			   = msg->name ? xstrdup(msg->name) : NULL;
+	dst->hash_src		   = message_hash_source(dst);
 	cts->n_messages++;
 }
 
@@ -387,16 +424,25 @@ static void message_to_jinja(jinja_value *m, const chat_message *msg) {
 		jinja_dict_set(m, "name", jinja_string(msg->name));
 }
 
+static jinja_value *message_to_jinja_cached(chat_message *msg) {
+	if (msg->jinja_cache)
+		return msg->jinja_cache;
+	jinja_persistent_begin();
+	jinja_value *m = jinja_dict();
+	message_to_jinja(m, msg);
+	jinja_value_mark_persistent(m);
+	jinja_persistent_end();
+	msg->jinja_cache = m;
+	return m;
+}
+
 static jinja_value *build_globals(chat_template_state *cts, const chat_message *extra,
 								  size_t n_extra, int add_generation_prompt) {
 	jinja_value *g	  = jinja_dict();
 	jinja_value *msgs = jinja_list();
 
-	for (size_t i = 0; i < cts->n_messages; i++) {
-		jinja_value *m = jinja_dict();
-		message_to_jinja(m, &cts->messages[i]);
-		jinja_list_append(msgs, m);
-	}
+	for (size_t i = 0; i < cts->n_messages; i++)
+		jinja_list_append(msgs, message_to_jinja_cached(&cts->messages[i]));
 	for (size_t i = 0; i < n_extra; i++) {
 		jinja_value *m = jinja_dict();
 		message_to_jinja(m, &extra[i]);
@@ -545,6 +591,12 @@ void chat_template_rewrite_last_assistant(chat_template_state *cts, const char *
 	}
 	if (tool_calls)
 		last->tool_calls = json_object_get(tool_calls);
+	if (last->jinja_cache) {
+		jinja_value_free_persistent(last->jinja_cache);
+		last->jinja_cache = NULL;
+	}
+	xfree(last->hash_src);
+	last->hash_src = message_hash_source(last);
 
 	char *rendered = NULL;
 	if (chat_template_render(cts, 0, &rendered, NULL, 0) == OK && rendered) {

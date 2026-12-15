@@ -61,6 +61,7 @@ config config_defaults(void) {
 	c.mtp_min_prob		 = 0.0f;
 	c.tpool_spin_us		 = 20;
 	c.tpool_done_spin_us = 20;
+	c.server_slots		 = 4;
 
 	return c;
 }
@@ -517,5 +518,6 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		ERROR("--model is required");
 		return -1;
 	}
+	cfg->server_slots = a->server_slots;
 	return 0;
 }

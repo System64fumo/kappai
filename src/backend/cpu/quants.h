@@ -80,6 +80,14 @@
 #define Q6_K_REPACKED_OFF_D (Q6_K_REPACKED_OFF_SCALES + Q6_K_REPACKED_ROWS * 16)
 #define Q6_K_REPACKED_GROUP_BYTES (Q6_K_REPACKED_OFF_D + Q6_K_REPACKED_ROWS * 2)
 
+#define Q3_K_REPACKED_ROWS 8
+#define Q3_K_REPACKED_OFF_D 0
+#define Q3_K_REPACKED_OFF_SCALES (Q3_K_REPACKED_OFF_D + Q3_K_REPACKED_ROWS * 2)
+#define Q3_K_REPACKED_OFF_HM (Q3_K_REPACKED_OFF_SCALES + Q3_K_REPACKED_ROWS * 12)
+#define Q3_K_REPACKED_OFF_QS (Q3_K_REPACKED_OFF_HM + Q3_K_REPACKED_ROWS * 32)
+#define Q3_K_REPACKED_GROUP_BYTES (Q3_K_REPACKED_OFF_QS + Q3_K_REPACKED_ROWS * 64)
+#define Q3_K_REPACKED_ROW_BYTES (Q3_K_REPACKED_GROUP_BYTES / Q3_K_REPACKED_ROWS)
+
 typedef struct {
 	uint16_t d;
 	uint8_t	 qs[16];
@@ -204,6 +212,123 @@ typedef struct {
 } q8_k_block;
 _Static_assert(sizeof(q8_k_block) == 292, "");
 
+float f16_to_f32(uint16_t h);
+
+static inline void q3_k_repacked_unpack_scales(const uint8_t *src, int8_t out[16]) {
+	const uint32_t kmask1 = 0x03030303;
+	const uint32_t kmask2 = 0x0f0f0f0f;
+	uint32_t	   aux[4];
+	memcpy(aux, src, 12);
+	uint32_t tmp		 = aux[2];
+	aux[2]				 = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+	aux[3]				 = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+	aux[0]				 = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+	aux[1]				 = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+	const int8_t *scales = (const int8_t *)aux;
+	for (int i = 0; i < 16; i++)
+		out[i] = (int8_t)(scales[i] - 32);
+}
+
+static inline float q3_k_dot_block(const uint8_t *hm, const uint8_t *qb, const uint8_t *scale_bytes,
+								   uint16_t d_raw, const q8_k_block *restrict xb) {
+	int8_t scales[16];
+	q3_k_repacked_unpack_scales(scale_bytes, scales);
+
+	int32_t total = 0;
+	for (int half = 0; half < 2; half++) {
+		const uint8_t *q = qb + half * 32;
+		const int8_t  *x = xb->qs + half * 128;
+		for (int j = 0; j < 4; j++) {
+			const uint8_t mask = (uint8_t)(1u << (j + 4 * half));
+			int32_t		  acc0 = 0;
+			int32_t		  acc1 = 0;
+			for (int l = 0; l < 16; l++) {
+				int q0 = (q[l] >> (2 * j)) & 3;
+				int q1 = (q[l + 16] >> (2 * j)) & 3;
+				int h0 = (hm[l] & mask) ? 0 : 4;
+				int h1 = (hm[l + 16] & mask) ? 0 : 4;
+				acc0 += (q0 - h0) * x[j * 32 + l];
+				acc1 += (q1 - h1) * x[j * 32 + 16 + l];
+			}
+			int si = half * 8 + 2 * j;
+			total += scales[si] * acc0 + scales[si + 1] * acc1;
+		}
+	}
+	return f16_to_f32(d_raw) * xb->d * (float)total;
+}
+
+static inline float q3_k_repacked_dot_block(const uint8_t *block, int r,
+											const q8_k_block *restrict xb) {
+	return q3_k_dot_block(block + Q3_K_REPACKED_OFF_HM + (size_t)r * 32,
+						  block + Q3_K_REPACKED_OFF_QS + (size_t)r * 64,
+						  block + Q3_K_REPACKED_OFF_SCALES + (size_t)r * 12,
+						  *(const uint16_t *)(block + Q3_K_REPACKED_OFF_D + (size_t)r * 2), xb);
+}
+
+static inline void q3_k_q8_k_rows_generic(const void *w, const q8_k_block *restrict xq,
+										  float *restrict y, int row_begin, int row_end, int k) {
+	const int	   blocks_per_row = k / 256;
+	const uint8_t *wb			  = w;
+	const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q3_k_block);
+
+	for (int row = row_begin; row < row_end; row++) {
+		const q3_k_block *blocks = (const q3_k_block *)(wb + (size_t)row * row_stride);
+		float			  sum	 = 0;
+		for (int bi = 0; bi < blocks_per_row; bi++)
+			sum += q3_k_dot_block(blocks[bi].hmask, blocks[bi].qs, blocks[bi].scales, blocks[bi].d,
+								  &xq[bi]);
+		y[row] = sum;
+	}
+}
+
+static inline void matmul_q3_k_q8_k_qonly_f32_generic(const void *w, const q8_k_block *restrict xq,
+													  size_t	  xq_row_stride_blocks,
+													  float *restrict y, int y_row_stride, int n,
+													  int k, int m) {
+	for (int t = 0; t < m; t++)
+		q3_k_q8_k_rows_generic(w, xq + (size_t)t * xq_row_stride_blocks,
+							   y + (size_t)t * y_row_stride, 0, n, k);
+}
+
+static inline void q3_k_repacked_q8_k_rows_generic(const void *w, const q8_k_block *restrict xq,
+												   float *restrict y, int row_begin, int row_end,
+												   int k) {
+	const int	   blocks_per_row = k / 256;
+	const uint8_t *wb			  = w;
+
+	for (int g = row_begin - (row_begin % Q3_K_REPACKED_ROWS); g < row_end;
+		 g += Q3_K_REPACKED_ROWS) {
+		const uint8_t *dgroup = wb + ((size_t)g / Q3_K_REPACKED_ROWS) * (size_t)blocks_per_row *
+										 Q3_K_REPACKED_GROUP_BYTES;
+		float		   sumf[Q3_K_REPACKED_ROWS] = {0};
+		int			   rmax						= row_end - g;
+		if (rmax > Q3_K_REPACKED_ROWS)
+			rmax = Q3_K_REPACKED_ROWS;
+
+		for (int bi = 0; bi < blocks_per_row; bi++) {
+			const uint8_t	 *block = dgroup + (size_t)bi * Q3_K_REPACKED_GROUP_BYTES;
+			const q8_k_block *xb	= &xq[bi];
+			for (int r = 0; r < rmax; r++)
+				sumf[r] += q3_k_repacked_dot_block(block, r, xb);
+		}
+		for (int r = 0; r < rmax; r++) {
+			int row = g + r;
+			if (row >= row_begin)
+				y[row] = sumf[r];
+		}
+	}
+}
+
+static inline void matmul_q3_k_repacked_q8_k_qonly_f32_generic(const void *w,
+															   const q8_k_block *restrict xq,
+															   size_t xq_row_stride_blocks,
+															   float *restrict y, int y_row_stride,
+															   int n, int k, int m) {
+	for (int t = 0; t < m; t++)
+		q3_k_repacked_q8_k_rows_generic(w, xq + (size_t)t * xq_row_stride_blocks,
+										y + (size_t)t * y_row_stride, 0, n, k);
+}
+
 typedef struct {
 	void  *q8_buf;
 	size_t q8_buf_elems;
@@ -226,7 +351,6 @@ void  cpu_generic_dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float
 void  cpu_generic_dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst);
 void  cpu_generic_dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst);
 
-float f16_to_f32(uint16_t h);
 typedef void (*dequant_blocks_fn)(const void *src, size_t n_blocks, float *dst);
 
 static const int8_t kvalues_iq4nl[16] = {
@@ -308,7 +432,7 @@ status_code dequant_row_any(uint32_t type, const void *base, int row, int k, flo
 
 void dequant_row_plan(uint32_t type, dequant_blocks_fn *fn_out, int *divisor_out);
 
-float rmsnorm_sum_sq(const float *x, int n);
+double rmsnorm_sum_sq(const float *x, int n);
 
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
@@ -393,6 +517,15 @@ void matmul_q5_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 void repack_q6_k_to_q6_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k);
 void matmul_q6_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										 size_t		 xq_row_stride_blocks, float *restrict y,
+										 int y_row_stride, int n, int k, int m);
+
+void matmul_q3_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
+								int n, int k, int m);
+void repack_q3_k_to_q3_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 										 size_t		 xq_row_stride_blocks, float *restrict y,
 										 int y_row_stride, int n, int k, int m);
 
@@ -504,6 +637,15 @@ void matmul_bf16_f32(const void *restrict w, const float *restrict x, float *res
 					 int k);
 void matmul_bf16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y,
 						   int n, int k, int m, int x_row_stride, int y_row_stride);
+void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride);
+void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride);
+void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
+									float *restrict y, int n, int k, int m, int x_row_stride,
+									int y_row_stride);
 
 float dot_f32(const float *restrict a, const float *restrict b, int n);
 
@@ -614,7 +756,7 @@ void moe_activate_silu(float *restrict act, const float *restrict gate, const fl
 void moe_activate_gelu(float *restrict act, const float *restrict gate, const float *restrict up,
 					   int n, float gs, float us);
 
-void softmax_masked(float *restrict scores, int n_valid);
+float softmax_masked(float *restrict scores, int n_valid);
 
 void rmsnorm_noweight(const float *x, float *y, int n, float eps);
 

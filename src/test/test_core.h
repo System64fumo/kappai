@@ -194,6 +194,7 @@ int	 run_per_op_mode(int argc, char **argv, test_device *devs, int n_devs);
 void run_per_op_tests(backend *ref, backend *tgt);
 void run_arch_tests(backend *ref, backend *tgt);
 
+void		synth_suite_env_init(void);
 void		synth_suite_common_init(void);
 void		synth_apply_config(void);
 extern char synth_fixture_dir[256];

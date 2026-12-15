@@ -136,28 +136,20 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 
 void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 	(void)tid;
-	cpu_rope_ext_batch_job *j			= ctx;
-	int						half		= j->head_dim / 2;
-	double					theta_scale = pow((double)j->theta, -2.0 / (double)j->head_dim);
+	cpu_rope_ext_batch_job *j	 = ctx;
+	int						half = j->head_dim / 2;
 
 	for (int r = begin; r < end; r++) {
 		int	   pos = j->pos_start + r;
-		float  cs_stack[512];
-		float *csp = cs_stack;
+		float *v   = j->base + (size_t)r * j->row_stride;
 		if (j->freq_factors) {
-			if (half > 256)
-				csp = xmalloc((size_t)half * 2 * sizeof(float));
-			rope_cs_fill(csp, half, pos, theta_scale, j->freq_factors);
-			float *v = j->base + (size_t)r * j->row_stride;
+			const float *cs = j->cs_table + (size_t)r * (size_t)half * 2;
 			for (int h = 0; h < j->n_heads; h++)
-				cpu_rope_cs_one_avx(v + ((size_t)h * j->head_dim), half, csp, j->neox);
-			if (csp != cs_stack)
-				xfree(csp);
+				cpu_rope_cs_one_avx(v + ((size_t)h * j->head_dim), half, cs, j->neox);
 		} else {
 			const float *rc = j->cos_base + ((size_t)pos * half);
 			const float *rs = j->sin_base + ((size_t)pos * half);
-			cpu_rope_one(j->base + ((size_t)r * j->row_stride), j->n_heads, j->head_dim, rc, rs,
-						 j->neox);
+			cpu_rope_one(v, j->n_heads, j->head_dim, rc, rs, j->neox);
 		}
 	}
 }
@@ -353,7 +345,7 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 		const uint16_t *kt = k_slice + ((size_t)t * kv_stride);
 		scores[t]		   = dot8_f16(qh, kt, head_dim) * scale;
 	}
-	softmax_masked(scores, n_pos);
+	float inv = softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
 		zero_f32_avx(out_h, head_dim);
@@ -465,6 +457,7 @@ static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v
 		for (; d < head_dim; d++)
 			out_h[d] = fmaf(sv, f16_to_f32_fast(vt[d]), out_h[d]);
 	}
+	x86_scale_f32(out_h, head_dim, inv);
 }
 
 static float dot8_q8_0(const float *restrict a, const uint8_t *restrict block_ptr, int head_dim) {
@@ -660,7 +653,7 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 		const uint8_t *kt = k_slice + ((size_t)t * kv_stride);
 		scores[t]		  = dot8_q8_0(qh, kt, head_dim) * scale;
 	}
-	softmax_masked(scores, n_pos);
+	float inv = softmax_masked(scores, n_pos);
 
 	if (n_pos == 0) {
 		zero_f32_avx(out_h, head_dim);
@@ -672,6 +665,7 @@ static void cpu_attention_inner_q8_0(const uint8_t *restrict k_slice,
 		const uint8_t *vt = v_slice + ((size_t)t * kv_stride);
 		accum_v_q8_0(out_h, vt, scores[t], head_dim);
 	}
+	x86_scale_f32(out_h, head_dim, inv);
 }
 
 static void cpu_attn_head_chunk_avx(int begin, int end, int tid, void *ctx) {
@@ -776,7 +770,7 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 			(const uint8_t *)v_cache->handle + layer_base + ((size_t)attn_start * elem_stride);
 
 		if (can_recurse && p->pool && p->thread_scratch && n_heads > 1 &&
-			(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= 4096) {
+			(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK) {
 			cpu_attn_job job = {.kl_base	= (const uint16_t *)kl_base,
 								.vl_base	= (const uint16_t *)vl_base,
 								.qf			= qf,
@@ -823,7 +817,7 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 	vl_base += (size_t)attn_start * hd_stride;
 
 	if (can_recurse && p->pool && p->thread_scratch && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= 4096) {
+		(size_t)n_heads * (size_t)n_pos * (size_t)head_dim >= ATTN_POOL_MIN_WORK) {
 		cpu_attn_job job = {.kl_base	  = kl_base,
 							.vl_base	  = vl_base,
 							.qf			  = qf,
@@ -887,7 +881,16 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 		int			 kvh   = h / j->n_groups;
 		const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
 		float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
-		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
+		if (j->kv_f32) {
+			const float *k_slice =
+				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			const float *v_slice =
+				j->vlf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim,
+											 n_pos, j->scale, j->flash_attn, scores);
+			continue;
+		}
+		if (j->decode_order && j->p->kv_quant == KV_QUANT_F16) {
 			const uint16_t *k16 =
 				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 			const uint16_t *v16 =
@@ -896,7 +899,7 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 									 j->n_heads, j->scale);
 			continue;
 		}
-		if (j->kv_quant == KV_QUANT_Q8_0) {
+		if (j->p->kv_quant == KV_QUANT_Q8_0) {
 			const uint8_t *k_slice = (const uint8_t *)j->kl_base + ((size_t)kvh * j->kvh_stride) +
 									 ((size_t)attn_start * (size_t)j->hd_stride);
 			const uint8_t *v_slice = (const uint8_t *)j->vl_base + ((size_t)kvh * j->kvh_stride) +
@@ -946,7 +949,6 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 							  .scale		  = scale,
 							  .kvh_stride	  = view.kvh_stride,
 							  .p			  = p,
-							  .kv_quant		  = p->kv_quant,
 							  .kv_rows		  = rows,
 							  .kv_base		  = base};
 
@@ -1479,7 +1481,7 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 					   .scale		  = scale};
 
 	if (p->pool && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= 4096) {
+		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= ATTN_POOL_MIN_WORK) {
 		tpool_parallel_for(p->pool, n_heads, 1, cpu_attention_mla_head, &job);
 	} else {
 		cpu_attention_mla_head(0, n_heads, 0, &job);
@@ -1558,15 +1560,42 @@ status_code cpu_hc_post(backend *self, const hc_post_host_desc *d) {
 static cpu_features	  g_features;
 static pthread_once_t g_features_once = PTHREAD_ONCE_INIT;
 
+static uint64_t xgetbv0(void) {
+	uint32_t eax, edx;
+	__asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+	return (uint64_t)edx << 32 | eax;
+}
+
 static void detect_features_once(void) {
 	unsigned int eax, ebx, ecx, edx;
+	uint64_t	 xcr0		  = 0;
+	bool		 osxsave	  = false;
+	bool		 avx_state	  = false;
+	bool		 avx512_state = false;
 	if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+		osxsave			= (ecx & (1U << 27)) != 0;
 		g_features.avx2 = (ecx & (1U << 28)) != 0;
 		g_features.fma	= (ecx & (1U << 12)) != 0;
 		g_features.f16c = (ecx & (1U << 29)) != 0;
+		if (osxsave) {
+			xcr0		 = xgetbv0();
+			avx_state	 = (xcr0 & 0x06) == 0x06;
+			avx512_state = (xcr0 & 0xE6) == 0xE6;
+		}
 	}
-	if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
-		g_features.avx2 = (ebx & (1U << 5)) != 0;
+	if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+		g_features.avx2		  = g_features.avx2 && avx_state && (ebx & (1U << 5)) != 0;
+		g_features.avx512f	  = avx512_state && (ebx & (1U << 16)) != 0;
+		g_features.avx512dq	  = avx512_state && (ebx & (1U << 17)) != 0;
+		g_features.avx512bw	  = avx512_state && (ebx & (1U << 30)) != 0;
+		g_features.avx512vl	  = avx512_state && (ebx & (1U << 31)) != 0;
+		g_features.avx512vnni = g_features.avx512f && (ecx & (1U << 11)) != 0;
+		if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx))
+			g_features.avx512bf16 = g_features.avx512f && (eax & (1U << 5)) != 0;
+		if (__get_cpuid_count(7, 3, &eax, &ebx, &ecx, &edx))
+			g_features.avx512fp16 = g_features.avx512bw && g_features.avx512dq &&
+									g_features.avx512vl && (edx & (1U << 23)) != 0;
+	}
 }
 
 const cpu_features *cpu_features_get(void) {
@@ -1581,6 +1610,14 @@ const char *cpu_arch_name(void) {
 void detect_features(char *buf, size_t cap) {
 	const cpu_features *f = cpu_features_get();
 	buf[0]				  = '\0';
+	if (f->avx512fp16)
+		feat_add(buf, cap, "avx512fp16");
+	if (f->avx512bf16)
+		feat_add(buf, cap, "avx512bf16");
+	if (f->avx512vnni)
+		feat_add(buf, cap, "avx512vnni");
+	if (f->avx512f && f->avx512bw && f->avx512dq && f->avx512vl)
+		feat_add(buf, cap, "avx512");
 	if (f->avx2)
 		feat_add(buf, cap, "avx2");
 	if (f->fma)
@@ -1588,7 +1625,14 @@ void detect_features(char *buf, size_t cap) {
 	if (f->f16c)
 		feat_add(buf, cap, "f16c");
 }
-CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, "host x86_64 SIMD optimized", cpu_init)
+static status_code cpu_arch_init(backend *self, int device_index) {
+	const cpu_features *f = cpu_features_get();
+	if (!f->avx2 || !f->fma || !f->f16c)
+		return ERR_UNSUPPORTED;
+	return cpu_init(self, device_index);
+}
+
+CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, "host x86_64 SIMD optimized", cpu_arch_init)
 
 #define ATTN_DEC_WG 64
 
@@ -1673,7 +1717,7 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			int len = t_end - t0;
 			if (len > ATTN_DEC_WG)
 				len = ATTN_DEC_WG;
-			for (int t = 0; t < ATTN_DEC_WG; t++)
+			for (int t = len; t < ATTN_DEC_WG; t++)
 				scor[t] = -INFINITY;
 			for (int t = 0; t < len; t++) {
 				const uint16_t *kt = k_slice + ((size_t)(t0 + t) * kv_stride);

@@ -33,6 +33,8 @@ typedef struct {
 	struct {
 		pthread_t thread;
 		bool	  active;
+		bool	  prefilled;
+		int32_t	  reuse;
 	} idle;
 	struct {
 		int32_t *p;
@@ -64,6 +66,12 @@ typedef struct {
 	int32_t				  sync_tok;
 	int					  device_hist_slot;
 	int32_t				  presampled_token;
+	int32_t				  tail_boundary_last_id;
+	char				 *tail_boundary_suffix;
+	size_t				  tail_boundary_len;
+	size_t				  tail_boundary_cap;
+	bool				  tail_boundary_ok;
+	bool				  tail_boundary_valid;
 	bool				  flash_attn;
 	bool				  debug_forward;
 	bool				  context_limit_hit;
@@ -129,6 +137,9 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 
 int context_completion(context *c, const char *prompt, int max_tokens, const sampler_params *samp,
 					   void (*on_token)(int32_t, const char *, int, void *), void *ud);
+int context_completion_ids(context *c, const int32_t *ids, int n, int max_tokens,
+						   const sampler_params *samp,
+						   void (*on_token)(int32_t, const char *, int, void *), void *ud);
 
 void context_idle_prefill_start(context *c);
 void context_idle_prefill_wait(context *c);

@@ -1,4 +1,8 @@
 #version 450
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 #include "common.glsl"
 
@@ -83,6 +87,21 @@ shared float partial[256];
 
 float block_sum(float sum) {
 	uint tid = gl_LocalInvocationID.x;
+#ifdef USE_SUBGROUP
+	float sg = subgroupAdd(sum);
+	if (gl_SubgroupInvocationID == 0u)
+		partial[gl_SubgroupID] = sg;
+	barrier();
+	uint n_subgroups = (uint(gl_WorkGroupSize.x) + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+	if (tid == 0u) {
+		float total = 0.0;
+		for (uint i = 0u; i < n_subgroups; i++)
+			total += partial[i];
+		partial[0] = total;
+	}
+	barrier();
+	return partial[0];
+#else
 	barrier();
 	partial[tid] = sum;
 	barrier();
@@ -92,6 +111,7 @@ float block_sum(float sum) {
 		barrier();
 	}
 	return partial[0];
+#endif
 }
 
 void main() {

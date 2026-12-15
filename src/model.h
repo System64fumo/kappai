@@ -25,25 +25,20 @@ typedef struct model_tensor_binding model_tensor_binding;
 
 typedef struct weight_ref {
 	buffer		buf;
-	uint32_t	type;
 	const void *host_ptr;
-	int			dequant_native;
 	uint64_t	dequant_rows, dequant_cols;
+	uint32_t	type;
+	bool		dequant_native;
 } weight_ref;
 
 struct expert_desc {
 	const void *gate_w;
 	const void *up_w;
 	const void *down_w;
-	uint32_t	gate_type, up_type, down_type;
+	uint64_t	gate_off, up_off, down_off;
+	float		gate_scale, up_scale, down_scale;
+	uint16_t	gate_type, up_type, down_type;
 	bool		gate_up_fused;
-	float		gate_scale;
-	float		up_scale;
-	float		down_scale;
-
-	uint64_t gate_off;
-	uint64_t up_off;
-	uint64_t down_off;
 };
 
 typedef struct layer_weights {
@@ -159,10 +154,10 @@ typedef struct model_moe_params {
 	int32_t moe_intermediate;
 	int32_t n_group;
 	int32_t topk_group;
-	float	routed_scale;
-	bool	norm_topk_prob;
 	int32_t first_dense_layer;
+	float	routed_scale;
 	float	router_dim_scale;
+	bool	norm_topk_prob;
 	bool	experts_resident;
 } model_moe_params;
 
@@ -171,15 +166,15 @@ typedef struct model_layer_dims_params {
 	int32_t	 head_dim_global;
 	int32_t	 rope_dim_swa;
 	int32_t	 rope_dim_global;
-	float	 rope_theta_swa;
-	float	 rope_theta_global;
 	int32_t	 n_embd_per_layer;
-	uint8_t *is_global_layer;
-	int32_t *ffn_lengths;
-	int32_t *n_kv_heads_per_layer;
 	int32_t	 n_layer_kv_from_start;
 	int32_t	 kv_layer_swa;
 	int32_t	 kv_layer_global;
+	float	 rope_theta_swa;
+	float	 rope_theta_global;
+	uint8_t *is_global_layer;
+	int32_t *ffn_lengths;
+	int32_t *n_kv_heads_per_layer;
 
 	weight_ref per_layer_tok_embd;
 	weight_ref per_layer_model_proj;
@@ -274,6 +269,7 @@ typedef struct model {
 
 	model_arch arch;
 	int32_t	   n_layers, n_ctx, dim, n_heads, n_kv_heads, head_dim;
+	int32_t	   max_batch;
 	float	   dim_sqrt;
 	int32_t	   intermediate, vocab_size, rope_dim;
 	float	   norm_eps, rope_theta;

@@ -27,6 +27,7 @@ typedef struct config {
 	uint64_t		 seed;
 
 	int			ctx_size;
+	int			server_slots;
 	int			kv_quant;
 	int			moe_cache_cap;
 	int			ngram_cache_mb;

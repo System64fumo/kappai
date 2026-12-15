@@ -427,11 +427,6 @@ float max_combined_ratio_at(const float *a, const float *b, int n, float atol, f
 
 verdict classify_output(const char *tol_kind, const float *y_ref, const float *y_got, int n,
 						status_code tgt_status, char *detail, size_t detail_sz) {
-	static int bits_env = -1;
-	if (bits_env < 0)
-		bits_env = getenv("KAPPAI_TEST_BITS") != NULL;
-	if (bits_env && tol_kind && strcmp(tol_kind, "loose") == 0)
-		tol_kind = "bits";
 	if (tgt_status == ERR_UNSUPPORTED) {
 		snprintf(detail, detail_sz, "missing native implementation");
 		return V_SKIP;
@@ -457,7 +452,7 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 		return V_FAIL;
 	}
 
-	if (tol_kind && strcmp(tol_kind, "bits") == 0) {
+	if (!tol_kind || strcmp(tol_kind, "kv_quant") != 0) {
 		int ndiff = 0;
 		int first = -1;
 		for (int i = 0; i < n; i++) {
@@ -676,6 +671,7 @@ static const test_repack_type TEST_REPACK_TYPES[] = {
 	{GGML_TYPE_Q5_0_REPACKED, GGML_TYPE_Q5_0},		 {GGML_TYPE_Q5_1_REPACKED, GGML_TYPE_Q5_1},
 	{GGML_TYPE_IQ2_XXS_REPACKED, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_S_REPACKED, GGML_TYPE_IQ2_S},
 	{GGML_TYPE_IQ3_XXS_REPACKED, GGML_TYPE_IQ3_XXS}, {GGML_TYPE_IQ4_XS_REPACKED, GGML_TYPE_IQ4_XS},
+	{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K},
 };
 
 static const test_repack_type *test_repack_type_for(uint32_t type) {
@@ -727,7 +723,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 		return buf;
 	}
 
-	if (qt->type == GGML_TYPE_F32) {
+	if (qt->type == GGML_TYPE_F32 || qt->type == GGML_TYPE_F32_REPACKED) {
 		size_t bytes = (size_t)n_rows * (size_t)k * sizeof(float);
 		float *buf	 = xmalloc(bytes);
 		fill_random_f32(buf, n_rows * k, 1.0f);
@@ -735,7 +731,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 			*out_bytes = bytes;
 		return buf;
 	}
-	if (qt->type == GGML_TYPE_F16) {
+	if (qt->type == GGML_TYPE_F16 || qt->type == GGML_TYPE_F16_REPACKED) {
 		size_t	  bytes = (size_t)n_rows * (size_t)k * sizeof(uint16_t);
 		uint16_t *buf	= xmalloc(bytes);
 		fill_random_f16(buf, n_rows * k);
@@ -743,7 +739,7 @@ static void *test_make_weight_impl(backend *b, const qtype_info *qt, int n_rows,
 			*out_bytes = bytes;
 		return buf;
 	}
-	if (qt->type == GGML_TYPE_BF16) {
+	if (qt->type == GGML_TYPE_BF16 || qt->type == GGML_TYPE_BF16_REPACKED) {
 		size_t	  bytes = (size_t)n_rows * (size_t)k * sizeof(uint16_t);
 		uint16_t *buf	= xmalloc(bytes);
 		fill_random_bf16(buf, n_rows * k);
@@ -781,13 +777,14 @@ const qtype_info QTYPES[] = {
 	{"q5_1_repacked", GGML_TYPE_Q5_1_REPACKED, 32, 24},
 	{"q8_0", GGML_TYPE_Q8_0, 32, 34},
 	{"q8_0_repacked", GGML_TYPE_Q8_0_REPACKED, 32, 34},
-	{"q3_K", GGML_TYPE_Q3_K, 256, 110},
 	{"q4_K", GGML_TYPE_Q4_K, 256, 144},
 	{"q4_k_repacked", GGML_TYPE_Q4_K_REPACKED, 256, 144},
 	{"q5_K", GGML_TYPE_Q5_K, 256, 176},
 	{"q5_k_repacked", GGML_TYPE_Q5_K_REPACKED, 256, 180},
 	{"q6_K", GGML_TYPE_Q6_K, 256, 210},
 	{"q6_k_repacked", GGML_TYPE_Q6_K_REPACKED, 256, 210},
+	{"q3_K", GGML_TYPE_Q3_K, 256, 110},
+	{"q3_k_repacked", GGML_TYPE_Q3_K_REPACKED, 256, 110},
 	{"iq2_xxs", GGML_TYPE_IQ2_XXS, 256, 66},
 	{"iq2_xxs_repacked", GGML_TYPE_IQ2_XXS_REPACKED, 256, 138},
 	{"iq2_s", GGML_TYPE_IQ2_S, 256, 82},
@@ -801,8 +798,11 @@ const qtype_info QTYPES[] = {
 	{"iq4_nl", GGML_TYPE_IQ4_NL, 32, 18},
 	{"iq4_nl_repacked", GGML_TYPE_IQ4_NL_REPACKED, 32, 18},
 	{"f32", GGML_TYPE_F32, 1, sizeof(float)},
+	{"f32_repacked", GGML_TYPE_F32_REPACKED, 1, sizeof(float)},
 	{"f16", GGML_TYPE_F16, 1, sizeof(uint16_t)},
+	{"f16_repacked", GGML_TYPE_F16_REPACKED, 1, sizeof(uint16_t)},
 	{"bf16", GGML_TYPE_BF16, 1, sizeof(uint16_t)},
+	{"bf16_repacked", GGML_TYPE_BF16_REPACKED, 1, sizeof(uint16_t)},
 };
 const int QTYPES_N = (int)(sizeof(QTYPES) / sizeof(QTYPES[0]));
 #define QTYPES_N ((int)(sizeof(QTYPES) / sizeof(QTYPES[0])))
@@ -952,6 +952,8 @@ void usage(const char *prog) {
 		"  --bench      matmul GFLOPS | attention latency | dequant throughput |\n"
 		"               tokenizer throughput | end-to-end tok/s | memory bandwidth\n"
 		"               (pick: matmul attn dequant tok e2e mem all)\n"
+		"               matmul defaults to repacked quants; KAPPAI_BENCH_ALL_QUANTS=1\n"
+		"               includes base quants\n"
 		"  --archs      fabricate a GGUF for every architecture and quant, run prefill +\n"
 		"               decode against cpu_scalar0, and print a final sweep table\n"
 		"\n"

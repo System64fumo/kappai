@@ -125,10 +125,12 @@ typedef struct {
 	void *read_ctx;
 } tensor_desc;
 
-typedef enum {
+typedef uint8_t kv_quant_type;
+
+enum {
 	KV_QUANT_F16 = 0,
 	KV_QUANT_Q8_0,
-} kv_quant_type;
+};
 
 #define KV_Q8_0_BLOCK 32
 
@@ -380,6 +382,8 @@ struct backend {
 	status_code (*rmsnorm_add_batch)(backend *self, const buffer *x, const buffer *w,
 									 const buffer *residual, buffer *y, int n, float eps,
 									 float out_scale, int m);
+	status_code (*rmsnorm_preadd_batch)(backend *self, const buffer *x, const buffer *residual,
+										const buffer *w, buffer *y, int n, float eps, int m);
 	status_code (*rmsnorm_add_norm_batch)(backend *self, const buffer *x, const buffer *w_add,
 										  const buffer *residual, buffer *y_add,
 										  const buffer *w_norm, buffer *y_norm, int n, float eps,
@@ -396,6 +400,9 @@ struct backend {
 	status_code (*matmul_ffn_down_batch)(backend *self, const buffer *w, uint32_t w_type,
 										 const buffer *gate, const buffer *up, buffer *y, int n,
 										 int k, int activation, int m);
+	status_code (*matmul_ffn_down_fused_batch)(backend *self, const buffer *w, uint32_t w_type,
+											   const buffer *gate_up, buffer *y, int n, int k,
+											   int activation, int m);
 	status_code (*buffer_read_f32)(backend *self, const buffer *buf, float *host_dst, int n);
 	status_code (*buffer_read_f32_x2)(backend *self, const buffer *a, float *dst_a, int n_a,
 									  const buffer *b, float *dst_b, int n_b);

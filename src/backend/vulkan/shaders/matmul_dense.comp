@@ -135,8 +135,8 @@ void main() {
 											  x_shared[mr][jb + 2], x_shared[mr][jb + 3]);
 						const vec4 xv1 = vec4(x_shared[mr][jb + 4], x_shared[mr][jb + 5],
 											  x_shared[mr][jb + 6], x_shared[mr][jb + 7]);
-						acc[mr][r] += dot(w0, xv0.xy) + dot(w1, xv0.zw) + dot(w2, xv1.xy) +
-									  dot(w3, xv1.zw);
+						acc[mr][r] +=
+							dot(w0, xv0.xy) + dot(w1, xv0.zw) + dot(w2, xv1.xy) + dot(w3, xv1.zw);
 					}
 #endif
 				}

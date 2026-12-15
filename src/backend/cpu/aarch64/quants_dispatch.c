@@ -51,13 +51,25 @@
 	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_bf16_f32_repacked_batch,                                                              \
+	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_f16_f32, (const void *w, const float *x, float *y, int n, int k), (w, x, y, n, k))    \
 	X(matmul_f16_f32_batch,                                                                        \
 	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_f16_f32_repacked_batch,                                                               \
+	  (const void *w, const float *x, float *y, int n, int k, int m, int x_row_stride,             \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_f32_f32, (const float *w, const float *x, float *y, int n, int k), (w, x, y, n, k))   \
 	X(matmul_f32_f32_batch,                                                                        \
+	  (const float *w, const float *x, float *y, int n, int k, int m, int x_row_stride,            \
+	   int y_row_stride),                                                                          \
+	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
+	X(matmul_f32_f32_repacked_batch,                                                               \
 	  (const float *w, const float *x, float *y, int n, int k, int m, int x_row_stride,            \
 	   int y_row_stride),                                                                          \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
@@ -80,6 +92,8 @@
 	CPU_Q8_F32(X, matmul_iq4_xs_q8_k_f32)                                                          \
 	CPU_QONLY(X, matmul_iq4_xs_q8_k_qonly_f32, q8_k_block)                                         \
 	CPU_QONLY(X, matmul_iq4_xs_repacked_q8_k_qonly_f32, q8_k_block)                                \
+	CPU_QONLY(X, matmul_q3_k_q8_k_qonly_f32, q8_k_block)                                           \
+	CPU_QONLY(X, matmul_q3_k_repacked_q8_k_qonly_f32, q8_k_block)                                  \
 	CPU_QONLY(X, matmul_q4_0_repacked_q8_qonly_f32, q8_0_block)                                    \
 	CPU_QONLY(X, matmul_q4_1_q8_qonly_f32, q8_1_block)                                             \
 	CPU_Q8_F32(X, matmul_q4_1_repacked_q8_f32)                                                     \
@@ -115,10 +129,10 @@
 	X(rmsnorm_per_head,                                                                            \
 	  (const float *x, const float *w, float *y, int n_heads, int head_dim, float eps),            \
 	  (x, w, y, n_heads, head_dim, eps))                                                           \
-	X(scale_f32, (float *x, float s, int n), (x, s, n))                                            \
-	X(softmax_masked, (float *scores, int n_valid), (scores, n_valid))
+	X(scale_f32, (float *x, float s, int n), (x, s, n))
 
 #define CPU_QUANT_FLOAT_FUNCS(X)                                                                   \
+	X(softmax_masked, (float *scores, int n_valid), (scores, n_valid))                             \
 	X(dot_f32, (const float *a, const float *b, int n), (a, b, n))                                 \
 	X(f16_to_f32, (uint16_t h), (h))                                                               \
 	X(bf16_to_f32, (uint16_t h), (h))

@@ -75,6 +75,9 @@ void accum_iq(uint base, uint r, uint ncols, uint col0, uint bi, inout float acc
 #endif
 	uint  qrow = base + REPACKED_QS_OFFSET + r * 128u;
 	float dw   = half_to_float(d);
+	int	  total[MAX_COLS];
+	for (uint c = 0u; c < MAX_COLS; c++)
+		total[c] = 0;
 	for (uint ib = 0u; ib < 8u; ib++) {
 		uint wp[8];
 		uint qbase = qrow + ib * 16u;
@@ -97,9 +100,8 @@ void accum_iq(uint base, uint r, uint ncols, uint col0, uint bi, inout float acc
 		int sc = int(int8_t(rd8(s)));
 #endif
 		for (uint c = 0u; c < ncols; c++) {
-			uint xoff  = c * SX_WORDS + ib * 8u;
-			uint xbase = (col0 + c) * uint(pc.kb) * XQ_WORDS / 8u + bi * XQ_WORDS;
-			int	 sum   = 0;
+			uint xoff = c * SX_WORDS + ib * 8u;
+			int	 sum  = 0;
 #if defined(IQ2_S)
 			for (uint g = 0u; g < 4u; g++)
 				sum += dotPacked4x8EXT(int(wp[g]), int(s_xq[xoff + g]));
@@ -107,20 +109,22 @@ void accum_iq(uint base, uint r, uint ncols, uint col0, uint bi, inout float acc
 			int sum1 = 0;
 			for (uint g = 4u; g < 8u; g++)
 				sum1 += dotPacked4x8EXT(int(wp[g]), int(s_xq[xoff + g]));
-			sum += sum1 * sc1;
+			total[c] += sum + sum1 * sc1;
 #else
 			for (uint g = 0u; g < 8u; g++)
 				sum += dotPacked4x8EXT(int(wp[g]), int(s_xq[xoff + g]));
-			sum *= sc;
-#endif
-#if defined(IQ2_XXS) || defined(IQ2_S)
-			acc[c] += dw * 0.125 * float(sum) * s_dx[c];
-#elif defined(IQ3_XXS)
-			acc[c] += dw * 0.25 * float(sum) * s_dx[c];
-#else
-			acc[c] += dw * float(sum) * s_dx[c];
+			total[c] += sum * sc;
 #endif
 		}
+	}
+	for (uint c = 0u; c < ncols; c++) {
+#if defined(IQ2_XXS) || defined(IQ2_S)
+		acc[c] = fma(dw * s_dx[c] * 0.125, float(total[c]), acc[c]);
+#elif defined(IQ3_XXS)
+		acc[c] = fma(dw * s_dx[c] * 0.25, float(total[c]), acc[c]);
+#else
+		acc[c] = fma(dw * s_dx[c], float(total[c]), acc[c]);
+#endif
 	}
 }
 

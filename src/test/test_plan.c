@@ -487,13 +487,14 @@ static void test_graph_pass_coalesce(void) {
 }
 
 static void test_graph_pass_add_norm(void) {
-	recipe_op	 pre[1], layer[4];
+	recipe_op	 pre[1], layer[4], post[1];
 	model_recipe r;
-	fill_recipe(&r, pre, layer, 4, NULL, 0);
+	fill_recipe(&r, pre, layer, 4, post, 1);
 	set_op(&layer[0], OP_RMSNORM, RECIPE_SLOT_X, RECIPE_SLOT_NONE, RECIPE_SLOT_XB);
 	set_matmul(&layer[1], RECIPE_SLOT_XB, RECIPE_SLOT_ATTN_OUT, WIDX_WO, 4, 4);
 	set_op(&layer[2], OP_RMSNORM_ADD, RECIPE_SLOT_ATTN_OUT, RECIPE_SLOT_X, RECIPE_SLOT_XB2);
 	set_op(&layer[3], OP_RMSNORM, RECIPE_SLOT_XB2, RECIPE_SLOT_NONE, RECIPE_SLOT_XB);
+	set_op(&post[0], OP_LOGITS_READBACK, RECIPE_SLOT_XB, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE);
 
 	cg_graph		*g		  = graph_build(&r);
 	const graph_pass passes[] = {{"fuse_rmsnorm_add_norm", graph_fuse_rmsnorm_add_norm}};
@@ -554,17 +555,18 @@ static void test_graph_slot_views(void) {
 }
 
 static void test_graph_pass_gate_up(void) {
-	recipe_op	 pre[1], layer[4], lowered[4];
+	recipe_op	 pre[1], layer[4], post[1], lowered[4];
 	model_recipe r;
-	fill_recipe(&r, pre, layer, 3, NULL, 0);
+	fill_recipe(&r, pre, layer, 3, post, 1);
 	set_op(&layer[0], OP_RMSNORM, RECIPE_SLOT_X, RECIPE_SLOT_NONE, RECIPE_SLOT_XB);
 	set_matmul(&layer[1], RECIPE_SLOT_XB, RECIPE_SLOT_FFN_GATE, WIDX_GATE, 8, 4);
 	set_matmul(&layer[2], RECIPE_SLOT_XB, RECIPE_SLOT_FFN_UP, WIDX_UP, 8, 4);
+	set_op(&post[0], OP_LOGITS_READBACK, RECIPE_SLOT_FFN_GATE, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE);
 
 	cg_graph		*g		  = graph_build(&r);
 	const graph_pass passes[] = {{"fuse_gate_up_multi", graph_fuse_gate_up_multi}};
 	int				 changed  = g ? graph_run_passes(g, passes, 1, NULL, NULL) : -1;
-	int				 ok = changed == 1 && g->n_nodes == 3 && g->nodes[2].kind == OP_MATMUL_MULTI &&
+	int				 ok = changed == 1 && g->n_nodes == 4 && g->nodes[2].kind == OP_MATMUL_MULTI &&
 						  g->nodes[2].n_out == 2 && g->values[g->nodes[2].out[1]].producer == 2;
 	ok &= g && graph_validate(g) == 0;
 	record_plan("graph.pass_gate_up_positive", ok, "changed=%d", changed);
@@ -599,7 +601,7 @@ static void test_graph_pass_output_scale(void) {
 	layer[2].u.rmsnorm.out_scale = 2.0f;
 	set_op(&layer[3], OP_SCALE, RECIPE_SLOT_X, RECIPE_SLOT_NONE, RECIPE_SLOT_X);
 	layer[3].u.scale.scale = 0.5f;
-	set_op(&post[0], OP_RMSNORM, RECIPE_SLOT_X, RECIPE_SLOT_NONE, RECIPE_SLOT_XB);
+	set_op(&post[0], OP_LOGITS_READBACK, RECIPE_SLOT_X, RECIPE_SLOT_NONE, RECIPE_SLOT_NONE);
 
 	cg_graph		*g		  = graph_build(&r);
 	const graph_pass passes[] = {{"fuse_output_scale", graph_fuse_output_scale}};

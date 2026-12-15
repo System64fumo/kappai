@@ -183,10 +183,10 @@ static void lower_op(builder *b, const recipe_op *op, cg_section section, int re
 		g->values[n->in[n->n_in]].n_uses++;
 		n->n_in++;
 	}
+	int host_only = cap_host_only_fn(op->kind) != NULL;
 	for (int i = 0; i < n_writes; i++) {
-		int host_only = cap_host_only_fn(op->kind) != NULL;
-		int v		  = new_value(b, writes[i], id, (uint8_t)n->n_out, host_only);
-		int r		  = find_slot(reads, n_reads, writes[i]);
+		int v = new_value(b, writes[i], id, (uint8_t)n->n_out, host_only);
+		int r = find_slot(reads, n_reads, writes[i]);
 		if (r != CG_NONE)
 			g->values[v].alias_of = n->in[r];
 		b->cur[writes[i]]  = v;
@@ -519,10 +519,20 @@ static int layer_ops_equal(const model_recipe *r, int a, int b) {
 				  (size_t)r->layer.n_ops * sizeof(recipe_op)) == 0;
 }
 
-static int find_equal_graph(const cg_set *s, const model_recipe *r, int layer) {
-	for (int g = 0; g < s->n_graphs; g++)
-		if (layer_ops_equal(r, s->first_layer[g], layer))
-			return g;
+static int find_equal_graph(const cg_set *s, const model_recipe *r, const struct model *m,
+							int layer) {
+	for (int g = 0; g < s->n_graphs; g++) {
+		if (!layer_ops_equal(r, s->first_layer[g], layer))
+			continue;
+		if (r->per_layer_ops && m && m->mixed_backend_mode &&
+			model_layer_backend(m, s->first_layer[g]) != model_layer_backend(m, layer))
+			continue;
+		if (r->per_layer_ops && m && m->layers && m->arch_info &&
+			m->arch_info->has_layer_output_scale &&
+			m->layers[s->first_layer[g]].layer_out_scale != m->layers[layer].layer_out_scale)
+			continue;
+		return g;
+	}
 	return CG_NONE;
 }
 
@@ -598,13 +608,37 @@ static void resolve_node(cg_set *s, const struct model *m, backend *be, const cg
 
 static void resolve_impls(cg_set *s, const struct model *m, int count) {
 	s->layer_impl = xcalloc((size_t)count * (size_t)(s->weight_stride + 1), sizeof(uint8_t));
+	int		 *cache_graph = xmalloc((size_t)count * sizeof(int));
+	backend **cache_be	  = xmalloc((size_t)count * sizeof(backend *));
+	int		 *cache_layer = xmalloc((size_t)count * sizeof(int));
+	int		  n_cache	  = 0;
 	for (int li = 0; li < count; li++) {
-		cg_graph *g		= s->graphs[s->layer_graph[li]];
+		int		 graph = s->layer_graph[li];
+		backend *be	   = s->layer_backend[li];
+		int		 found = -1;
+		for (int c = 0; c < n_cache; c++)
+			if (cache_graph[c] == graph && cache_be[c] == be) {
+				found = cache_layer[c];
+				break;
+			}
+		if (found >= 0) {
+			memcpy(&s->layer_impl[(size_t)li * s->weight_stride],
+				   &s->layer_impl[(size_t)found * s->weight_stride], (size_t)s->weight_stride);
+			continue;
+		}
+		cg_graph *g		= s->graphs[graph];
 		int		  begin = g->section_begin[CG_SECTION_LAYER];
 		for (int i = begin; i < g->section_begin[CG_SECTION_POST]; i++)
-			resolve_node(s, m, s->layer_backend[li], &g->nodes[i], graph_set_weight(s, li, i),
+			resolve_node(s, m, be, &g->nodes[i], graph_set_weight(s, li, i),
 						 &s->layer_impl[(size_t)li * s->weight_stride + (i - begin)]);
+		cache_graph[n_cache] = graph;
+		cache_be[n_cache]	 = be;
+		cache_layer[n_cache] = li;
+		n_cache++;
 	}
+	xfree(cache_graph);
+	xfree(cache_be);
+	xfree(cache_layer);
 	for (int gi = 0; gi < s->n_graphs; gi++) {
 		cg_graph *g = s->graphs[gi];
 		for (int i = 0; i < g->n_nodes; i++)
@@ -659,6 +693,8 @@ static void lower_set(cg_set *s, const model_recipe *r) {
 
 static uint32_t node_batch_slot_mask(const cg_graph *g, const cg_node *n) {
 	uint32_t mask = recipe_op_batch_extra_mask(n->kind);
+	if (n->scratch < RECIPE_SLOT_MAX)
+		mask |= 1u << n->scratch;
 	for (int j = 0; j < n->n_in + n->n_out; j++) {
 		const cg_value *v = &g->values[j < n->n_in ? n->in[j] : n->out[j - n->n_in]];
 		if (v->view_of != CG_NONE)
@@ -695,7 +731,7 @@ const recipe_op *graph_set_post_ops(const cg_set *s) {
 	return s->post_ops;
 }
 
-cg_set *graph_set_build(const model_recipe *r, const struct model *m, int n_layers) {
+cg_set *graph_set_build_raw(const model_recipe *r, const struct model *m, int n_layers) {
 	if (!r)
 		return NULL;
 	int		count  = n_layers > 0 ? n_layers : 1;
@@ -705,7 +741,7 @@ cg_set *graph_set_build(const model_recipe *r, const struct model *m, int n_laye
 	s->first_layer = xcalloc((size_t)count, sizeof(int));
 	s->layer_graph = xcalloc((size_t)count, sizeof(int));
 	for (int li = 0; li < count; li++) {
-		int g = find_equal_graph(s, r, li);
+		int g = find_equal_graph(s, r, m, li);
 		if (g == CG_NONE) {
 			g				  = s->n_graphs++;
 			s->graphs[g]	  = graph_build_variant(r, li);
@@ -713,6 +749,13 @@ cg_set *graph_set_build(const model_recipe *r, const struct model *m, int n_laye
 		}
 		s->layer_graph[li] = g;
 	}
+	return s;
+}
+
+void graph_set_finalize(cg_set *s, const model_recipe *r, const struct model *m) {
+	if (!s || !r)
+		return;
+	int count = s->n_layers > 0 ? s->n_layers : 1;
 	if (m) {
 		for (int g = 0; g < s->n_graphs; g++)
 			resolve_outer_weights(s->graphs[g], m, r);
@@ -723,10 +766,19 @@ cg_set *graph_set_build(const model_recipe *r, const struct model *m, int n_laye
 	lower_set(s, r);
 	for (int g = 0; g < s->n_graphs; g++)
 		graph_freeze(s->graphs[g]);
-	for (int g = 0; g < s->n_graphs; g++)
-		DEBUG("graph: variant %d: %d nodes, %d values, peak %d live buffers", g,
-			  s->graphs[g]->n_nodes, s->graphs[g]->n_values, graph_peak_live_buffers(s->graphs[g]));
-	DEBUG("graph: %d distinct layer variants over %d layers", s->n_graphs, n_layers);
+	if (LOG_DEBUG >= log_get_level())
+		for (int g = 0; g < s->n_graphs; g++)
+			DEBUG("graph: variant %d: %d nodes, %d values, peak %d live buffers", g,
+				  s->graphs[g]->n_nodes, s->graphs[g]->n_values,
+				  graph_peak_live_buffers(s->graphs[g]));
+	DEBUG("graph: %d distinct layer variants over %d layers", s->n_graphs, s->n_layers);
+}
+
+cg_set *graph_set_build(const model_recipe *r, const struct model *m, int n_layers) {
+	cg_set *s = graph_set_build_raw(r, m, n_layers);
+	if (!s)
+		return NULL;
+	graph_set_finalize(s, r, m);
 	return s;
 }
 

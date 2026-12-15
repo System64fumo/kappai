@@ -202,8 +202,7 @@ void run_hybrid_state_tests(backend *ref) {
 					maxdiff = d;
 			}
 			statediff = hyb_conv_state_diff(ref.kv.hybrid, chunked.kv.hybrid);
-			ok = maxdiff <= ATOL_LOOSE * 10.0f && count_nonfinite(lg_chunk, HYB_VOCAB) == 0 &&
-				 statediff <= 1e-5f;
+			ok = maxdiff == 0.0f && statediff == 0.0f && count_nonfinite(lg_chunk, HYB_VOCAB) == 0;
 		}
 		snprintf(detail, sizeof(detail),
 				 "N=%d in 3x50 chunks vs single batch: max|dlogits|=%.3e conv_state_diff=%.3e", N,
@@ -254,7 +253,7 @@ void run_hybrid_state_tests(backend *ref) {
 				maxdiff = d;
 		}
 		float statediff = hyb_conv_state_diff(long_run.kv.hybrid, split_run.kv.hybrid);
-		int	  ok		= maxdiff <= ATOL_LOOSE * 10.0f && statediff <= 1e-5f;
+		int	  ok		= maxdiff == 0.0f && statediff == 0.0f;
 		snprintf(detail, sizeof(detail),
 				 "two independent seqs back-to-back (no reset) match one long stream: "
 				 "max|dlogits|=%.3e state_diff=%.3e",
@@ -291,7 +290,7 @@ void run_hybrid_state_tests(backend *ref) {
 			if (d > vd)
 				vd = d;
 		}
-		int ok = zeroed == 0.0f && bit_eq && vd <= 1e-6f;
+		int ok = zeroed == 0.0f && bit_eq && vd == 0.0f;
 		snprintf(detail, sizeof(detail),
 				 "after reset: conv_state zeroed=%d, repeat run bit-identical=%d, "
 				 "matches never-touched session (max|dlogits|=%.3e)",
@@ -345,7 +344,7 @@ void run_hybrid_state_tests(backend *ref) {
 				 "chunked-prefill then %d decode steps: argmax chains equal=%d, "
 				 "max|dlogits|=%.3e",
 				 ND, chain_ok, worst);
-		int ok = chain_ok && worst <= ATOL_LOOSE * 10.0f;
+		int ok = chain_ok && worst == 0.0f;
 		record_result(OPFAM_HYBRID_STATE, "lfm2.decode_after_chunked_prefill", ok ? V_PASS : V_FAIL,
 					  detail);
 		hyb_free(&a);
@@ -373,7 +372,7 @@ void run_hybrid_state_tests(backend *ref) {
 			if (d > maxdiff)
 				maxdiff = d;
 		}
-		if (maxdiff <= ATOL_LOOSE * 10.0f) {
+		if (maxdiff == 0.0f) {
 			record_result(OPFAM_HYBRID_STATE, "shrinking_chunk_parity", V_PASS,
 						  "64/64/22 chunks match single batch");
 		} else {
