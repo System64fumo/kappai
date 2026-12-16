@@ -61,6 +61,8 @@ typedef struct {
 	uint32_t			   chunk_cache_used;
 	uint32_t			   n_tokens;
 	int32_t				   bos_id, eos_id, eot_id, pad_id, unk_id;
+	int32_t				   eog_ids[8];
+	uint32_t			   n_eog_ids;
 	uint32_t			   n_byte_fallback;
 	uint32_t			   hash_capacity;
 	uint32_t			   merge_hash_capacity;

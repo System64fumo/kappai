@@ -1355,6 +1355,25 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 				t->eot_id = id;
 		}
 	}
+	t->n_eog_ids = 0;
+	if (t->eos_id >= 0 && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+		t->eog_ids[t->n_eog_ids++] = t->eos_id;
+	if (t->eot_id >= 0 && t->eot_id != t->eos_id && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+		t->eog_ids[t->n_eog_ids++] = t->eot_id;
+	{
+		static const char *eog_strs[] = {"<eos>", "<|tool_response>"};
+		for (size_t ei = 0; ei < ARRAY_LEN(eog_strs); ei++) {
+			int32_t id = hash_lookup((const tok_hash_entry *)t->hash, cap, eog_strs[ei],
+									 strlen(eog_strs[ei]));
+			if (id < 0)
+				continue;
+			bool seen = false;
+			for (uint32_t j = 0; j < t->n_eog_ids; j++)
+				seen = seen || t->eog_ids[j] == id;
+			if (!seen && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+				t->eog_ids[t->n_eog_ids++] = id;
+		}
+	}
 	if (gguf_get_i32(g, "tokenizer.ggml.padding_token_id", &v) == OK)
 		t->pad_id = v;
 	else
@@ -1512,10 +1531,9 @@ void tokenizer_free(tokenizer *t) {
 int tokenizer_is_eog(const tokenizer *t, int32_t id) {
 	if (id < 0)
 		return 0;
-	if (t->eos_id >= 0 && id == t->eos_id)
-		return 1;
-	if (t->eot_id >= 0 && id == t->eot_id)
-		return 1;
+	for (uint32_t i = 0; i < t->n_eog_ids; i++)
+		if (id == t->eog_ids[i])
+			return 1;
 	return 0;
 }
 
