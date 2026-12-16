@@ -158,7 +158,6 @@ typedef struct {
 
 	uint32_t *bitrev_perm_cache;
 
-	float_buf		   attn_split;
 	cpu_mla_krot_cache mla_krot;
 	cpu_rope_cs_cache  rope_cs;
 

@@ -1057,9 +1057,12 @@ static int context_feed_token_inner(context *c, int32_t token, float *logits_out
 		return ERR_INVALID_ARG;
 	fed_ids_sync(c);
 	int			pos = c->kv.n_pos;
-	status_code cst = c->decode_step ? c->decode_step(c->decode_step_ud, token, pos, logits_out)
-									 : compute_forward(&c->m, &c->kv, &c->scratch, token, pos,
-													   c->flash_attn, logits_out);
+	status_code cst;
+	if (c->decode_step) {
+		cst					   = c->decode_step(c->decode_step_ud, token, pos, logits_out);
+		c->scratch.logits_view = NULL;
+	} else
+		cst = compute_forward(&c->m, &c->kv, &c->scratch, token, pos, c->flash_attn, logits_out);
 	if (cst == ERR_INTERRUPTED)
 		return ERR_INTERRUPTED;
 	if (cst != OK) {
