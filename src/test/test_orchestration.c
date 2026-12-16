@@ -1232,6 +1232,65 @@ static void t_shared_store_cpu_prefill(void) {
 	context_free(&two);
 }
 
+typedef struct {
+	context *c;
+	int32_t	 ids[16];
+	int		 n;
+} host_step_capture;
+
+static status_code host_logits_step(void *ud, int32_t token, int pos, float *logits_out) {
+	(void)token;
+	host_step_capture *cap = ud;
+	context			  *c   = cap->c;
+	float			  *dst = logits_out ? logits_out : c->scratch.logits_host;
+	memset(dst, 0, (size_t)c->m.vocab_size * sizeof(float));
+	dst[40 + (pos % 20)] = 50.0f;
+	return OK;
+}
+
+static void host_step_token(int32_t id, const char *piece, int pn, void *ud) {
+	(void)piece;
+	(void)pn;
+	host_step_capture *cap = ud;
+	if (cap->n < (int)ARRAY_LEN(cap->ids))
+		cap->ids[cap->n++] = id;
+}
+
+static void t_decode_step_host_logits(void) {
+	char	detail[256];
+	context c;
+	if (!ctx_init_for(&c, 300)) {
+		record_result(OPFAM_ORCHESTRATION, "decode_step_host_logits", V_FAIL,
+					  "context_init failed");
+		return;
+	}
+	int32_t	  ids[4] = {10, 11, 12, 13};
+	const int n		 = 4;
+	const int want	 = 4;
+
+	host_step_capture cap;
+	memset(&cap, 0, sizeof(cap));
+	cap.c			 = &c;
+	c.logits_on_host = true;
+	c.decode_step	 = host_logits_step;
+	c.decode_step_ud = &cap;
+
+	sampler_params sp;
+	greedy_params(&sp);
+	int rc = context_completion_ids(&c, ids, n, want, &sp, host_step_token, &cap);
+
+	int ok = rc == want && cap.n == want;
+	for (int i = 1; i < cap.n && i < want; i++)
+		if (cap.ids[i] != 40 + ((n + i - 1) % 20))
+			ok = 0;
+	snprintf(detail, sizeof(detail),
+			 "rc=%d generated=%d ids=[%d,%d,%d,%d] expected_tail=[%d,%d,%d]", rc, cap.n, cap.ids[0],
+			 cap.ids[1], cap.ids[2], cap.ids[3], 40 + ((n + 0) % 20), 40 + ((n + 1) % 20),
+			 40 + ((n + 2) % 20));
+	record_result(OPFAM_ORCHESTRATION, "decode_step_host_logits", ok ? V_PASS : V_FAIL, detail);
+	context_free(&c);
+}
+
 void run_orchestration_tests(void) {
 	synth_suite_common_init();
 	t_full_turn_greedy_matches_reference();
@@ -1247,4 +1306,5 @@ void run_orchestration_tests(void) {
 	t_mmap_off_two_turn_matches_mmap_on();
 	t_shared_memory_roundtrip();
 	t_shared_store_cpu_prefill();
+	t_decode_step_host_logits();
 }

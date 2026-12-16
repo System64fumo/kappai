@@ -5487,7 +5487,9 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	} repack_tail_shapes[] = {
 		{GGML_TYPE_IQ4_NL, 1536, 1536, 6},	{GGML_TYPE_IQ4_NL, 1536, 1536, 17},
 		{GGML_TYPE_IQ4_NL, 1536, 6144, 17}, {GGML_TYPE_IQ4_NL, 2048, 1536, 17},
-		{GGML_TYPE_Q4_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 1},		{GGML_TYPE_Q4_K, 512, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 32},	{GGML_TYPE_Q5_K, 512, 1536, 1},
+		{GGML_TYPE_Q5_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 32},
 	};
 	for (size_t i = 0; i < sizeof(repack_tail_shapes) / sizeof(repack_tail_shapes[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_tail_shapes[i].type);

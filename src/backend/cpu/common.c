@@ -1130,7 +1130,6 @@ void cpu_free(backend *self) {
 	for (int i = 0; i < 4; i++)
 		xfree(p->matmul_multi_scratch[i].q8_buf);
 
-	xfree(p->attn_split.p);
 	xfree(p->mla_krot.buf);
 	xfree(p->residual_tmp);
 	xfree(p->bitrev_perm_cache);
@@ -3026,26 +3025,8 @@ static void cpu_matmul_generic_block(const cpu_matmul_job *j, const uint8_t *res
 	}
 }
 
-static bool cpu_matmul_qonly_cols_single(uint32_t w_type) {
-	switch (w_type) {
-	case GGML_TYPE_IQ2_XXS:
-	case GGML_TYPE_IQ2_S:
-	case GGML_TYPE_IQ3_XXS:
-	case GGML_TYPE_IQ4_XS:
-		return true;
-	default:
-		return false;
-	}
-}
-
 static void cpu_matmul_qonly_cols(const cpu_matmul_job *j, const matmul_kernel *entry,
 								  const void *W_sub, float *y_sub, int n_sub) {
-	if (cpu_matmul_qonly_cols_single(j->w_type)) {
-		for (int t = 0; t < j->m; t++)
-			entry->qonly(W_sub, (const uint8_t *)j->xq + ((size_t)t * j->xq_row_stride),
-						 j->xq_row_stride_blocks, y_sub + ((size_t)t * j->n), j->n, n_sub, j->k, 1);
-		return;
-	}
 	const int block = cpu_matmul_col_block(j->xq_row_stride, j->m);
 	for (int t = 0; t < j->m; t += block) {
 		int cols = j->m - t < block ? j->m - t : block;
@@ -3824,8 +3805,9 @@ static status_code cpu_matmul_ffn_down_impl(backend *self, const buffer *w, uint
 	float		*yf		= cpu_ptr(y);
 
 	if (q8_class) {
-		size_t	 stride = cpu_matmul_xq_row_stride(q8_class, k);
-		uint8_t *xq		= xmalloc_aligned((size_t)m * stride, 64);
+		size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
+		quant_scratch_ensure(&p->qscratch, (size_t)m * stride);
+		uint8_t *xq = p->qscratch.q8_buf;
 		if (p->pool && m >= 2 * CPU_QUANTIZE_MIN_ROWS_PER_THREAD) {
 			cpu_ffn_actq_job job = {.g			= gate_f,
 									.u			= up_f,
@@ -3844,9 +3826,7 @@ static status_code cpu_matmul_ffn_down_impl(backend *self, const buffer *w, uint
 				ffn_actq_row(g, u, xq + (size_t)i * stride, k, activation, q8_class);
 			}
 		}
-		status_code st = cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
-		xfree(xq);
-		return st;
+		return cpu_matmul_batch_prequant(self, W, w_type, xq, stride, yf, n, k, m);
 	}
 
 	status_code grow_st = cpu_buf_grow((void **)&p->residual_tmp, &p->residual_tmp_cap,
@@ -3892,6 +3872,7 @@ status_code cpu_matmul_ffn_down_fused_batch(backend *self, const buffer *w, uint
 	return cpu_matmul_ffn_down_impl(self, w, w_type, gate_up, NULL, y, n, k, activation, m, 1);
 }
 
+#if !defined(__aarch64__) || defined(CPU_SCALAR_GENERIC)
 static float attn_flash_dot_f16_f32(const float *q, const uint16_t *k, int n) {
 	double sumf = 0.0;
 	float  tx[64];
@@ -3940,6 +3921,8 @@ void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_sl
 	for (int d = 0; d < head_dim; d++)
 		out_h[d] = VKQ[d] * S_inv;
 }
+
+#endif
 
 void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
 									  const float *qh, float *out_h, int head_dim, int n_pos,
