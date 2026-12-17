@@ -47,6 +47,28 @@ const char *color_bold(void) {
 	return g_use_color ? "\033[1m" : "";
 }
 
+const char *color_gray(void) {
+	return g_use_color ? "\033[90m" : "";
+}
+
+const char *color_white(void) {
+	return g_use_color ? "\033[97m" : "";
+}
+
+const char *color_efficiency(double eff) {
+	if (!g_use_color)
+		return "";
+	if (eff < 15.0)
+		return "\033[90m";
+	if (eff < 25.0)
+		return "\033[31m";
+	if (eff < 80.0)
+		return "\033[38;5;208m";
+	if (eff < 105.0)
+		return "\033[32m";
+	return "\033[94m";
+}
+
 const char *op_family_name(op_family f) {
 	static const char *names[] = {
 		[OPFAM_MATMUL]			 = "matmul",
@@ -889,8 +911,8 @@ void print_summary_table(void) {
 		total_skip += g_stats[i].cnt[V_SKIP];
 	}
 
-	printf("\n  %-20s  %4s %4s %4s  %6s\n", "op", "pass", "fail", "skip", "rate");
-	printf("  %-20s  %4s %4s %4s  %6s\n", "----", "----", "----", "----", "----");
+	printf("\n  %-20s  %4s %4s %4s  %5s \n", "op", "pass", "fail", "skip", "rate");
+	printf("  %-20s  %4s %4s %4s  %5s \n", "----", "----", "----", "----", "----");
 	for (int i = 0; i < OPFAM_COUNT; i++) {
 		if (g_stats[i].calls == 0)
 			continue;
@@ -999,6 +1021,7 @@ void usage(const char *prog) {
 		"  --all              run against every available device except cpu_scalar0\n"
 		"  --n-prefill N      override prefill token count (archs mode, e2e bench)\n"
 		"  --n-decode  N      override decode token count (archs mode, e2e bench)\n"
+		"  --perf-out-dir DIR write per-quant/M hardware-counter reports (matmul bench)\n"
 		"  --arch NAME        restrict --archs to one architecture (repeatable)\n"
 		"  --quant TYPE       restrict --archs to one quant (repeatable; default: all)\n"
 		"                     choose from: %s\n"
