@@ -1124,6 +1124,7 @@ void cpu_free(backend *self) {
 	}
 	xfree(p->qscratch.q8_buf);
 	xfree(p->matmul_packed);
+	xfree(p->matmul_packed_k);
 	xfree(p->xq8_buf);
 	xfree(p->scores);
 
@@ -2982,18 +2983,54 @@ static inline void cpu_matmul_job_prepare_kernel(cpu_matmul_job *j) {
 
 static status_code cpu_matmul_job_pack(cpu_priv *p, cpu_matmul_job *j, const void **packed) {
 	const cpu_matmul_packing *plan = p->matmul_packing;
-	if (!plan || plan->w_type != j->w_type)
+	if (j->packing)
 		return OK;
+	if (!plan || (plan->w_type != j->w_type && plan->w_type2 != j->w_type &&
+				  plan->w_type3 != j->w_type && plan->w_type4 != j->w_type &&
+				  plan->w_type5 != j->w_type && plan->w_type6 != j->w_type &&
+				  plan->w_type7 != j->w_type))
+		return OK;
+	if (j->m < 4 || (j->n & 7))
+		return OK;
+	int is_qk_panel = j->w_type == GGML_TYPE_Q4_K_REPACKED || j->w_type == GGML_TYPE_Q5_K_REPACKED ||
+					  j->w_type == GGML_TYPE_Q6_K_REPACKED ||
+					  j->w_type == GGML_TYPE_Q3_K_REPACKED;
+	void **buf = is_qk_panel ? &p->matmul_packed_k : &p->matmul_packed;
+	size_t *cap = is_qk_panel ? &p->matmul_packed_k_cap : &p->matmul_packed_cap;
 	if (!*packed) {
-		status_code st = plan->prepare(j->xq, j->xq_row_stride_blocks, j->k, j->m,
-									   &p->matmul_packed, &p->matmul_packed_cap);
-		if (st == ERR_UNSUPPORTED)
-			return OK;
-		if (st != OK)
-			return st;
-		*packed = p->matmul_packed;
+		status_code st = plan->prepare(p->pool, j->xq, j->xq_row_stride_blocks, j->k, j->m,
+									   j->w_type, buf, cap);
+		if (st != OK) {
+			*packed = NULL;
+			return st == ERR_UNSUPPORTED ? OK : st;
+		}
+		*packed = *buf;
 	}
 	j->packed_xq = *packed;
+	j->packing	 = plan;
+	j->run		 = cpu_matmul_run_packing;
+	return OK;
+}
+
+static status_code cpu_matmul_job_pack_fused(cpu_priv *p, cpu_matmul_job *j) {
+	const cpu_matmul_packing *plan = p->matmul_packing;
+	if (!plan || !plan->prepare_f32 || !j->xf)
+		return OK;
+	if (plan->w_type != j->w_type && plan->w_type2 != j->w_type &&
+		plan->w_type3 != j->w_type && plan->w_type4 != j->w_type &&
+		plan->w_type5 != j->w_type && plan->w_type6 != j->w_type &&
+		plan->w_type7 != j->w_type)
+		return OK;
+	if (j->m < 4 || (j->n & 7))
+		return OK;
+	void **buf = &p->matmul_packed_k;
+	size_t *cap = &p->matmul_packed_k_cap;
+	status_code st = plan->prepare_f32(p->pool, j->xf, j->k, j->m, j->w_type, buf, cap);
+	if (st == ERR_UNSUPPORTED)
+		return OK;
+	if (st != OK)
+		return st;
+	j->packed_xq = *buf;
 	j->packing	 = plan;
 	j->run		 = cpu_matmul_run_packing;
 	return OK;
@@ -3038,7 +3075,12 @@ static void cpu_matmul_qonly_cols(const cpu_matmul_job *j, const matmul_kernel *
 static void cpu_matmul_run_packing(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
 								   int n_sub, int begin) {
 	(void)begin;
-	j->packing->matmul(W_sub, j->packed_xq, y_sub, j->n, n_sub, j->k, j->m);
+	const int block = cpu_matmul_col_block(j->xq_row_stride, j->m);
+	for (int t = 0; t < j->m; t += block) {
+		int cols = j->m - t < block ? j->m - t : block;
+		j->packing->matmul(W_sub, j->packed_xq, y_sub + (size_t)t * j->n, j->n, n_sub, j->k,
+						   cols, j->w_type, t);
+	}
 }
 
 static void cpu_matmul_run_qonly(const cpu_matmul_job *j, const void *W_sub, float *y_sub,
@@ -3084,6 +3126,10 @@ static void cpu_matmul_groups_worker(int begin, int end, int tid, void *ctx) {
 	cpu_matmul_rows_worker(row_begin, row_end, tid, ctx);
 }
 
+static void cpu_matmul_group_pairs_worker(int begin, int end, int tid, void *ctx) {
+	cpu_matmul_groups_worker(begin * 2, end * 2, tid, ctx);
+}
+
 static const grouped_matmul_kernel k_grouped_by_type[] = {
 	GROUPED_KERNEL(GGML_TYPE_Q8_0_REPACKED, Q8_0_REPACKED_ROWS, cpu_matmul_groups_worker),
 	GROUPED_KERNEL(GGML_TYPE_Q4_0_REPACKED, Q4_0_REPACKED_ROWS, cpu_matmul_groups_worker),
@@ -3119,11 +3165,9 @@ static void cpu_matmul_dispatch_rows(tpool *pool, uint32_t w_type, int n_rows, v
 		return;
 	}
 	((cpu_matmul_job *)job)->group_rows = gk->group_rows;
-	int n_groups						= (n_rows + gk->group_rows - 1) / gk->group_rows;
-	int min_groups_per_thr				= CPU_MATMUL_MIN_ROWS_PER_THREAD / gk->group_rows;
-	if (min_groups_per_thr < 1)
-		min_groups_per_thr = 1;
-	tpool_parallel_for(pool, n_groups, min_groups_per_thr, gk->chunk_fn, job);
+	int n_groups = (n_rows + gk->group_rows - 1) / gk->group_rows;
+	int n_items  = (n_groups + 1) / 2;
+	tpool_parallel_for(pool, n_items, 1, cpu_matmul_group_pairs_worker, job);
 }
 
 static size_t cpu_matmul_w_row_stride(uint32_t w_type, int k) {
@@ -3428,11 +3472,7 @@ static bool cpu_matmul_multi_grouped(cpu_priv *p, cpu_matmul_multi_job *mj, cons
 			mj->group_offset[i + 1] = total_groups;
 			mj->jobs[i].group_rows	= gr;
 		}
-		int min_groups_per_thr = CPU_MATMUL_MIN_ROWS_PER_THREAD / gr;
-		if (min_groups_per_thr < 1)
-			min_groups_per_thr = 1;
-		tpool_parallel_for(p->pool, total_groups, min_groups_per_thr,
-						   cpu_matmul_multi_groups_worker, mj);
+		tpool_parallel_for(p->pool, total_groups, 1, cpu_matmul_multi_groups_worker, mj);
 		return true;
 	}
 
@@ -3550,6 +3590,7 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 	quant_scratch *local_scratch  = p->matmul_multi_scratch;
 	void		  *xq_by_class[4] = {NULL, NULL, NULL, NULL};
 	const void	  *packed		  = NULL;
+	const void	  *last_xq		  = NULL;
 
 	cpu_matmul_multi_job mj = {.n_matmuls = n_matmuls};
 	mj.row_offset[0]		= 0;
@@ -3568,6 +3609,9 @@ static status_code cpu_matmul_multi_batch_local(backend *self, const buffer **w,
 			j->xq_row_stride		= cpu_matmul_xq_row_stride(q8_class, k);
 			j->xq_row_stride_blocks = j->xq_row_stride / cpu_matmul_q8_block_size(q8_class);
 		}
+		if (i > 0 && last_xq != j->xq)
+			packed = NULL;
+		last_xq				 = j->xq;
 		mj.row_offset[i + 1] = mj.row_offset[i] + n_list[i];
 		status_code st		 = cpu_matmul_job_pack(p, j, &packed);
 		if (st != OK)
@@ -3629,6 +3673,7 @@ static status_code cpu_matmul_multi_prequant(backend *self, const void **W, cons
 
 	cpu_priv			*p		= self->priv;
 	const void			*packed = NULL;
+	int					 last_kind = -1;
 	cpu_matmul_multi_job mj		= {.n_matmuls = n_matmuls};
 	mj.row_offset[0]			= 0;
 	for (int i = 0; i < n_matmuls; i++) {
@@ -3640,6 +3685,11 @@ static status_code cpu_matmul_multi_prequant(backend *self, const void **W, cons
 		j->xq					= (void *)xq;
 		j->xq_row_stride		= xq_row_stride;
 		j->xq_row_stride_blocks = xq_row_stride / cpu_matmul_q8_block_size(q8_class);
+		int kind = w_types[i] == GGML_TYPE_Q4_K_REPACKED || w_types[i] == GGML_TYPE_Q5_K_REPACKED ||
+				   w_types[i] == GGML_TYPE_Q6_K_REPACKED || w_types[i] == GGML_TYPE_Q3_K_REPACKED;
+		if (kind != last_kind)
+			packed = NULL;
+		last_kind				 = kind;
 		mj.row_offset[i + 1]	= mj.row_offset[i] + n_list[i];
 		status_code st			= cpu_matmul_job_pack(p, j, &packed);
 		if (st != OK)
@@ -3657,9 +3707,12 @@ static status_code cpu_matmul_batch_local(backend *self, const buffer *w, uint32
 
 	cpu_matmul_job job;
 	cpu_matmul_job_init(&job, W, w_type, xf, yf, n, k, m);
+	status_code fst = cpu_matmul_job_pack_fused(p, &job);
+	if (fst != OK)
+		return fst;
 
 	int q8_class = job.kernel ? job.kernel->q8_class : 0;
-	if (q8_class) {
+	if (!job.packing && q8_class) {
 		size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
 		job.xq		  = cpu_matmul_quantize_x_rows(self, &p->qscratch, q8_class, xf, k, m, stride);
 		job.xq_row_stride		 = stride;

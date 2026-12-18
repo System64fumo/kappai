@@ -124,10 +124,18 @@ typedef struct {
 
 typedef struct {
 	uint32_t w_type;
-	status_code (*prepare)(const void *xq, size_t row_stride_blocks, int k, int m, void **out,
-						   size_t *capacity);
+	uint32_t w_type2;
+	uint32_t w_type3;
+	uint32_t w_type4;
+	uint32_t w_type5;
+	uint32_t w_type6;
+	uint32_t w_type7;
+	status_code (*prepare)(tpool *pool, const void *xq, size_t row_stride_blocks, int k, int m,
+						   uint32_t w_type, void **out, size_t *capacity);
+	status_code (*prepare_f32)(tpool *pool, const float *x, int k, int m, uint32_t w_type,
+							 void **out, size_t *capacity);
 	void (*matmul)(const void *w, const void *packed, float *y, int y_row_stride, int n, int k,
-				   int m);
+				   int m, uint32_t w_type, int col_begin);
 } cpu_matmul_packing;
 
 typedef struct {
@@ -140,6 +148,8 @@ typedef struct {
 	tpool_chunk_fn			  shortconv_centered_chunk;
 	void					 *matmul_packed;
 	size_t					  matmul_packed_cap;
+	void					 *matmul_packed_k;
+	size_t					  matmul_packed_k_cap;
 
 	void  *xq8_buf;
 	size_t xq8_buf_cap;
