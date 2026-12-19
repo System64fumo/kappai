@@ -434,15 +434,13 @@ static void ple_host_finish(const ple_build_plan *p, float *ple, float *proj, in
 	if (!mp->host)
 		mp->host = backend_host();
 	backend *host = mp->host;
-	buffer	 w_view =
-		buffer_host_view(host, (void *)norm_w, (size_t)p->n_embd_per_layer * sizeof(float));
-	for (int row = 0; row < n_rows; row++) {
-		buffer row_buf = buffer_host_view(host, proj + (size_t)row * p->total_ple,
-										  (size_t)p->total_ple * sizeof(float));
-		ple_norm_layers(host, &w_view, &row_buf, p->n_layers, p->n_embd_per_layer, p->eps);
-	}
-	buffer ple_view	  = buffer_host_view(host, ple, (size_t)n_rows * p->total_ple * sizeof(float));
-	buffer proj_view2 = buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
+	buffer w_view = buffer_host_view(host, (void *)norm_w,
+									 (size_t)p->n_embd_per_layer * sizeof(float));
+	buffer proj_view2 =
+		buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
+	ple_norm_layers(host, &w_view, &proj_view2, n_rows * p->n_layers, p->n_embd_per_layer,
+					p->eps);
+	buffer ple_view = buffer_host_view(host, ple, (size_t)n_rows * p->total_ple * sizeof(float));
 	host->ple_combine(host, &ple_view, &proj_view2, n_rows * p->total_ple, 1.0f);
 }
 
@@ -540,14 +538,10 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 		if (st != OK)
 			return st;
 
-		for (int row = 0; row < n_rows; row++) {
-			buffer row_view = proj_buf;
-			row_view.offset = (size_t)row * total_ple * sizeof(float);
-			st = ple_norm_layers(a, &ctx->s->model.ple_proj_norm_w, &row_view, n_layers,
-								 plan.n_embd_per_layer, plan.eps);
-			if (st != OK)
-				return st;
-		}
+		st = ple_norm_layers(a, &ctx->s->model.ple_proj_norm_w, &proj_buf, n_rows * n_layers,
+						 plan.n_embd_per_layer, plan.eps);
+		if (st != OK)
+			return st;
 
 		return a->ple_combine(a, &ctx->bs->ple_all, &proj_buf, n_rows * total_ple, 1.0f);
 	}
