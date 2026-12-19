@@ -8693,7 +8693,7 @@ float dot_f32(const float *restrict a, const float *restrict b, int n) {
 }
 
 void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
-	double		ss		= rmsnorm_sum_sq(x, n);
+	double		ss		= rmsnorm_sum_sq_neon(x, n);
 	float		scale	= num_rms_scale(ss, n, eps);
 	float32x4_t scale_v = vdupq_n_f32(scale);
 	int			i		= 0;
@@ -8716,7 +8716,7 @@ void rmsnorm(const float *x, const float *w, float *y, int n, float eps) {
 }
 
 void rmsnorm_noweight(const float *x, float *y, int n, float eps) {
-	double		ss		= rmsnorm_sum_sq(x, n);
+	double		ss		= rmsnorm_sum_sq_neon(x, n);
 	float		scale	= num_rms_scale(ss, n, eps);
 	float32x4_t scale_v = vdupq_n_f32(scale);
 	int			i		= 0;
@@ -8737,7 +8737,7 @@ void rmsnorm_per_head(const float *x, const float *w, float *y, int n_heads, int
 	for (int h = 0; h < n_heads; h++) {
 		const float *xh		 = x + ((size_t)h * head_dim);
 		float		*yh		 = y + ((size_t)h * head_dim);
-		double		 ss		 = rmsnorm_sum_sq(xh, head_dim);
+		double		 ss		 = rmsnorm_sum_sq_neon(xh, head_dim);
 		float		 scale	 = num_rms_scale(ss, head_dim, eps);
 		float32x4_t	 scale_v = vdupq_n_f32(scale);
 		int			 j		 = 0;
@@ -8779,21 +8779,34 @@ float softmax_masked(float *restrict scores, int n_valid) {
 			mx = scores[i];
 
 	float32x4_t mx_vec = vdupq_n_f32(mx);
-	double		sum	   = 0.0;
+	float64x2_t acc0 = vdupq_n_f64(0.0);
+	float64x2_t acc1 = vdupq_n_f64(0.0);
 	i				   = 0;
 	for (; i + 16 <= n_valid; i += 16) {
-		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
-		vst1q_f32(scores + i + 4, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 4), mx_vec)));
-		vst1q_f32(scores + i + 8, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 8), mx_vec)));
-		vst1q_f32(scores + i + 12, vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 12), mx_vec)));
-		for (int j = 0; j < 16; j++)
-			sum += (double)scores[i + j];
+		float32x4_t e0 = vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec));
+		float32x4_t e1 = vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 4), mx_vec));
+		float32x4_t e2 = vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 8), mx_vec));
+		float32x4_t e3 = vexpq_f32(vsubq_f32(vld1q_f32(scores + i + 12), mx_vec));
+		vst1q_f32(scores + i, e0);
+		vst1q_f32(scores + i + 4, e1);
+		vst1q_f32(scores + i + 8, e2);
+		vst1q_f32(scores + i + 12, e3);
+		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(e0)));
+		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(e0));
+		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(e1)));
+		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(e1));
+		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(e2)));
+		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(e2));
+		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(e3)));
+		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(e3));
 	}
 	for (; i + 4 <= n_valid; i += 4) {
-		vst1q_f32(scores + i, vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec)));
-		for (int j = 0; j < 4; j++)
-			sum += (double)scores[i + j];
+		float32x4_t e0 = vexpq_f32(vsubq_f32(vld1q_f32(scores + i), mx_vec));
+		vst1q_f32(scores + i, e0);
+		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(e0)));
+		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(e0));
 	}
+	double sum = vaddvq_f64(vaddq_f64(acc0, acc1));
 	for (; i < n_valid; i++) {
 		scores[i] = num_expf(scores[i] - mx);
 		sum += (double)scores[i];
