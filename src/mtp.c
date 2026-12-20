@@ -528,7 +528,7 @@ int mtp_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool quiet) 
 
 	const int				 dim = c->m.dim;
 	const int				 pos = c->kv.n_pos;
-	prefill_progress_handle *pg	 = n > 1 && !quiet ? context_prefill_progress_begin(c, n) : NULL;
+	prefill_progress_handle *pg	 = context_prefill_progress_begin(c, n, quiet);
 
 	bool carry		= st->has_pending && st->pending_pos == pos - 1;
 	int	 carry_pos	= pos - 1;

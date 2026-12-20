@@ -19,6 +19,12 @@ struct coop;
 struct mtp_state;
 
 typedef struct {
+	int processed;
+	int total;
+	int cache;
+} prefill_report;
+
+typedef struct {
 	backend			 *backend;
 	mem_store		 *mem_store;
 	struct coop		 *coop;
@@ -62,6 +68,11 @@ typedef struct {
 	int					  n_ctx;
 	_Atomic sig_atomic_t  interrupt;
 	int					  last_prompt_tokens;
+	int					  last_prompt_cached;
+	uint64_t			  last_prefill_us;
+	int					  prefill_base;
+	void (*prefill_cb)(void *ud, const prefill_report *report);
+	void *prefill_ud;
 	int					  n_extra_backends;
 	int32_t				  sync_tok;
 	int					  device_hist_slot;
@@ -89,6 +100,7 @@ typedef struct {
 
 typedef struct {
 	int		 rc;
+	int		 n_fed;
 	uint64_t us;
 	double	 tps;
 } prefill_result;
@@ -147,7 +159,7 @@ void context_idle_prefill_wait(context *c);
 int32_t								  *context_ids_scratch(context *c, int n);
 typedef struct prefill_progress_handle prefill_progress_handle;
 
-prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens);
+prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens, bool quiet);
 void context_prefill_progress_chunk(prefill_progress_handle *h, int chunk_offset, int chunk_size);
 void context_prefill_progress_end(context *c, prefill_progress_handle *h);
 void context_fed_ids_append(context *c, int32_t token);

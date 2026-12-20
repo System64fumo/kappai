@@ -677,6 +677,66 @@ static void t_prefix_reuse_accounting(void) {
 	context_free(&c);
 }
 
+typedef struct {
+	prefill_report reports[64];
+	int			   n;
+} progress_capture;
+
+static void progress_capture_cb(void *ud, const prefill_report *report) {
+	progress_capture *pc = (progress_capture *)ud;
+	if (pc->n < (int)(sizeof(pc->reports) / sizeof(pc->reports[0])))
+		pc->reports[pc->n++] = *report;
+}
+
+static bool progress_reports_consistent(const progress_capture *pc, int total, int cache) {
+	if (pc->n < 2 || pc->reports[0].processed != cache)
+		return false;
+	for (int i = 0; i < pc->n; i++) {
+		const prefill_report *r = &pc->reports[i];
+		if (r->total != total || r->cache != cache)
+			return false;
+		if (i > 0 && r->processed < pc->reports[i - 1].processed)
+			return false;
+	}
+	return pc->reports[pc->n - 1].processed == total;
+}
+
+static void t_prefill_progress_reporting(void) {
+	context c;
+	if (!ctx_init_for(&c, 1200)) {
+		record_result(OPFAM_ORCHESTRATION, "progress.setup", V_FAIL, "context_init failed");
+		return;
+	}
+	sampler_params sp;
+	greedy_params(&sp);
+	char prompt[400];
+	make_prompt(prompt, 399);
+	progress_capture pc = {0};
+	c.prefill_cb		= progress_capture_cb;
+	c.prefill_ud		= &pc;
+
+	context_chat_turn(&c, "user", prompt, true, 4, &sp, NULL, NULL, "");
+	int total1 = c.last_prompt_tokens;
+	int first_ok =
+		total1 > 0 && c.last_prompt_cached == 0 && progress_reports_consistent(&pc, total1, 0);
+
+	memset(&pc, 0, sizeof(pc));
+	context_chat_turn(&c, "user", "and then some more words to continue", true, 4, &sp, NULL, NULL,
+					  "");
+	int total2 = c.last_prompt_tokens;
+	int cache2 = c.last_prompt_cached;
+	int second_ok =
+		total2 > total1 && cache2 > 0 && progress_reports_consistent(&pc, total2, cache2);
+
+	char detail[256];
+	snprintf(detail, sizeof(detail),
+			 "turn1 total=%d cache=0 ok=%d; turn2 total=%d cache=%d reports=%d ok=%d", total1,
+			 first_ok, total2, cache2, pc.n, second_ok);
+	record_result(OPFAM_ORCHESTRATION, "prefill_progress_reports_prompt_and_cache",
+				  first_ok && second_ok ? V_PASS : V_FAIL, detail);
+	context_free(&c);
+}
+
 static void t_interrupt_prefill_poisons(void) {
 	silence_logging();
 	char	detail[512];
@@ -1297,6 +1357,7 @@ void run_orchestration_tests(void) {
 	t_chunked_vs_unchunked();
 	t_batch_boundary_lengths();
 	t_prefix_reuse_accounting();
+	t_prefill_progress_reporting();
 	t_interrupt_prefill_poisons();
 	t_interrupt_mid_decode_continues();
 	t_context_full_unit();
