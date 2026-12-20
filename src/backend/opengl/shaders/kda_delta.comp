@@ -27,17 +27,42 @@ layout(std430, binding = 6) writeonly buffer OBuf {
 layout(location = 0) uniform int u_head_dim;
 layout(location = 1) uniform int u_reset;
 
-shared float s_red[64];
+shared float s_ln[16];
+shared float s_d;
+float lane_tree16(float L[16]) {
+	precise float a0 = L[0] + L[8];
+	precise float a1 = L[1] + L[9];
+	precise float a2 = L[2] + L[10];
+	precise float a3 = L[3] + L[11];
+	precise float a4 = L[4] + L[12];
+	precise float a5 = L[5] + L[13];
+	precise float a6 = L[6] + L[14];
+	precise float a7 = L[7] + L[15];
+	precise float b0 = a0 + a4;
+	precise float b1 = a1 + a5;
+	precise float b2 = a2 + a6;
+	precise float b3 = a3 + a7;
+	precise float s01 = b0 + b1;
+	precise float s23 = b2 + b3;
+	return s01 + s23;
+}
 
-float reduce_sum(int tid, float v_in) {
-	s_red[tid] = v_in;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_red[tid] += s_red[tid + s];
-		barrier();
+float dot16_row(int tid, int row, int hv, bool use_q) {
+	if (tid < 16) {
+		float acc = 0.0;
+		for (int i = tid; i < u_head_dim; i += 16)
+			acc = num_fma(state[row + i], use_q ? q[hv + i] : k[hv + i], acc);
+		s_ln[tid] = acc;
 	}
-	float r = s_red[0];
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_ln[l];
+		s_d = lane_tree16(L);
+	}
+	barrier();
+	float r = s_d;
 	barrier();
 	return r;
 }
@@ -50,22 +75,21 @@ void main(void) {
 	int row = (h * S + r) * S;
 	int hv	= h * S;
 
-	float dot_k = 0.0;
 	for (int i = tid; i < S; i += 64) {
-		float cur = u_reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
-		dot_k += cur * k[hv + i];
+		precise float cur = u_reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
+		state[row + i]	= cur;
 	}
-	float dot	= reduce_sum(tid, dot_k);
-	float delta = (v[hv + r] - dot) * beta[h];
-
-	float dot_q = 0.0;
-	for (int i = tid; i < S; i += 64) {
-		float cur = u_reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
-		cur += delta * k[hv + i];
-		state[row + i] = cur;
-		dot_q += cur * q[hv + i];
+	barrier();
+	float dot	 = dot16_row(tid, row, hv, false);
+	precise float dm = v[hv + r] - dot;
+	precise float delta = dm * beta[h];
+	for (int i = tid; i < S; i += 64)
+		state[row + i] = num_fma(delta, k[hv + i], state[row + i]);
+	barrier();
+	float out_dot = dot16_row(tid, row, hv, true);
+	if (tid == 0) {
+		float sc	 = div_exact(1.0, num_sqrt(float(S)));
+		precise float od = out_dot * sc;
+		o[hv + r]	 = od;
 	}
-	float out_dot = reduce_sum(tid, dot_q);
-	if (tid == 0)
-		o[hv + r] = out_dot * inversesqrt(float(S));
 }

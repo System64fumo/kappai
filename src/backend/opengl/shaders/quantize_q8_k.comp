@@ -96,8 +96,9 @@ void main(void) {
 	int	 qv[8];
 	int	 qsum = 0;
 	for (int j = 0; j < 8; j++) {
-		int v = (gmax == 0.0) ? 0 : round_away(iscale * xv[j]);
-		v	  = v > 127 ? 127 : (v < -127 ? -127 : v);
+		precise float val = num_fma(iscale, xv[j], 12582912.0);
+		int			  v	  = (gmax == 0.0) ? 0 : int(floatBitsToUint(val) & 0x7FFFFFu) - 0x400000;
+		v					  = v > 127 ? 127 : (v < -127 ? -127 : v);
 		qv[j] = v;
 		qsum += v;
 	}

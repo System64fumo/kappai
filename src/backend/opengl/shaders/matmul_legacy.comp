@@ -5,6 +5,7 @@
 #endif
 precision highp float;
 precision highp int;
+#include "numeric.glsl"
 
 #ifndef WG
 #define WG 32
@@ -128,67 +129,117 @@ void load_block(uint rowg, int bi, out float wd, out uint q[8]) {
 #define RP_GROUPS QX_GROUPS
 
 #if RP_SPLITS > 1
+#define RPW (MT > 1 ? 2 : 8)
+#define RPWIN (RP_SPLITS * RPW)
+shared float s_pa[8 * MT][RPWIN];
+shared float s_pb[8 * MT][RPWIN];
+#if QX_HAS_MIN
+shared uint s_pc[8 * MT][RPWIN];
+#endif
+
 void main(void) {
 	load_lut();
 	rp_split_ctx ctx = rp_split_begin(RP_BLOCK_U128);
 	float		 acc[MT];
 	for (int i = 0; i < MT; i++)
 		acc[i] = 0.0;
-	for (int bi = int(ctx.split); bi < u_k_blocks; bi += RP_SPLITS) {
-		uint  base = ctx.gbase + uint(bi) * RP_BLOCK_U128;
-		uint  dw   = w[base][ctx.lrow >> 1u];
-		float d	   = h2f((ctx.lrow & 1u) != 0u ? dw >> 16u : dw);
+	for (int wbase = 0; wbase < u_k_blocks; wbase += RPWIN) {
+		for (int wi = 0; wi < RPW; wi++) {
+			int bi = wbase + wi * RP_SPLITS + int(ctx.split);
+			if (bi >= u_k_blocks)
+				break;
+			uint  base = ctx.gbase + uint(bi) * RP_BLOCK_U128;
+			uint  dw   = w[base][ctx.lrow >> 1u];
+			float d	   = h2f((ctx.lrow & 1u) != 0u ? dw >> 16u : dw);
 #if QX_HAS_MIN
-		uint  mw = w[base + 1u][ctx.lrow >> 1u];
-		float m	 = h2f((ctx.lrow & 1u) != 0u ? mw >> 16u : mw);
+			uint  mw = w[base + 1u][ctx.lrow >> 1u];
+			float m	 = h2f((ctx.lrow & 1u) != 0u ? mw >> 16u : mw);
 #endif
 #if QX_HAS_HIGH
-		uint qh = w[base + QX_HIGH_OFF + (ctx.lrow >> 2u)][ctx.lrow & 3u];
+			uint qh = w[base + QX_HIGH_OFF + (ctx.lrow >> 2u)][ctx.lrow & 3u];
 #endif
 #ifdef Q8_0
-		uvec4 qa = w[base + 1u + ctx.lrow * 2u];
-		uvec4 qb = w[base + 2u + ctx.lrow * 2u];
+			uvec4 qa = w[base + 1u + ctx.lrow * 2u];
+			uvec4 qb = w[base + 2u + ctx.lrow * 2u];
 #else
-		uvec4 qv = w[base + QX_QV_OFF + ctx.lrow];
+			uvec4 qv = w[base + QX_QV_OFF + ctx.lrow];
 #endif
-		for (int c = 0; c < MT; c++) {
-			uint  xi  = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-			uvec4 xs  = xq4[xi + 2u];
-			float dxq = uintBitsToFloat(xs.x);
-			float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+			for (int c = 0; c < MT; c++) {
+				uint  xi  = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs  = xq4[xi + 2u];
+				float dxq = uintBitsToFloat(xs.x);
 #ifdef Q8_0
-			uvec4 xlo = xq4[xi];
-			uvec4 xhi = xq4[xi + 1u];
-			int	  sum = dot4_s8(qa.x, xlo.x) + dot4_s8(qa.y, xlo.y) + dot4_s8(qa.z, xlo.z) +
-						dot4_s8(qa.w, xlo.w) + dot4_s8(qb.x, xhi.x) + dot4_s8(qb.y, xhi.y) +
-						dot4_s8(qb.z, xhi.z) + dot4_s8(qb.w, xhi.w);
+				uvec4 xlo = xq4[xi];
+				uvec4 xhi = xq4[xi + 1u];
+				int	  sum = dot4_s8(qa.x, xlo.x) + dot4_s8(qa.y, xlo.y) + dot4_s8(qa.z, xlo.z) +
+							dot4_s8(qa.w, xlo.w) + dot4_s8(qb.x, xhi.x) + dot4_s8(qb.y, xhi.y) +
+							dot4_s8(qb.z, xhi.z) + dot4_s8(qb.w, xhi.w);
 #elif defined(IQ4_NL)
-			int sum = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
-					  dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
+				int sum = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
+						  dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
 #else
-			int sum =
-				pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
-				pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
+				int sum = pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
+						  pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
 #if defined(Q4_0)
-			sum -= 8 * int(xs.z);
+				sum -= 8 * int(xs.z);
 #endif
 #endif
 #if QX_HAS_HIGH
-			int hs =
-				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-			sum += 16 * hs;
+				int hs = pair_field_sum(
+					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
+					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
+				sum += 16 * hs;
+#if defined(Q5_0)
+				sum -= 16 * int(xs.z);
 #endif
+#endif
+				int				j	= wi * RP_SPLITS + int(ctx.split);
+				uint				i	= ctx.lrow * uint(MT) + uint(c);
+				precise float dd = d * dxq;
+				s_pa[i][j]		 = dd;
+				s_pb[i][j]		 = float(sum);
 #if QX_HAS_MIN
-			acc[c] += d * dxq * float(sum) + m * sxq;
-#elif defined(Q5_0)
-			acc[c] += d * dxq * float(sum - 16 * int(xs.z));
-#else
-			acc[c] += d * dxq * float(sum);
+				float sxq	 = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+				s_pc[i][j] = packHalf2x16(vec2(m, sxq));
 #endif
+			}
 		}
+		barrier();
+		if (ctx.split == 0u) {
+			int cnt = min(RPWIN, u_k_blocks - wbase);
+			for (int c = 0; c < MT; c++) {
+				uint  i = ctx.lrow * uint(MT) + uint(c);
+				float a = acc[c];
+				for (int j = 0; j < cnt; j++) {
+#if QX_HAS_MIN
+					vec2 mm = unpackHalf2x16(s_pc[i][j]);
+					a		= num_fma(mm.x, mm.y, a);
+#endif
+#ifdef IQ4_NL
+					precise float pr = s_pa[i][j] * s_pb[i][j];
+					a				 = a + pr;
+#else
+					a = num_fma(s_pa[i][j], s_pb[i][j], a);
+#endif
+				}
+				acc[c] = a;
+			}
+		}
+		barrier();
 	}
-	rp_split_end(ctx, acc);
+	if (ctx.split != 0u || int(ctx.row) >= int(u_n))
+		return;
+	for (int i = 0; i < MT; i++) {
+		if (uint(i) >= ctx.ncols)
+			break;
+		uint yi = (ctx.col0 + uint(i)) * uint(u_n) + ctx.row;
+		if (u_add_residual == 1)
+			y[yi] = acc[i] + res[ctx.row];
+		else if (u_add_residual == 2)
+			y[yi] += acc[i];
+		else
+			y[yi] = acc[i];
+	}
 }
 #else
 void main(void) {
@@ -290,11 +341,19 @@ void main(void) {
 				sum += 16 * hs;
 #endif
 #if QX_HAS_MIN
-				acc[g * MT + c] += d[g] * dxq * float(sum) + m[g] * sxq;
+				float ac0		= num_fma(m[g], sxq, acc[g * MT + c]);
+				precise float dd = d[g] * dxq;
+				acc[g * MT + c] = num_fma(dd, float(sum), ac0);
 #elif defined(Q5_0)
-				acc[g * MT + c] += d[g] * dxq * float(sum - 16 * int(xs.z));
+				precise float dd = d[g] * dxq;
+				acc[g * MT + c]	= num_fma(dd, float(sum - 16 * int(xs.z)), acc[g * MT + c]);
+#elif defined(IQ4_NL)
+				precise float dd = d[g] * dxq;
+				precise float pr = dd * float(sum);
+				acc[g * MT + c] = acc[g * MT + c] + pr;
 #else
-				acc[g * MT + c] += d[g] * dxq * float(sum);
+				precise float dd = d[g] * dxq;
+				acc[g * MT + c]	= num_fma(dd, float(sum), acc[g * MT + c]);
 #endif
 			}
 		}
@@ -338,7 +397,28 @@ void load_block(uint rowg, int bi, out float wd, out uint qh, out uint q0, out u
 }
 #endif
 
-#if MT > 1
+#define NCH (ROWS * MT)
+shared float s_pa[NCH][WG];
+shared float s_pb[NCH][WG];
+#if QX_HAS_MIN
+shared uint s_pc[NCH][WG];
+#endif
+
+float chain_step(float acc, uint i, uint j) {
+	float a = s_pa[i][j];
+	float b = s_pb[i][j];
+#if QX_HAS_MIN
+	vec2 mm = unpackHalf2x16(s_pc[i][j]);
+	acc		= num_fma(mm.x, mm.y, acc);
+#endif
+#ifdef IQ4_NL
+	precise float pr = a * b;
+	return acc + pr;
+#else
+	return num_fma(a, b, acc);
+#endif
+}
+
 void main(void) {
 	load_lut();
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
@@ -350,195 +430,103 @@ void main(void) {
 	uint tid   = gl_LocalInvocationID.x;
 	uint last  = uint(max(u_n - 1, 0));
 
-	uint  row_off[ROWS];
-	float acc[ROWS * MT];
-	for (int r = 0; r < ROWS; r++)
-		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * QX_BLOCK_BYTES;
-	for (int i = 0; i < ROWS * MT; i++)
-		acc[i] = 0.0;
-	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
-#if defined(Q4_0) || defined(IQ4_NL)
-		for (int r = 0; r < ROWS; r++) {
-			float wd;
-			uint  r0, r1, r2, r3;
-			load_block(min(row0 + uint(r), last), bi, wd, r0, r1, r2, r3);
-#ifdef IQ4_NL
-			for (int c = 0; c < MT; c++) {
-				uint  xi		= min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs		= xq4[xi + 2u];
-				int	  sum		= dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
-								  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
-				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x), float(sum), acc[r * MT + c]);
-			}
-#else
-			uvec4 q0 = unpack_w(r0);
-			uvec4 q1 = unpack_w(r1);
-			uvec4 q2 = unpack_w(r2);
-			uvec4 q3 = unpack_w(r3);
-			for (int c = 0; c < MT; c++) {
-				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs  = xq4[xi + 2u];
-				int	  sum = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
-							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u])) -
-							8 * int(xs.z);
-				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x), float(sum), acc[r * MT + c]);
-			}
-#endif
-		}
-#elif defined(Q5_0)
-		for (int r = 0; r < ROWS; r++) {
-			float wd;
-			uint  qh, r0, r1, r2, r3;
-			load_block(min(row0 + uint(r), last), bi, wd, qh, r0, r1, r2, r3);
-			uvec4 q0 = unpack_w(r0);
-			uvec4 q1 = unpack_w(r1);
-			uvec4 q2 = unpack_w(r2);
-			uvec4 q3 = unpack_w(r3);
-			for (int c = 0; c < MT; c++) {
-				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs  = xq4[xi + 2u];
-				int	  nib = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
-							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u]));
-				int	  hs  = pair_field_sum(
-					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-				acc[r * MT + c] = fma(wd * uintBitsToFloat(xs.x),
-									  float(nib + 16 * hs - 16 * int(xs.z)), acc[r * MT + c]);
-			}
-		}
-#else
-		for (int r = 0; r < ROWS; r++) {
-			uint wi = (row_off[r] + uint(bi) * QX_BLOCK_BYTES) >> 2u;
-			uint w0 = w[wi];
-#ifdef Q4_1
-			uvec4 q0 = unpack_w(w[wi + 1u]);
-			uvec4 q1 = unpack_w(w[wi + 2u]);
-			uvec4 q2 = unpack_w(w[wi + 3u]);
-			uvec4 q3 = unpack_w(w[wi + 4u]);
-#else
-			uint  qh = w[wi + 1u];
-			uvec4 q0 = unpack_w(w[wi + 2u]);
-			uvec4 q1 = unpack_w(w[wi + 3u]);
-			uvec4 q2 = unpack_w(w[wi + 4u]);
-			uvec4 q3 = unpack_w(w[wi + 5u]);
-#endif
-			for (int c = 0; c < MT; c++) {
-				uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs  = xq4[xi + 2u];
-				int	  nib = pair_field_sum(dot_w(q0, xq4[xi + 3u]) + dot_w(q1, xq4[xi + 4u])) +
-							pair_field_sum(dot_w(q2, xq4[xi + 5u]) + dot_w(q3, xq4[xi + 6u]));
-				float sxq = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
-#ifdef Q4_1
-				float acc0		= fma(h2f(w0 >> 16u), sxq, acc[r * MT + c]);
-				acc[r * MT + c] = fma(h2f(w0) * uintBitsToFloat(xs.x), float(nib), acc0);
-#else
-				int hs = pair_field_sum(
-					hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-					hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-				float acc0		= fma(h2f(w0 >> 16u), sxq, acc[r * MT + c]);
-				acc[r * MT + c] = fma(h2f(w0) * uintBitsToFloat(xs.x), float(nib + 16 * hs), acc0);
-#endif
-			}
-		}
-#endif
-	}
-	matmul_store(acc, row0, col0, ncols);
-}
-#else
-void main(void) {
-	load_lut();
-	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
-	uint mb	  = uint(max(u_m, 1));
-	g_mi	  = wgid % mb;
-	wgid	  = wgid / mb;
-	uint row0 = wgid * uint(ROWS);
-	uint tid  = gl_LocalInvocationID.x;
-	uint last = uint(max(u_n - 1, 0));
-
-	uint  row_off[ROWS];
-	float acc[ROWS];
-	for (int r = 0; r < ROWS; r++) {
-		row_off[r] = min(row0 + uint(r), last) * uint(u_k_blocks) * QX_BLOCK_BYTES;
-		acc[r]	   = 0.0;
-	}
-	for (int bi = int(tid); bi < u_k_blocks; bi += WG) {
-		uint  xi	   = g_mi * uint(u_x_stride) + uint(bi) * 11u;
-		uvec4 xs	   = xq4[xi + 2u];
-		float dxq	   = uintBitsToFloat(xs.x);
-		float xsum	   = float(int(xs.z));
-		float sxq_base = uintBitsToFloat(xs.y);
-#ifdef Q8_0
-		uvec4 xlo = xq4[xi];
-		uvec4 xhi = xq4[xi + 1u];
-		for (int r = 0; r < ROWS; r++) {
-			float wd;
-			uint  q[8];
-			load_block(min(row0 + uint(r), last), bi, wd, q);
-			int sumi = dot4_s8(q[0], xlo.x) + dot4_s8(q[1], xlo.y) + dot4_s8(q[2], xlo.z) +
-					   dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
-					   dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
-			acc[r]	 = fma(wd * dxq, float(sumi), acc[r]);
-		}
+	float carry = 0.0;
+	for (int base = 0; base < u_k_blocks; base += WG) {
+		int bi = base + int(tid);
+		if (bi < u_k_blocks) {
+			for (int r = 0; r < ROWS; r++) {
+				uint rowg = min(row0 + uint(r), last);
+#if defined(Q8_0)
+				float wd;
+				uint  q[8];
+				load_block(rowg, bi, wd, q);
 #elif defined(Q4_0) || defined(IQ4_NL)
-		for (int r = 0; r < ROWS; r++) {
-			float wd;
-			uint  r0, r1, r2, r3;
-			load_block(min(row0 + uint(r), last), bi, wd, r0, r1, r2, r3);
-#ifdef IQ4_NL
-			int sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
-					  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
-#else
-			int sum = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
-					  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u])) -
-					  8 * int(xs.z);
-#endif
-			acc[r] = fma(wd * dxq, float(sum), acc[r]);
-		}
+				float wd;
+				uint  r0, r1, r2, r3;
+				load_block(rowg, bi, wd, r0, r1, r2, r3);
 #elif defined(Q5_0)
-		for (int r = 0; r < ROWS; r++) {
-			float wd;
-			uint  qh, r0, r1, r2, r3;
-			load_block(min(row0 + uint(r), last), bi, wd, qh, r0, r1, r2, r3);
-			int nib = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
-					  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u]));
-			int hs =
-				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-			acc[r] = fma(wd * dxq, float(nib + 16 * hs - 16 * int(xq4[xi + 2u].z)), acc[r]);
-		}
+				float wd;
+				uint  qh, r0, r1, r2, r3;
+				load_block(rowg, bi, wd, qh, r0, r1, r2, r3);
 #else
-		for (int r = 0; r < ROWS; r++) {
-			uint wi = (row_off[r] + uint(bi) * QX_BLOCK_BYTES) >> 2u;
-			uint w0 = w[wi];
+				uint wi = (rowg * uint(u_k_blocks) * QX_BLOCK_BYTES + uint(bi) * QX_BLOCK_BYTES) >> 2u;
+				uint w0 = w[wi];
+				float wd = h2f(w0);
+				float wm = h2f(w0 >> 16u);
 #ifdef Q4_1
-			uint  w1   = w[wi + 1u];
-			uint  w2   = w[wi + 2u];
-			uint  w3   = w[wi + 3u];
-			uint  w4   = w[wi + 4u];
-			int	  nib  = pair_field_sum(dot_pairs(w1, xq4[xi + 3u]) + dot_pairs(w2, xq4[xi + 4u])) +
-						 pair_field_sum(dot_pairs(w3, xq4[xi + 5u]) + dot_pairs(w4, xq4[xi + 6u]));
-			float sxq  = round_f16(sxq_base * xsum);
-			float acc0 = fma(h2f(w0 >> 16u), sxq, acc[r]);
-			acc[r]	   = fma(h2f(w0) * dxq, float(nib), acc0);
+				uint r0 = w[wi + 1u];
+				uint r1 = w[wi + 2u];
+				uint r2 = w[wi + 3u];
+				uint r3 = w[wi + 4u];
 #else
-			uint qh	 = w[wi + 1u];
-			uint w2	 = w[wi + 2u];
-			uint w3	 = w[wi + 3u];
-			uint w4	 = w[wi + 4u];
-			uint w5	 = w[wi + 5u];
-			int	 nib = pair_field_sum(dot_pairs(w2, xq4[xi + 3u]) + dot_pairs(w3, xq4[xi + 4u])) +
-					   pair_field_sum(dot_pairs(w4, xq4[xi + 5u]) + dot_pairs(w5, xq4[xi + 6u]));
-			int	 hs =
-				pair_field_sum(hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
-							   hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
-			float sxq  = round_f16(sxq_base * xsum);
-			float acc0 = fma(h2f(w0 >> 16u), sxq, acc[r]);
-			acc[r]	   = fma(h2f(w0) * dxq, float(nib + 16 * hs), acc0);
+				uint qh = w[wi + 1u];
+				uint r0 = w[wi + 2u];
+				uint r1 = w[wi + 3u];
+				uint r2 = w[wi + 4u];
+				uint r3 = w[wi + 5u];
 #endif
+#endif
+				for (int c = 0; c < MT; c++) {
+					uint  xi   = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+					uvec4 xs   = xq4[xi + 2u];
+					float dxq  = uintBitsToFloat(xs.x);
+#if defined(Q8_0)
+					uvec4 xlo = xq4[xi];
+					uvec4 xhi = xq4[xi + 1u];
+					int	  sum = dot4_s8(q[0], xlo.x) + dot4_s8(q[1], xlo.y) + dot4_s8(q[2], xlo.z) +
+							  dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
+							  dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
+#elif defined(IQ4_NL)
+					int sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
+							  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
+#else
+					int sum = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
+							  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u]));
+#if defined(Q4_0)
+					sum -= 8 * int(xs.z);
+#endif
+#endif
+#if QX_HAS_HIGH
+					int hs = pair_field_sum(
+						hbit_dot(qh, xq4[xi + 7u], 0u) + hbit_dot(qh, xq4[xi + 8u], 4u) +
+						hbit_dot(qh, xq4[xi + 9u], 8u) + hbit_dot(qh, xq4[xi + 10u], 12u));
+					sum += 16 * hs;
+#if !QX_HAS_MIN
+					sum -= 16 * int(xs.z);
+#endif
+#endif
+					uint i		  = uint(r * MT + c);
+					precise float dd = wd * dxq;
+					s_pa[i][tid]	 = dd;
+					s_pb[i][tid]	 = float(sum);
+#if QX_HAS_MIN
+					float sxq	   = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+					s_pc[i][tid] = packHalf2x16(vec2(wm, sxq));
+#endif
+				}
+			}
 		}
-#endif
+		barrier();
+		if (tid < uint(NCH)) {
+			int cnt = min(WG, u_k_blocks - base);
+			for (int j = 0; j < cnt; j++)
+				carry = chain_step(carry, tid, uint(j));
+		}
+		barrier();
 	}
-	matmul_store(acc, row0, g_mi, 1u);
+	if (tid >= uint(NCH))
+		return;
+	uint r	 = tid / uint(MT);
+	uint c	 = tid % uint(MT);
+	uint row = row0 + r;
+	if (int(row) >= u_n || c >= ncols)
+		return;
+	uint yi = (col0 + c) * uint(u_n) + row;
+	if (u_add_residual == 1)
+		y[yi] = carry + res[row];
+	else if (u_add_residual == 2)
+		y[yi] += carry;
+	else
+		y[yi] = carry;
 }
-#endif
 #endif

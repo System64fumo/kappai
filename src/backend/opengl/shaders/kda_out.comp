@@ -1,6 +1,7 @@
 #version 310 es
 #extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
+#include "rms_reduce.glsl"
 precision highp float;
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer OBuf {
@@ -15,24 +16,19 @@ layout(std430, binding = 2) readonly buffer NormBuf {
 layout(location = 0) uniform int u_head_dim;
 layout(location = 1) uniform float u_eps;
 
-shared float s_ss[64];
 
 void main(void) {
-	int	  tid  = int(gl_LocalInvocationID.x);
-	int	  base = int(gl_WorkGroupID.x) * u_head_dim;
-	float my   = 0.0;
-	for (int i = tid; i < u_head_dim; i += 64)
-		my += o[base + i] * o[base + i];
-	s_ss[tid] = my;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
-		barrier();
-	}
-	float inv = 1.0 / sqrt(s_ss[0] / float(u_head_dim) + u_eps);
-	for (int i = tid; i < u_head_dim; i += 64) {
-		float gv	= gate[base + i];
-		o[base + i] = o[base + i] * inv * norm_w[i] * num_sigmoid(gv);
+	uint tid  = gl_LocalInvocationID.x;
+	int	base = int(gl_WorkGroupID.x) * u_head_dim;
+	float hi  = 0.0;
+	float lo  = 0.0;
+	for (int i = int(tid); i < u_head_dim; i += 64)
+		dd_add_square(hi, lo, o[base + i]);
+	float inv = rms_reduce_scale(tid, hi, lo, u_head_dim, u_eps);
+	for (int i = int(tid); i < u_head_dim; i += 64) {
+		float gv		  = gate[base + i];
+		precise float t1 = o[base + i] * inv;
+		precise float t2 = t1 * norm_w[i];
+		o[base + i]	  = t2 * num_sigmoid(gv);
 	}
 }

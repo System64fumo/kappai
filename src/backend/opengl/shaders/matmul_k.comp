@@ -2,6 +2,7 @@
 #extension GL_EXT_gpu_shader5 : enable
 precision highp float;
 precision highp int;
+#include "numeric.glsl"
 
 #ifndef WG
 #define WG 32
@@ -34,8 +35,28 @@ layout(local_size_x = WG) in;
 #endif
 #endif
 
-#include "matmul_reduce.glsl"
-#include "matmul_store.glsl"
+
+#define KCH (ROWS)
+shared int	 s_i0[KCH][WG];
+shared int	 s_i1[KCH][WG];
+shared float s_dd[KCH][WG];
+shared float s_dm[KCH][WG];
+
+void k_store_row(float v, uint row0, uint col) {
+	uint tid = gl_LocalInvocationID.x;
+	if (tid >= uint(ROWS))
+		return;
+	uint row = row0 + tid;
+	if (int(row) >= u_n)
+		return;
+	uint yi = col * uint(u_n) + row;
+	if (u_add_residual == 1)
+		y[yi] = v + res[row];
+	else if (u_add_residual == 2)
+		y[yi] += v;
+	else
+		y[yi] = v;
+}
 
 #ifdef Q6_K
 
@@ -124,24 +145,24 @@ void main(void) {
 	uint tid  = gl_LocalInvocationID.x;
 	uint last = uint(max(u_n - 1, 0));
 
-	float acc[ROWS];
-	for (int r = 0; r < ROWS; r++)
-		acc[r] = 0.0;
-	int nch	  = u_k_blocks * 4;
-	int iters = (nch + WG - 1) / WG;
+	float carry = 0.0;
+	int	  nch	= u_k_blocks * 4;
+	int	  iters = (nch + WG - 1) / WG;
 	for (int it = 0; it < iters; it++) {
 		int c	= it * WG + int(tid);
 		int bi	= c >> 2;
 		int it4 = c & 3;
-		if (c >= nch)
-			continue;
+		for (int r = 0; r < ROWS; r++) {
+			s_i0[r][tid] = 0;
+			s_dd[r][tid] = 0.0;
+		}
 		uint  xbq = g_mi * uint(u_x_stride) + uint(bi) * 212u;
-		float xd  = uintBitsToFloat(xq4[(xbq >> 2u) + 20u].x);
-		if (xd == 0.0)
-			continue;
+		float xd  = c < nch ? uintBitsToFloat(xq4[(xbq >> 2u) + 20u].x) : 0.0;
 		int sbit  = it4 >> 1;
 		int lhalf = it4 & 1;
 		for (int r = 0; r < ROWS; r++) {
+			if (c >= nch || xd == 0.0)
+				break;
 			uint  rowg = min(row0 + uint(r), last);
 			uvec4 qa, qb, qh;
 			q6_spans(rowg, bi, sbit, lhalf, qa, qb, qh);
@@ -170,11 +191,23 @@ void main(void) {
 				}
 				sumi += q6_scale(rowg, bi, sub) * ssum;
 			}
-			float dw = q6_d(rowg, bi);
-			acc[r]	 = fma(dw * xd, float(sumi), acc[r]);
+			float dw		= q6_d(rowg, bi);
+			precise float dd = dw * xd;
+			s_i0[r][tid]	= sumi;
+			s_dd[r][tid]	= dd;
 		}
+		barrier();
+		if (tid < uint(ROWS)) {
+			int cnt = min(WG / 4, u_k_blocks - it * (WG / 4));
+			for (int j = 0; j < cnt; j++) {
+				int tot = s_i0[tid][j * 4] + s_i0[tid][j * 4 + 1] + s_i0[tid][j * 4 + 2] +
+						  s_i0[tid][j * 4 + 3];
+				carry	= num_fma(s_dd[tid][j * 4], float(tot), carry);
+			}
+		}
+		barrier();
 	}
-	matmul_store(acc, row0, g_mi, 1u);
+	k_store_row(carry, row0, g_mi);
 }
 
 #else
@@ -284,21 +317,23 @@ void main(void) {
 	uint tid  = gl_LocalInvocationID.x;
 	uint last = uint(max(u_n - 1, 0));
 
-	float acc[ROWS];
-	for (int r = 0; r < ROWS; r++)
-		acc[r] = 0.0;
-	int nch	  = u_k_blocks * 4;
-	int iters = (nch + WG - 1) / WG;
+	float carry = 0.0;
+	int	  nch	= u_k_blocks * 4;
+	int	  iters = (nch + WG - 1) / WG;
 	for (int it = 0; it < iters; it++) {
 		int c  = it * WG + int(tid);
 		int bi = c >> 2;
 		int g  = c & 3;
-		if (c >= nch)
-			continue;
-		uint  xbq = (g_mi * uint(u_x_stride) + uint(bi) * 212u) >> 2u;
-		float xd  = uintBitsToFloat(xq4[xbq + 20u].x);
-		if (xd == 0.0)
-			continue;
+		for (int r = 0; r < ROWS; r++) {
+			s_i0[r][tid] = 0;
+			s_i1[r][tid] = 0;
+			s_dd[r][tid] = 0.0;
+			s_dm[r][tid] = 0.0;
+		}
+		bool  live = c < nch;
+		uint  xbq  = (g_mi * uint(u_x_stride) + uint(live ? bi : 0) * 212u) >> 2u;
+		float xd   = live ? uintBitsToFloat(xq4[xbq + 20u].x) : 0.0;
+		if (live && xd != 0.0) {
 		uint  xp	= xbq + 21u + uint(g) * 8u;
 		uvec4 sx	= xq4[xbq + 16u + uint(g)];
 		int	  sx_lo = int(sx.x) + int(sx.y);
@@ -403,12 +438,30 @@ void main(void) {
 			float d, dm;
 			uint  sc0, mn0, sc1, mn1;
 			row_header(min(row0 + uint(r), last), bi, g, d, dm, sc0, mn0, sc1, mn1);
-			int sumi = int(sc0) * dot0[r] + int(sc1) * dot1[r];
-			int summ = int(mn0) * sx_lo + int(mn1) * sx_hi;
-			acc[r] += xd * (d * float(sumi) - dm * float(summ));
+			precise float dd = xd * d;
+			precise float dn = xd * dm;
+			s_i0[r][tid]	 = int(sc0) * dot0[r] + int(sc1) * dot1[r];
+			s_i1[r][tid]	 = int(mn0) * sx_lo + int(mn1) * sx_hi;
+			s_dd[r][tid]	 = dd;
+			s_dm[r][tid]	 = dn;
 		}
+		}
+		barrier();
+		if (tid < uint(ROWS)) {
+			int cnt = min(WG / 4, u_k_blocks - it * (WG / 4));
+			for (int j = 0; j < cnt; j++) {
+				int	  b4	 = j * 4;
+				float dd	 = s_dd[tid][b4];
+				for (int gg = 0; gg < 4; gg++)
+					carry = num_fma(dd, float(s_i0[tid][b4 + gg]), carry);
+				int summ = s_i1[tid][b4] + s_i1[tid][b4 + 1] + s_i1[tid][b4 + 2] + s_i1[tid][b4 + 3];
+				precise float prod = float(summ) * s_dm[tid][b4];
+				carry			   = carry - prod;
+			}
+		}
+		barrier();
 	}
-	matmul_store(acc, row0, g_mi, 1u);
+	k_store_row(carry, row0, g_mi);
 }
 
 #endif

@@ -1,6 +1,7 @@
 #version 310 es
 #extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
+#include "rms_reduce.glsl"
 precision highp float;
 #define LOAD_BATCH 8
 layout(local_size_x = 64) in;
@@ -24,7 +25,6 @@ layout(location = 4) uniform int u_rows;
 layout(location = 5) uniform int u_has_residual;
 layout(location = 6) uniform float u_out_scale;
 
-shared float s_ss[64];
 void		 main(void) {
 	uint h	 = gl_WorkGroupID.x;
 	uint row = gl_WorkGroupID.y + 65535u * gl_WorkGroupID.z;
@@ -34,42 +34,11 @@ void		 main(void) {
 	uint  row_stride = uint(u_n_heads) * uint(u_head_dim);
 	uint  base		 = row * row_stride + h * uint(u_head_dim);
 	int	  head_dim	 = u_head_dim;
-	float lane[4]	 = float[4](0.0, 0.0, 0.0, 0.0);
-	for (int i = int(tid); i < head_dim; i += 64) {
-		int q	= (i >> 6) & 3;
-		lane[q] = num_fma(x[base + uint(i)], x[base + uint(i)], lane[q]);
-	}
-	lane[0] += lane[2];
-	lane[1] += lane[3];
-	lane[0] += lane[1];
-	s_ss[tid] = lane[0];
-	barrier();
-	if (tid < 32u) {
-		s_ss[tid] += s_ss[tid + 32u];
-	}
-	barrier();
-	if (tid < 16u) {
-		s_ss[tid] += s_ss[tid + 16u];
-	}
-	barrier();
-	if (tid < 8u) {
-		s_ss[tid] += s_ss[tid + 8u];
-	}
-	barrier();
-	if (tid < 4u) {
-		s_ss[tid] += s_ss[tid + 4u];
-	}
-	barrier();
-	if (tid < 2u) {
-		s_ss[tid] += s_ss[tid + 2u];
-	}
-	barrier();
-	if (tid < 1u) {
-		s_ss[tid] += s_ss[tid + 1u];
-	}
-	barrier();
-	float ss  = s_ss[0];
-	float inv = num_rms_scale(ss, head_dim, u_eps);
+	float hi		 = 0.0;
+	float lo		 = 0.0;
+	for (int i = int(tid); i < head_dim; i += 64)
+		dd_add_square(hi, lo, x[base + uint(i)]);
+	float inv = rms_reduce_scale(tid, hi, lo, head_dim, u_eps);
 	for (int i0 = int(tid); i0 < head_dim; i0 += 64 * LOAD_BATCH) {
 		float xv[LOAD_BATCH];
 		float wv[LOAD_BATCH];
@@ -83,8 +52,12 @@ void		 main(void) {
 		}
 		for (int j = 0; j < LOAD_BATCH; j++) {
 			int i = i0 + j * 64;
-			if (i < head_dim)
-				y[base + uint(i)] = num_fma(xv[j] * inv, wv[j], rv[j]) * u_out_scale;
+			if (i < head_dim) {
+				precise float t	 = xv[j] * inv;
+				precise float nw = t * wv[j];
+				precise float sum = u_has_residual != 0 ? rv[j] + nw : nw;
+				y[base + uint(i)] = sum * u_out_scale;
+			}
 		}
 	}
 }

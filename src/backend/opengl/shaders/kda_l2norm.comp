@@ -1,4 +1,6 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+#include "numeric.glsl"
 precision highp float;
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer XBuf {
@@ -7,22 +9,47 @@ layout(std430, binding = 0) buffer XBuf {
 layout(location = 0) uniform int u_head_dim;
 layout(location = 1) uniform float u_eps;
 
-shared float s_ss[64];
+shared float s_ss[16];
+shared float s_inv;
+float lane_tree16(float L[16]) {
+	precise float a0 = L[0] + L[8];
+	precise float a1 = L[1] + L[9];
+	precise float a2 = L[2] + L[10];
+	precise float a3 = L[3] + L[11];
+	precise float a4 = L[4] + L[12];
+	precise float a5 = L[5] + L[13];
+	precise float a6 = L[6] + L[14];
+	precise float a7 = L[7] + L[15];
+	precise float b0 = a0 + a4;
+	precise float b1 = a1 + a5;
+	precise float b2 = a2 + a6;
+	precise float b3 = a3 + a7;
+	precise float s01 = b0 + b1;
+	precise float s23 = b2 + b3;
+	return s01 + s23;
+}
+
 
 void main(void) {
-	int	  tid  = int(gl_LocalInvocationID.x);
-	int	  base = int(gl_WorkGroupID.x) * u_head_dim;
-	float my   = 0.0;
-	for (int i = tid; i < u_head_dim; i += 64)
-		my += x[base + i] * x[base + i];
-	s_ss[tid] = my;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
-		barrier();
+	int tid	 = int(gl_LocalInvocationID.x);
+	int base = int(gl_WorkGroupID.x) * u_head_dim;
+	if (tid < 16) {
+		float acc = 0.0;
+		for (int i = tid; i < u_head_dim; i += 16)
+			acc = num_fma(x[base + i], x[base + i], acc);
+		s_ss[tid] = acc;
 	}
-	float inv = 1.0 / sqrt(s_ss[0] + u_eps);
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_ss[l];
+		precise float d = lane_tree16(L);
+		precise float v = d + u_eps;
+		s_inv			= div_exact(1.0, num_sqrt(v));
+	}
+	barrier();
+	float inv = s_inv;
 	for (int i = tid; i < u_head_dim; i += 64)
 		x[base + i] *= inv;
 }
