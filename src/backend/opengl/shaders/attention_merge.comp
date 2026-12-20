@@ -47,14 +47,14 @@ void main(void) {
 		barrier();
 	}
 	if (tid == 0u)
-		inv_l_shared = s_red[0] > 0.0 ? 1.0 / s_red[0] : 0.0;
+		inv_l_shared = s_red[0] > 0.0 ? div_exact(1.0, s_red[0]) : 0.0;
 	barrier();
 
 	float inv_l = inv_l_shared;
 	for (int e = int(tid); e < u_head_dim; e += MERGE_WG) {
 		float o = 0.0;
 		for (int s = 0; s < u_n_splits; s++)
-			o += w_split[s] * part[base + uint(s * stride) + 2u + uint(e)];
+			o = num_fma(w_split[s], part[base + uint(s * stride) + 2u + uint(e)], o);
 		out_[h * uint(u_head_dim) + uint(e)] = o * inv_l;
 	}
 }

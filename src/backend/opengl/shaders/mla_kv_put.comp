@@ -1,6 +1,7 @@
 #version 310 es
 #extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
+#include "rms_reduce.glsl"
 precision highp float;
 precision highp int;
 
@@ -21,32 +22,20 @@ layout(location = 1) uniform int u_qk_rope;
 layout(location = 2) uniform int u_pos;
 layout(location = 3) uniform float u_eps;
 
-shared float s_ss[64];
-
 void main() {
-	int tid = int(gl_LocalInvocationID.x);
-	int kl	= u_kv_lora;
+	uint tid = gl_LocalInvocationID.x;
+	int	 kl	 = u_kv_lora;
 
-	float lane[4] = float[4](0.0, 0.0, 0.0, 0.0);
-	for (int i = tid; i < kl; i += 64) {
-		int q	= (i >> 6) & 3;
-		lane[q] = num_fma(kv_a[i], kv_a[i], lane[q]);
-	}
-	lane[0] += lane[2];
-	lane[1] += lane[3];
-	lane[0] += lane[1];
-	s_ss[tid] = lane[0];
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
-		barrier();
-	}
-
-	float rstd = num_rms_scale(s_ss[0], kl, u_eps);
+	float hi = 0.0;
+	float lo = 0.0;
+	for (int i = int(tid); i < kl; i += 64)
+		dd_add_square(hi, lo, kv_a[i]);
+	float rstd = rms_reduce_scale(tid, hi, lo, kl, u_eps);
 	uint  base = uint(u_pos * (kl + u_qk_rope));
-	for (int i = tid; i < kl; i += 64)
-		cache[base + uint(i)] = kv_a[i] * rstd * norm_w[i];
-	for (int j = tid; j < u_qk_rope; j += 64)
+	for (int i = int(tid); i < kl; i += 64) {
+		precise float t = kv_a[i] * rstd;
+		cache[base + uint(i)] = t * norm_w[i];
+	}
+	for (int j = int(tid); j < u_qk_rope; j += 64)
 		cache[base + uint(kl + j)] = kv_a[kl + j];
 }

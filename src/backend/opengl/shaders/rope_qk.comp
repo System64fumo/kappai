@@ -1,4 +1,6 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+#include "numeric.glsl"
 precision highp float;
 layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer QBuf {
@@ -36,12 +38,12 @@ void main(void) {
 	if (is_q) {
 		float a = q[idx0];
 		float b = q[idx1];
-		q[idx0] = a * c - b * s;
-		q[idx1] = a * s + b * c;
+		q[idx0] = rot_lo(a, b, c, s);
+		q[idx1] = rot_hi(a, b, c, s);
 	} else {
 		float a = k[idx0];
 		float b = k[idx1];
-		k[idx0] = a * c - b * s;
-		k[idx1] = a * s + b * c;
+		k[idx0] = rot_lo(a, b, c, s);
+		k[idx1] = rot_hi(a, b, c, s);
 	}
 }

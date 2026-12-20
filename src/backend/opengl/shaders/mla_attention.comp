@@ -40,13 +40,13 @@ layout(location = 8) uniform int u_vwtype;
 
 #define MAX_QK_HEAD 512
 #define MAX_KV_LORA 512
-#define TILE_T 8
+#define MAX_PER_THREAD 8
 
 shared float s_q[MAX_QK_HEAD];
 shared float s_qabs[MAX_KV_LORA];
-shared float s_lat[TILE_T * MAX_KV_LORA];
-shared float s_sc[TILE_T];
-shared float s_e[TILE_T];
+shared float s_vkq[MAX_KV_LORA];
+shared float s_lane[32];
+shared float s_dot[2];
 
 float unpack16_w(uint bits, int wtype) {
 	if (wtype == 1)
@@ -68,6 +68,39 @@ float wv(uint e) {
 	return unpack16_w((word >> ((e & 1u) * 16u)) & 0xFFFFu, u_vwtype);
 }
 
+float lane_tree(float L[16]) {
+	precise float a0 = L[0] + L[8];
+	precise float a1 = L[1] + L[9];
+	precise float a2 = L[2] + L[10];
+	precise float a3 = L[3] + L[11];
+	precise float a4 = L[4] + L[12];
+	precise float a5 = L[5] + L[13];
+	precise float a6 = L[6] + L[14];
+	precise float a7 = L[7] + L[15];
+	precise float b0 = a0 + a4;
+	precise float b1 = a1 + a5;
+	precise float b2 = a2 + a6;
+	precise float b3 = a3 + a7;
+	precise float s01 = b0 + b1;
+	precise float s23 = b2 + b3;
+	return s01 + s23;
+}
+
+float rot_k(int t, int e, int kl, int tot, int half_r) {
+	int	  j	 = e >> 1;
+	float c	 = cos_t[uint(t * half_r + j)];
+	float s	 = sin_t[uint(t * half_r + j)];
+	uint  b	 = uint(t) * uint(tot) + uint(kl + 2 * j);
+	float k0 = kv_cache[b];
+	float k1 = kv_cache[b + 1u];
+	if ((e & 1) == 0) {
+		precise float ys = k1 * s;
+		return num_fma(k0, c, -ys);
+	}
+	precise float yc = k1 * c;
+	return num_fma(k0, s, yc);
+}
+
 void main() {
 	int	 h		= int(gl_WorkGroupID.x);
 	int	 tid	= int(gl_LocalInvocationID.x);
@@ -84,88 +117,110 @@ void main() {
 		s_q[d] = q[uint(h * u_qk_head + d)];
 	barrier();
 	for (int j = tid; j < half_r; j += 64) {
-		float c				  = cos_t[uint(u_pos * half_r + j)];
-		float s				  = sin_t[uint(u_pos * half_r + j)];
-		float a				  = s_q[nope + 2 * j];
-		float b				  = s_q[nope + 2 * j + 1];
-		s_q[nope + 2 * j]	  = a * c - b * s;
-		s_q[nope + 2 * j + 1] = a * s + b * c;
+		float c = cos_t[uint(u_pos * half_r + j)];
+		float s = sin_t[uint(u_pos * half_r + j)];
+		float a = s_q[nope + 2 * j];
+		float b = s_q[nope + 2 * j + 1];
+		precise float bs = b * s;
+		precise float bc = b * c;
+		s_q[nope + 2 * j]	  = num_fma(a, c, -bs);
+		s_q[nope + 2 * j + 1] = num_fma(a, s, bc);
 	}
 	barrier();
 
 	for (int r = tid; r < kl; r += 64) {
-		float acc = 0.0;
-		for (int d = 0; d < nope; d++)
-			acc += wq(kb_row + uint(r * nope + d)) * s_q[d];
-		s_qabs[r] = acc;
+		float lane[16];
+		for (int l = 0; l < 16; l++)
+			lane[l] = 0.0;
+		for (int d0 = 0; d0 < nope; d0 += 16) {
+			for (int l = 0; l < 16; l++) {
+				int d = d0 + l;
+				if (d < nope)
+					lane[l] = num_fma(wq(kb_row + uint(r * nope + d)), s_q[d], lane[l]);
+			}
+		}
+		s_qabs[r] = lane_tree(lane);
+	}
+	for (int k = 0; k < MAX_PER_THREAD; k++) {
+		int i = tid + k * 64;
+		if (i < kl)
+			s_vkq[i] = 0.0;
 	}
 	barrier();
 
-	float m_run = uintBitsToFloat(0xFF800000u);
-	float l_run = 0.0;
-	float acc[8];
-	for (int k = 0; k < 8; k++)
-		acc[k] = 0.0;
+	float vkq[MAX_PER_THREAD];
+	for (int k = 0; k < MAX_PER_THREAD; k++)
+		vkq[k] = 0.0;
+	float M = uintBitsToFloat(0xFF800000u);
+	float S = 0.0;
+	int	  grp  = tid >> 4;
+	int	  lane = tid & 15;
 
-	for (int t0 = 0; t0 < n_pos; t0 += TILE_T) {
-		int tlen = min(TILE_T, n_pos - t0);
-		for (int idx = tid; idx < tlen * kl; idx += 64)
-			s_lat[idx] = kv_cache[uint(t0 + idx / kl) * uint(tot) + uint(idx % kl)];
-		if (tid < tlen) {
-			uint  base = uint(t0 + tid) * uint(tot);
-			float sc   = 0.0;
-			for (int i = 0; i < kl; i++)
-				sc += kv_cache[base + uint(i)] * s_qabs[i];
-			for (int j = 0; j < half_r; j++) {
-				float c	 = cos_t[uint((t0 + tid) * half_r + j)];
-				float s	 = sin_t[uint((t0 + tid) * half_r + j)];
-				float k0 = kv_cache[base + uint(kl + 2 * j)];
-				float k1 = kv_cache[base + uint(kl + 2 * j + 1)];
-				sc += s_q[nope + 2 * j] * (k0 * c - k1 * s) +
-					  s_q[nope + 2 * j + 1] * (k0 * s + k1 * c);
+	for (int t = 0; t < n_pos; t++) {
+		if (grp < 2) {
+			int	  n_el = grp == 0 ? kl : rope;
+			float acc  = 0.0;
+			for (int e = lane; e < n_el; e += 16) {
+				if (grp == 0)
+					acc = num_fma(kv_cache[uint(t) * uint(tot) + uint(e)], s_qabs[e], acc);
+				else
+					acc = num_fma(s_q[nope + e], rot_k(t, e, kl, tot, half_r), acc);
 			}
-			s_sc[tid] = sc * u_scale;
+			s_lane[grp * 16 + lane] = acc;
 		}
 		barrier();
-
-		float m_tile = uintBitsToFloat(0xFF800000u);
-		for (int t = 0; t < tlen; t++)
-			m_tile = max(m_tile, s_sc[t]);
-		float m_new	 = max(m_run, m_tile);
-		float alpha	 = (m_new == m_run) ? 1.0 : num_exp(m_run - m_new);
-		float l_tile = 0.0;
-		m_run		 = m_new;
-		for (int t = 0; t < tlen; t++)
-			l_tile += num_exp(s_sc[t] - m_new);
-		l_run = l_run * alpha + l_tile;
-		if (tid < tlen) {
-			float e	 = num_exp(s_sc[tid] - m_new);
-			s_e[tid] = e;
+		if (tid < 2) {
+			float L[16];
+			for (int l = 0; l < 16; l++)
+				L[l] = s_lane[tid * 16 + l];
+			s_dot[tid] = lane_tree(L);
 		}
 		barrier();
-
-		for (int k = 0; k < 8; k++) {
+		precise float dsum  = s_dot[0] + s_dot[1];
+		precise float score = dsum * u_scale;
+		float		  ms	= 1.0;
+		float		  vs	= 1.0;
+		bool		  up	= score > M;
+		if (up) {
+			float		  Mold = M;
+			M				   = score;
+			precise float md = Mold - M;
+			ms				 = num_exp(md);
+		} else {
+			precise float sd = score - M;
+			vs				 = num_exp(sd);
+		}
+		for (int k = 0; k < MAX_PER_THREAD; k++) {
 			int i = tid + k * 64;
 			if (i >= kl)
 				break;
-			acc[k] *= alpha;
-			for (int t = 0; t < tlen; t++)
-				acc[k] += s_e[t] * s_lat[t * kl + i];
+			if (up)
+				vkq[k] *= ms;
+			vkq[k] = num_fma(kv_cache[uint(t) * uint(tot) + uint(i)], vs, vkq[k]);
 		}
+		S = num_fma(S, ms, vs);
 		barrier();
 	}
 
-	float inv = l_run > 0.0 ? 1.0 / l_run : 0.0;
-	for (int k = 0; k < 8; k++) {
+	float inv = S == 0.0 ? 0.0 : div_exact(1.0, S);
+	for (int k = 0; k < MAX_PER_THREAD; k++) {
 		int i = tid + k * 64;
 		if (i < kl)
-			s_lat[i] = acc[k];
+			s_vkq[i] = vkq[k];
 	}
 	barrier();
 	for (int d = tid; d < u_v_head; d += 64) {
-		float o = 0.0;
-		for (int i = 0; i < kl; i++)
-			o += s_lat[i] * wv(vb_row + uint(d * kl + i));
+		float lanev[16];
+		for (int l = 0; l < 16; l++)
+			lanev[l] = 0.0;
+		for (int i0 = 0; i0 < kl; i0 += 16) {
+			for (int l = 0; l < 16; l++) {
+				int i = i0 + l;
+				if (i < kl)
+					lanev[l] = num_fma(wv(vb_row + uint(d * kl + i)), s_vkq[i], lanev[l]);
+			}
+		}
+		precise float o = lane_tree(lanev);
 		out_[uint(h * u_v_head + d)] = o * inv;
 	}
 }

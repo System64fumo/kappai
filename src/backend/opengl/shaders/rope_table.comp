@@ -1,4 +1,6 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+#include "numeric.glsl"
 precision highp float;
 layout(local_size_x = 128) in;
 layout(std430, binding = 0) buffer VecBuf {
@@ -24,6 +26,6 @@ void main(void) {
 	float si	 = table[(row * half_dim + i) * 2u + 1u];
 	float x0	 = vec[at];
 	float x1	 = vec[at + 1u];
-	vec[at]		 = x0 * co - x1 * si;
-	vec[at + 1u] = x0 * si + x1 * co;
+	vec[at]		 = rot_lo(x0, x1, co, si);
+	vec[at + 1u] = rot_hi(x0, x1, co, si);
 }

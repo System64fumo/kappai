@@ -284,6 +284,36 @@ void main() {
 		uint signw = grid[IQX_KSIGNS_BASE + (sidx >> 2u)];
 		uint sign  = (signw >> ((sidx & 3u) * 8u)) & 0xFFu;
 		val		   = db * float(gb) * (((sign & (1u << uint(pos))) != 0u) ? -1.0 : 1.0);
+	} else if (u_type == 11) {
+		int	  block_idx = int(d) / 256;
+		int	  e			= int(d) % 256;
+		uint  boff		= row_off + uint(block_idx) * 110u;
+		float d_all		= embd_h2f(embd_read_u16(boff + 108u));
+		uint  sc_o		= boff + 96u;
+		uint  a0		= embd_read_u8(sc_o) | (embd_read_u8(sc_o + 1u) << 8u) |
+				   (embd_read_u8(sc_o + 2u) << 16u) | (embd_read_u8(sc_o + 3u) << 24u);
+		uint  a1		= embd_read_u8(sc_o + 4u) | (embd_read_u8(sc_o + 5u) << 8u) |
+				   (embd_read_u8(sc_o + 6u) << 16u) | (embd_read_u8(sc_o + 7u) << 24u);
+		uint  tp		= embd_read_u8(sc_o + 8u) | (embd_read_u8(sc_o + 9u) << 8u) |
+				   (embd_read_u8(sc_o + 10u) << 16u) | (embd_read_u8(sc_o + 11u) << 24u);
+		uint  k1		= 0x03030303u;
+		uint  k2		= 0x0F0F0F0Fu;
+		uvec4 sw		= uvec4((a0 & k2) | (((tp >> 0u) & k1) << 4u), (a1 & k2) | (((tp >> 2u) & k1) << 4u),
+							((a0 >> 4u) & k2) | (((tp >> 4u) & k1) << 4u),
+							((a1 >> 4u) & k2) | (((tp >> 6u) & k1) << 4u));
+		int	  half_i	= e / 128;
+		int	  r			= e % 128;
+		int	  j			= r / 32;
+		int	  rem		= r % 32;
+		int	  second	= rem / 16;
+		int	  l			= rem % 16 + 16 * second;
+		int	  si		= half_i * 8 + j * 2 + second;
+		int	  sc		= int((sw[si >> 2] >> uint(8 * (si & 3))) & 0xFFu) - 32;
+		uint  qb		= embd_read_u8(boff + 32u + uint(half_i * 32 + l));
+		uint  hb		= embd_read_u8(boff + uint(l));
+		int	  qv		= int((qb >> uint(2 * j)) & 3u) - ((hb & (1u << uint(j + 4 * half_i))) != 0u ? 0 : 4);
+		float dl = d_all * float(sc);
+		val				 = dl * float(qv);
 	} else if (u_type == 22) {
 		int	  block_idx = int(d) / 256;
 		int	  in_block	= int(d) % 256;

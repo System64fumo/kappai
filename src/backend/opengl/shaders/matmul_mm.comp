@@ -1,14 +1,35 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
 precision highp float;
 precision highp int;
+#include "numeric.glsl"
 
 #define BM 64
 #define BN 64
 #define NT 256
 layout(local_size_x = NT) in;
+#ifdef REPACKED
+#define MATMUL_W_TYPE uvec4
+#endif
 #define MATMUL_XQ_TYPE uint
 #define MATMUL_XQ_NAME xq
 #include "matmul_buffers.glsl"
+
+#if defined(Q4_1) || defined(Q5_1)
+#define MM_HAS_MIN 1
+#else
+#define MM_HAS_MIN 0
+#endif
+#if defined(Q5_0) || defined(Q5_1)
+#define MM_HAS_HIGH 1
+#else
+#define MM_HAS_HIGH 0
+#endif
+#if defined(Q4_1) || defined(Q5_0) || defined(Q5_1)
+#define MM_UNSIGNED 1
+#else
+#define MM_UNSIGNED 0
+#endif
 
 #ifdef Q8_0
 #define BLOCK_BYTES 34u
@@ -24,9 +45,65 @@ const float KV[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0
 
 shared float s_w[32 * BM];
 shared float s_x[32 * BN];
+float round_f16(float f) {
+	return unpackHalf2x16(num_f32_to_f16_bits(f)).x;
+}
+
 shared float s_dw[BM];
 shared float s_dx[BN];
+#if MM_HAS_MIN
+shared float s_mw[BM];
+shared float s_sx[BN];
+#endif
+#if defined(Q5_0)
+shared float s_xz[BN];
+#endif
 
+#ifdef REPACKED
+#if defined(Q8_0)
+#define RPWORDS 17u
+#elif defined(Q4_1)
+#define RPWORDS 10u
+#elif defined(Q5_0)
+#define RPWORDS 11u
+#elif defined(Q5_1)
+#define RPWORDS 12u
+#else
+#define RPWORDS 9u
+#endif
+void load_w(uint row, uint bi, uint qd, out uint wd, out uint wm, out uint qh, out uint w0,
+			out uint w1) {
+	uint  base = (row >> 3u) * uint(u_k_blocks) * RPWORDS + bi * RPWORDS;
+	uint  ln   = row & 7u;
+	uint  dw   = w[base][ln >> 1u];
+	wd		   = (ln & 1u) != 0u ? dw >> 16u : dw & 0xFFFFu;
+	wm		   = 0u;
+	qh		   = 0u;
+#if MM_HAS_MIN
+	uint mw = w[base + 1u][ln >> 1u];
+	wm		= (ln & 1u) != 0u ? mw >> 16u : mw & 0xFFFFu;
+#endif
+#if MM_HAS_HIGH
+	qh = w[base + 1u + uint(MM_HAS_MIN) + (ln >> 2u)][ln & 3u];
+#endif
+#if defined(Q8_0)
+	uvec4 v = w[base + 1u + ln * 2u + (qd >> 1u)];
+#elif defined(Q4_1)
+	uvec4 v = w[base + 2u + ln];
+#elif defined(Q5_0)
+	uvec4 v = w[base + 3u + ln];
+#elif defined(Q5_1)
+	uvec4 v = w[base + 4u + ln];
+#else
+	uvec4 v = w[base + 1u + ln];
+#endif
+	uint o = (qd & 1u) * 2u;
+	w0	   = v[o];
+	w1	   = v[o + 1u];
+}
+#endif
+
+#ifndef REPACKED
 uint word_at(uint bo) {
 	uint wi = bo >> 2u;
 	if ((bo & 2u) == 0u)
@@ -34,7 +111,9 @@ uint word_at(uint bo) {
 	return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
 }
 
-float wval(uint word, uint j, uint high) {
+#endif
+
+float wval(uint word, uint j, uint high, uint qh, uint e) {
 #ifdef Q8_0
 	return float(bitfieldExtract(int(word), int(j * 8u), 8));
 #else
@@ -42,6 +121,11 @@ float wval(uint word, uint j, uint high) {
 	uint nib = high != 0u ? b >> 4u : b & 0xFu;
 #ifdef IQ4_NL
 	return KV[nib];
+#elif MM_UNSIGNED
+#if MM_HAS_HIGH
+	nib += ((qh >> e) & 1u) * 16u;
+#endif
+	return float(nib);
 #else
 	return float(int(nib) - 8);
 #endif
@@ -78,24 +162,41 @@ void main(void) {
 	for (int i = 0; i < 16; i++)
 		acc[i] = 0.0;
 
+#ifdef REPACKED
+	uint wrow = min(row0 + lr, last_r);
+	uint wd, wm, qh, w0, w1;
+	load_w(wrow, 0u, qd, wd, wm, qh, w0, w1);
+#else
+	uint qh = 0u;
+	uint wm = 0u;
 	uint bo = rbase;
 	uint wd = word_at(bo);
 	uint w0 = word_at(bo + qoff);
 	uint w1 = word_at(bo + qoff + 4u);
+#endif
 	uint xb = xbase;
 	uint x0 = xq[xb + qd * 2u];
 	uint x1 = xq[xb + qd * 2u + 1u];
 	uint xd = xq[xb + 8u];
+	uint xy = xq[xb + 9u];
+	uint xz = xq[xb + 10u];
 
 	for (int bi = 0; bi < u_k_blocks; bi++) {
 		barrier();
 		if (qd == 0u) {
 			s_dw[lr] = unpackHalf2x16(wd & 0xFFFFu).x;
 			s_dx[lr] = uintBitsToFloat(xd);
+#if MM_HAS_MIN
+			s_mw[lr] = unpackHalf2x16(wm).x;
+			s_sx[lr] = round_f16(uintBitsToFloat(xy) * float(int(xz)));
+#endif
+#if defined(Q5_0)
+			s_xz[lr] = float(int(xz));
+#endif
 		}
 		for (uint j = 0u; j < 4u; j++) {
-			s_w[(kb0 + j) * uint(BM) + lr]		= wval(w0, j, high);
-			s_w[(kb0 + 4u + j) * uint(BM) + lr] = wval(w1, j, high);
+			s_w[(kb0 + j) * uint(BM) + lr]		= wval(w0, j, high, qh, kb0 + j);
+			s_w[(kb0 + 4u + j) * uint(BM) + lr] = wval(w1, j, high, qh, kb0 + 4u + j);
 			s_x[(qd * 8u + j) * uint(BN) + lr]	= float(bitfieldExtract(int(x0), int(j * 8u), 8));
 			s_x[(qd * 8u + 4u + j) * uint(BN) + lr] =
 				float(bitfieldExtract(int(x1), int(j * 8u), 8));
@@ -103,14 +204,20 @@ void main(void) {
 		barrier();
 
 		if (bi + 1 < u_k_blocks) {
+#ifdef REPACKED
+			load_w(wrow, uint(bi + 1), qd, wd, wm, qh, w0, w1);
+#else
 			bo += BLOCK_BYTES;
 			wd = word_at(bo);
 			w0 = word_at(bo + qoff);
 			w1 = word_at(bo + qoff + 4u);
+#endif
 			xb += XQ_BLOCK_WORDS;
 			x0 = xq[xb + qd * 2u];
 			x1 = xq[xb + qd * 2u + 1u];
 			xd = xq[xb + 8u];
+			xy = xq[xb + 9u];
+			xz = xq[xb + 10u];
 		}
 
 		float s[16];
@@ -127,8 +234,21 @@ void main(void) {
 		}
 		for (int i = 0; i < 4; i++) {
 			float dw = s_dw[tr * 4u + uint(i)];
-			for (int j = 0; j < 4; j++)
-				acc[i * 4 + j] += dw * s_dx[tc * 4u + uint(j)] * s[i * 4 + j];
+			for (int j = 0; j < 4; j++) {
+				precise float dd = dw * s_dx[tc * 4u + uint(j)];
+#ifdef IQ4_NL
+				precise float pr = dd * s[i * 4 + j];
+				acc[i * 4 + j]	 = acc[i * 4 + j] + pr;
+#elif MM_HAS_MIN
+				float ac0		 = num_fma(s_mw[tr * 4u + uint(i)], s_sx[tc * 4u + uint(j)], acc[i * 4 + j]);
+				acc[i * 4 + j] = num_fma(dd, s[i * 4 + j], ac0);
+#elif defined(Q5_0)
+				float sv		 = s[i * 4 + j] - 16.0 * s_xz[tc * 4u + uint(j)];
+				acc[i * 4 + j] = num_fma(dd, sv, acc[i * 4 + j]);
+#else
+				acc[i * 4 + j] = num_fma(dd, s[i * 4 + j], acc[i * 4 + j]);
+#endif
+			}
 		}
 	}
 

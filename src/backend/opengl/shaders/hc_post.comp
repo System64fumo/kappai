@@ -1,4 +1,6 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+#include "numeric.glsl"
 precision highp float;
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer SubBuf {
@@ -24,9 +26,9 @@ void main(void) {
 		cur[h] = hc[h * u_dim + i];
 	float s = sub[i];
 	for (int dst = 0; dst < u_n_hc; dst++) {
-		float acc = s * coef[dst];
+		precise float acc = s * coef[dst];
 		for (int src = 0; src < u_n_hc; src++)
-			acc += cur[src] * coef[u_n_hc + dst + src * u_n_hc];
+			acc = num_fma(cur[src], coef[u_n_hc + dst + src * u_n_hc], acc);
 		hc[dst * u_dim + i] = acc;
 	}
 }

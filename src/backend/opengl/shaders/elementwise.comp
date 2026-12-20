@@ -31,7 +31,11 @@ void main(void) {
 	} else if (u_mode == 2) {
 		dst[row_off + i] = dst[row_off + i] * u_scale;
 	} else if (u_mode == 4) {
-		dst[row_off + i] = u_scale * num_tanh(dst[row_off + i] / u_scale);
+		{
+			precise float inv = div_exact(1.0, u_scale);
+			precise float sx	= dst[row_off + i] * inv;
+			dst[row_off + i]	= u_scale * num_tanh(sx);
+		}
 	} else if (u_mode == 5) {
 		uint head_dim_v = uint(u_aux);
 		uint within		= i % head_dim_v;
@@ -52,6 +56,9 @@ void main(void) {
 	} else if (u_mode == 11) {
 		dst[row_off + i] = dst[row_off + i] + src1[i];
 	} else if (u_mode == 12) {
-		dst[row_off + i] = dst[row_off + i] + src1[row_off + i] * num_tanh(src2[i]);
+		{
+			precise float pr = src1[row_off + i] * num_tanh(src2[i]);
+			dst[row_off + i] = dst[row_off + i] + pr;
+		}
 	}
 }
