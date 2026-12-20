@@ -31,6 +31,7 @@
 typedef struct {
 	bool	 stream;
 	bool	 include_usage;
+	bool	 return_progress;
 	float	 temperature;
 	float	 top_p;
 	float	 min_p;
@@ -98,6 +99,8 @@ typedef struct {
 
 	int			   generated;
 	int			   prompt_tokens;
+	int			   prompt_cached;
+	uint64_t	   prefill_us;
 	unsigned char  u8_pend[2][4];
 	int			   u8_len[2];
 	unsigned char *u8_scratch[2];
@@ -375,6 +378,7 @@ static void parse_sampling_params(json_object *root, oa_req_params *p) {
 	p->enable_thinking = parse_enable_thinking(root);
 	p->stream		   = json_get_bool(root, "stream", false);
 	p->include_usage   = false;
+	p->return_progress = json_get_bool(root, "return_progress", false);
 	json_object *so	   = json_get_obj(root, "stream_options");
 	if (so)
 		p->include_usage = json_get_bool(so, "include_usage", false);
@@ -680,16 +684,18 @@ static json_object *chunk_head(oa_gen *g, const char *object) {
 }
 
 static void append_timings(json_object *root, const oa_gen *g) {
-	if (!g->t_first_us || g->t_end_us < g->t_first_us)
+	if (!g->prefill_us && !g->t_first_us)
 		return;
-	double		 prompt_ms	  = (double)(g->t_first_us - g->t_gen_start_us) / 1e3;
-	double		 predicted_ms = (double)(g->t_end_us - g->t_first_us) / 1e3;
+	bool		 decoded	  = g->t_first_us && g->t_end_us >= g->t_first_us;
+	int			 processed	  = MAX(g->prompt_tokens - g->prompt_cached, 0);
+	double		 prompt_ms	  = (double)g->prefill_us / 1e3;
+	double		 predicted_ms = decoded ? (double)(g->t_end_us - g->t_first_us) / 1e3 : 0;
 	json_object *t			  = json_object_new_object();
-	json_object_object_add(t, "prompt_n", json_object_new_int(g->prompt_tokens));
+	json_object_object_add(t, "prompt_n", json_object_new_int(processed));
+	json_object_object_add(t, "cache_n", json_object_new_int(g->prompt_cached));
 	json_object_object_add(t, "prompt_ms", json_object_new_double(prompt_ms));
-	json_object_object_add(
-		t, "prompt_per_second",
-		json_object_new_double(prompt_ms > 0 ? g->prompt_tokens * 1e3 / prompt_ms : 0));
+	json_object_object_add(t, "prompt_per_second",
+						   json_object_new_double(prompt_ms > 0 ? processed * 1e3 / prompt_ms : 0));
 	json_object_object_add(t, "predicted_n", json_object_new_int(g->generated));
 	json_object_object_add(t, "predicted_ms", json_object_new_double(predicted_ms));
 	json_object_object_add(t, "predicted_per_second",
@@ -699,11 +705,14 @@ static void append_timings(json_object *root, const oa_gen *g) {
 	json_object_object_add(root, "timings", t);
 }
 
-static void append_usage(json_object *root, int prompt_tokens, int completion_tokens) {
-	json_object *usage = json_object_new_object();
-	json_set_int(usage, "prompt_tokens", prompt_tokens);
-	json_set_int(usage, "completion_tokens", completion_tokens);
-	json_set_int(usage, "total_tokens", prompt_tokens + completion_tokens);
+static void append_usage(json_object *root, const oa_gen *g) {
+	json_object *usage	 = json_object_new_object();
+	json_object *details = json_object_new_object();
+	json_set_int(usage, "prompt_tokens", g->prompt_tokens);
+	json_set_int(usage, "completion_tokens", g->generated);
+	json_set_int(usage, "total_tokens", g->prompt_tokens + g->generated);
+	json_set_int(details, "cached_tokens", g->prompt_cached);
+	json_object_object_add(usage, "prompt_tokens_details", details);
 	json_object_object_add(root, "usage", usage);
 }
 
@@ -756,7 +765,7 @@ static json_object *build_completion_body(req_ctx *rc, bool chat_api) {
 	json_set_str(choice, "finish_reason", compute_finish_reason(g));
 	json_object_array_add(choices, choice);
 	json_object_object_add(root, "choices", choices);
-	append_usage(root, g->prompt_tokens, g->generated);
+	append_usage(root, g);
 	append_timings(root, g);
 	return root;
 }
@@ -808,6 +817,21 @@ static void sse_push_chunk(oa_gen *g, json_object *chunk) {
 	const char *s = json_object_to_json_string_ext(chunk, JSON_C_TO_STRING_PLAIN);
 	gen_queue_push(g, s, strlen(s));
 	json_object_put(chunk);
+}
+
+static void sse_prompt_progress(void *ud, const prefill_report *report) {
+	oa_gen *g = (oa_gen *)ud;
+	if (gen_dead(g))
+		return;
+	json_object *chunk	 = chunk_head(g, g->chat_api ? "chat.completion.chunk" : "text_completion");
+	json_object *pp		 = json_object_new_object();
+	json_set_int(pp, "total", report->total);
+	json_set_int(pp, "cache", report->cache);
+	json_set_int(pp, "processed", report->processed);
+	json_object_object_add(pp, "time_ms", json_object_new_double((double)(time_us() - g->t_gen_start_us) / 1e3));
+	json_object_object_add(chunk, "choices", json_object_new_array());
+	json_object_object_add(chunk, "prompt_progress", pp);
+	sse_push_chunk(g, chunk);
 }
 
 static void sse_chat_delta(oa_gen *g, json_object *delta, const char *finish_reason) {
@@ -1069,7 +1093,7 @@ static void sse_finish_stream(oa_gen *g) {
 			json_object *chunk =
 				chunk_head(g, g->chat_api ? "chat.completion.chunk" : "text_completion");
 			json_object_object_add(chunk, "choices", json_object_new_array());
-			append_usage(chunk, g->prompt_tokens, g->generated);
+			append_usage(chunk, g);
 			append_timings(chunk, g);
 			sse_push_chunk(g, chunk);
 		}
@@ -1106,6 +1130,8 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 	g->tool_fill_logged	 = false;
 	g->generation_done	 = false;
 	g->prompt_tokens	 = 0;
+	g->prompt_cached	 = 0;
+	g->prefill_us		 = 0;
 	g->generated		 = 0;
 	g->u8_len[0]		 = 0;
 	g->u8_len[1]		 = 0;
@@ -1123,7 +1149,9 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 						 .repeat_last_n	 = 0};
 
 	{
-		c->interrupt = 0;
+		c->interrupt	 = 0;
+		c->prefill_cb	 = g->streaming && rc->params.return_progress ? sse_prompt_progress : NULL;
+		c->prefill_ud	 = g;
 		if (rc->params.has_seed) {
 			sampler_free(&c->samp);
 			sampler_init(&c->samp, rc->params.seed);
@@ -1177,8 +1205,11 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 													&sp, gen_on_token, g);
 		}
 		c->interrupt	 = 0;
+		c->prefill_cb	 = NULL;
 		g->t_end_us		 = time_us();
 		g->prompt_tokens = c->last_prompt_tokens;
+		g->prompt_cached = c->last_prompt_cached;
+		g->prefill_us	 = c->last_prefill_us;
 		pthread_mutex_lock(&g->q_mtx);
 		g->generation_done = true;
 		pthread_cond_broadcast(&g->q_cv);

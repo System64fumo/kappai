@@ -51,8 +51,11 @@ typedef struct {
 	uint64_t total;
 	uint64_t current;
 	uint64_t last_draw_ms;
+	uint64_t last_sink_ms;
 	int		 last_len;
 	int		 active;
+	void (*sink)(uint64_t current, uint64_t total, void *ud);
+	void *sink_ud;
 } progress;
 
 void	   log_init(log_config cfg);
@@ -71,6 +74,8 @@ void log_tag_c(const char *color, const char *tag, const char *fmt, ...)
 bool log_color_enabled(void);
 
 void progress_start(progress *p, const char *label, uint64_t total);
+void progress_start_quiet(progress *p, const char *label, uint64_t total);
+void progress_set_sink(progress *p, void (*sink)(uint64_t, uint64_t, void *), void *ud);
 void progress_set_label(progress *p, const char *label);
 void progress_update(progress *p, uint64_t current);
 void progress_finish(progress *p);

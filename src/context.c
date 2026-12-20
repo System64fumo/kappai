@@ -112,11 +112,39 @@ static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_pro
 		pp->chained_cb(layer_idx, n_layers, (int)done, batched, pp->chained_ud);
 }
 
-prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens) {
+static void context_progress_sink(uint64_t current, uint64_t total, void *ud) {
+	context		  *c		   = (context *)ud;
+	int			   processed = c->prefill_base + (int)current;
+	int			   all		 = MAX(c->last_prompt_tokens, c->prefill_base + (int)total);
+	prefill_report report	 = {.processed = MIN(processed, all), .total = all, .cache = c->last_prompt_cached};
+	c->prefill_cb(c->prefill_ud, &report);
+}
+
+static bool context_progress_open(context *c, progress *p, int n, bool quiet) {
+	bool show	 = n > 1 && !quiet;
+	bool report = n > 1 && c->prefill_cb;
+	if (!show && !report)
+		return false;
+	if (show)
+		progress_start(p, "prompt processing", (uint64_t)n);
+	else
+		progress_start_quiet(p, "prompt processing", (uint64_t)n);
+	if (report) {
+		c->prefill_base = c->kv.n_pos;
+		progress_set_sink(p, context_progress_sink, c);
+		progress_update(p, 0);
+	}
+	return true;
+}
+
+prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens, bool quiet) {
+	progress prog;
+	if (!context_progress_open(c, &prog, n_tokens, quiet))
+		return NULL;
 	prefill_progress_handle *h = xcalloc(1, sizeof(*h));
+	h->prog					   = prog;
 	h->saved_cb				   = c->scratch.layer_cb;
 	h->saved_ud				   = c->scratch.layer_cb_ud;
-	progress_start(&h->prog, "prompt processing", (uint64_t)n_tokens);
 	h->pp.prog		   = &h->prog;
 	h->pp.total_tokens = n_tokens;
 	h->pp.chained_cb   = h->saved_cb;
@@ -1038,6 +1066,7 @@ static prefill_result context_prefill_with_plan(context *c, const int32_t *token
 	total.rc = part.rc;
 	total.us += part.us;
 	n_fed += n_tokens - done;
+	total.n_fed = n_fed;
 	total.tps = total.us > 0 ? n_fed * 1.0e6 / (double)total.us : part.tps;
 	return total;
 }
@@ -1190,9 +1219,7 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 	if (chunk > n)
 		chunk = n;
 	progress prog;
-	int		 show_progress = n > 1 && !quiet;
-	if (show_progress)
-		progress_start(&prog, "prompt processing", (uint64_t)n);
+	bool	 show_progress = context_progress_open(c, &prog, n, quiet);
 
 	prefill_progress  pp		  = {0};
 	layer_progress_cb saved_cb	  = c->scratch.layer_cb;
@@ -1774,7 +1801,14 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 	bool prof_was_on = c->scratch.prof.enabled;
 
 	int32_t		   n_pos_before = c->kv.n_pos;
-	prefill_result pf = context_prefill_with_plan(c, tokens, n_tokens, plan, "prefill", false);
+	int			   shifted		= 0;
+	for (int i = 0; i < plan->n; i++)
+		shifted += plan->chunks[i].n_rows;
+	c->last_prompt_cached = MAX(c->last_prompt_tokens - (n_tokens - shifted), 0);
+	prefill_result pf	  = context_prefill_with_plan(c, tokens, n_tokens, plan, "prefill", false);
+	c->last_prefill_us	  = pf.us;
+	if (pf.rc >= 0)
+		c->last_prompt_cached = MAX(c->last_prompt_tokens - pf.n_fed, 0);
 	if (pf.rc == ERR_INTERRUPTED) {
 		ERROR("prefill interrupted at pos %d of %d -- session poisoned, resetting before "
 			  "the next turn",
@@ -1914,6 +1948,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 
 	kv_reuse_plan plan;
 	int32_t		  reuse = context_reuse_prefix(c, ids, n, &plan);
+	c->last_prompt_tokens = n;
 	if (c->idle.prefilled) {
 		if (reuse > c->idle.reuse)
 			for (int32_t i = c->idle.reuse; i < reuse; i++)
