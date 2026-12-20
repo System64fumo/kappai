@@ -125,6 +125,25 @@ size_t rkt_dcomp_bound(int k, int n) {
 	return (size_t)k * (size_t)n * 2 + 4096;
 }
 
+int rkt_dcomp_promising(const uint8_t *native, size_t bytes) {
+	if (!native || bytes < 4096)
+		return 0;
+	size_t	 samples   = 2048;
+	size_t	 step	   = bytes / samples;
+	uint32_t hist[256] = {0};
+	for (size_t i = 0; i < samples; i++)
+		hist[native[(i * step) % bytes]]++;
+	int		 nonzero = 0;
+	uint64_t sumsq	 = 0;
+	for (int i = 0; i < 256; i++) {
+		if (!hist[i])
+			continue;
+		nonzero++;
+		sumsq += (uint64_t)hist[i] * hist[i];
+	}
+	return nonzero <= 4 || sumsq * 4 > (uint64_t)samples * samples * 3;
+}
+
 int rkt_dcomp_encode(const uint8_t *native, int k, int n, uint8_t *dst, size_t dst_cap,
 					 uint32_t amounts[16], size_t *out_bytes) {
 	if (!native || !dst || !amounts || !out_bytes || k <= 0 || n <= 0 || k % 32 || n % 32)

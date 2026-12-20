@@ -34,7 +34,9 @@
 #define RKT_MAX_FUSE 8
 #define RKT_QUANT_MAX_CHILDREN RKT_MAX_FUSE
 #define RKT_QUANT_PREFILL_TOKENS 128
-#define RKT_QUANT_GROUP 480
+#define RKT_QUANT_MAX_KTILES 16
+#define RKT_QUANT_MAX_NTILES 64
+#define RKT_QUANT_GROUP 2048
 #define RKT_QUANT_REDUCE_MIN_BLOCKS 16
 #define RKT_QUANT_PACK_MIN_TOKENS 2
 
@@ -98,6 +100,9 @@ struct rkt_weight {
 	rkt_kchunk	 *kchunks;
 	buffer		 *host_copy;
 	void		 *host_source;
+	int			  host_source_owned;
+	int			  lookup_source;
+	int			  lookup_only;
 	rkt_quant	 *quant;
 	rkt_weight	 *fused_parent;
 	int			  fused_row0;
@@ -417,6 +422,7 @@ typedef struct {
 } rkt_quant_core;
 
 struct rkt_quant {
+	uint32_t	   src_type;
 	int			   bits;
 	int			   group;
 	int			   n_ktiles;
@@ -484,6 +490,7 @@ int			rkt_ensure_bo(rkt_priv *p, int core, size_t bytes, rkt_bo *bo);
 int			rkt_quant_type_bits(uint32_t type);
 status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, int row, int k,
 							   float *dst);
+status_code rkt_weight_materialize(rkt_priv *p, rkt_weight *w);
 status_code rkt_weight_row_f32(const rkt_weight *w, int row, float *dst);
 int			rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem);
 status_code rkt_parallel_rows(int n, status_code (*fn)(void *ctx, int lo, int hi), void *ctx);
@@ -512,6 +519,8 @@ status_code	 rkt_dense_matmul_enqueue_k(rkt_priv *p, const rkt_weight *w, int ro
 										const float *x, float *y, int m, int k_used);
 status_code	 rkt_dense_matmul_enqueue(rkt_priv *p, const rkt_weight *w, int row0, int n,
 									  const float *x, float *y, int m);
+status_code	 rkt_dense_matmul_f16_a(rkt_priv *p, const rkt_weight *w, int row0, int n,
+									const uint16_t *a16, float *y, int m, int k_used);
 int			 rkt_next_block_rows(int remaining, int max_rows);
 void		 rkt_npu_record_failure(rkt_priv *p);
 status_code	 rkt_matmul(backend *self, const buffer *w, uint32_t w_type, const buffer *x, buffer *y,
@@ -545,9 +554,13 @@ status_code	 rkt_lut_add_inplace(rkt_priv *p, rkt_lut_state *a, float *x, const 
 								 int m, float out_scale);
 status_code	 rkt_lut_mul_rows(rkt_priv *p, rkt_lut_state *a, const float *x, int x_stride,
 							  const float *y, int y_stride, float *out, int n, int m);
+status_code	 rkt_lut_mul_f16_rows(rkt_priv *p, rkt_lut_state *a, const uint16_t *x16,
+								  const uint16_t *y16, float *out, int n, int m);
 status_code	 rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, const float *partner,
-							   const float *cosv, const float *sinv, float *out_cos,
-							   float *out_partner, float *out, int n, int m);
+							   const float *cosv, const float *sinv, float *out, int n, int m);
+status_code	 rkt_lut_rope_f16_rows(rkt_priv *p, rkt_lut_state *a, const uint16_t *x0,
+								   const uint16_t *x1, const uint16_t *o0, const uint16_t *o1,
+								   float *out, int n, int m);
 status_code	 rkt_lut_add_to(rkt_priv *p, rkt_lut_state *a, const float *x, const float *y,
 							float *out, int n, int m, float out_scale);
 status_code	 rkt_lut_scale_inplace(rkt_priv *p, rkt_lut_state *a, float *x, int n, float scale);
