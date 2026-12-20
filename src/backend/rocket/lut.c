@@ -323,6 +323,7 @@ typedef struct {
 	float				out_scale;
 	int					slot_mul;
 	int					slot_add;
+	int					sum_slots;
 } lut_gather;
 
 static inline float32x4_t lut_gate_slope_neon(rkt_lut_kind kind, float32x4_t g, float32x4_t x) {
@@ -347,8 +348,10 @@ static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
 		const lut_block *b	  = &g->blocks[i];
 		int				 c	  = i % g->n_cores;
 		int				 slot = (i / g->n_cores) * g->slot_mul + g->slot_add;
-		const float		*om	  = (const float *)((const uint8_t *)g->tier->out[c].map +
-												(size_t)slot * RKT_LUT_OUT_BLOCK_BYTES);
+		const uint8_t	*om_b =
+			(const uint8_t *)g->tier->out[c].map + (size_t)slot * RKT_LUT_OUT_BLOCK_BYTES;
+		const float *om	 = (const float *)om_b;
+		const float *om2 = g->sum_slots ? (const float *)(om_b + RKT_LUT_OUT_BLOCK_BYTES) : NULL;
 		for (int r = 0; r < b->rows; r++) {
 			int				pixel = b->first + r;
 			int				row	  = pixel / g->chunks_per_row;
@@ -362,10 +365,13 @@ static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
 			uint16_t	   *dst16 = g->out16 ? g->out16 + (size_t)row * g->out_stride + col0 : NULL;
 			size_t			group_stride = (size_t)b->rows * RKT_OUT_C2_F32;
 			const float	   *om_row		 = om + (size_t)r * RKT_OUT_C2_F32;
+			const float	   *om2_row		 = om2 ? om2 + (size_t)r * RKT_OUT_C2_F32 : NULL;
 			int				j			 = 0;
 			for (; j + RKT_OUT_C2_F32 <= cols; j += RKT_OUT_C2_F32) {
-				float32x4_t v = vmulq_n_f32(
-					vld1q_f32(om_row + (size_t)(j / RKT_OUT_C2_F32) * group_stride), g->inv);
+				size_t		off = (size_t)(j / RKT_OUT_C2_F32) * group_stride;
+				float32x4_t v	= vmulq_n_f32(vld1q_f32(om_row + off), g->inv);
+				if (om2_row)
+					v = vaddq_f32(v, vmulq_n_f32(vld1q_f32(om2_row + off), g->inv));
 				if (g->kind != RKT_LUT_NONE) {
 					float32x4_t x16v = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + j)));
 					float32x4_t xv	 = x16v;
@@ -401,8 +407,10 @@ static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
 					vst1q_f32(dst + j, v);
 			}
 			for (; j < cols; j++) {
-				float v = om_row[(size_t)(j / RKT_OUT_C2_F32) * group_stride + j % RKT_OUT_C2_F32] *
-						  g->inv;
+				size_t oj = (size_t)(j / RKT_OUT_C2_F32) * group_stride + j % RKT_OUT_C2_F32;
+				float  v  = om_row[oj] * g->inv;
+				if (om2_row)
+					v += om2_row[oj] * g->inv;
 				if (g->kind != RKT_LUT_NONE) {
 					float x16f = f16_bits_to_f32(x[j]);
 					float xv   = x16f;
@@ -424,6 +432,72 @@ static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
 					dst16[j] = f32_to_f16_bits(result);
 				else
 					dst[j] = result;
+			}
+		}
+	}
+}
+
+static void lut_gather_gate_chunk(int begin, int end, int tid, void *arg) {
+	(void)tid;
+	const lut_gather *g	   = arg;
+	int				  gelu = g->kind == RKT_LUT_GELU_GATE;
+	for (int i = begin; i < end; i++) {
+		const lut_block *b	  = &g->blocks[i];
+		int				 c	  = i % g->n_cores;
+		int				 slot = (i / g->n_cores) * g->slot_mul + g->slot_add;
+		const float		*om	  = (const float *)((const uint8_t *)g->tier->out[c].map +
+												(size_t)slot * RKT_LUT_OUT_BLOCK_BYTES);
+		for (int r = 0; r < b->rows; r++) {
+			int				pixel = b->first + r;
+			int				row	  = pixel / g->chunks_per_row;
+			int				col0  = (pixel % g->chunks_per_row) * RKT_LUT_CHUNK;
+			int				cols  = g->n - col0 < RKT_LUT_CHUNK ? g->n - col0 : RKT_LUT_CHUNK;
+			const uint16_t *x	  = g->x16 + (size_t)pixel * RKT_LUT_CHUNK;
+			const float	   *xe	  = g->xf + (size_t)row * g->xf_stride + col0;
+			const float	   *u	  = g->up + (size_t)row * g->up_stride + col0;
+			float		   *dst	  = g->out + (size_t)row * g->n + col0;
+			size_t			group_stride = (size_t)b->rows * RKT_OUT_C2_F32;
+			const float	   *om_row		 = om + (size_t)r * RKT_OUT_C2_F32;
+			int				j			 = 0;
+			for (; j + RKT_OUT_C2_F32 <= cols; j += RKT_OUT_C2_F32) {
+				size_t		off	  = (size_t)(j / RKT_OUT_C2_F32) * group_stride;
+				float32x4_t v	  = vmulq_n_f32(vld1q_f32(om_row + off), g->inv);
+				float32x4_t x16v  = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x + j)));
+				float32x4_t xv	  = vld1q_f32(xe + j);
+				float32x4_t slope = vmulq_f32(v, vsubq_f32(vdupq_n_f32(1.0f), v));
+				if (gelu) {
+					float32x4_t poly =
+						vmlaq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.134145f), vmulq_f32(x16v, x16v));
+					slope = vmulq_f32(vmulq_n_f32(slope, 2.0f * 0.7978845608028654f), poly);
+				}
+				v				  = vmlaq_f32(v, slope, vsubq_f32(xv, x16v));
+				v				  = vmulq_f32(v, xv);
+				uint32x4_t beyond = vcageq_f32(xv, vdupq_n_f32(RKT_LUT_HOST_LIMIT));
+				if (vmaxvq_u32(beyond)) {
+					float vs[RKT_OUT_C2_F32], xs[RKT_OUT_C2_F32];
+					vst1q_f32(vs, v);
+					vst1q_f32(xs, xv);
+					for (int l = 0; l < RKT_OUT_C2_F32; l++)
+						if (fabsf(xs[l]) >= RKT_LUT_HOST_LIMIT)
+							vs[l] = lut_eval_f32(g->kind, xs[l]);
+					v = vld1q_f32(vs);
+				}
+				v = vmulq_f32(v, vld1q_f32(u + j));
+				vst1q_f32(dst + j, v);
+			}
+			for (; j < cols; j++) {
+				size_t oj	= (size_t)(j / RKT_OUT_C2_F32) * group_stride + j % RKT_OUT_C2_F32;
+				float  v	= om_row[oj] * g->inv;
+				float  x16f = f16_bits_to_f32(x[j]);
+				float  xv	= xe[j];
+				float  s	= v * (1.0f - v);
+				if (gelu)
+					s *= 2.0f * 0.7978845608028654f * (1.0f + 0.134145f * x16f * x16f);
+				v += s * (xv - x16f);
+				v *= xv;
+				if (fabsf(xv) >= RKT_LUT_HOST_LIMIT)
+					v = lut_eval_f32(g->kind, xv);
+				dst[j] = v * u[j];
 			}
 		}
 	}
@@ -456,7 +530,11 @@ static status_code lut_run_blocks(rkt_priv *p, rkt_lut_state *a, const uint16_t 
 		g.out_scale		 = a->out_scale > 0.0f ? a->out_scale : 1.0f;
 		g.slot_mul		 = 1;
 		g.slot_add		 = 0;
-		tpool_parallel_for(pool, n_blocks, 4, lut_gather_chunk, &g);
+		if ((g.kind == RKT_LUT_GELU_GATE || g.kind == RKT_LUT_SILU_GATE) && g.xf && g.up && g.out &&
+			!g.out16 && !g.up16 && g.out_scale == 1.0f)
+			tpool_parallel_for(pool, n_blocks, 4, lut_gather_gate_chunk, &g);
+		else
+			tpool_parallel_for(pool, n_blocks, 4, lut_gather_chunk, &g);
 	}
 	return OK;
 }
@@ -603,6 +681,27 @@ status_code rkt_lut_mul_rows(rkt_priv *p, rkt_lut_state *a, const float *x, int 
 	return s;
 }
 
+status_code rkt_lut_mul_f16_rows(rkt_priv *p, rkt_lut_state *a, const uint16_t *x16,
+								 const uint16_t *y16, float *out, int n, int m) {
+	status_code s = rkt_lut_state_init(p, a);
+	if (s != OK)
+		return s;
+	rkt_lut_configure(&a->cfg, RKT_LUT_NONE);
+	a->post_active			  = 1;
+	a->post					  = (rkt_post_cfg){.act = RKT_ACT_NONE};
+	a->ew_mul				  = 1;
+	a->ew16					  = y16;
+	a->ew_stride			  = n;
+	int		   chunks_per_row = (n + RKT_LUT_CHUNK - 1) / RKT_LUT_CHUNK;
+	int		   pixels		  = m * chunks_per_row;
+	lut_gather proto		  = {.out = out, .n = n, .kind = RKT_LUT_NONE, .inv = 1.0f};
+	s						  = lut_run_blocks(p, a, x16, pixels, chunks_per_row, &proto);
+	a->ew_mul				  = 0;
+	a->ew16					  = NULL;
+	a->ew_stride			  = 0;
+	return s;
+}
+
 status_code rkt_lut_add_inplace(rkt_priv *p, rkt_lut_state *a, float *x, const float *y, int n,
 								int m, float out_scale) {
 	return lut_add_rows(p, a, x, y, x, n, m, out_scale);
@@ -674,9 +773,9 @@ static status_code lut_rope_wave(rkt_priv *p, rkt_lut_state *a, rkt_lut_tier *t,
 	return s;
 }
 
-status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, const float *partner,
-							  const float *cosv, const float *sinv, float *out_cos,
-							  float *out_partner, float *out, int n, int m) {
+status_code rkt_lut_rope_f16_rows(rkt_priv *p, rkt_lut_state *a, const uint16_t *x0,
+								  const uint16_t *x1, const uint16_t *o0, const uint16_t *o1,
+								  float *out, int n, int m) {
 	status_code s = rkt_lut_state_init(p, a);
 	if (s != OK)
 		return s;
@@ -684,32 +783,14 @@ status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, con
 	a->post_active = 1;
 	a->post		   = (rkt_post_cfg){.act = RKT_ACT_NONE};
 
-	int	   chunks_per_row = (n + RKT_LUT_CHUNK - 1) / RKT_LUT_CHUNK;
-	int	   pixels		  = m * chunks_per_row;
-	size_t per			  = (size_t)pixels * RKT_LUT_CHUNK;
-	if (!rkt_ensure_capacity((void **)&p->rope16, &p->rope16_cap, per * 4, sizeof(uint16_t)))
-		return ERR_OUT_OF_MEMORY;
-	const float *srcs[4] = {x, partner, cosv, sinv};
-	for (int pidx = 0; pidx < 4; pidx++) {
-		uint16_t *dst = p->rope16 + (size_t)pidx * per;
-		for (int r = 0; r < m; r++) {
-			uint16_t *row = dst + (size_t)r * chunks_per_row * RKT_LUT_CHUNK;
-			rkt_convert_to_f16(row, srcs[pidx] + (size_t)r * n, (size_t)n);
-			memset(row + n, 0,
-				   ((size_t)chunks_per_row * RKT_LUT_CHUNK - (size_t)n) * sizeof(uint16_t));
-		}
-	}
-
-	const uint16_t *x0 = p->rope16;
-	const uint16_t *x1 = p->rope16 + per;
-	const uint16_t *o0 = p->rope16 + per * 2;
-	const uint16_t *o1 = p->rope16 + per * 3;
-	lut_block		blocks[RKT_MAX_CORES * RKT_LUT_BLOCKS_PER_CORE];
-	tpool		   *pool = tpool_fetch_pool();
-	int				wave_capacity;
-	rkt_lut_tier   *tier;
-	int				small  = p->dev.n_cores * RKT_LUT_SMALL_BLOCKS_PER_CORE;
-	int				medium = p->dev.n_cores * 16;
+	int			  chunks_per_row = (n + RKT_LUT_CHUNK - 1) / RKT_LUT_CHUNK;
+	int			  pixels		 = m * chunks_per_row;
+	lut_block	  blocks[RKT_MAX_CORES * RKT_LUT_BLOCKS_PER_CORE];
+	tpool		 *pool = tpool_fetch_pool();
+	int			  wave_capacity;
+	rkt_lut_tier *tier;
+	int			  small	 = p->dev.n_cores * RKT_LUT_SMALL_BLOCKS_PER_CORE;
+	int			  medium = p->dev.n_cores * 16;
 	if (pixels <= small * RKT_LUT_BLOCK_ROWS) {
 		tier		  = &a->tier[2];
 		wave_capacity = p->dev.n_cores * RKT_LUT_SMALL_BLOCKS_PER_CORE;
@@ -732,7 +813,7 @@ status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, con
 			return s;
 		lut_gather g = {.tier			= tier,
 						.blocks			= blocks,
-						.x16			= p->rope16,
+						.x16			= NULL,
 						.n				= n,
 						.chunks_per_row = chunks_per_row,
 						.n_cores		= p->dev.n_cores,
@@ -741,15 +822,33 @@ status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, con
 						.out_scale		= 1.0f,
 						.slot_mul		= 2,
 						.slot_add		= 0,
-						.out			= out_cos};
-		tpool_parallel_for(pool, n_blocks, 4, lut_gather_chunk, &g);
-		g.slot_add = 1;
-		g.out	   = out_partner;
+						.sum_slots		= 1,
+						.out			= out};
 		tpool_parallel_for(pool, n_blocks, 4, lut_gather_chunk, &g);
 	}
-	return rkt_lut_add_to(p, a, out_cos, out_partner, out, n, m, 1.0f);
+	return OK;
 }
 
+status_code rkt_lut_rope_rows(rkt_priv *p, rkt_lut_state *a, const float *x, const float *partner,
+							  const float *cosv, const float *sinv, float *out, int n, int m) {
+	int	   chunks_per_row = (n + RKT_LUT_CHUNK - 1) / RKT_LUT_CHUNK;
+	int	   pixels		  = m * chunks_per_row;
+	size_t per			  = (size_t)pixels * RKT_LUT_CHUNK;
+	if (!rkt_ensure_capacity((void **)&p->rope16, &p->rope16_cap, per * 4, sizeof(uint16_t)))
+		return ERR_OUT_OF_MEMORY;
+	const float *srcs[4] = {x, partner, cosv, sinv};
+	for (int pidx = 0; pidx < 4; pidx++) {
+		uint16_t *dst = p->rope16 + (size_t)pidx * per;
+		for (int r = 0; r < m; r++) {
+			uint16_t *row = dst + (size_t)r * chunks_per_row * RKT_LUT_CHUNK;
+			rkt_convert_to_f16(row, srcs[pidx] + (size_t)r * n, (size_t)n);
+			memset(row + n, 0,
+				   ((size_t)chunks_per_row * RKT_LUT_CHUNK - (size_t)n) * sizeof(uint16_t));
+		}
+	}
+	return rkt_lut_rope_f16_rows(p, a, p->rope16, p->rope16 + per, p->rope16 + per * 2,
+								 p->rope16 + per * 3, out, n, m);
+}
 status_code rkt_lut_scale_inplace(rkt_priv *p, rkt_lut_state *a, float *x, int n, float scale) {
 	return lut_scale_rows(p, a, x, x, n, scale);
 }
