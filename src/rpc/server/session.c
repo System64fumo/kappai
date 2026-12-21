@@ -96,8 +96,7 @@ static status_code table_store(srv_session *s, rpc_rd *rd) {
 
 static status_code upload_begin(srv_session *s, rpc_rd *rd) {
 	uint64_t total = rpc_rd_u64(rd);
-	xfree(s->upload);
-	s->upload		= NULL;
+	XFREE(s->upload);
 	s->upload_len	= 0;
 	s->upload_total = 0;
 	if (rd->bad || total > RPC_MAX_FRAME * 64)
@@ -116,8 +115,7 @@ static status_code upload_data(srv_session *s, const uint8_t *p, size_t len) {
 }
 
 static void upload_drop(srv_session *s) {
-	xfree(s->upload);
-	s->upload		= NULL;
+	XFREE(s->upload);
 	s->upload_len	= 0;
 	s->upload_total = 0;
 }
@@ -259,7 +257,7 @@ static status_code op_alloc_scratch(srv_session *s, rpc_rd *rd, rpc_wr *out) {
 static const int *read_int_array(rpc_rd *rd, int n, int **storage) {
 	if (!rpc_rd_u8(rd))
 		return NULL;
-	*storage = xmalloc((size_t)MAX(n, 1) * sizeof(int));
+	*storage = xnew(int, (size_t)MAX(n, 1));
 	for (int i = 0; i < n; i++)
 		(*storage)[i] = rpc_rd_i32(rd);
 	return *storage;
@@ -322,7 +320,7 @@ static status_code op_read_f32(srv_session *s, rpc_msg *msg, rpc_wr *out) {
 		int			  n = rpc_rd_i32(&msg->rd);
 		if (msg->rd.bad || !b || n < 0)
 			return ERR_FORMAT;
-		float	   *tmp = xmalloc(MAX((size_t)n, 1) * sizeof(float));
+		float	   *tmp = xnew(float, MAX((size_t)n, 1));
 		status_code st	= s->be->buffer_read_f32(s->be, b, tmp, n);
 		if (st == OK)
 			rpc_wr_bytes(out, tmp, (size_t)n * sizeof(float));
@@ -339,7 +337,7 @@ static status_code op_write_f32(srv_session *s, rpc_msg *msg) {
 	const void *src = n >= 0 ? rpc_rd_bytes(&msg->rd, (size_t)n * sizeof(float)) : NULL;
 	if (msg->rd.bad || !b || (n > 0 && !src))
 		return ERR_FORMAT;
-	float *tmp = xmalloc(MAX((size_t)n, 1) * sizeof(float));
+	float *tmp = xnew(float, MAX((size_t)n, 1));
 	if (n > 0)
 		memcpy(tmp, src, (size_t)n * sizeof(float));
 	status_code st = s->be->buffer_write_f32(s->be, b, tmp, n);
@@ -405,7 +403,7 @@ static status_code op_history(srv_session *s, rpc_rd *rd) {
 	const void *src	 = n >= 0 ? rpc_rd_bytes(rd, (size_t)n * sizeof(int32_t)) : NULL;
 	if (rd->bad || (n > 0 && !src))
 		return ERR_FORMAT;
-	int32_t *tmp = xmalloc(MAX((size_t)n, 1) * sizeof(int32_t));
+	int32_t *tmp = xnew(int32_t, MAX((size_t)n, 1));
 	if (n > 0)
 		memcpy(tmp, src, (size_t)n * sizeof(int32_t));
 	status_code st = s->be->sample_history_set(s->be, slot, tmp, n);
@@ -510,7 +508,7 @@ static status_code op_experts_batch(srv_session *s, rpc_msg *msg) {
 	if (msg->rd.bad || !xb || !out || n_experts < 0 || n_experts > RPC_MAX_BUFS)
 		return ERR_FORMAT;
 	moe_resident_expert *experts = xcalloc((size_t)MAX(n_experts, 1), sizeof(*experts));
-	int					*counts	 = xcalloc((size_t)MAX(n_experts, 1), sizeof(int));
+	int					*counts	 = xnew0(int, (size_t)MAX(n_experts, 1));
 	size_t				 total	 = 0;
 	for (int i = 0; i < n_experts && !msg->rd.bad; i++) {
 		counts[i] = rpc_rd_i32(&msg->rd);
@@ -521,8 +519,8 @@ static status_code op_experts_batch(srv_session *s, rpc_msg *msg) {
 	const float *w_raw	  = rpc_rd_bytes(&msg->rd, total * sizeof(float));
 	status_code	 st		  = ERR_FORMAT;
 	if (!msg->rd.bad) {
-		int	  *rows = xmalloc(MAX(total, 1) * sizeof(int));
-		float *w	= xmalloc(MAX(total, 1) * sizeof(float));
+		int	  *rows = xnew(int, MAX(total, 1));
+		float *w	= xnew(float, MAX(total, 1));
 		memcpy(rows, rows_raw, total * sizeof(int));
 		memcpy(w, w_raw, total * sizeof(float));
 		backend *be = s->be;

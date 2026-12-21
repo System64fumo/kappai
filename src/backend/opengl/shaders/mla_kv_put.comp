@@ -33,7 +33,7 @@ void main() {
 	float rstd = rms_reduce_scale(tid, hi, lo, kl, u_eps);
 	uint  base = uint(u_pos * (kl + u_qk_rope));
 	for (int i = int(tid); i < kl; i += 64) {
-		precise float t = kv_a[i] * rstd;
+		precise float t		  = kv_a[i] * rstd;
 		cache[base + uint(i)] = t * norm_w[i];
 	}
 	for (int j = int(tid); j < u_qk_rope; j += 64)

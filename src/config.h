@@ -10,6 +10,12 @@
 #define CONFIG_PIN_LIST_MAX 256
 #define CONFIG_PRIORITY_UNSET (-1)
 
+#define CONFIG_DEFAULT_TEMPERATURE 0.80f
+#define CONFIG_DEFAULT_TOP_K 40
+#define CONFIG_DEFAULT_TOP_P 0.90f
+#define CONFIG_DEFAULT_MIN_P 0.10f
+#define CONFIG_DEFAULT_SERVER_SLOTS 4
+
 struct backend;
 struct gguf_ctx;
 

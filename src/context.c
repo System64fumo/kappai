@@ -78,7 +78,7 @@ static void prefill_progress_start_chunk(prefill_progress *pp, int chunk_offset,
 static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_progress, int batched,
 									  void *ud) {
 	prefill_progress *pp = (prefill_progress *)ud;
-	(void)token_progress;
+	UNUSED(token_progress);
 
 	if (pp->prev_layer_idx > 0 && layer_idx <= pp->prev_layer_idx) {
 		pp->slow_path = 1;
@@ -113,15 +113,16 @@ static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_pro
 }
 
 static void context_progress_sink(uint64_t current, uint64_t total, void *ud) {
-	context		  *c		   = (context *)ud;
+	context		  *c		 = (context *)ud;
 	int			   processed = c->prefill_base + (int)current;
 	int			   all		 = MAX(c->last_prompt_tokens, c->prefill_base + (int)total);
-	prefill_report report	 = {.processed = MIN(processed, all), .total = all, .cache = c->last_prompt_cached};
+	prefill_report report	 = {
+		.processed = MIN(processed, all), .total = all, .cache = c->last_prompt_cached};
 	c->prefill_cb(c->prefill_ud, &report);
 }
 
 static bool context_progress_open(context *c, progress *p, int n, bool quiet) {
-	bool show	 = n > 1 && !quiet;
+	bool show	= n > 1 && !quiet;
 	bool report = n > 1 && c->prefill_cb;
 	if (!show && !report)
 		return false;
@@ -145,10 +146,10 @@ prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens
 	h->prog					   = prog;
 	h->saved_cb				   = c->scratch.layer_cb;
 	h->saved_ud				   = c->scratch.layer_cb_ud;
-	h->pp.prog		   = &h->prog;
-	h->pp.total_tokens = n_tokens;
-	h->pp.chained_cb   = h->saved_cb;
-	h->pp.chained_ud   = h->saved_ud;
+	h->pp.prog				   = &h->prog;
+	h->pp.total_tokens		   = n_tokens;
+	h->pp.chained_cb		   = h->saved_cb;
+	h->pp.chained_ud		   = h->saved_ud;
 	compute_set_layer_progress_cb(&c->scratch, prefill_progress_on_layer, &h->pp);
 	return h;
 }
@@ -676,7 +677,7 @@ status_code context_init(context *c, const config *cfg) {
 
 	sampler_init(&c->samp, cfg->seed);
 	sampler_set_vocab(&c->samp, c->m.vocab_size);
-	c->fed_ids.p   = xmalloc((size_t)n_ctx * sizeof(int32_t));
+	c->fed_ids.p   = xnew(int32_t, (size_t)n_ctx);
 	c->fed_ids.cap = n_ctx;
 
 	if (cfg->mtp && mtp_init(c, cfg, mtp_be) != OK)
@@ -778,7 +779,7 @@ status_code context_slot_init(context *s, const context *e) {
 	s->decode_step			= NULL;
 	s->decode_step_ud		= NULL;
 
-	s->fed_ids.p   = xmalloc((size_t)e->fed_ids.cap * sizeof(int32_t));
+	s->fed_ids.p   = xnew(int32_t, (size_t)e->fed_ids.cap);
 	s->fed_ids.n   = e->fed_ids.n;
 	s->fed_ids.cap = e->fed_ids.cap;
 	memcpy(s->fed_ids.p, e->fed_ids.p, (size_t)e->fed_ids.n * sizeof(int32_t));
@@ -803,7 +804,7 @@ status_code context_slot_init(context *s, const context *e) {
 	s->tok.bpe_arena_cap	 = 0;
 	s->tok.bpe_pcs_cache	 = NULL;
 	s->tok.bpe_pcs_cache_cap = 0;
-	s->tok.chunk_cache		 = xcalloc((size_t)e->tok.chunk_cache_cap, sizeof(tok_cache_entry));
+	s->tok.chunk_cache		 = xnew0(tok_cache_entry, (size_t)e->tok.chunk_cache_cap);
 	s->tok.chunk_cache_used	 = 0;
 	memset(&s->tok.chunk_cache_pool, 0, sizeof(s->tok.chunk_cache_pool));
 	memset(&s->tok.bpe_sp, 0, sizeof(s->tok.bpe_sp));
@@ -1067,7 +1068,7 @@ static prefill_result context_prefill_with_plan(context *c, const int32_t *token
 	total.us += part.us;
 	n_fed += n_tokens - done;
 	total.n_fed = n_fed;
-	total.tps = total.us > 0 ? n_fed * 1.0e6 / (double)total.us : part.tps;
+	total.tps	= total.us > 0 ? n_fed * 1.0e6 / (double)total.us : part.tps;
 	return total;
 }
 
@@ -1359,7 +1360,7 @@ status_code context_prefill_branches(context *c, const int32_t *const *seqs, con
 		seg_rows[i]			 = lens[i];
 		seg_pos[i]			 = base;
 		states[i]			 = *h;
-		states[i].conv_state = xmalloc(h->conv_total * sizeof(float));
+		states[i].conv_state = xnew(float, h->conv_total);
 		memcpy(states[i].conv_state, h->conv_state, h->conv_total * sizeof(float));
 		views[i]		= c->kv;
 		views[i].hybrid = &states[i];
@@ -1501,7 +1502,7 @@ int32_t context_sample_next(context *c) {
 }
 
 static void sub_token_cb(int layer_idx, int n_layers, int token_progress, int batched, void *ud) {
-	(void)batched;
+	UNUSED(batched);
 	context *c = ud;
 	if (!monitor_active(&c->monitor))
 		return;
@@ -1800,8 +1801,8 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 	context_monitor_send_start(c);
 	bool prof_was_on = c->scratch.prof.enabled;
 
-	int32_t		   n_pos_before = c->kv.n_pos;
-	int			   shifted		= 0;
+	int32_t n_pos_before = c->kv.n_pos;
+	int		shifted		 = 0;
 	for (int i = 0; i < plan->n; i++)
 		shifted += plan->chunks[i].n_rows;
 	c->last_prompt_cached = MAX(c->last_prompt_tokens - (n_tokens - shifted), 0);
@@ -1947,7 +1948,7 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 		goto restore_fail;
 
 	kv_reuse_plan plan;
-	int32_t		  reuse = context_reuse_prefix(c, ids, n, &plan);
+	int32_t		  reuse	  = context_reuse_prefix(c, ids, n, &plan);
 	c->last_prompt_tokens = n;
 	if (c->idle.prefilled) {
 		if (reuse > c->idle.reuse)

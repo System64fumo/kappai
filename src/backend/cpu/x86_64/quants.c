@@ -759,8 +759,8 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	case GGML_TYPE_IQ3_S:
 	case GGML_TYPE_IQ3_S_REPACKED: {
 		static _Thread_local quant_scratch qs = {NULL, 0};
-		if (!qs.q8_buf)
-			tlocal_register((void **)&qs.q8_buf);
+		if (!qs.q8_buf.p)
+			tlocal_register((void **)&qs.q8_buf.p);
 		switch (w_type) {
 		case GGML_TYPE_Q4_0:
 			matmul_q4_q8_f32(w, x, y, n, k, &qs);
@@ -1803,8 +1803,8 @@ MK_X86_ROW_DRIVER(matmul_q5_0_q8_qonly_f32_row, q5_0_block, q8_0_block, 32, mk_x
 void matmul_q5_0_q8_f32(const void *w, const float *restrict x, float *restrict y, int n, int k,
 						quant_scratch *qs) {
 	quant_scratch_ensure(qs, (size_t)(k / 32) * sizeof(q8_0_block));
-	quantize_q8_0(x, (q8_0_block *)qs->q8_buf, k);
-	matmul_q5_0_q8_qonly_f32_row(w, (const q8_0_block *)qs->q8_buf, y, n, k);
+	quantize_q8_0(x, (q8_0_block *)qs->q8_buf.p, k);
+	matmul_q5_0_q8_qonly_f32_row(w, (const q8_0_block *)qs->q8_buf.p, y, n, k);
 }
 
 MK_X86_ROW_DRIVER(matmul_q5_1_q8_qonly_f32_row, q5_1_block, q8_1_block, 32, mk_x86_q5_1_acc)
@@ -1956,8 +1956,8 @@ void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
 void matmul_q5_1_q8_f32(const void *w, const float *restrict x, float *restrict y, int n, int k,
 						quant_scratch *qs) {
 	quant_scratch_ensure(qs, (size_t)(k / 32) * sizeof(q8_1_block));
-	quantize_q8_1(x, qs->q8_buf, k);
-	matmul_q5_1_q8_qonly_f32_row(w, (const q8_1_block *)qs->q8_buf, y, n, k);
+	quantize_q8_1(x, qs->q8_buf.p, k);
+	matmul_q5_1_q8_qonly_f32_row(w, (const q8_1_block *)qs->q8_buf.p, y, n, k);
 }
 
 static inline int32_t dot16_u8_s8(__m128i a, __m128i b) {
@@ -2049,7 +2049,7 @@ static void matmul_q8k_repacked_q8_k_f32_generic(
 	void (*qonly)(const void *, const q8_k_block *, size_t, float *, int, int, int, int)) {
 	int blocks_per_row = k / 256;
 	quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(q8_k_block));
-	q8_k_block *xq = qs->q8_buf;
+	q8_k_block *xq = qs->q8_buf.p;
 	quantize_q8_k(x, xq, k);
 	qonly(w, xq, 0, y, 0, n, k, 1);
 }
@@ -3159,7 +3159,6 @@ static inline void q5k_block_dot(const q5_k_block *b, const q8_k_block *xb, int3
 
 MK_X86_ROW_DRIVER(matmul_q5_k_q8_k_qonly_f32_row, q5_k_block, q8_k_block, 256, mk_x86_q5_k_acc)
 
-#define MATMUL_MR 8
 #define NR 4
 void matmul_q5_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 								size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
@@ -3370,7 +3369,6 @@ void matmul_q5_k_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 	}
 }
 #undef NR
-#undef MATMUL_MR
 
 static inline float x86_dot16_finish(__m256 acc0, __m256 acc1, const float *a, const float *b,
 									 int j, int k) {
@@ -3889,7 +3887,7 @@ void moe_activate_silu(float *restrict act, const float *restrict gate, const fl
 		_mm256_storeu_ps(act + i, _mm256_mul_ps(s, _mm256_mul_ps(_mm256_loadu_ps(up + i), us_v)));
 	}
 	for (; i < n; i++)
-		act[i] = silu(gate[i] * gs) * (up[i] * us);
+		act[i] = num_silu(gate[i] * gs) * (up[i] * us);
 }
 
 void moe_activate_gelu(float *restrict act, const float *restrict gate, const float *restrict up,
@@ -3902,7 +3900,7 @@ void moe_activate_gelu(float *restrict act, const float *restrict gate, const fl
 		_mm256_storeu_ps(act + i, _mm256_mul_ps(s, _mm256_mul_ps(_mm256_loadu_ps(up + i), us_v)));
 	}
 	for (; i < n; i++)
-		act[i] = gelu_tanh(gate[i] * gs) * (up[i] * us);
+		act[i] = num_gelu_tanh(gate[i] * gs) * (up[i] * us);
 }
 
 static void iq_run_rows(const void *w, size_t row_stride, int bpr, size_t block_size,

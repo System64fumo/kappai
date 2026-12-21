@@ -2,6 +2,7 @@
 
 #include "backend/cpu/scalar/numeric.h"
 #include "loader/gguf.h"
+#include "model.h"
 
 #include <math.h>
 
@@ -292,8 +293,7 @@ static void tsg_tensor_free_all(tsg_writer *w) {
 	for (int i = 0; i < w->n_tensors; i++)
 		xfree(w->tensors[i].data);
 	w->n_tensors = 0;
-	xfree(w->body.buf);
-	w->body.buf = NULL;
+	XFREE(w->body.buf);
 	w->body.len = w->body.cap = 0;
 }
 static void tsg_ensure_parent_dirs(const char *path) {
@@ -424,6 +424,55 @@ static void tsg_build_chat_vocab_arrays(char (*storage)[8], const char **toks, i
 		types[id++] = TSG_TOK_NORMAL;
 	}
 }
+static void tsg_model_init(model *m, model_arch arch, int dim, int n_heads, int n_kv_heads,
+						   int head_dim, int n_layers, int intermediate) {
+	memset(m, 0, sizeof(*m));
+	m->arch			= arch;
+	m->arch_info	= arch_lookup(arch);
+	m->dim			= dim;
+	m->n_heads		= n_heads;
+	m->n_kv_heads	= n_kv_heads;
+	m->head_dim		= head_dim;
+	m->n_layers		= n_layers;
+	m->intermediate = intermediate;
+	m->rope_dim		= head_dim;
+	m->layers		= xcalloc((size_t)n_layers, sizeof(layer_weights));
+	for (int i = 0; i < n_layers; i++) {
+		m->layers[i].head_dim	  = head_dim;
+		m->layers[i].n_kv_heads	  = n_kv_heads;
+		m->layers[i].intermediate = intermediate;
+		m->layers[i].rope_dim	  = head_dim;
+		m->layers[i].has_own_v	  = 1;
+	}
+}
+
+static void tsg_model_free(model *m) {
+	xfree(m->layers);
+	xfree(m->layer_dims.is_global_layer);
+	xfree(m->layer_dims.ffn_lengths);
+	xfree(m->layer_dims.n_kv_heads_per_layer);
+	m->layers = NULL;
+}
+
+static float *tsg_spec_add(tsg_writer *w, const model *m, int i, size_t offset, float scale) {
+	model_layer_tensor_desc buf[128];
+	int						n = model_layer_tensor_specs_for_layer(m, i, buf, (int)ARRAY_LEN(buf));
+	const model_layer_tensor_desc *d = NULL;
+	for (int k = 0; k < n; k++) {
+		if (buf[k].offset == offset) {
+			d = &buf[k];
+			break;
+		}
+	}
+	if (!d) {
+		fprintf(stderr, "test_synth_gguf: no layer spec for offset %zu layer %d\n", offset, i);
+		abort();
+	}
+	if (d->ndims == 2)
+		return tsg_add2(w, d->name, d->d0, d->d1, scale);
+	return tsg_add1(w, d->name, d->d0, scale);
+}
+
 void tsg_build_chat_llama(const char *path, const tsg_llama_spec *s) {
 	static char		   storage[TSG_CHAT_VOCAB][8];
 	static const char *toks[TSG_CHAT_VOCAB];
@@ -465,28 +514,22 @@ void tsg_build_chat_llama(const char *path, const tsg_llama_spec *s) {
 		tsg_fill_rand_f32(discard, (size_t)s->dim * (size_t)V, 0.10f);
 		xfree(discard);
 	}
-	int q_out  = s->n_heads * s->head_dim;
-	int kv_out = s->n_kv_heads * s->head_dim;
+	model lm;
+	tsg_model_init(&lm, ARCH_LLAMA, s->dim, s->n_heads, s->n_kv_heads, s->head_dim, s->n_layers,
+				   s->intermediate);
 	for (int i = 0; i < s->n_layers; i++) {
-		snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)q_out, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", i);
-		tsg_add2(&w, nm, (uint64_t)q_out, (uint64_t)s->dim, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->intermediate, (uint64_t)s->dim, 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 	}
+	tsg_model_free(&lm);
+	(void)nm;
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -540,10 +583,36 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 	}
 	xfree(kv_arr);
 
-	int	 V		  = s->vocab;
-	int	 conv_dim = 3 * s->dim;
-	int	 q_out	  = s->n_heads * s->head_dim;
-	int	 kv_out	  = s->n_kv_heads * s->head_dim;
+	model lm;
+	tsg_model_init(&lm, s->n_experts > 0 ? ARCH_LFM2MOE : ARCH_LFM2, s->dim, s->n_heads,
+				   s->n_kv_heads, s->head_dim, s->n_layers, s->intermediate);
+	lm.hybrid.conv_kernel			  = s->conv_kernel;
+	lm.hybrid.conv_dim				  = 3 * s->dim;
+	lm.hybrid.value_dim				  = s->dim;
+	lm.hybrid.inner_size			  = s->dim;
+	lm.hybrid.state_size			  = 1;
+	lm.hybrid.n_key_heads			  = 1;
+	lm.hybrid.n_value_heads			  = 1;
+	lm.hybrid.value_head_dim		  = s->dim;
+	lm.hybrid.key_dim				  = 1;
+	lm.hybrid.full_attention_interval = 1;
+	if (s->n_experts > 0) {
+		lm.moe.n_experts		 = s->n_experts;
+		lm.moe.n_experts_used	 = s->n_experts_used;
+		lm.moe.moe_intermediate	 = s->moe_inter;
+		lm.moe.n_shared_experts	 = 0;
+		lm.moe.first_dense_layer = s->dense_layers;
+	}
+	for (int i = 0; i < s->n_layers; i++) {
+		int decision			  = i >= s->n_layers - s->n_decision_layers;
+		lm.layers[i].is_recurrent = decision ? 0 : (s->is_conv[i] != 0);
+		lm.layers[i].is_moe_layer = lm.arch_info->is_moe && !decision && i >= s->dense_layers;
+		lm.layers[i].intermediate = decision ? 2 * s->intermediate : s->intermediate;
+		lm.layers[i].n_kv_heads	  = decision ? s->n_heads : s->n_kv_heads;
+		lm.layers[i].head_dim	  = s->head_dim;
+	}
+
+	int	 V = s->vocab;
 	char nm[128];
 	tsg_add2(&w, "token_embd.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
 	tsg_add1(&w, "output_norm.weight", (uint64_t)s->dim, -1.0f);
@@ -558,18 +627,13 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 	} else
 		tsg_add2(&w, "output.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
 	for (int i = 0; i < s->n_layers; i++) {
-		snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
 		if (i >= s->n_layers - s->n_decision_layers) {
-			static const char *const norms[] = {"attn_norm", "ffn_norm"};
-			for (size_t j = 0; j < 2; j++) {
-				if (j) {
-					snprintf(nm, sizeof(nm), "blk.%d.%s.weight", i, norms[j]);
-					tsg_add1(&w, nm, s->dim, -1.0f);
-				}
-				snprintf(nm, sizeof(nm), "blk.%d.%s.bias", i, norms[j]);
-				tsg_add1(&w, nm, s->dim, 0.1f);
-			}
+			snprintf(nm, sizeof(nm), "blk.%d.attn_norm.bias", i);
+			tsg_add1(&w, nm, s->dim, 0.1f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.bias", i);
+			tsg_add1(&w, nm, s->dim, 0.1f);
 			const char *names[]	  = {"attn_qkv", "attn_output", "ffn_up", "ffn_down"};
 			int			inputs[]  = {s->dim, s->dim, s->dim, 2 * s->intermediate};
 			int			outputs[] = {3 * s->dim, s->dim, 2 * s->intermediate, s->dim};
@@ -582,33 +646,21 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 			continue;
 		}
 		if (s->is_conv[i]) {
-			snprintf(nm, sizeof(nm), "blk.%d.shortconv.in_proj.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)conv_dim, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.shortconv.conv.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->conv_kernel, (uint64_t)s->dim, 0.20f);
-			snprintf(nm, sizeof(nm), "blk.%d.shortconv.out_proj.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->dim, 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_qkv_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_conv1d_w), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_out_w), 0.08f);
 		} else {
-			snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)q_out, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", i);
-			tsg_add2(&w, nm, (uint64_t)q_out, (uint64_t)s->dim, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight", i);
-			tsg_add1(&w, nm, (uint64_t)s->head_dim, -1.0f);
-			snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight", i);
-			tsg_add1(&w, nm, (uint64_t)s->head_dim, -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_q_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_k_norm_w), -1.0f);
 		}
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
 		if (s->n_experts > 0 && i >= s->dense_layers) {
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->n_experts, 0.30f);
-			snprintf(nm, sizeof(nm), "blk.%d.exp_probs_b.bias", i);
-			tsg_add1(&w, nm, (uint64_t)s->n_experts, 0.10f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_w), 0.30f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_bias), 0.10f);
 			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", i);
 			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
 					 0.06f);
@@ -619,14 +671,12 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 			tsg_add3(&w, nm, (uint64_t)s->moe_inter, (uint64_t)s->dim, (uint64_t)s->n_experts,
 					 0.06f);
 		} else {
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->intermediate, (uint64_t)s->dim, 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 		}
 	}
+	tsg_model_free(&lm);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -658,48 +708,46 @@ void tsg_build_glm_dsa(const char *path, const tsg_dsa_spec *s) {
 	tsg_kv_i32(&w, "glm-dsa.moe_intermediate_size", s->moe_inter);
 	tsg_kv_i32(&w, "glm-dsa.leading_dense_block_count", s->dense_layers);
 
-	int	 V		   = s->vocab;
-	int	 kv_a_rows = s->kv_lora + s->qk_rope;
-	int	 q_b_rows  = s->n_heads * s->qk_head;
-	int	 wo_in	   = s->n_heads * s->v_head;
-	int	 sh_inter  = s->moe_inter;
-	char nm[128];
+	model lm;
+	tsg_model_init(&lm, ARCH_GLM_DSA, s->dim, s->n_heads, s->n_heads, s->head_dim, s->n_layers,
+				   s->intermediate);
+	lm.mla.q_lora			 = s->q_lora;
+	lm.mla.kv_lora			 = s->kv_lora;
+	lm.mla.qk_head			 = s->qk_head;
+	lm.mla.qk_nope			 = s->qk_nope;
+	lm.mla.qk_rope			 = s->qk_rope;
+	lm.mla.v_head			 = s->v_head;
+	lm.moe.n_experts		 = s->n_experts;
+	lm.moe.n_experts_used	 = s->n_experts_used;
+	lm.moe.moe_intermediate	 = s->moe_inter;
+	lm.moe.n_shared_experts	 = 1;
+	lm.moe.first_dense_layer = s->dense_layers;
+	for (int i = 0; i < s->n_layers; i++)
+		lm.layers[i].is_moe_layer = i >= s->dense_layers;
 
+	int	 V = s->vocab;
+	char nm[128];
 	tsg_add2(&w, "token_embd.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
 	tsg_add1(&w, "output_norm.weight", (uint64_t)s->dim, -1.0f);
 	tsg_add2(&w, "output.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
 
 	for (int i = 0; i < s->n_layers; i++) {
-		snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_q_a.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->q_lora, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_q_a_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->q_lora, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_q_b.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->q_lora, (uint64_t)q_b_rows, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_kv_a_mqa.weight", i);
-		tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)kv_a_rows, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_kv_a_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->kv_lora, -1.0f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_k_b.weight", i);
-		tsg_add2(&w, nm, (uint64_t)(s->qk_nope * s->kv_lora), (uint64_t)s->n_heads, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_v_b.weight", i);
-		tsg_add2(&w, nm, (uint64_t)(s->kv_lora * s->v_head), (uint64_t)s->n_heads, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", i);
-		tsg_add2(&w, nm, (uint64_t)wo_in, (uint64_t)s->dim, 0.08f);
-		snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", i);
-		tsg_add1(&w, nm, (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_a_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_a_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_b_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kv_a_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kv_a_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, k_b_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, v_b_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
 
 		if (i >= s->dense_layers) {
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->n_experts, 0.30f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_shexp.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)sh_inter, 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_up_shexp.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)sh_inter, 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", i);
-			tsg_add2(&w, nm, (uint64_t)sh_inter, (uint64_t)s->dim, 0.06f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_w), 0.30f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_gate_w), 0.06f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_up_w), 0.06f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_down_w), 0.06f);
 			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", i);
 			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
 					 0.06f);
@@ -710,14 +758,12 @@ void tsg_build_glm_dsa(const char *path, const tsg_dsa_spec *s) {
 			tsg_add3(&w, nm, (uint64_t)s->moe_inter, (uint64_t)s->dim, (uint64_t)s->n_experts,
 					 0.06f);
 		} else {
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->dim, (uint64_t)s->intermediate, 0.08f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", i);
-			tsg_add2(&w, nm, (uint64_t)s->intermediate, (uint64_t)s->dim, 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 		}
 	}
+	tsg_model_free(&lm);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -819,16 +865,23 @@ void tsg_build_qwen3vl(const char *path, const tsg_arch_spec *s) {
 	tsg_kvp_i32(&w, "qwen3vl", "attention.key_length", s->head_dim);
 	tsg_arch_embeddings(&w, s, 1);
 
-	int q_out  = s->n_heads * s->head_dim;
-	int kv_out = s->n_kv_heads * s->head_dim;
+	model lm;
+	tsg_model_init(&lm, ARCH_QWEN3VL, s->dim, s->n_heads, s->n_kv_heads, s->head_dim, s->n_layers,
+				   s->intermediate);
 	for (int i = 0; i < s->n_layers; i++) {
-		tsg_blk1(&w, i, "attn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_attention(&w, i, s->dim, q_out, kv_out, 1, 1);
-		tsg_blk1(&w, i, "attn_q_norm.weight", (uint64_t)s->head_dim, -1.0f);
-		tsg_blk1(&w, i, "attn_k_norm.weight", (uint64_t)s->head_dim, -1.0f);
-		tsg_blk1(&w, i, "ffn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_q_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_k_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 	}
+	tsg_model_free(&lm);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -853,25 +906,43 @@ void tsg_build_lfm3(const char *path, const tsg_arch_spec *s) {
 	tsg_kvp_i32(&w, "lfm3", "shortconv.l_cache", CONV_KERNEL);
 	tsg_arch_embeddings(&w, s, 1);
 
-	int q_out  = s->n_heads * s->head_dim;
-	int kv_out = s->n_kv_heads * s->head_dim;
+	model lm;
+	tsg_model_init(&lm, ARCH_LFM3, s->dim, s->n_heads, s->n_kv_heads, s->head_dim, s->n_layers,
+				   s->intermediate);
+	lm.hybrid.conv_kernel			  = CONV_KERNEL;
+	lm.hybrid.conv_dim				  = 3 * s->dim;
+	lm.hybrid.value_dim				  = s->dim;
+	lm.hybrid.value_head_dim		  = s->dim;
+	lm.hybrid.n_value_heads			  = 1;
+	lm.hybrid.n_key_heads			  = 1;
+	lm.hybrid.state_size			  = 1;
+	lm.hybrid.inner_size			  = s->dim;
+	lm.hybrid.key_dim				  = 1;
+	lm.hybrid.full_attention_interval = 1;
+	for (int i = 0; i < s->n_layers; i++)
+		lm.layers[i].is_recurrent = kv_arr[i] == 0;
 	for (int i = 0; i < s->n_layers; i++) {
-		tsg_blk1(&w, i, "attn_norm.weight", (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
 		if (kv_arr[i] == 0) {
-			tsg_blk2(&w, i, "shortconv.in_proj.weight", (uint64_t)s->dim, (uint64_t)(3 * s->dim),
-					 0.08f);
-			tsg_blk2(&w, i, "shortconv.conv.weight", CONV_KERNEL, (uint64_t)s->dim, 0.20f);
-			tsg_blk2(&w, i, "shortconv.out_proj.weight", (uint64_t)s->dim, (uint64_t)s->dim, 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_qkv_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_conv1d_w), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_out_w), 0.08f);
 		} else {
-			tsg_blk_attention(&w, i, s->dim, q_out, kv_out, 1, 1);
-			tsg_blk1(&w, i, "attn_q_norm.weight", (uint64_t)s->head_dim, -1.0f);
-			tsg_blk1(&w, i, "attn_k_norm.weight", (uint64_t)s->head_dim, -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_q_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_k_norm_w), -1.0f);
 		}
-		tsg_blk1(&w, i, "post_attention_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk1(&w, i, "ffn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk1(&w, i, "post_ffw_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, post_attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, post_ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 	}
+	tsg_model_free(&lm);
 	xfree(kv_arr);
 
 	if (tsg_finish(&w, path) != 0)
@@ -916,6 +987,39 @@ static void tsg_build_gemma4_impl(const char *path, const tsg_arch_spec *s, int 
 		tsg_kvp_i32(&w, "gemma4", "expert_feed_forward_length", EXPERT_INTER);
 	}
 
+	model lm;
+	tsg_model_init(&lm, moe ? ARCH_GEMMA4_MOE : ARCH_GEMMA4, s->dim, s->n_heads, s->n_kv_heads,
+				   head_global, s->n_layers, s->intermediate);
+	lm.has_per_layer_embeddings			= 1;
+	lm.layer_dims.head_dim_swa			= head_swa;
+	lm.layer_dims.head_dim_global		= head_global;
+	lm.layer_dims.rope_dim_swa			= head_swa;
+	lm.layer_dims.rope_dim_global		= head_global;
+	lm.layer_dims.n_embd_per_layer		= PLE_DIM;
+	lm.layer_dims.n_layer_kv_from_start = s->n_layers - SHARED_KV_LAYERS;
+	lm.layer_dims.is_global_layer		= xnew0(uint8_t, s->n_layers);
+	lm.layer_dims.ffn_lengths			= xnew0(int32_t, s->n_layers);
+	lm.layer_dims.n_kv_heads_per_layer	= xnew0(int32_t, s->n_layers);
+	for (int i = 0; i < s->n_layers; i++) {
+		int global							  = !sliding[i];
+		lm.layer_dims.is_global_layer[i]	  = (uint8_t)global;
+		lm.layer_dims.ffn_lengths[i]		  = s->intermediate;
+		lm.layer_dims.n_kv_heads_per_layer[i] = s->n_kv_heads;
+		lm.layers[i].is_global_layer		  = (uint8_t)global;
+		lm.layers[i].head_dim				  = global ? head_global : head_swa;
+		lm.layers[i].rope_dim				  = lm.layers[i].head_dim;
+		lm.layers[i].is_moe_layer			  = moe ? 1 : 0;
+		lm.layers[i].n_kv_heads				  = s->n_kv_heads;
+		lm.layers[i].has_own_v				  = i < lm.layer_dims.n_layer_kv_from_start && !global;
+	}
+	if (moe) {
+		lm.moe.n_experts		 = N_EXPERTS;
+		lm.moe.n_experts_used	 = N_USED;
+		lm.moe.moe_intermediate	 = EXPERT_INTER;
+		lm.moe.n_shared_experts	 = 0;
+		lm.moe.first_dense_layer = 0;
+	}
+
 	tsg_arch_embeddings(&w, s, 0);
 	tsg_add2(&w, "per_layer_token_embd.weight", (uint64_t)(PLE_DIM * s->n_layers),
 			 (uint64_t)s->vocab, 0.05f);
@@ -925,36 +1029,43 @@ static void tsg_build_gemma4_impl(const char *path, const tsg_arch_spec *s, int 
 
 	for (int i = 0; i < s->n_layers; i++) {
 		int global = !sliding[i];
-		int hd	   = global ? head_global : head_swa;
-		int q_out  = s->n_heads * hd;
-		int kv_out = s->n_kv_heads * hd;
 		int has_kv = i < s->n_layers - SHARED_KV_LAYERS;
 
-		tsg_blk1(&w, i, "attn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_attention(&w, i, s->dim, q_out, kv_out, has_kv, has_kv && !global);
-		tsg_blk1(&w, i, "attn_q_norm.weight", (uint64_t)hd, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
 		if (has_kv)
-			tsg_blk1(&w, i, "attn_k_norm.weight", (uint64_t)hd, -1.0f);
-		tsg_blk1(&w, i, "post_attention_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk1(&w, i, "ffn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk1(&w, i, "post_ffw_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+		if (has_kv && !global)
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_q_norm_w), -1.0f);
+		if (has_kv)
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_k_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, post_attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, post_ffn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 		if (moe) {
-			tsg_blk2(&w, i, "ffn_gate_inp.weight", (uint64_t)s->dim, N_EXPERTS, 0.30f);
-			tsg_blk1(&w, i, "ffn_gate_inp.scale", (uint64_t)s->dim, -1.0f);
-			tsg_blk3(&w, i, "ffn_gate_up_exps.weight", (uint64_t)s->dim, 2 * EXPERT_INTER,
-					 N_EXPERTS, 0.06f);
-			tsg_blk3(&w, i, "ffn_down_exps.weight", EXPERT_INTER, (uint64_t)s->dim, N_EXPERTS,
-					 0.06f);
-			tsg_blk1(&w, i, "pre_ffw_norm_2.weight", (uint64_t)s->dim, -1.0f);
-			tsg_blk1(&w, i, "post_ffw_norm_1.weight", (uint64_t)s->dim, -1.0f);
-			tsg_blk1(&w, i, "post_ffw_norm_2.weight", (uint64_t)s->dim, -1.0f);
+			char nm[128];
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_w), 0.30f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_scale_w), -1.0f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up_exps.weight", i);
+			tsg_add3(&w, nm, (uint64_t)s->dim, 2 * EXPERT_INTER, N_EXPERTS, 0.06f);
+			snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", i);
+			tsg_add3(&w, nm, EXPERT_INTER, (uint64_t)s->dim, N_EXPERTS, 0.06f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_pre_norm_2_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_post_norm_1_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_post_norm_2_w), -1.0f);
 		}
-		tsg_blk1(&w, i, "post_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk2(&w, i, "inp_gate.weight", (uint64_t)s->dim, PLE_DIM, 0.08f);
-		tsg_blk2(&w, i, "proj.weight", PLE_DIM, (uint64_t)s->dim, 0.08f);
-		tsg_blk1(&w, i, "layer_output_scale.weight", 1, 0.05f)[0] = 0.9f;
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ple_post_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ple_inp_gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ple_proj_w), 0.08f);
+		float *scale = tsg_spec_add(&w, &lm, i, offsetof(layer_weights, layer_out_scale_w), 0.05f);
+		scale[0]	 = 0.9f;
 	}
+	tsg_model_free(&lm);
 	xfree(sliding);
 
 	if (tsg_finish(&w, path) != 0)
@@ -994,34 +1105,50 @@ void tsg_build_qwen35(const char *path, const tsg_arch_spec *s) {
 	tsg_kvp_i32(&w, "qwen35", "attention.full_attention_interval", INTERVAL);
 	tsg_arch_embeddings(&w, s, 1);
 
-	int q_out  = s->n_heads * s->head_dim;
-	int kv_out = s->n_kv_heads * s->head_dim;
+	model lm;
+	tsg_model_init(&lm, ARCH_QWEN35, s->dim, s->n_heads, s->n_kv_heads, s->head_dim, s->n_layers,
+				   s->intermediate);
+	lm.hybrid.conv_kernel			  = CONV_KERNEL;
+	lm.hybrid.inner_size			  = inner;
+	lm.hybrid.state_size			  = STATE;
+	lm.hybrid.n_value_heads			  = VALUE_HEADS;
+	lm.hybrid.n_key_heads			  = KEY_HEADS;
+	lm.hybrid.full_attention_interval = INTERVAL;
+	lm.hybrid.key_dim				  = key_dim;
+	lm.hybrid.value_head_dim		  = value_hd;
+	lm.hybrid.value_dim				  = inner;
+	lm.hybrid.conv_dim				  = conv_dim;
+	for (int i = 0; i < s->n_layers; i++)
+		lm.layers[i].is_recurrent = ((i + 1) % INTERVAL) != 0;
 	for (int i = 0; i < s->n_layers; i++) {
 		int recurrent = ((i + 1) % INTERVAL) != 0;
-		tsg_blk1(&w, i, "attn_norm.weight", (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
 		if (recurrent) {
-			tsg_blk2(&w, i, "attn_qkv.weight", (uint64_t)s->dim, (uint64_t)conv_dim, 0.08f);
-			tsg_blk2(&w, i, "attn_gate.weight", (uint64_t)s->dim, (uint64_t)inner, 0.08f);
-			tsg_blk2(&w, i, "ssm_conv1d.weight", CONV_KERNEL, (uint64_t)conv_dim, 0.20f);
-			tsg_blk1(&w, i, "ssm_dt.bias", VALUE_HEADS, 0.10f);
-			float *a = tsg_blk1(&w, i, "ssm_a", VALUE_HEADS, 0.50f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_qkv_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_gate_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_conv1d_w), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_dt_b), 0.10f);
+			float *a = tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_a), 0.50f);
 			for (int h = 0; h < VALUE_HEADS; h++)
 				a[h] = -(0.2f + fabsf(a[h]));
-			tsg_blk2(&w, i, "ssm_beta.weight", (uint64_t)s->dim, VALUE_HEADS, 0.08f);
-			tsg_blk2(&w, i, "ssm_alpha.weight", (uint64_t)s->dim, VALUE_HEADS, 0.08f);
-			tsg_blk1(&w, i, "ssm_norm.weight", (uint64_t)value_hd, -1.0f);
-			tsg_blk2(&w, i, "ssm_out.weight", (uint64_t)inner, (uint64_t)s->dim, 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_beta_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_alpha_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_out_w), 0.08f);
 		} else {
-			tsg_blk2(&w, i, "attn_q.weight", (uint64_t)s->dim, (uint64_t)(2 * q_out), 0.08f);
-			tsg_blk2(&w, i, "attn_k.weight", (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-			tsg_blk2(&w, i, "attn_v.weight", (uint64_t)s->dim, (uint64_t)kv_out, 0.08f);
-			tsg_blk2(&w, i, "attn_output.weight", (uint64_t)q_out, (uint64_t)s->dim, 0.08f);
-			tsg_blk1(&w, i, "attn_q_norm.weight", (uint64_t)s->head_dim, -1.0f);
-			tsg_blk1(&w, i, "attn_k_norm.weight", (uint64_t)s->head_dim, -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_q_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_k_norm_w), -1.0f);
 		}
-		tsg_blk1(&w, i, "post_attention_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, post_attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 	}
+	tsg_model_free(&lm);
 
 	if (tsg_finish(&w, path) != 0)
 		tsg_write_failed(path);
@@ -1075,49 +1202,92 @@ void tsg_build_glm5_next(const char *path, const tsg_arch_spec *s) {
 	tsg_kvp_i32(&w, p, "hyper_connection.sinkhorn_iterations", SINKHORN);
 	tsg_kvp_f32(&w, p, "hyper_connection.epsilon", 1e-6f);
 	tsg_arch_embeddings(&w, s, 1);
+	model lm;
+	tsg_model_init(&lm, ARCH_GLM5_NEXT, s->dim, s->n_heads, s->n_heads, QK_HEAD, s->n_layers,
+				   s->intermediate);
+	lm.mla.q_lora			 = Q_LORA;
+	lm.mla.kv_lora			 = KV_LORA;
+	lm.mla.qk_head			 = QK_HEAD;
+	lm.mla.qk_nope			 = QK_HEAD;
+	lm.mla.qk_rope			 = 0;
+	lm.mla.v_head			 = V_HEAD;
+	lm.kda.head_dim			 = KDA_HEAD;
+	lm.kda.hc_count			 = HC;
+	lm.hybrid.conv_kernel	 = CONV_KERNEL;
+	lm.hybrid.value_dim		 = d_inner;
+	lm.hybrid.value_head_dim = KDA_HEAD;
+	lm.hybrid.n_value_heads	 = s->n_heads;
+	lm.hybrid.n_key_heads	 = s->n_heads;
+	lm.hybrid.conv_dim		 = 3 * d_inner;
+	lm.moe.n_experts		 = N_EXPERTS;
+	lm.moe.n_experts_used	 = N_USED;
+	lm.moe.n_shared_experts	 = 1;
+	lm.moe.moe_intermediate	 = MOE_INTER;
+	lm.moe.first_dense_layer = DENSE_LAYERS;
+	for (int i = 0; i < s->n_layers; i++) {
+		lm.layers[i].is_recurrent = kv_arr[i] == 0;
+		lm.layers[i].is_moe_layer = i >= DENSE_LAYERS;
+		lm.layers[i].head_dim	  = QK_HEAD;
+	}
 
 	for (int i = 0; i < s->n_layers; i++) {
-		tsg_blk1(&w, i, "attn_norm.weight", (uint64_t)s->dim, -1.0f);
-		tsg_blk2(&w, i, "hc_attn_fn.weight", hc_dim, hc_mix, 0.05f);
-		tsg_blk1(&w, i, "hc_attn_base.weight", hc_mix, 0.05f);
-		tsg_blk1(&w, i, "hc_attn_scale.weight", 3, 0.20f);
-		tsg_blk2(&w, i, "hc_ffn_fn.weight", hc_dim, hc_mix, 0.05f);
-		tsg_blk1(&w, i, "hc_ffn_base.weight", hc_mix, 0.05f);
-		tsg_blk1(&w, i, "hc_ffn_scale.weight", 3, 0.20f);
+		char nm[128];
+		(void)nm;
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, attn_norm_w), -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_attn_fn_w), 0.05f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_attn_base_w), 0.05f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_attn_scale_w), 0.20f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_ffn_fn_w), 0.05f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_ffn_base_w), 0.05f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, hc_ffn_scale_w), 0.20f);
 
 		if (kv_arr[i] == 0) {
-			tsg_blk2(&w, i, "attn_q.weight", (uint64_t)s->dim, (uint64_t)d_inner, 0.08f);
-			tsg_blk2(&w, i, "attn_k.weight", (uint64_t)s->dim, (uint64_t)d_inner, 0.08f);
-			tsg_blk2(&w, i, "attn_v.weight", (uint64_t)s->dim, (uint64_t)d_inner, 0.08f);
-			tsg_blk2(&w, i, "attn_output.weight", (uint64_t)d_inner, (uint64_t)s->dim, 0.08f);
-			tsg_blk2(&w, i, "ssm_f_a.weight", (uint64_t)s->dim, KDA_HEAD, 0.08f);
-			tsg_blk2(&w, i, "ssm_f_b.weight", KDA_HEAD, (uint64_t)d_inner, 0.08f);
-			tsg_blk2(&w, i, "ssm_g_a.weight", (uint64_t)s->dim, KDA_HEAD, 0.08f);
-			tsg_blk2(&w, i, "ssm_g_b.weight", KDA_HEAD, (uint64_t)d_inner, 0.08f);
-			tsg_blk2(&w, i, "ssm_beta.weight", (uint64_t)s->dim, (uint64_t)s->n_heads, 0.08f);
-			tsg_blk1(&w, i, "ssm_a", (uint64_t)s->n_heads, 0.20f);
-			tsg_blk1(&w, i, "ssm_dt.bias", (uint64_t)d_inner, 0.10f);
-			tsg_blk1(&w, i, "ssm_norm.weight", KDA_HEAD, -1.0f);
-			tsg_blk2(&w, i, "ssm_conv1d_q.weight", CONV_KERNEL, (uint64_t)d_inner, 0.20f);
-			tsg_blk2(&w, i, "ssm_conv1d_k.weight", CONV_KERNEL, (uint64_t)d_inner, 0.20f);
-			tsg_blk2(&w, i, "ssm_conv1d_v.weight", CONV_KERNEL, (uint64_t)d_inner, 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wq), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wk), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wv), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_f_a_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_f_b_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_g_a_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_g_b_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_beta_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_a), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_dt_b), 0.10f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ssm_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_conv_q_w), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_conv_k_w), 0.20f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kda_conv_v_w), 0.20f);
 		} else {
-			tsg_blk_mla(&w, i, s->dim, s->n_heads, Q_LORA, KV_LORA, QK_HEAD, QK_HEAD, V_HEAD);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_a_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_a_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, q_b_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kv_a_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, kv_a_norm_w), -1.0f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, k_b_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, v_b_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, wo), 0.08f);
 		}
 
-		tsg_blk1(&w, i, "ffn_norm.weight", (uint64_t)s->dim, -1.0f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, ffn_norm_w), -1.0f);
 		if (i < DENSE_LAYERS) {
-			tsg_blk_dense_ffn(&w, i, s->dim, s->intermediate);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
+			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, down_w), 0.08f);
 			continue;
 		}
-		tsg_blk2(&w, i, "ffn_gate_inp.weight", (uint64_t)s->dim, N_EXPERTS, 0.30f);
-		tsg_blk2(&w, i, "ffn_gate_shexp.weight", (uint64_t)s->dim, MOE_INTER, 0.06f);
-		tsg_blk2(&w, i, "ffn_up_shexp.weight", (uint64_t)s->dim, MOE_INTER, 0.06f);
-		tsg_blk2(&w, i, "ffn_down_shexp.weight", MOE_INTER, (uint64_t)s->dim, 0.06f);
-		tsg_blk3(&w, i, "ffn_gate_exps.weight", (uint64_t)s->dim, MOE_INTER, N_EXPERTS, 0.06f);
-		tsg_blk3(&w, i, "ffn_up_exps.weight", (uint64_t)s->dim, MOE_INTER, N_EXPERTS, 0.06f);
-		tsg_blk3(&w, i, "ffn_down_exps.weight", MOE_INTER, (uint64_t)s->dim, N_EXPERTS, 0.06f);
+		char nm2[128];
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_w), 0.30f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_gate_w), 0.06f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_up_w), 0.06f);
+		tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_down_w), 0.06f);
+		snprintf(nm2, sizeof(nm2), "blk.%d.ffn_gate_exps.weight", i);
+		tsg_add3(&w, nm2, (uint64_t)s->dim, MOE_INTER, N_EXPERTS, 0.06f);
+		snprintf(nm2, sizeof(nm2), "blk.%d.ffn_up_exps.weight", i);
+		tsg_add3(&w, nm2, (uint64_t)s->dim, MOE_INTER, N_EXPERTS, 0.06f);
+		snprintf(nm2, sizeof(nm2), "blk.%d.ffn_down_exps.weight", i);
+		tsg_add3(&w, nm2, MOE_INTER, (uint64_t)s->dim, N_EXPERTS, 0.06f);
 	}
+	tsg_model_free(&lm);
 	xfree(kv_arr);
 
 	if (tsg_finish(&w, path) != 0)

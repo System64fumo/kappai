@@ -136,7 +136,7 @@ static void draw(const page_state *st) {
 }
 
 static int validate_models_dir(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	char expanded[TUI_PATH_MAX];
 	return tui_models_dir_check(value, expanded, sizeof(expanded), err, errlen);
 }

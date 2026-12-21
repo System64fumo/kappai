@@ -80,7 +80,7 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 						 const float *freq_factors) {
 	cpu_priv *p = self->priv;
 	if (freq_factors) {
-		status_code err = cpu_rope_one_factored(p, (float *)cpu_ptr(vec), n_heads, head_dim, pos,
+		status_code err = cpu_rope_one_factored(p, cpu_f32(vec), n_heads, head_dim, pos,
 												self->rope_theta, freq_factors, self->rope_neox);
 		if (err)
 			return err;
@@ -88,7 +88,7 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 		int			 half	  = head_dim / 2;
 		const float *rope_cos = rope_cos_base + ((size_t)pos * half);
 		const float *rope_sin = rope_sin_base + ((size_t)pos * half);
-		cpu_rope_one((float *)cpu_ptr(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
+		cpu_rope_one(cpu_f32(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
 	}
 	return OK;
 }
@@ -98,7 +98,7 @@ static void cpu_rope_ext_batch_row(float *v, int n_heads, int half, const float 
 }
 
 void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_rope_ext_batch_job *j	 = ctx;
 	int						half = j->head_dim / 2;
 
@@ -387,10 +387,12 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 							   int sliding_window, int n_kv_heads_active) {
 	cpu_priv *p		   = self->priv;
 	int		  n_active = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
+	if (n_active <= 0)
+		return ERR_INVALID_ARG;
 
 	int			 n_groups = (n_heads + n_active - 1) / n_active;
-	const float *qf		  = (const float *)cpu_ptr(q);
-	float		*outf	  = (float *)cpu_ptr(out);
+	const float *qf		  = cpu_cf32(q);
+	float		*outf	  = cpu_f32(out);
 
 	int hd_stride_elems = head_dim;
 
@@ -588,7 +590,9 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 									 int n_kv_heads_active, int m) {
 	cpu_priv *p		   = self->priv;
 	int		  n_active = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
-	int		  n_groups = (n_heads + n_active - 1) / n_active;
+	if (n_active <= 0)
+		return ERR_INVALID_ARG;
+	int n_groups = (n_heads + n_active - 1) / n_active;
 
 	size_t			  rows = cpu_kv_layer_rows(p, layer, n_ctx);
 	size_t			  base = p->kv_base_pos ? p->kv_base_pos[layer] : 0;
@@ -606,8 +610,8 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 
 	cpu_attn_batch_job job = {.kl_base		  = view.k_base,
 							  .vl_base		  = view.v_base,
-							  .qf			  = (const float *)cpu_ptr(q),
-							  .outf			  = (float *)cpu_ptr(out),
+							  .qf			  = cpu_cf32(q),
+							  .outf			  = cpu_f32(out),
 							  .n_groups		  = n_groups,
 							  .head_dim		  = head_dim,
 							  .hd_stride	  = view.hd_stride,
@@ -647,7 +651,7 @@ status_code cpu_ffn_activate_ex(backend *self, const buffer *gate, const buffer 
 }
 
 void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	float	   **pp = ctx;
 	float		*x	= pp[0];
 	const float *y	= pp[1];
@@ -656,7 +660,7 @@ void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_ffn_act_batch_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *g = j->g + ((size_t)row * j->n);
@@ -664,7 +668,7 @@ void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx) {
 		float		*o = j->o + ((size_t)row * j->n);
 		if (j->activation == 1) {
 			for (int i = 0; i < j->n; i++)
-				o[i] = gelu_tanh(g[i]) * u[i];
+				o[i] = num_gelu_tanh(g[i]) * u[i];
 		} else {
 			for (int i = 0; i < j->n; i++) {
 				float gv = g[i];
@@ -697,7 +701,7 @@ static void cpu_attn_mla_head_compute(const cpu_attn_mla_job *j, int h) {
 }
 
 static void cpu_attn_mla_head_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_attn_mla_job *j = ctx;
 	for (int h = begin; h < end; h++)
 		cpu_attn_mla_head_compute(j, h);
@@ -709,26 +713,24 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
 							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
 							  float scale) {
-	(void)k_b_type;
-	(void)v_b_type;
+	UNUSED(k_b_type);
+	UNUSED(v_b_type);
 	cpu_priv	*p			  = self->priv;
 	int			 total_dim	  = kv_lora + qk_rope;
-	const float *qf			  = (const float *)cpu_ptr(q);
-	float		*outf		  = (float *)cpu_ptr(out);
-	const float *cache		  = (const float *)cpu_ptr(kv_cache);
-	const float *k_b		  = (const float *)cpu_ptr(k_b_w);
-	const float *v_b		  = (const float *)cpu_ptr(v_b_w);
+	const float *qf			  = cpu_cf32(q);
+	float		*outf		  = cpu_f32(out);
+	const float *cache		  = cpu_cf32(kv_cache);
+	const float *k_b		  = cpu_cf32(k_b_w);
+	const float *v_b		  = cpu_cf32(v_b_w);
 	size_t		 layer_stride = (size_t)total_dim * (size_t)n_ctx;
 	const float *layer_c	  = cache + ((size_t)layer * layer_stride);
 
 	int n_pos	  = pos + 1;
 	int half_rope = qk_rope / 2;
 
-	size_t		krot_need = (size_t)n_pos * qk_rope * sizeof(float);
-	status_code grow_st	  = cpu_buf_grow((void **)&p->mla_krot.buf, &p->mla_krot.cap, krot_need, 1);
-	if (grow_st != OK)
-		return grow_st;
-	float *k_pe_rot_all = p->mla_krot.buf;
+	size_t krot_need = (size_t)n_pos * qk_rope * sizeof(float);
+	grow_buf_ensure(&p->mla_krot.buf, krot_need, 1);
+	float *k_pe_rot_all = p->mla_krot.buf.p;
 
 	int cached_n_pos = p->mla_krot.n_pos_cached;
 	int can_incr =
@@ -812,7 +814,7 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 }
 
 void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_rmsnorm_add_batch_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *xr	   = j->x + ((size_t)row * j->n);
@@ -829,7 +831,7 @@ void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_softcap_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_softcap_job *j		 = ctx;
 	float			*x		 = j->x;
 	float			 inv_cap = j->inv_cap;
@@ -839,7 +841,7 @@ void cpu_softcap_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_split_qgate_job *j			  = ctx;
 	int					 q_out		  = j->n_heads * j->head_dim;
 	int					 mixed_stride = 2 * q_out;
@@ -859,19 +861,19 @@ void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_attn_output_gate_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_attn_output_gate_job *j = ctx;
 	int						  n = j->n;
 	for (int row = begin; row < end; row++) {
 		float		*o = j->out + (size_t)row * n;
 		const float *g = j->gate + (size_t)row * n;
 		for (int i = 0; i < n; i++)
-			o[i] *= sigmoidf(g[i]);
+			o[i] *= num_sigmoidf(g[i]);
 	}
 }
 
 void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_partial_rope_qk_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *cosv = j->cos_base + (size_t)(j->pos0 + row) * j->half;
@@ -884,14 +886,14 @@ void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_ffn_down_act_args *a = ctx;
 	const float *restrict g	 = a->g;
 	const float *restrict u	 = a->u;
 	float *restrict o		 = a->o;
 	if (a->activation == 1) {
 		for (int i = begin; i < end; i++)
-			o[i] = gelu_tanh(g[i]) * u[i];
+			o[i] = num_gelu_tanh(g[i]) * u[i];
 	} else {
 		for (int i = begin; i < end; i++) {
 			float gv = g[i];
@@ -920,7 +922,7 @@ static void rmsnorm_inplace(float *x, const float *w, int n, float eps) {
 }
 
 status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
-	(void)self;
+	UNUSED(self);
 	for (int i = 0; i < d->dim; i++) {
 		float acc = 0.0f;
 		for (int h = 0; h < d->n_hc; h++)
@@ -939,7 +941,7 @@ static void causal_conv_silu(float *state, const float *w, float *x, int channel
 }
 
 static void kda_heads(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	kda_job *j = arg;
 	cpu_kda_heads_range(j->state, j->q, j->k, j->v, j->g, j->beta, j->out, j->head_dim, begin, end);
 }
@@ -995,7 +997,7 @@ status_code cpu_kda(backend *self, const kda_host_desc *d) {
 		float *oh = o + (size_t)h * S;
 		rmsnorm_inplace(oh, d->out_norm, S, d->norm_eps);
 		for (int i = 0; i < S; i++)
-			oh[i] *= sigmoidf(g2[h * S + i]);
+			oh[i] *= num_sigmoidf(g2[h * S + i]);
 	}
 	return cpu_matmul_vec(self, &d->wo, o, d->out, dim, D);
 }
@@ -1047,7 +1049,7 @@ status_code cpu_ffn_activate_batch(backend *self, const buffer *gate, const buff
 								   int n, int activation, int m) {
 	cpu_priv			 *p	  = self->priv;
 	cpu_ffn_act_batch_job job = {
-		.g = cpu_ptr(gate), .u = cpu_ptr(up), .o = cpu_ptr(out), .n = n, .activation = activation};
+		.g = cpu_f32(gate), .u = cpu_f32(up), .o = cpu_f32(out), .n = n, .activation = activation};
 	cpu_run_batch(p->pool, m, cpu_ffn_act_batch_chunk, &job);
 	return OK;
 }
@@ -1068,8 +1070,8 @@ status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 
 	float pre[HC_SUPPORTED];
 	for (int h = 0; h < hc; h++) {
-		pre[h]	   = sigmoidf(fmaf(mixes[h], d->scale[0], d->base[h])) + d->eps;
-		d->coef[h] = 2.0f * sigmoidf(fmaf(mixes[hc + h], d->scale[1], d->base[hc + h]));
+		pre[h]	   = num_sigmoidf(fmaf(mixes[h], d->scale[0], d->base[h])) + d->eps;
+		d->coef[h] = 2.0f * num_sigmoidf(fmaf(mixes[hc + h], d->scale[1], d->base[hc + h]));
 	}
 	float *comb = d->coef + hc;
 	for (int j = 0; j < hc * hc; j++)
@@ -1086,7 +1088,7 @@ status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 }
 
 status_code cpu_hc_post(backend *self, const hc_post_host_desc *d) {
-	(void)self;
+	UNUSED(self);
 	const int	 hc	  = d->n_hc;
 	const int	 dim  = d->dim;
 	const float *post = d->coef;

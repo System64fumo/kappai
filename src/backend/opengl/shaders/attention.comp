@@ -144,11 +144,13 @@ void main(void) {
 		int	  tok	= t0 + int(tid);
 		float score = neg_inf;
 		if (tok < t_end) {
-			int pb = int(tid) * LANES;
-			precise float lo = (partial[pb] + partial[pb + 1]) + (partial[pb + 2] + partial[pb + 3]);
-			precise float hi = (partial[pb + 4] + partial[pb + 5]) + (partial[pb + 6] + partial[pb + 7]);
-			precise float s	= lo + hi;
-			score				= s * u_scale;
+			int			  pb = int(tid) * LANES;
+			precise float lo =
+				(partial[pb] + partial[pb + 1]) + (partial[pb + 2] + partial[pb + 3]);
+			precise float hi =
+				(partial[pb + 4] + partial[pb + 5]) + (partial[pb + 6] + partial[pb + 7]);
+			precise float s = lo + hi;
+			score			= s * u_scale;
 		}
 		s_tile[tid] = score;
 		barrier();
@@ -161,12 +163,12 @@ void main(void) {
 		float m_tile = neg_inf;
 		for (int t = 0; t < ATTN_WG / 4; t++)
 			m_tile = max(m_tile, m_part[t]);
-		float m_new = max(m_run, m_tile);
-		precise float sd = score - m_new;
-		e_tile[tid]		 = tok < t_end ? num_exp(sd) : 0.0;
-		precise float ad = m_run - m_new;
+		float		  m_new = max(m_run, m_tile);
+		precise float sd	= score - m_new;
+		e_tile[tid]			= tok < t_end ? num_exp(sd) : 0.0;
+		precise float ad	= m_run - m_new;
 		float		  alpha = (m_new == m_run) ? 1.0 : num_exp(ad);
-		m_run		= m_new;
+		m_run				= m_new;
 		barrier();
 
 		l_part *= alpha;
@@ -183,7 +185,7 @@ void main(void) {
 					int p = slot_pair + j * ATTN_WG;
 					if (p >= pairs)
 						break;
-					vec2 vp	  = v_pair(row, p);
+					vec2 vp	   = v_pair(row, p);
 					o_acc[j].x = num_fma(e, vp.x, o_acc[j].x);
 					o_acc[j].y = num_fma(e, vp.y, o_acc[j].y);
 				}
@@ -192,7 +194,6 @@ void main(void) {
 		}
 		barrier();
 	}
-
 
 	uint pbase	   = (h * uint(u_n_splits) + uint(split)) * uint(head_dim + 2);
 	bool final_out = u_n_splits == 1;

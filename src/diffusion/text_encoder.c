@@ -32,11 +32,11 @@ static status_code encode_one(context *ctx, const text_encoder_spec *spec, const
 	}
 	context_reset(ctx);
 	size_t		dim = (size_t)ctx->m.dim;
-	float	   *all = xmalloc((size_t)total * dim * sizeof(float));
+	float	   *all = xnew(float, (size_t)total *dim);
 	status_code s =
 		compute_hidden_states(&ctx->m, &ctx->kv, &ctx->scratch, ids, total, ctx->flash_attn, all);
 	out->rows	= total - skip;
-	out->hidden = xmalloc((size_t)out->rows * dim * sizeof(float));
+	out->hidden = xnew(float, (size_t)out->rows *dim);
 	memcpy(out->hidden, all + (size_t)skip * dim, (size_t)out->rows * dim * sizeof(float));
 	xfree(all);
 	return s;
@@ -65,7 +65,7 @@ status_code text_encoder_open(const text_encoder_spec *spec, text_encoder **out)
 		xfree(enc);
 		return s;
 	}
-	enc->ids  = xmalloc((size_t)spec->ctx_tokens * sizeof(int32_t));
+	enc->ids  = xnew(int32_t, (size_t)spec->ctx_tokens);
 	enc->skip = tokenizer_encode_with_specials(&enc->ctx.tok, spec->system, 0, enc->ids,
 											   spec->ctx_tokens, NULL);
 	*out	  = enc;

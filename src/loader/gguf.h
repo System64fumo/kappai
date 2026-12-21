@@ -74,6 +74,39 @@ typedef enum {
 
 } ggml_type;
 
+typedef enum {
+	QUANT_ACT_NONE = 0,
+	QUANT_ACT_Q8_0 = 1,
+	QUANT_ACT_Q8_1 = 2,
+	QUANT_ACT_Q8_K = 3,
+} quant_act_class;
+
+typedef void (*quant_repack_fn)(const void *, void *, int, int, int);
+typedef void (*quant_dequant_fn)(const void *, size_t, float *);
+typedef void (*quant_qonly_fn)(const void *, const void *, size_t, float *, int, int, int, int);
+typedef void (*quant_grouped_fn)(int, int, int, void *);
+
+typedef struct {
+	uint32_t		 type;
+	const char		*name;
+	size_t			 block_elems;
+	size_t			 block_bytes;
+	uint32_t		 repacked_type;
+	uint32_t		 base_type;
+	size_t			 rows;
+	size_t			 group_bytes;
+	quant_repack_fn	 repack_fn;
+	quant_act_class	 act_class;
+	uint8_t			 has_min;
+	uint8_t			 is_block32;
+	uint8_t			 bits;
+	quant_dequant_fn dequant_fn;
+	quant_qonly_fn	 qonly_fn;
+	quant_grouped_fn grouped_fn;
+} quant_type_info;
+
+const quant_type_info *quant_type_info_for(uint32_t type);
+
 typedef struct {
 	uint64_t	len;
 	const char *data;

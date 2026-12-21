@@ -10,7 +10,7 @@
 static size_t g_available;
 
 static size_t fake_available(backend *self) {
-	(void)self;
+	UNUSED(self);
 	return g_available;
 }
 

@@ -69,18 +69,18 @@ float wv(uint e) {
 }
 
 float lane_tree(float L[16]) {
-	precise float a0 = L[0] + L[8];
-	precise float a1 = L[1] + L[9];
-	precise float a2 = L[2] + L[10];
-	precise float a3 = L[3] + L[11];
-	precise float a4 = L[4] + L[12];
-	precise float a5 = L[5] + L[13];
-	precise float a6 = L[6] + L[14];
-	precise float a7 = L[7] + L[15];
-	precise float b0 = a0 + a4;
-	precise float b1 = a1 + a5;
-	precise float b2 = a2 + a6;
-	precise float b3 = a3 + a7;
+	precise float a0  = L[0] + L[8];
+	precise float a1  = L[1] + L[9];
+	precise float a2  = L[2] + L[10];
+	precise float a3  = L[3] + L[11];
+	precise float a4  = L[4] + L[12];
+	precise float a5  = L[5] + L[13];
+	precise float a6  = L[6] + L[14];
+	precise float a7  = L[7] + L[15];
+	precise float b0  = a0 + a4;
+	precise float b1  = a1 + a5;
+	precise float b2  = a2 + a6;
+	precise float b3  = a3 + a7;
 	precise float s01 = b0 + b1;
 	precise float s23 = b2 + b3;
 	return s01 + s23;
@@ -117,12 +117,12 @@ void main() {
 		s_q[d] = q[uint(h * u_qk_head + d)];
 	barrier();
 	for (int j = tid; j < half_r; j += 64) {
-		float c = cos_t[uint(u_pos * half_r + j)];
-		float s = sin_t[uint(u_pos * half_r + j)];
-		float a = s_q[nope + 2 * j];
-		float b = s_q[nope + 2 * j + 1];
-		precise float bs = b * s;
-		precise float bc = b * c;
+		float		  c		  = cos_t[uint(u_pos * half_r + j)];
+		float		  s		  = sin_t[uint(u_pos * half_r + j)];
+		float		  a		  = s_q[nope + 2 * j];
+		float		  b		  = s_q[nope + 2 * j + 1];
+		precise float bs	  = b * s;
+		precise float bc	  = b * c;
 		s_q[nope + 2 * j]	  = num_fma(a, c, -bs);
 		s_q[nope + 2 * j + 1] = num_fma(a, s, bc);
 	}
@@ -151,8 +151,8 @@ void main() {
 	float vkq[MAX_PER_THREAD];
 	for (int k = 0; k < MAX_PER_THREAD; k++)
 		vkq[k] = 0.0;
-	float M = uintBitsToFloat(0xFF800000u);
-	float S = 0.0;
+	float M	   = uintBitsToFloat(0xFF800000u);
+	float S	   = 0.0;
 	int	  grp  = tid >> 4;
 	int	  lane = tid & 15;
 
@@ -176,14 +176,14 @@ void main() {
 			s_dot[tid] = lane_tree(L);
 		}
 		barrier();
-		precise float dsum  = s_dot[0] + s_dot[1];
+		precise float dsum	= s_dot[0] + s_dot[1];
 		precise float score = dsum * u_scale;
 		float		  ms	= 1.0;
 		float		  vs	= 1.0;
 		bool		  up	= score > M;
 		if (up) {
-			float		  Mold = M;
-			M				   = score;
+			float Mold		 = M;
+			M				 = score;
 			precise float md = Mold - M;
 			ms				 = num_exp(md);
 		} else {
@@ -220,7 +220,7 @@ void main() {
 					lanev[l] = num_fma(wv(vb_row + uint(d * kl + i)), s_vkq[i], lanev[l]);
 			}
 		}
-		precise float o = lane_tree(lanev);
+		precise float o				 = lane_tree(lanev);
 		out_[uint(h * u_v_head + d)] = o * inv;
 	}
 }

@@ -4,7 +4,7 @@
 #include "recipe.h"
 
 static model_recipe *build_standard_recipe(const model *m) {
-	model_recipe *r = xcalloc(1, sizeof(model_recipe));
+	model_recipe *r = xnew0(model_recipe, 1);
 
 	backend	   *a			 = m->backend;
 	const int	dim			 = m->dim;
@@ -30,7 +30,7 @@ static model_recipe *build_standard_recipe(const model *m) {
 
 	{
 		enum { LLAMA_MAX_OPS = 24 };
-		recipe_op *ops = xcalloc(LLAMA_MAX_OPS, sizeof(recipe_op));
+		recipe_op *ops = xnew0(recipe_op, LLAMA_MAX_OPS);
 		op_emitter e   = op_emitter_make(ops, LLAMA_MAX_OPS, "llama");
 
 		OP_EMIT(&e, mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_ATTN_NORM, eps, STAGE_RMSNORM));

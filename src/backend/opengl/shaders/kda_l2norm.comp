@@ -11,24 +11,23 @@ layout(location = 1) uniform float u_eps;
 
 shared float s_ss[16];
 shared float s_inv;
-float lane_tree16(float L[16]) {
-	precise float a0 = L[0] + L[8];
-	precise float a1 = L[1] + L[9];
-	precise float a2 = L[2] + L[10];
-	precise float a3 = L[3] + L[11];
-	precise float a4 = L[4] + L[12];
-	precise float a5 = L[5] + L[13];
-	precise float a6 = L[6] + L[14];
-	precise float a7 = L[7] + L[15];
-	precise float b0 = a0 + a4;
-	precise float b1 = a1 + a5;
-	precise float b2 = a2 + a6;
-	precise float b3 = a3 + a7;
+float		 lane_tree16(float L[16]) {
+	precise float a0  = L[0] + L[8];
+	precise float a1  = L[1] + L[9];
+	precise float a2  = L[2] + L[10];
+	precise float a3  = L[3] + L[11];
+	precise float a4  = L[4] + L[12];
+	precise float a5  = L[5] + L[13];
+	precise float a6  = L[6] + L[14];
+	precise float a7  = L[7] + L[15];
+	precise float b0  = a0 + a4;
+	precise float b1  = a1 + a5;
+	precise float b2  = a2 + a6;
+	precise float b3  = a3 + a7;
 	precise float s01 = b0 + b1;
 	precise float s23 = b2 + b3;
 	return s01 + s23;
 }
-
 
 void main(void) {
 	int tid	 = int(gl_LocalInvocationID.x);

@@ -244,7 +244,7 @@ static model_recipe *omni_recipe(const model *m) {
 	model_recipe	  *r = xcalloc(1, sizeof(*r));
 	recipe_build_pre_ops(r, m);
 	recipe_build_layers(r, m, 26, "lfm2-d1-omni", omni_append_layer);
-	r->post_ops		= xcalloc(14, sizeof(recipe_op));
+	r->post_ops		= xnew0(recipe_op, 14);
 	op_emitter e	= op_emitter_make(r->post_ops, 14, "lfm2-d1-omni");
 	int		   last = m->n_layers - 1;
 	if (model_layer_backend(m, last) == m->backend) {

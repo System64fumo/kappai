@@ -560,7 +560,7 @@ static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int 
 	if (!weight_buf)
 		return 0;
 
-	float *x = xmalloc((size_t)k * (size_t)m * sizeof(float));
+	float *x = xnew(float, (size_t)k *(size_t)m);
 	for (int t = 0; t < m; t++)
 		fill_random_f32(x + (size_t)t * k, k, 1.0f);
 
@@ -587,7 +587,7 @@ static int bench_mul_gflops(backend *b, const qtype_info *qt, int n, int k, int 
 	for (int i = 0; i < 2; i++)
 		bench_mul_batch_once(b, &w, qt->type, &xb, &yb, n, k, m, reps);
 
-	double *times	= perf_out_dir ? xmalloc((size_t)iters * sizeof(double)) : NULL;
+	double *times	= perf_out_dir ? xnew(double, (size_t)iters) : NULL;
 	double	best_us = 1e300;
 	int		best_i	= 0;
 	for (int i = 0; i < iters; i++) {
@@ -788,7 +788,7 @@ static int bench_matmul_one(backend *b, const char *name, void *ud) {
 }
 
 static int bench_mem_one(backend *b, const char *name, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	if (!b->mem_bandwidth_probe || !backend_has_cap(b, BCAP_MEM_BANDWIDTH)) {
 		printf("\n[%s]  memory bandwidth: not supported by backend\n", name);
 		return 0;
@@ -833,13 +833,13 @@ static void bench_attn_profile(const char *out_dir, const char *device, backend 
 	snprintf(raw_path, sizeof(raw_path), "%s/%s.perf.data", dev_dir, case_name);
 	snprintf(txt_path, sizeof(txt_path), "%s/%s.txt", dev_dir, case_name);
 
-	const int profile_calls = bench_perf_profile_calls(best_us);
-	bool	  started_rec	 = false;
-	bool	  started_stat	 = false;
-	uint64_t  profile_us	 = 0;
-	const char *rec_events	 = NULL;
-	const char *stat_events	 = NULL;
-	FILE *stat_capture		 = NULL;
+	const int		profile_calls = bench_perf_profile_calls(best_us);
+	bool			started_rec	  = false;
+	bool			started_stat  = false;
+	uint64_t		profile_us	  = 0;
+	const char	   *rec_events	  = NULL;
+	const char	   *stat_events	  = NULL;
+	FILE		   *stat_capture  = NULL;
 	bench_perf_proc rec_proc;
 	bench_perf_proc stat_proc;
 	memset(&rec_proc, 0, sizeof(rec_proc));
@@ -893,9 +893,9 @@ static void bench_attn_profile(const char *out_dir, const char *device, backend 
 		xfree(stat_buf);
 		return;
 	}
-	const int	  nt	 = c->pos + 1;
-	const double  flops	 = 4.0 * (double)c->heads * (double)nt * (double)c->head_dim;
-	const double  gflops = best_us > 0 ? flops / best_us / 1e3 : 0.0;
+	const int	 nt		= c->pos + 1;
+	const double flops	= 4.0 * (double)c->heads * (double)nt * (double)c->head_dim;
+	const double gflops = best_us > 0 ? flops / best_us / 1e3 : 0.0;
 	fprintf(fp, "[bench]\n");
 	fprintf(fp, "backend=attention\n");
 	fprintf(fp, "mode=perf_record\n");
@@ -959,7 +959,7 @@ static double bench_attn_once(backend *b, const buffer *q, const buffer *kc, con
 								 c->n_ctx, c->flash, scale, c->kv_heads);
 	if (b->synchronize)
 		b->synchronize(b);
-	(void)s;
+	UNUSED(s);
 	return (double)(time_us() - t0);
 }
 
@@ -969,8 +969,8 @@ typedef struct {
 } attn_bench_ud;
 
 static int bench_attn_one(backend *b, const char *name, void *ud) {
-	const attn_bench_ud *au = ud;
-	int					 iters	 = au->iters;
+	const attn_bench_ud		   *au		 = ud;
+	int							iters	 = au->iters;
 	static const attn_bench_cfg shapes[] = {
 		{8, 4, 64, 256, 127, 0, KV_QUANT_F16},	   {32, 8, 128, 2048, 511, 0, KV_QUANT_F16},
 		{8, 1, 256, 4096, 2047, 0, KV_QUANT_F16},  {16, 4, 64, 1024, 255, 0, KV_QUANT_F16},
@@ -1006,7 +1006,7 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 
 				seed_test_rng(0xA77EULL + ((uint64_t)c.heads * 131) + ((uint64_t)c.head_dim * 17) +
 							  ((uint64_t)c.kv_heads * 7) + (uint64_t)c.pos);
-				float *q = xmalloc((size_t)n * sizeof(float));
+				float *q = xnew(float, (size_t)n);
 				fill_random_f32(q, n, 1.0f);
 
 				kv_desc kvd = {.n_ctx		= c.n_ctx,
@@ -1026,7 +1026,7 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 					xfree(q);
 					continue;
 				}
-				float *kv_one = xmalloc((size_t)nkv * sizeof(float));
+				float *kv_one = xnew(float, (size_t)nkv);
 				for (int t = 0; t < nt; t++) {
 					fill_random_f32(kv_one, nkv, 1.0f);
 					b->buffer_write_f32(b, &ki, kv_one, nkv);
@@ -1041,8 +1041,8 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 
 				for (int i = 0; i < 2; i++)
 					bench_attn_once(b, &qb, &kc, &vc, &ob, &c);
-				double *times = au->perf_out_dir ? xmalloc((size_t)iters * sizeof(double)) : NULL;
-				double  best_us = 1e300;
+				double *times	= au->perf_out_dir ? xnew(double, (size_t)iters) : NULL;
+				double	best_us = 1e300;
 				for (int i = 0; i < iters; i++) {
 					double us = bench_attn_once(b, &qb, &kc, &vc, &ob, &c);
 					if (times)
@@ -1064,8 +1064,8 @@ static int bench_attn_one(backend *b, const char *name, void *ud) {
 				printf("\n");
 				fflush(stdout);
 				if (au->perf_out_dir)
-					bench_attn_profile(au->perf_out_dir, name, b, &c, iters, best_us, times, &qb, &kc,
-									   &vc, &ob);
+					bench_attn_profile(au->perf_out_dir, name, b, &c, iters, best_us, times, &qb,
+									   &kc, &vc, &ob);
 				xfree(times);
 
 				b->buffer_free(b, &kc);
@@ -1094,7 +1094,7 @@ static int bench_dequant_one(backend *b, const char *name, void *ud) {
 		int	   n_elems	= qt->block * 1024;
 		int	   n_blocks = n_elems / qt->block;
 		void  *blocks	= xcalloc((size_t)n_blocks, qt->bytes);
-		float *dst		= xmalloc((size_t)n_elems * sizeof(float));
+		float *dst		= xnew(float, (size_t)n_elems);
 		seed_test_rng(0xDE9ULL + qt->type);
 		fill_random_blocks(blocks, n_blocks, qt->bytes, qt->type);
 		if (b->dequant_row(b, qt->type, blocks, n_elems, dst) != OK) {
@@ -1168,7 +1168,7 @@ static size_t tok_corpus_high_entropy(char *out, size_t need) {
 
 static int bench_tok_corpus(tokenizer *tok, const char *label, const char *corpus, size_t at,
 							int iters) {
-	int32_t *ids = xmalloc((at * 2 + 16) * sizeof(int32_t));
+	int32_t *ids = xnew(int32_t, (at * 2 + 16));
 	int		 n	 = tokenizer_encode_with_specials(tok, corpus, 0, ids, (int)(at * 2 + 16), NULL);
 	if (n <= 0) {
 		fprintf(stderr, "tokenizer bench: encode failed\n");
@@ -1232,10 +1232,10 @@ static int bench_tokenizer(int iters) {
 }
 
 static void bench_noop_token(int32_t id, const char *piece, int pn, void *ud) {
-	(void)id;
-	(void)piece;
-	(void)pn;
-	(void)ud;
+	UNUSED(id);
+	UNUSED(piece);
+	UNUSED(pn);
+	UNUSED(ud);
 }
 
 typedef struct {
@@ -1244,7 +1244,7 @@ typedef struct {
 
 static int bench_e2e_one(backend *b, const char *name, void *ud) {
 	e2e_bench_ud *u = ud;
-	(void)b;
+	UNUSED(b);
 	synth_suite_common_init();
 
 	char device[64];

@@ -387,7 +387,7 @@ static void log_op_homes(backend *b) {
 }
 
 static status_code make_backend(backend_reg_entry *e, int device_index, backend **out) {
-	backend	   *b = xcalloc(1, sizeof(backend));
+	backend	   *b = xnew0(backend, 1);
 	status_code s = e->ctor(b);
 	if (s != OK) {
 		xfree(b);
@@ -471,7 +471,7 @@ static status_code backend_host_template(backend *out) {
 }
 
 static status_code backend_create_host_at(int device_index, backend **out) {
-	backend	   *b = xcalloc(1, sizeof(backend));
+	backend	   *b = xnew0(backend, 1);
 	status_code s = backend_host_template(b);
 	if (s != OK) {
 		xfree(b);

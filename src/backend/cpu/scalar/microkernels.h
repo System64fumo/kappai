@@ -5,7 +5,6 @@
 #include <math.h>
 #include <string.h>
 
-#define MATMUL_MR 8
 #define MATMUL_K_BLOCK 64
 
 static inline float scalar_q4_0_dot(const void *wb, const void *xb, int8_t *scratch, float acc) {

@@ -132,7 +132,7 @@ static void gemma4_append_moe_layer(op_emitter *e, const model *m, int li) {
 }
 
 static model_recipe *build_gemma4_recipe(const model *m) {
-	model_recipe *r = xcalloc(1, sizeof(model_recipe));
+	model_recipe *r = xnew0(model_recipe, 1);
 
 	recipe_build_pre_ops(r, m);
 	recipe_build_layers(r, m, 28, "gemma4", gemma4_append_dense_layer);
@@ -143,7 +143,7 @@ static model_recipe *build_gemma4_recipe(const model *m) {
 RECIPE_REGISTER(gemma4, "gemma4", build_gemma4_recipe)
 
 static model_recipe *build_gemma4_moe_recipe(const model *m) {
-	model_recipe *r = xcalloc(1, sizeof(model_recipe));
+	model_recipe *r = xnew0(model_recipe, 1);
 
 	recipe_build_pre_ops(r, m);
 	recipe_build_layers(r, m, 40, "gemma4_moe", gemma4_append_moe_layer);

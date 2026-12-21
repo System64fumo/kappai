@@ -16,19 +16,18 @@ layout(std430, binding = 2) readonly buffer NormBuf {
 layout(location = 0) uniform int u_head_dim;
 layout(location = 1) uniform float u_eps;
 
-
 void main(void) {
-	uint tid  = gl_LocalInvocationID.x;
-	int	base = int(gl_WorkGroupID.x) * u_head_dim;
-	float hi  = 0.0;
-	float lo  = 0.0;
+	uint  tid  = gl_LocalInvocationID.x;
+	int	  base = int(gl_WorkGroupID.x) * u_head_dim;
+	float hi   = 0.0;
+	float lo   = 0.0;
 	for (int i = int(tid); i < u_head_dim; i += 64)
 		dd_add_square(hi, lo, o[base + i]);
 	float inv = rms_reduce_scale(tid, hi, lo, u_head_dim, u_eps);
 	for (int i = int(tid); i < u_head_dim; i += 64) {
-		float gv		  = gate[base + i];
+		float		  gv = gate[base + i];
 		precise float t1 = o[base + i] * inv;
 		precise float t2 = t1 * norm_w[i];
-		o[base + i]	  = t2 * num_sigmoid(gv);
+		o[base + i]		 = t2 * num_sigmoid(gv);
 	}
 }

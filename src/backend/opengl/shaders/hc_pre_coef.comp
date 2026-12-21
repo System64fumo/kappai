@@ -40,16 +40,18 @@ void main(void) {
 			mx = max(mx, comb[src * hc + d]);
 		for (int d = 0; d < hc; d++)
 			comb[src * hc + d] = num_exp(comb[src * hc + d] - mx);
-		precise float sum = (comb[src * hc] + comb[src * hc + 1]) + (comb[src * hc + 2] + comb[src * hc + 3]);
+		precise float sum =
+			(comb[src * hc] + comb[src * hc + 1]) + (comb[src * hc + 2] + comb[src * hc + 3]);
 		for (int d = 0; d < hc; d++) {
-			precise float q = div_exact(comb[src * hc + d], sum);
+			precise float q	   = div_exact(comb[src * hc + d], sum);
 			comb[src * hc + d] = q + u_eps;
 		}
 	}
 	for (int it = 0; it < u_iters; it++) {
 		if (it > 0) {
 			for (int src = 0; src < hc; src++) {
-				precise float sum = u_eps + ((comb[src * hc] + comb[src * hc + 1]) + (comb[src * hc + 2] + comb[src * hc + 3]));
+				precise float sum = u_eps + ((comb[src * hc] + comb[src * hc + 1]) +
+											 (comb[src * hc + 2] + comb[src * hc + 3]));
 				for (int d = 0; d < hc; d++)
 					comb[src * hc + d] = div_exact(comb[src * hc + d], sum);
 			}

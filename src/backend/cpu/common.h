@@ -85,15 +85,13 @@ const char		   *cpu_arch_name(void);
 
 typedef struct {
 	_Alignas(64) quant_scratch qscratch;
-	float *scores;
-	size_t scores_cap;
+	grow_buf scores;
 } cpu_thread_scratch;
 
 _Static_assert(sizeof(cpu_thread_scratch) % 64 == 0, "thread scratch must not share cache lines");
 
 typedef struct {
-	float		*buf;
-	size_t		 cap;
+	grow_buf	 buf;
 	const float *layer_c_cached;
 	uint16_t	 layer_cached;
 	uint16_t	 total_dim_cached;
@@ -107,14 +105,12 @@ typedef struct {
 	double		 theta_scale;
 	double		 theta_cached;
 	uint16_t	 head_dim_cached;
-	float		*cs;
-	size_t		 cs_cap;
+	grow_buf	 cs;
 	uint32_t	 cs_rows;
 	float		 theta_cs_cached;
 	uint16_t	 head_dim_cs_cached;
 	const float *freq_factors_cached;
-	float		*batch_cs;
-	size_t		 batch_cs_cap;
+	grow_buf	 batch_cs;
 	uint16_t	 batch_head_dim;
 	uint32_t	 batch_pos_start;
 	uint32_t	 batch_rows;
@@ -133,7 +129,7 @@ typedef struct {
 	status_code (*prepare)(tpool *pool, const void *xq, size_t row_stride_blocks, int k, int m,
 						   uint32_t w_type, void **out, size_t *capacity);
 	status_code (*prepare_f32)(tpool *pool, const float *x, int k, int m, uint32_t w_type,
-							 void **out, size_t *capacity);
+							   void **out, size_t *capacity);
 	void (*matmul)(const void *w, const void *packed, float *y, int y_row_stride, int n, int k,
 				   int m, uint32_t w_type, int col_begin);
 } cpu_matmul_packing;
@@ -143,19 +139,14 @@ typedef struct {
 	kv_quant_type			  kv_quant;
 	uint16_t				  kv_n_layers;
 	uint16_t				  n_threads;
-	uint32_t				  bitrev_perm_cap;
 	const cpu_matmul_packing *matmul_packing;
 	tpool_chunk_fn			  shortconv_centered_chunk;
-	void					 *matmul_packed;
-	size_t					  matmul_packed_cap;
-	void					 *matmul_packed_k;
-	size_t					  matmul_packed_k_cap;
+	grow_buf				  matmul_packed;
+	grow_buf				  matmul_packed_k;
 
-	void  *xq8_buf;
-	size_t xq8_buf_cap;
-	float *scores;
-	size_t scores_cap;
-	size_t scores_want;
+	grow_buf xq8_buf;
+	grow_buf scores;
+	size_t	 scores_want;
 
 	size_t *kv_pos_cap;
 	size_t *kv_base_pos;
@@ -163,10 +154,9 @@ typedef struct {
 	size_t *kv_layer_off;
 	size_t	kv_k_bytes;
 
-	float *residual_tmp;
-	size_t residual_tmp_cap;
+	grow_buf residual_tmp;
 
-	uint32_t *bitrev_perm_cache;
+	grow_buf bitrev_perm_cache;
 
 	cpu_mla_krot_cache mla_krot;
 	cpu_rope_cs_cache  rope_cs;
@@ -448,47 +438,24 @@ static inline quant_scratch *cpu_scratch_for_tid(cpu_priv *p, int tid) {
 void feat_add(char *buf, size_t cap, const char *name);
 void detect_features(char *buf, size_t cap);
 
-static inline status_code cpu_buf_grow(void **p, size_t *cap_bytes, size_t need_bytes,
-									   size_t align) {
-	if (*cap_bytes >= need_bytes)
-		return OK;
-	xfree(*p);
-	*p			 = NULL;
-	size_t bytes = align > 1 ? ((need_bytes + align - 1) / align) * align : need_bytes;
-	if (align > 1)
-		*p = aligned_alloc(align, bytes);
-	else
-		*p = xmalloc(bytes);
-	if (!*p) {
-		*cap_bytes = 0;
-		return ERR_OUT_OF_MEMORY;
-	}
-	*cap_bytes = bytes;
-	return OK;
-}
-
 static inline float *cpu_grow_scores(cpu_priv *p, int tid, int need) {
 	cpu_thread_scratch *ts =
 		(p->thread_scratch && tid >= 0 && tid < p->n_threads) ? &p->thread_scratch[tid] : NULL;
-	float **buf;
-	size_t *cap;
-	if (ts) {
+	grow_buf *buf;
+	if (ts)
 		buf = &ts->scores;
-		cap = &ts->scores_cap;
-	} else if (p->thread_scratch && p->n_threads > 0) {
+	else if (p->thread_scratch && p->n_threads > 0)
 		buf = &p->thread_scratch[0].scores;
-		cap = &p->thread_scratch[0].scores_cap;
-	} else {
+	else
 		buf = &p->scores;
-		cap = &p->scores_cap;
+	size_t need_bytes = (size_t)need * sizeof(float);
+	if (buf->cap < need_bytes) {
+		size_t	 want = (size_t)need > p->scores_want ? (size_t)need : p->scores_want;
+		grow_buf g	  = {.p = buf->p};
+		buf->p		  = grow_buf_ensure(&g, want * sizeof(float), 64);
+		buf->cap	  = g.cap;
 	}
-	if (*cap < (size_t)need) {
-		size_t want = (size_t)need > p->scores_want ? (size_t)need : p->scores_want;
-		xfree(*buf);
-		*buf = xmalloc_aligned(want * sizeof(float), 64);
-		*cap = want;
-	}
-	return *buf;
+	return buf->p;
 }
 
 static inline size_t cpu_kv_uniform_rows(const cpu_priv *p, const kv_desc *desc) {
@@ -614,6 +581,18 @@ static inline void *cpu_ptr(const buffer *b) {
 	return (void *)((char *)b->handle + b->offset);
 }
 
+static inline float *cpu_f32(const buffer *b) {
+	return cpu_ptr(b);
+}
+
+static inline const float *cpu_cf32(const buffer *b) {
+	return cpu_ptr(b);
+}
+
+static inline uint8_t *cpu_bytes(const buffer *b) {
+	return cpu_ptr(b);
+}
+
 static inline void cpu_kv_put_q8_0_head(uint8_t *kd, uint8_t *vd, const float *kfh,
 										const float *vfh, int head_dim) {
 	int	  n_blocks = (head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK;
@@ -650,12 +629,13 @@ static inline void cpu_kv_put_f16_head(uint16_t *kd, uint16_t *vd, const float *
 }
 
 static inline uint32_t *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
-	if (p->bitrev_perm_cap == (uint32_t)m_pow2 && p->bitrev_perm_cache)
-		return p->bitrev_perm_cache;
-	xfree(p->bitrev_perm_cache);
-	p->bitrev_perm_cache = xmalloc((size_t)m_pow2 * sizeof(uint32_t));
-	p->bitrev_perm_cap	 = (uint32_t)m_pow2;
-	unsigned bits		 = 0;
+	size_t bytes = (size_t)m_pow2 * sizeof(uint32_t);
+	if (p->bitrev_perm_cache.cap == bytes && p->bitrev_perm_cache.p)
+		return p->bitrev_perm_cache.p;
+	xfree(p->bitrev_perm_cache.p);
+	p->bitrev_perm_cache = (grow_buf){0};
+	uint32_t *perm		 = GROW(p->bitrev_perm_cache, uint32_t, m_pow2);
+	unsigned  bits		 = 0;
 	while ((1u << bits) < (unsigned)m_pow2)
 		bits++;
 	for (int r = 0; r < m_pow2; r++) {
@@ -664,9 +644,9 @@ static inline uint32_t *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
 			rev = (rev << 1) | (tmp & 1u);
 			tmp >>= 1;
 		}
-		p->bitrev_perm_cache[r] = rev;
+		perm[r] = rev;
 	}
-	return p->bitrev_perm_cache;
+	return perm;
 }
 
 void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h);

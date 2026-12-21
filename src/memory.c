@@ -612,7 +612,7 @@ status_code model_ngram_cache_init(model *m) {
 		m->ngram.cache_ready = 1;
 		return OK;
 	}
-	m->ngram.cache_keys = xmalloc((size_t)cap * sizeof(uint32_t));
+	m->ngram.cache_keys = xnew(uint32_t, (size_t)cap);
 	m->ngram.cache_rows = xmalloc((size_t)cap * row_len);
 	if (!m->ngram.cache_keys || !m->ngram.cache_rows) {
 		xfree(m->ngram.cache_keys);

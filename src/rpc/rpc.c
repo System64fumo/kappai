@@ -559,8 +559,7 @@ void rpc_conn_close(rpc_conn *c) {
 	shutdown(c->fd, SHUT_RDWR);
 	close(c->fd);
 	c->fd = -1;
-	xfree(c->out);
-	c->out	   = NULL;
+	XFREE(c->out);
 	c->out_len = c->out_cap = 0;
 	pthread_mutex_destroy(&c->mtx);
 }
@@ -631,8 +630,7 @@ static status_code conn_read_reply_locked(rpc_conn *c, rpc_reply *out) {
 	out->len	= len;
 	out->data	= len ? xmalloc(len) : NULL;
 	if (len && read_all(c->fd, out->data, len) != OK) {
-		xfree(out->data);
-		out->data = NULL;
+		XFREE(out->data);
 		return conn_fail(c);
 	}
 	return OK;
@@ -682,8 +680,7 @@ status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len)
 	*len	 = header[1];
 	*payload = xmalloc(header[1] + 1);
 	if (header[1] && read_all(fd, *payload, header[1]) != OK) {
-		xfree(*payload);
-		*payload = NULL;
+		XFREE(*payload);
 		return ERR_IO;
 	}
 	return OK;

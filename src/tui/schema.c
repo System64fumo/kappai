@@ -174,7 +174,7 @@ static const field_desc NGRAM_FIELDS[] = {
 static const field_desc SAMPLING_FIELDS[] = {
 	S_STR("system", "System prompt", "default system prompt, single line", system, SC_SYSTEM_MAX),
 	S_U64("seed", "Seed", "0/* = random each run", seed),
-	S_FLT("temperature", "Temperature", "0 = greedy", temperature, 0.0, 1000.0),
+	S_FLT("temperature", "Temperature", "0 = greedy", temperature, 0.0, 2.0),
 	S_INT("top_k", "Top-k", "0 = disabled", top_k, 0, INT_MAX),
 	S_FLT("top_p", "Top-p", "1.0 = disabled", top_p, 0.0, 1.0),
 	S_FLT("min_p", "Min-p", "0.0 = disabled", min_p, 0.0, 1.0),
@@ -1064,7 +1064,7 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	a->warmup		  = sc->warmup;
 	a->server_host	  = sc->host[0] ? sc->host : "127.0.0.1";
 	a->server_port	  = sc->server_port;
-	a->server_slots	  = sc->server_slots > 0 ? sc->server_slots : 4;
+	a->server_slots	  = sc->server_slots > 0 ? sc->server_slots : CONFIG_DEFAULT_SERVER_SLOTS;
 	a->server_api_key = sc->api_key[0] ? sc->api_key : NULL;
 	cfg->server_slots = a->server_slots;
 }

@@ -602,7 +602,7 @@ static int fetch_repo(const char *repo, hf_entry *files, int max, hf_repo_info *
 }
 
 static bool header_complete(const unsigned char *buf, size_t len, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	hf_meta probe;
 	hf_meta_init(&probe);
 	return hf_meta_scan(buf, len, &probe) != 1;
@@ -1408,8 +1408,8 @@ void hf_page_run(void) {
 		return;
 	}
 	hf_page *pg = xcalloc(1, sizeof(*pg));
-	pg->models	= xcalloc(HF_SEARCH_LIMIT, sizeof(hf_model));
-	pg->files	= xcalloc(HF_MAX_FILES, sizeof(hf_entry));
+	pg->models	= xnew0(hf_model, HF_SEARCH_LIMIT);
+	pg->files	= xnew0(hf_entry, HF_MAX_FILES);
 	run_search(pg);
 
 	for (;;) {

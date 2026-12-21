@@ -147,7 +147,7 @@ static void coop_lane_leave(const coop_thread_state *st) {
 		return;
 	sched_setaffinity(0, sizeof(st->mask), &st->mask);
 #else
-	(void)st;
+	UNUSED(st);
 #endif
 }
 
@@ -203,9 +203,9 @@ static coop_range *coop_new_range(coop_board *b, int pos_start, int n, int tok_o
 	r->producer	  = producer;
 	r->last		  = false;
 	atomic_init(&r->layers_done, 0);
-	r->stage = xcalloc((size_t)b->n_layers, sizeof(void *));
-	r->left	 = xcalloc((size_t)b->n_layers, sizeof(int));
-	r->state = xcalloc((size_t)b->n_layers, sizeof(void *));
+	r->stage = xnew0(void *, (size_t)b->n_layers);
+	r->left	 = xnew0(int, (size_t)b->n_layers);
+	r->state = xnew0(void *, (size_t)b->n_layers);
 	return r;
 }
 
@@ -283,8 +283,7 @@ static status_code coop_wait_layer(coop_board *b, coop_lane *lane, coop_range *r
 static void coop_consume(coop_board *b, coop_range *r, int layer) {
 	pthread_mutex_lock(&b->mu);
 	if (--r->left[layer] == 0) {
-		xfree(r->stage[layer]);
-		r->stage[layer] = NULL;
+		XFREE(r->stage[layer]);
 	}
 	pthread_mutex_unlock(&b->mu);
 }
@@ -334,8 +333,7 @@ static status_code coop_after(void *ud, int layer) {
 	if (st == OK && g->range > 0) {
 		coop_range *prev = &g->board->ranges[g->range - 1];
 		pthread_mutex_lock(&g->board->mu);
-		xfree(prev->state[layer]);
-		prev->state[layer] = NULL;
+		XFREE(prev->state[layer]);
 		pthread_mutex_unlock(&g->board->mu);
 	}
 	g->lane->export_us += time_us() - export_start;
@@ -516,7 +514,7 @@ static status_code coop_prepare_lanes(coop *k, coop_board *b, int rows) {
 		atomic_store(&lane->flight_layers, 0);
 		if (lane->cursor_cap < b->n_layers) {
 			xfree(lane->cursor);
-			lane->cursor	 = xcalloc((size_t)b->n_layers, sizeof(int));
+			lane->cursor	 = xnew0(int, (size_t)b->n_layers);
 			lane->cursor_cap = b->n_layers;
 		} else {
 			memset(lane->cursor, 0, (size_t)b->n_layers * sizeof(int));
@@ -677,7 +675,7 @@ status_code coop_prefill(coop *k, context *c, const int32_t *tokens, int n, int 
 	pthread_mutex_init(&b.mu, NULL);
 	pthread_cond_init(&b.cv, NULL);
 	atomic_init(&b.failed, OK);
-	b.ranges = xcalloc((size_t)b.cap_ranges, sizeof(coop_range));
+	b.ranges = xnew0(coop_range, (size_t)b.cap_ranges);
 
 	status_code st = coop_stage_gap(&b, &k->lanes[0], gap_start, pos);
 	if (st == OK)

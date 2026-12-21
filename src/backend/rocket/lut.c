@@ -342,7 +342,7 @@ static inline float lut_gate_slope(rkt_lut_kind kind, float g, float x) {
 }
 
 static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	const lut_gather *g = arg;
 	for (int i = begin; i < end; i++) {
 		const lut_block *b	  = &g->blocks[i];
@@ -438,7 +438,7 @@ static void lut_gather_chunk(int begin, int end, int tid, void *arg) {
 }
 
 static void lut_gather_gate_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	const lut_gather *g	   = arg;
 	int				  gelu = g->kind == RKT_LUT_GELU_GATE;
 	for (int i = begin; i < end; i++) {

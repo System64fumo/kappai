@@ -182,7 +182,7 @@ void progress_start_quiet(progress *p, const char *label, uint64_t total) {
 }
 
 void progress_set_sink(progress *p, void (*sink)(uint64_t, uint64_t, void *), void *ud) {
-	p->sink	  = sink;
+	p->sink	   = sink;
 	p->sink_ud = ud;
 }
 

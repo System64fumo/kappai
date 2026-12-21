@@ -53,9 +53,9 @@ recipe_op mk_copy_k_to_v(uint8_t k_slot, uint8_t v_slot) {
 
 void recipe_build_layers(model_recipe *r, const model *m, int cap, const char *arch_name,
 						 void (*append_layer)(op_emitter *, const model *, int)) {
-	r->layer.ops		   = xcalloc((size_t)cap, sizeof(recipe_op));
+	r->layer.ops		   = xnew0(recipe_op, (size_t)cap);
 	r->layer.n_ops		   = cap;
-	r->per_layer_ops	   = xcalloc((size_t)m->n_layers * cap, sizeof(recipe_op));
+	r->per_layer_ops	   = xnew0(recipe_op, (size_t)m->n_layers * cap);
 	int		   max_ops	   = 0;
 	int		   first_count = 0;
 	recipe_op *first_row   = NULL;
@@ -483,7 +483,7 @@ void recipe_build_pre_ops(model_recipe *r, const model *m) {
 		n++;
 	if (m->has_per_layer_embeddings || m->ngram.n_heads > 0)
 		n++;
-	recipe_op *ops = xcalloc((size_t)n, sizeof(recipe_op));
+	recipe_op *ops = xnew0(recipe_op, (size_t)n);
 	int		   i   = 0;
 
 	ops[i++] = mk_embd_lookup();
@@ -501,7 +501,7 @@ void recipe_build_post_ops(model_recipe *r, const model *m) {
 	const int	dim = m->dim;
 	const float eps = m->norm_eps;
 	int			cap = 5;
-	recipe_op  *ops = xcalloc(cap, sizeof(recipe_op));
+	recipe_op  *ops = xnew0(recipe_op, cap);
 	int			i	= 0;
 
 	ops[i++] = mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_OUTPUT_NORM, eps, STAGE_LOGITS_NORM);

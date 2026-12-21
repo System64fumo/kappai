@@ -37,7 +37,7 @@ static const graph_pass OPTIMIZE_PASSES[] = {
 enum { N_PASSES = ARRAY_LEN(OPTIMIZE_PASSES) };
 
 static void graph_compact(cg_graph *g) {
-	int *remap = xmalloc((size_t)g->n_nodes * sizeof(int));
+	int *remap = xnew(int, (size_t)g->n_nodes);
 	int	 kept  = 0;
 	int	 begin[CG_SECTION_COUNT + 1];
 	for (int s = 0; s < CG_SECTION_COUNT; s++) {
@@ -67,7 +67,7 @@ static void graph_compact(cg_graph *g) {
 
 static int graph_remove_dead_nodes(cg_graph *g) {
 	uint8_t *live  = xcalloc((size_t)g->n_nodes, 1);
-	int		*stack = xmalloc((size_t)g->n_nodes * sizeof(int));
+	int		*stack = xnew(int, (size_t)g->n_nodes);
 	int		 top   = 0;
 
 	for (int v = 0; v < g->n_values; v++)
@@ -220,7 +220,7 @@ static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesc
 	memset(pi, 0, sizeof(*pi));
 	pi->g = g;
 	if (want_coalesced) {
-		pi->coalesced = xcalloc((size_t)g->n_nodes + 1, sizeof(uint8_t));
+		pi->coalesced = xnew0(uint8_t, (size_t)g->n_nodes + 1);
 		for (int i = 0; i < g->n_nodes; i++) {
 			const cg_node *head = &g->nodes[i];
 			if (head->kind != OP_MATMUL || head->coalesce_run_len <= 1)
@@ -234,7 +234,7 @@ static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesc
 	}
 	if (want_writes) {
 		size_t count	 = ((size_t)g->n_nodes + 1) * RECIPE_SLOT_MAX;
-		pi->write_prefix = xcalloc(count, sizeof(int));
+		pi->write_prefix = xnew0(int, count);
 		for (int i = 0; i < g->n_nodes; i++) {
 			int *cur  = &pi->write_prefix[(size_t)(i + 1) * RECIPE_SLOT_MAX];
 			int *prev = &pi->write_prefix[(size_t)i * RECIPE_SLOT_MAX];
@@ -245,7 +245,7 @@ static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesc
 	}
 	if (want_touch) {
 		size_t count   = (size_t)g->n_nodes * RECIPE_SLOT_MAX;
-		pi->prev_touch = xmalloc(count * sizeof(int));
+		pi->prev_touch = xnew(int, count);
 		int last[RECIPE_SLOT_MAX];
 		for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
 			last[slot] = -1;
@@ -325,7 +325,7 @@ int graph_fuse_matmul_residual(cg_graph *g, const cg_pass_ctx *ctx) {
 }
 
 int graph_refine_matmul_stages(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++) {
 		cg_node *n = &g->nodes[i];
@@ -411,7 +411,7 @@ int graph_fuse_output_scale(cg_graph *g, const cg_pass_ctx *ctx) {
 }
 
 int graph_eliminate_redundant(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	pass_index pi;
 	pass_index_build(&pi, g, 0, 1, 0);
 	int changed = 0;
@@ -533,7 +533,7 @@ static int try_fuse_rmsnorm_matmul(cg_graph *g, const pass_index *pi, const cg_p
 }
 
 int graph_fuse_add_scale(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i + 1 < g->n_nodes; i++) {
 		cg_node *add   = &g->nodes[i];
@@ -755,7 +755,7 @@ static uint8_t node_in_slot(const cg_graph *g, const cg_node *n, int index) {
 }
 
 int graph_fuse_matmul_residual_norm(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i + 1 < g->n_nodes; i++) {
 		cg_node *mm	  = &g->nodes[i];

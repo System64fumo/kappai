@@ -60,8 +60,7 @@ struct batch_scratch {
 	uint8_t own[RECIPE_SLOT_MAX];
 	uint8_t logits_slot;
 
-	char	 *moe_pack;
-	size_t	  moe_pack_cap;
+	grow_buf  moe_pack;
 	float_buf copy_tmp;
 	float_buf op_scratch;
 
@@ -74,30 +73,25 @@ struct batch_scratch {
 	int				  bound_bucket;
 	mem_layout_cache  layouts;
 
-	int	  *moe_router_ids;
-	float *moe_router_w;
-	int	  *moe_union_ids;
-	int	   moe_n_union;
+	grow_buf moe_router_ids;
+	grow_buf moe_router_w;
+	grow_buf moe_union_ids;
+	int		 moe_n_union;
 
-	int *moe_union_rows;
-	int *moe_union_kidx;
-	int *moe_union_offsets;
-	int *moe_union_cursor;
-	int *moe_union_count;
+	grow_buf moe_union_rows;
+	grow_buf moe_union_kidx;
+	grow_buf moe_union_offsets;
+	grow_buf moe_union_cursor;
+	grow_buf moe_union_count;
 
-	int *moe_expert_union_idx;
-	int *moe_expert_seen_gen;
-	int	 moe_expert_gen;
-	int	 moe_expert_alloc;
+	grow_buf moe_expert_union_idx;
+	grow_buf moe_expert_seen_gen;
+	int		 moe_expert_gen;
 
-	int *moe_union_order;
-	int	 moe_union_order_cap;
-	int *moe_union_sorted_ids;
-	int	 moe_union_sorted_ids_cap;
+	grow_buf moe_union_order;
+	grow_buf moe_union_sorted_ids;
 
-	moe_order_pair *moe_order_pairs;
-	int				moe_order_pairs_cap;
-	int				moe_rowslots_cap;
+	grow_buf moe_order_pairs;
 
 	float_buf moe_expert_out;
 	float_buf moe_out;
@@ -119,12 +113,10 @@ struct batch_scratch {
 	float_buf moe_fact_out;
 	float_buf moe_zeros;
 
-	moe_expert_slot *moe_per_token_slots;
-	int				 moe_per_token_slots_cap;
+	grow_buf moe_per_token_slots;
 
-	moe_expert_slot *moe_union_slots;
-	int				 moe_union_slots_cap;
-	int				 moe_union_pending_n;
+	grow_buf moe_union_slots;
+	int		 moe_union_pending_n;
 
 	const int32_t *tokens;
 

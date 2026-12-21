@@ -229,9 +229,9 @@ cg_graph *graph_build_variant(const model_recipe *r, int variant) {
 	int max_nodes = count_ops(r->pre_ops, r->n_pre_ops) + count_ops(layer_ops, r->layer.n_ops) +
 					count_ops(r->post_ops, r->n_post_ops);
 
-	cg_graph *g = xcalloc(1, sizeof(cg_graph));
-	g->nodes	= xcalloc((size_t)max_nodes + 1, sizeof(cg_node));
-	g->values	= xcalloc((size_t)max_nodes * 2 * OP_TOUCH_MAX + 1, sizeof(cg_value));
+	cg_graph *g = xnew0(cg_graph, 1);
+	g->nodes	= xnew0(cg_node, (size_t)max_nodes + 1);
+	g->values	= xnew0(cg_value, (size_t)max_nodes * 2 * OP_TOUCH_MAX + 1);
 
 	builder b = {.g = g};
 	for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
@@ -273,7 +273,7 @@ void graph_free(cg_graph *g) {
 void graph_index_consumers(cg_graph *g) {
 	xfree(g->consumer_begin);
 	xfree(g->consumers);
-	g->consumer_begin = xcalloc((size_t)g->n_values + 2, sizeof(int));
+	g->consumer_begin = xnew0(int, (size_t)g->n_values + 2);
 	for (int i = 0; i < g->n_nodes; i++)
 		for (int j = 0; j < g->nodes[i].n_in; j++)
 			g->consumer_begin[g->nodes[i].in[j] + 1]++;
@@ -383,7 +383,7 @@ static int range_overlaps(const cg_range *a, const cg_range *b) {
 }
 
 cg_range *graph_value_ranges(const cg_graph *g) {
-	cg_range *ranges	  = xmalloc((size_t)(g->n_values + 1) * sizeof(cg_range));
+	cg_range *ranges	  = xnew(cg_range, (size_t)(g->n_values + 1));
 	int		  layer_begin = g->section_begin[CG_SECTION_LAYER];
 	int		  post_begin  = g->section_begin[CG_SECTION_POST];
 	for (int v = 0; v < g->n_values; v++)
@@ -415,8 +415,8 @@ cg_range *graph_value_ranges(const cg_graph *g) {
 
 int graph_peak_live_buffers(const cg_graph *g) {
 	cg_range *ranges = graph_value_ranges(g);
-	int		 *root	 = xmalloc((size_t)(g->n_values + 1) * sizeof(int));
-	cg_range *groups = xmalloc((size_t)(g->n_values + 1) * sizeof(cg_range));
+	int		 *root	 = xnew(int, (size_t)(g->n_values + 1));
+	cg_range *groups = xnew(cg_range, (size_t)(g->n_values + 1));
 	for (int v = 0; v < g->n_values; v++) {
 		int parent =
 			g->values[v].alias_of != CG_NONE ? g->values[v].alias_of : g->values[v].view_of;
@@ -554,7 +554,7 @@ static void resolve_layer_weights(cg_set *s, const struct model *m, int count) {
 		if (layer_node_count(s->graphs[g]) > s->weight_stride)
 			s->weight_stride = layer_node_count(s->graphs[g]);
 	s->layer_weights =
-		xcalloc((size_t)count * (size_t)(s->weight_stride + 1), sizeof(weight_ref *));
+		(const weight_ref **)xnew0(weight_ref *, (size_t)count * (size_t)(s->weight_stride + 1));
 	for (int li = 0; li < count; li++) {
 		const cg_graph *g = s->graphs[s->layer_graph[li]];
 		for (int i = 0; i < layer_node_count(g); i++)
@@ -578,7 +578,7 @@ backend *graph_set_backend(const cg_set *s, int layer) {
 }
 
 static void resolve_layer_backends(cg_set *s, const struct model *m, int count) {
-	s->layer_backend = xcalloc((size_t)count, sizeof(backend *));
+	s->layer_backend = xnew0(backend *, (size_t)count);
 	for (int li = 0; li < count; li++)
 		s->layer_backend[li] = model_layer_backend(m, li);
 }
@@ -607,10 +607,10 @@ static void resolve_node(cg_set *s, const struct model *m, backend *be, const cg
 }
 
 static void resolve_impls(cg_set *s, const struct model *m, int count) {
-	s->layer_impl = xcalloc((size_t)count * (size_t)(s->weight_stride + 1), sizeof(uint8_t));
-	int		 *cache_graph = xmalloc((size_t)count * sizeof(int));
-	backend **cache_be	  = xmalloc((size_t)count * sizeof(backend *));
-	int		 *cache_layer = xmalloc((size_t)count * sizeof(int));
+	s->layer_impl		  = xnew0(uint8_t, (size_t)count *(size_t)(s->weight_stride + 1));
+	int		 *cache_graph = xnew(int, (size_t)count);
+	backend **cache_be	  = xnew(backend *, (size_t)count);
+	int		 *cache_layer = xnew(int, (size_t)count);
 	int		  n_cache	  = 0;
 	for (int li = 0; li < count; li++) {
 		int		 graph = s->layer_graph[li];
@@ -658,8 +658,8 @@ uint8_t graph_set_impl(const cg_set *s, int layer, int node) {
 }
 
 static int lower_outer_sections(cg_set *s, const model_recipe *r) {
-	s->pre_ops	= xcalloc((size_t)r->n_pre_ops + 1, sizeof(recipe_op));
-	s->post_ops = xcalloc((size_t)r->n_post_ops + 1, sizeof(recipe_op));
+	s->pre_ops	= xnew0(recipe_op, (size_t)r->n_pre_ops + 1);
+	s->post_ops = xnew0(recipe_op, (size_t)r->n_post_ops + 1);
 	if (graph_lower_section(s->graphs[0], CG_SECTION_PRE, r->pre_ops, r->n_pre_ops, s->pre_ops) ==
 		CG_NONE)
 		return CG_NONE;
@@ -670,7 +670,7 @@ static int lower_outer_sections(cg_set *s, const model_recipe *r) {
 static int lower_layers(cg_set *s, const model_recipe *r) {
 	int n		   = r->layer.n_ops;
 	s->n_layer_ops = n;
-	s->layer_ops   = xcalloc((size_t)s->n_graphs * (size_t)n + 1, sizeof(recipe_op));
+	s->layer_ops   = xnew0(recipe_op, (size_t)s->n_graphs * (size_t)n + 1);
 	for (int g = 0; g < s->n_graphs; g++)
 		if (graph_lower_section(s->graphs[g], CG_SECTION_LAYER,
 								recipe_layer_ops(r, s->first_layer[g]), n,
@@ -735,11 +735,11 @@ cg_set *graph_set_build_raw(const model_recipe *r, const struct model *m, int n_
 	if (!r)
 		return NULL;
 	int		count  = n_layers > 0 ? n_layers : 1;
-	cg_set *s	   = xcalloc(1, sizeof(cg_set));
+	cg_set *s	   = xnew0(cg_set, 1);
 	s->n_layers	   = n_layers;
-	s->graphs	   = xcalloc((size_t)count, sizeof(cg_graph *));
-	s->first_layer = xcalloc((size_t)count, sizeof(int));
-	s->layer_graph = xcalloc((size_t)count, sizeof(int));
+	s->graphs	   = xnew0(cg_graph *, (size_t)count);
+	s->first_layer = xnew0(int, (size_t)count);
+	s->layer_graph = xnew0(int, (size_t)count);
 	for (int li = 0; li < count; li++) {
 		int g = find_equal_graph(s, r, m, li);
 		if (g == CG_NONE) {
@@ -848,7 +848,7 @@ void graph_set_dump(const cg_set *s, FILE *out, int dot) {
 
 cg_builder *cg_builder_new(void) {
 	cg_builder *g = xcalloc(1, sizeof(*g));
-	g->g		  = xcalloc(1, sizeof(cg_graph));
+	g->g		  = xnew0(cg_graph, 1);
 	for (int s = 0; s <= CG_SECTION_COUNT; s++)
 		g->g->section_begin[s] = CG_NONE;
 	g->g->section_begin[CG_SECTION_PRE] = 0;

@@ -199,8 +199,7 @@ void chat_template_clear_messages(chat_template_state *cts) {
 		if (cts->messages[i].jinja_cache)
 			jinja_value_free_persistent(cts->messages[i].jinja_cache);
 	}
-	xfree(cts->messages);
-	cts->messages	  = NULL;
+	XFREE(cts->messages);
 	cts->n_messages	  = 0;
 	cts->cap_messages = 0;
 	xfree(cts->last_render);
@@ -228,10 +227,8 @@ void chat_template_set_tools(chat_template_state *cts, json_object *tools,
 		json_object_put(cts->tools);
 		cts->tools = NULL;
 	}
-	xfree(cts->tool_choice);
-	cts->tool_choice = NULL;
-	xfree(cts->static_prefix_system);
-	cts->static_prefix_system = NULL;
+	XFREE(cts->tool_choice);
+	XFREE(cts->static_prefix_system);
 	if (new_choice) {
 		cts->tools		 = json_object_get(tools);
 		cts->tool_choice = xstrdup(new_choice);

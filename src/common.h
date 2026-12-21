@@ -22,6 +22,14 @@
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 
+static inline float clampf(float v, float lo, float hi) {
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline int clampi(int64_t v, int64_t lo, int64_t hi) {
+	return (int)(v < lo ? lo : (v > hi ? hi : v));
+}
+
 #define FNV1A_OFFSET_BASIS 0xcbf29ce484222325ULL
 
 #define WEIGHT_COPY_CHUNK_BYTES ((size_t)(8 << 20))
@@ -59,6 +67,16 @@ void *xmalloc_huge(size_t n);
 void *xcalloc(size_t n, size_t sz);
 void *xrealloc(void *p, size_t n);
 void  xfree(void *p);
+void *xmalloc_array(size_t n, size_t elem);
+
+#define XFREE(p)                                                                                   \
+	do {                                                                                           \
+		xfree(p);                                                                                  \
+		(p) = NULL;                                                                                \
+	} while (0)
+#define xnew(T, n) ((T *)xmalloc_array((size_t)(n), sizeof(T)))
+#define xnew0(T, n) ((T *)xcalloc((size_t)(n), sizeof(T)))
+#define UNUSED(...) (void)(__VA_ARGS__)
 
 typedef enum {
 	MEM_ALLOC_OTHER = 0,
@@ -167,9 +185,17 @@ bool	 kv_line_parse(const char *line, str_span *key, str_span *val);
 size_t	 marker_tail_len(const char *s, size_t len, const char *marker);
 
 typedef struct {
+	void  *p;
+	size_t cap;
+} grow_buf;
+
+typedef struct {
 	float *p;
 	size_t cap;
 } float_buf;
+
+void *grow_buf_ensure(grow_buf *b, size_t bytes, size_t align);
+#define GROW(b, T, n) ((T *)grow_buf_ensure(&(b), (size_t)(n) * sizeof(T), 0))
 
 float *float_buf_ensure_nocopy(float_buf *b, size_t need, size_t align);
 float *float_buf_ensure(float_buf *b, size_t need);
@@ -285,24 +311,22 @@ static inline uint64_t fnv1a_update_str(uint64_t h, const char *s) {
 	return s ? fnv1a_update(h, s, strlen(s)) : h;
 }
 
-static inline void *arr_grow(void *items, size_t new_cap, size_t elem_size) {
-	return xrealloc(items, new_cap * elem_size);
-}
-
 #define arr_reserve(items, n, cap_p, es)                                                           \
 	do {                                                                                           \
 		if ((size_t)(n) == (size_t)*(cap_p)) {                                                     \
-			size_t _arr_new_cap = (size_t)*(cap_p) ? (size_t)*(cap_p) * 2 : 8;                     \
-			*(items)			= arr_grow(*(items), _arr_new_cap, (es));                          \
-			*(cap_p)			= _arr_new_cap;                                                    \
+			size_t	 _arr_new_cap = (size_t)*(cap_p) ? (size_t)*(cap_p) * 2 : 8;                   \
+			grow_buf _arr_gb	  = {.p = *(items), .cap = (size_t)*(cap_p) * (es)};               \
+			*(items)			  = grow_buf_ensure(&_arr_gb, _arr_new_cap * (es), 0);             \
+			*(cap_p)			  = _arr_new_cap;                                                  \
 		}                                                                                          \
 	} while (0)
 
 #define arr_ensure(items, need, cap_p, es)                                                         \
 	do {                                                                                           \
 		if ((size_t)*(cap_p) < (size_t)(need)) {                                                   \
-			*(items) = arr_grow(*(items), (size_t)(need), (es));                                   \
-			*(cap_p) = (need);                                                                     \
+			grow_buf _arr_gb = {.p = *(items), .cap = (size_t)*(cap_p) * (es)};                    \
+			*(items)		 = grow_buf_ensure(&_arr_gb, (size_t)(need) * (es), 0);                \
+			*(cap_p)		 = (need);                                                             \
 		}                                                                                          \
 	} while (0)
 

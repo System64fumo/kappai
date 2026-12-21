@@ -32,7 +32,7 @@ static int monitor_socket_prepare(int fd) {
 	if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
 		return -1;
 #else
-	(void)fd;
+	UNUSED(fd);
 #endif
 #if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
 	int enabled = 1;

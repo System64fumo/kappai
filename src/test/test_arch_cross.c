@@ -211,13 +211,13 @@ static status_code capture_after(void *ud, int layer) {
 		be->synchronize(be);
 	size_t dim	 = (size_t)c->m->dim;
 	size_t n	 = (size_t)c->chunk_tokens * dim;
-	float *chunk = xmalloc(n * sizeof(float));
+	float *chunk = xnew(float, n);
 	if (be->buffer_read_f32(be, &c->s->bs->pair[RECIPE_SLOT_X].b, chunk, (int)n) != OK) {
 		xfree(chunk);
 		return OK;
 	}
 	if (!c->hid[layer])
-		c->hid[layer] = xcalloc((size_t)c->total_tokens * dim, sizeof(float));
+		c->hid[layer] = xnew0(float, (size_t)c->total_tokens *dim);
 	memcpy(c->hid[layer] + ((size_t)c->chunk_offset * dim), chunk, n * sizeof(float));
 	xfree(chunk);
 	return OK;
@@ -298,7 +298,7 @@ static void cross_trace_add(cross_trace *t, const exec_ctx *ctx, int op_index, s
 		n = (int)out_elems;
 	if (n <= 0)
 		return;
-	float *data = xmalloc((size_t)n * sizeof(float));
+	float *data = xnew(float, (size_t)n);
 	if (be->buffer_read_f32(be, b, data, n) != OK) {
 		xfree(data);
 		return;
@@ -315,15 +315,14 @@ static void cross_trace_add(cross_trace *t, const exec_ctx *ctx, int op_index, s
 				if (in_n > cap)
 					in_n = cap;
 			}
-			in_data		 = xmalloc((size_t)in_n * sizeof(float));
+			in_data		 = xnew(float, (size_t)in_n);
 			backend *ibe = ib->owner ? ib->owner : ctx->layer_be;
 			if (ibe && ibe->buffer_read_f32) {
 				if (ibe->synchronize)
 					ibe->synchronize(ibe);
 				if (ibe->buffer_read_f32(ibe, ib, in_data, in_n) != OK) {
-					xfree(in_data);
-					in_data = NULL;
-					in_n	= 0;
+					XFREE(in_data);
+					in_n = 0;
 				}
 			}
 		}
@@ -445,7 +444,7 @@ static status_code cross_side_init(cross_side *c, const char *path, backend *be,
 	if (kvcache_init(&c->kv, &c->m, n_ctx, KV_QUANT_F16) != OK)
 		return ERR_OUT_OF_MEMORY;
 	c->n_layers = c->m.n_layers;
-	c->hid		= xcalloc((size_t)c->n_layers, sizeof(float *));
+	c->hid		= xnew0(float *, (size_t)c->n_layers);
 	return compute_scratch_ensure(&c->s, &c->m, n_ctx);
 }
 
@@ -666,12 +665,12 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	int vocab		= r.m.vocab_size;
 	int dim			= r.m.dim;
 	cross_rng_state = 0x9E3779B9u;
-	int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = 1 + (int32_t)(cross_rng() % (uint32_t)(vocab - 1));
 
-	float *lr = xmalloc((size_t)vocab * sizeof(float));
-	float *lt = xmalloc((size_t)vocab * sizeof(float));
+	float *lr = xnew(float, (size_t)vocab);
+	float *lt = xnew(float, (size_t)vocab);
 
 	cross_summary sum	  = {.first_layer_over = -1};
 	int			  chunk	  = cross_chunk_limit(&r.m, n_ctx);

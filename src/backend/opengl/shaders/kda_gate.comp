@@ -28,15 +28,15 @@ float sigmoidf(float v) {
 void main(void) {
 	int i = int(gl_GlobalInvocationID.x);
 	if (i < u_inner) {
-		int	  h = i / u_head_dim;
+		int			  h = i / u_head_dim;
 		precise float t = g[i] + dt_bias[i];
 		if (u_use_lower_bound != 0) {
 			precise float ta = t * ssm_a[h];
-			g[i] = u_lower_bound * sigmoidf(-ta);
+			g[i]			 = u_lower_bound * sigmoidf(-ta);
 		} else {
-			float sp = t > 20.0 ? t : num_log1p_cr(num_exp(t));
+			float		  sp = t > 20.0 ? t : num_log1p_cr(num_exp(t));
 			precise float gg = sp * ssm_a[h];
-			g[i] = gg;
+			g[i]			 = gg;
 		}
 		return;
 	}
