@@ -929,7 +929,8 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 		for (int row = 0; row < ctx->rows.n_rows; row++) {
 			const int	*row_ids = ((int *)ctx->bs->moe_router_ids.p) + (size_t)row * K;
 			const float *row_w	 = ((float *)ctx->bs->moe_router_w.p) + (size_t)row * K;
-			monitor_emit_moe_experts(g_monitor, ctx->li, -1, row_ids, row_w, K);
+			monitor_emit_moe_experts(g_monitor, ctx->s->monitor_session, ctx->s->monitor_request,
+									 ctx->li, -1, row_ids, row_w, K);
 		}
 	}
 

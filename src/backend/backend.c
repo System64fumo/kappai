@@ -64,13 +64,18 @@ static struct {
 static int g_n_lib_load_fails = 0;
 static int g_backend_path_env = 0;
 
-static backend			 *g_host_backend	= NULL;
-static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
-static _Atomic(backend *) g_host_override	= NULL;
-static const char		 *g_host_first_file = "?";
-static int				  g_host_first_line = 0;
-static const char		 *g_host_first_func = "?";
-static _Atomic bool		  g_host_requested	= false;
+static backend			 *g_host_backend		 = NULL;
+static pthread_once_t	  g_host_once			 = PTHREAD_ONCE_INIT;
+static _Atomic(backend *) g_host_override		 = NULL;
+static const char		 *g_host_first_file		 = "?";
+static int				  g_host_first_line		 = 0;
+static const char		 *g_host_first_func		 = "?";
+static _Atomic bool		  g_host_requested		 = false;
+_Atomic int				  g_backend_busy_enabled = 0;
+
+void backend_busy_set_enabled(int enabled) {
+	atomic_store_explicit(&g_backend_busy_enabled, enabled ? 1 : 0, memory_order_relaxed);
+}
 
 static void lib_note_search_dir(const char *dir) {
 	if (!dir || !*dir || g_n_lib_search_dirs >= HFB_LIB_MAX)

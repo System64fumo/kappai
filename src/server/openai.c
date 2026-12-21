@@ -8,6 +8,7 @@
 #include "log.h"
 #include "memory.h"
 #include "microhttpd.h"
+#include "monitor/monitor.h"
 #include "sampler.h"
 #include "task.h"
 #include "toolcall.h"
@@ -134,14 +135,17 @@ struct req_ctx {
 };
 
 struct oa_job {
-	oa_job	 *next;
-	req_ctx	 *rc;
-	bool	  chat_api;
-	bool	  decision;
-	uint64_t *chain;
-	size_t	  chain_len;
-	uint64_t  session_key;
-	uint64_t  t_start_us;
+	oa_job	   *next;
+	req_ctx	   *rc;
+	bool		chat_api;
+	bool		decision;
+	uint64_t   *chain;
+	size_t		chain_len;
+	uint64_t	session_key;
+	uint64_t	t_start_us;
+	uint64_t	monitor_request;
+	const char *mode;
+	const char *endpoint;
 };
 
 struct oa_slot {
@@ -190,6 +194,8 @@ struct openai_state {
 
 	long		  created_at;
 	atomic_ullong req_counter;
+	atomic_ullong monitor_req_counter;
+	atomic_ullong monitor_session_counter;
 
 	int		 slots_cap;
 	int		 n_slots;
@@ -1314,6 +1320,16 @@ static void slot_warm(context *c, bool warmup) {
 		context_reset(c);
 }
 
+static void slot_monitor_prepare(context *c, int slot_index) {
+	c->monitor_session		= 0;
+	c->monitor_request		= 0;
+	c->monitor_session_key	= 0;
+	c->monitor_slot			= slot_index;
+	c->monitor_request_auto = false;
+	snprintf(c->monitor_kind, sizeof(c->monitor_kind), "%s", "server");
+	snprintf(c->monitor_label, sizeof(c->monitor_label), "slot %d", slot_index);
+}
+
 static oa_slot *slot_create(openai_state *st) {
 	if (st->n_slots >= st->slots_cap)
 		return NULL;
@@ -1338,6 +1354,7 @@ static oa_slot *slot_create(openai_state *st) {
 		context_slot_free(&s->sess);
 		return NULL;
 	}
+	slot_monitor_prepare(&s->sess, st->n_slots);
 	s->used	   = true;
 	s->last_ns = time_us();
 	st->n_slots++;
@@ -1426,9 +1443,43 @@ static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
 	s->n_msgs = cts->n_messages;
 }
 
+static void emit_slot_caches(openai_state *st, const char *phase) {
+	if (!st || !st->ctx || !monitor_active(st->ctx->monitor))
+		return;
+	for (int i = 0; i < st->n_slots; i++)
+		monitor_emit_cache(st->ctx->monitor, &st->slots[i].sess, phase);
+}
+
+static void emit_request_event(openai_state *st, uint64_t session, uint64_t request,
+							   const char *phase, const char *mode, const char *endpoint,
+							   int stream, int prompt_tokens, int completion_tokens,
+							   int prompt_cached, const char *stop_reason, uint64_t total_ms,
+							   double ttft_ms) {
+	if (!st || !st->ctx || !st->ctx->monitor)
+		return;
+	monitor_request_event ev = {
+		.session		   = session,
+		.request		   = request,
+		.phase			   = phase,
+		.mode			   = mode,
+		.endpoint		   = endpoint,
+		.stop_reason	   = stop_reason ? stop_reason : "",
+		.stream			   = stream,
+		.prompt_tokens	   = prompt_tokens,
+		.completion_tokens = completion_tokens,
+		.prompt_cached	   = prompt_cached,
+		.total_ms		   = total_ms,
+		.ttft_ms		   = ttft_ms,
+	};
+	monitor_emit_request(st->ctx->monitor, &ev);
+}
+
 static void fail_job(openai_state *st, oa_job *j) {
 	oa_gen *g	 = &j->rc->gen;
 	g->generated = -1;
+	emit_request_event(st, 0, j->monitor_request, "cancelled", j->mode, j->endpoint,
+					   j->rc->params.stream, 0, 0, 0, "cancelled",
+					   (uint64_t)((time_us() - j->t_start_us) / 1000), 0);
 	pthread_mutex_lock(&g->q_mtx);
 	g->generation_done = true;
 	pthread_cond_broadcast(&g->q_cv);
@@ -1449,10 +1500,18 @@ static oa_slot *job_pick_slot(openai_state *st, oa_job *j, bool *matched) {
 	int		 n	 = 0;
 	if (st->ctx->tok.add_bos && st->ctx->tok.bos_id >= 0)
 		ids[n++] = st->ctx->tok.bos_id;
+	uint64_t tok_t0 = 0;
+	if (monitor_active(st->ctx->monitor)) {
+		monitor_emit_phase(st->ctx->monitor, 0, j->monitor_request, "tokenize", "begin", 0, 0);
+		tok_t0 = time_us();
+	}
 	int r = tokenizer_encode_with_specials(&st->ctx->tok, rc->params.prompt, 0, ids + n, cap - n,
 										   &st->ctx->scratch.prof);
 	if (r > 0)
 		n += r;
+	if (monitor_active(st->ctx->monitor))
+		monitor_emit_phase(st->ctx->monitor, 0, j->monitor_request, "tokenize", "end",
+						   tok_t0 ? (time_us() - tok_t0) / 1000 : 0, n);
 	oa_slot *slot	 = slot_pick_text(st, ids, n, matched);
 	rc->prompt_ids	 = ids;
 	rc->n_prompt_ids = (size_t)n;
@@ -1561,6 +1620,13 @@ static void run_decode_step(openai_state *st) {
 	context	   *lead		 = &st->slots[0].sess;
 	status_code batch_status = compute_scratch_ensure(&b->scratch, &lead->m, lead->n_ctx);
 	if (batch_status == OK) {
+		if (b->n == 1) {
+			b->scratch.monitor_session = b->tasks[0]->slot->sess.monitor_session;
+			b->scratch.monitor_request = b->tasks[0]->slot->sess.monitor_request;
+		} else {
+			b->scratch.monitor_session = 0;
+			b->scratch.monitor_request = 0;
+		}
 		compute_scratch_reserve_rows(&lead->m, &b->scratch, st->slots_cap);
 		batch_status = compute_forward_decode_batch(&lead->m, b->caches, &b->scratch, b->tokens,
 													b->positions, NULL, b->n, lead->flash_attn,
@@ -1601,6 +1667,33 @@ static void task_main(server_task *runner, void *ud) {
 		slot_adopt_chat_chain(t->slot, j);
 	j->chain = NULL;
 	slot_record_catalog(st, t->slot);
+	{
+		const char *phase	   = "completed";
+		const char *stop	   = "stop";
+		int			completion = g->generated > 0 ? g->generated : 0;
+		double		ttft_ms	   = g->t_first_us && g->t_gen_start_us
+									 ? (double)(g->t_first_us - g->t_gen_start_us) / 1000.0
+									 : 0.0;
+		if (j->decision) {
+			if (g->generated < 0) {
+				phase = "failed";
+				stop  = "error";
+			}
+		} else if (atomic_load_explicit(&g->client_gone, memory_order_acquire)) {
+			phase = "cancelled";
+			stop  = "cancelled";
+		} else if (g->generated < 0) {
+			phase = "failed";
+			stop  = "error";
+		} else {
+			stop = compute_finish_reason(g);
+		}
+		emit_request_event(st, t->slot->sess.monitor_session, j->monitor_request, phase, j->mode,
+						   j->endpoint, j->rc->params.stream, g->prompt_tokens, completion,
+						   g->prompt_cached, stop, (uint64_t)((time_us() - j->t_start_us) / 1000),
+						   ttft_ms);
+		emit_slot_caches(st, "request");
+	}
 	INFO("gen: %s prompt=%d tokens generated=%d (%.1f s, %s)",
 		 j->decision   ? "systemone"
 		 : j->chat_api ? "chat"
@@ -1629,6 +1722,22 @@ static bool task_start(openai_state *st, oa_job *j) {
 	oa_gen *g				= &j->rc->gen;
 	g->session_key_at_start = j->session_key;
 	g->same_session			= matched;
+	context *mctx			= &slot->sess;
+	if (!matched || mctx->monitor_session == 0)
+		mctx->monitor_session =
+			atomic_fetch_add_explicit(&st->monitor_session_counter, 1, memory_order_relaxed) + 1;
+	mctx->monitor_request	   = j->monitor_request;
+	mctx->monitor_request_auto = false;
+	mctx->monitor_slot		   = (int)(slot - st->slots);
+	mctx->monitor_session_key  = j->session_key;
+	snprintf(mctx->monitor_kind, sizeof(mctx->monitor_kind), "%s",
+			 j->decision   ? "systemone"
+			 : j->chat_api ? "chat"
+						   : "completion");
+	snprintf(mctx->monitor_label, sizeof(mctx->monitor_label), "slot %d", mctx->monitor_slot);
+	emit_request_event(st, mctx->monitor_session, j->monitor_request, "running", j->mode,
+					   j->endpoint, j->rc->params.stream, 0, 0, 0, "", 0, 0);
+	emit_slot_caches(st, "running");
 	INFO("session=%016llx slot=%d %s; n_messages=%zu", (unsigned long long)j->session_key,
 		 (int)(slot - st->slots), matched ? "continuing existing session" : "fresh start",
 		 j->rc->params.n_messages);
@@ -1831,15 +1940,23 @@ static enum MHD_Result handle_post(openai_state *st, struct MHD_Connection *conn
 	rc->gen.generation_done = false;
 
 	oa_job *j = xmalloc(sizeof(*j));
-	*j		  = (oa_job){.rc		  = rc,
-						 .chat_api	  = chat_api,
-						 .chain		  = new_chain,
-						 .chain_len	  = new_len,
-						 .session_key = key};
+	*j = (oa_job){.rc		   = rc,
+				  .chat_api	   = chat_api,
+				  .chain	   = new_chain,
+				  .chain_len   = new_len,
+				  .session_key = key,
+				  .t_start_us  = time_us(),
+				  .monitor_request =
+					  atomic_fetch_add_explicit(&st->monitor_req_counter, 1, memory_order_relaxed) +
+					  1,
+				  .mode		= chat_api ? "chat" : "completion",
+				  .endpoint = chat_api ? "/v1/chat/completions" : "/v1/completions"};
 	rc_ref(rc);
 	INFO("push j=%p chain=%p", (void *)j, (void *)j->chain);
+	emit_request_event(st, 0, j->monitor_request, "queued", j->mode, j->endpoint, rc->params.stream,
+					   0, 0, 0, "", 0, 0);
 	if (!job_push(st, j)) {
-		job_free(st, j);
+		fail_job(st, j);
 		return respond_json(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
 							error_body("Server is shutting down", "server_error"));
 	}
@@ -1918,9 +2035,15 @@ static enum MHD_Result handle_systemone(openai_state *st, struct MHD_Connection 
 	j->rc		  = rc;
 	j->decision	  = true;
 	j->t_start_us = time_us();
+	j->monitor_request =
+		atomic_fetch_add_explicit(&st->monitor_req_counter, 1, memory_order_relaxed) + 1;
+	j->mode		= "decision";
+	j->endpoint = "/v1/systemone";
 	rc_ref(rc);
+	emit_request_event(st, 0, j->monitor_request, "queued", j->mode, j->endpoint, 0, 0, 0, 0, "", 0,
+					   0);
 	if (!job_push(st, j)) {
-		job_free(st, j);
+		fail_job(st, j);
 		return respond_json(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
 							error_body("Server is shutting down", "server_error"));
 	}
@@ -2086,6 +2209,8 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	st->default_thinking = ctx->chat.enable_thinking;
 	st->created_at		 = (long)time(NULL);
 	atomic_store_explicit(&st->req_counter, 0, memory_order_relaxed);
+	atomic_store_explicit(&st->monitor_req_counter, 0, memory_order_relaxed);
+	atomic_store_explicit(&st->monitor_session_counter, 0, memory_order_relaxed);
 	atomic_store_explicit(&st->shutting_down, false, memory_order_relaxed);
 	pthread_mutex_init(&st->sch_mtx, NULL);
 	pthread_cond_init(&st->sch_cv, NULL);
@@ -2107,6 +2232,7 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 		xfree(st);
 		return NULL;
 	}
+	slot_monitor_prepare(&st->slots[0].sess, 0);
 	st->slots[0].used	 = true;
 	st->slots[0].busy	 = false;
 	st->slots[0].owns	 = true;

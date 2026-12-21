@@ -45,6 +45,7 @@ typedef struct {
 } layer_run;
 
 static const op_handler g_op_handlers[OP_KIND_COUNT];
+static status_code		op_host_dispatch(exec_ctx *ctx);
 
 uint32_t ple_inject_caps(const backend *a) {
 	return (backend_has_cap(a, BCAP_IS_HOST) ? 0 : PLE_CAP_HEAP) |
@@ -264,9 +265,15 @@ static status_code layer_run_schedule(layer_run *w) {
 		exec_step *step = &sch->steps[k];
 		if (step->op_index < next)
 			continue;
-		int			advance;
-		uint64_t	t0 = prof_on ? time_ns() : 0;
-		status_code st = layer_run_step(w, &ctx, sch->ops, sch->n_ops, step, &advance);
+		int		 advance;
+		uint64_t t0		 = prof_on ? time_ns() : 0;
+		backend *busy_be = step->fn == op_host_dispatch ? backend_host() : ctx.layer_be;
+		if (!busy_be)
+			busy_be = w->m->backend;
+		uint64_t	busy_t0 = backend_busy_enabled() ? time_ns() : 0;
+		status_code st		= layer_run_step(w, &ctx, sch->ops, sch->n_ops, step, &advance);
+		if (busy_t0)
+			backend_busy_add(busy_be, time_ns() - busy_t0);
 		if (prof_on)
 			exec_step_account(step, t0);
 		if (st != OK)
@@ -310,8 +317,12 @@ static status_code exec_outer_schedule(const struct exec_plan *plan, const exec_
 			.logits_out = logits_out,
 			.caps		= step->caps,
 		};
-		uint64_t	t0 = prof_on ? time_ns() : 0;
-		status_code st = step->fn(&ctx);
+		uint64_t	t0		= prof_on ? time_ns() : 0;
+		backend	   *busy_be = step->fn == op_host_dispatch ? backend_host() : m->backend;
+		uint64_t	busy_t0 = backend_busy_enabled() ? time_ns() : 0;
+		status_code st		= step->fn(&ctx);
+		if (busy_t0)
+			backend_busy_add(busy_be, time_ns() - busy_t0);
 		if (prof_on)
 			exec_step_account(step, t0);
 		if (st != OK) {

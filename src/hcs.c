@@ -952,8 +952,51 @@ static void materialize_cpu_tasks(const hcs_config *eff, config *cfg) {
 	}
 }
 
+static void hcs_materialize_monitor_devices(const hcs_config *raw, const hcs_config *eff,
+											config *cfg, bool probed, int n_layers, int n_experts) {
+	cfg->hcs_enabled   = raw->enabled;
+	cfg->n_hcs_devices = MIN(raw->n_devices, CONFIG_MAX_HCS_DEVICES);
+	cfg->n_hcs_pools   = 0;
+
+	hcs_pool_group pools[HCS_MAX_DEVICES];
+	int			   n_pools = hcs_build_pools(raw, pools);
+	for (int p = 0; p < n_pools; p++) {
+		cfg->hcs_pool_is_host[p] = pools[p].host;
+		for (int k = 0; k < pools[p].n_devices; k++) {
+			int idx = pools[p].devices[k];
+			if (idx < cfg->n_hcs_devices)
+				cfg->hcs_devices[idx].pool = p;
+		}
+	}
+	cfg->n_hcs_pools = n_pools;
+
+	int held_layers[HCS_MAX_DEVICES]  = {0};
+	int held_experts[HCS_MAX_DEVICES] = {0};
+	if (probed)
+		hcs_resolve_counts(eff, HCS_FIELD_LAYERS, n_layers, held_layers);
+	if (n_experts > 0)
+		hcs_resolve_counts(eff, HCS_FIELD_EXPERTS, n_experts, held_experts);
+
+	for (int d = 0; d < cfg->n_hcs_devices; d++) {
+		const hcs_device  *src = &raw->devices[d];
+		config_hcs_device *dst = &cfg->hcs_devices[d];
+		memset(dst, 0, sizeof(*dst));
+		snprintf(dst->name, sizeof(dst->name), "%s", src->name);
+		dst->tasks		  = src->tasks;
+		dst->layers		  = src->layers;
+		dst->layers_held  = probed ? held_layers[d] : 0;
+		dst->experts	  = src->experts;
+		dst->experts_held = n_experts > 0 ? held_experts[d] : 0;
+		dst->has_priority = src->has_priority;
+		dst->priority	  = src->priority;
+		dst->has_pins	  = src->pins[0] != '\0';
+		snprintf(dst->pins, sizeof(dst->pins), "%s", src->pins);
+	}
+}
+
 void hcs_materialize(const hcs_config *h, const char *model_path, config *cfg) {
-	hcs_config eff = hcs_effective(h);
+	hcs_config raw = hcs_effective(h);
+	hcs_config eff = raw;
 	hcs_normalize_pools(&eff);
 	cfg->ngl	= -1;
 	cfg->device = h->devices[0].name;
@@ -967,6 +1010,7 @@ void hcs_materialize(const hcs_config *h, const char *model_path, config *cfg) {
 
 	int	 n_layers = 0, n_experts = 0, n_kv_layers = 0;
 	bool probed = hcs_probe_model(model_path, &n_layers, &n_experts, &n_kv_layers) == 0;
+	hcs_materialize_monitor_devices(&raw, &eff, cfg, probed, n_layers, n_experts);
 	if (probed && eff.n_devices >= 2)
 		materialize_layer_map(&eff, h, n_layers, cfg);
 	materialize_expert_parts(&eff, h, n_experts, cfg);

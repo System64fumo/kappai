@@ -130,12 +130,27 @@ static void test_posix_monitor(void) {
 	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_connect", ok, "connect");
 	if (ok) {
 		monitor_poll(&mon);
-		int client = mon.clients[0];
+		int client = mon.clients[0].fd;
 		flags	   = fcntl(client, F_GETFL);
 		fdflags	   = fcntl(client, F_GETFD);
 		ok		   = client >= 0 && flags >= 0 && fdflags >= 0 && (flags & O_NONBLOCK) &&
 					 (fdflags & FD_CLOEXEC);
 		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_client_flags", ok, "nonblock and cloexec");
+		char   snap[256] = {0};
+		size_t slen		 = 0;
+		while (slen + 1 < sizeof(snap) && !strstr(snap, "snapshot_end")) {
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			if (poll(&pfd, 1, 1000) <= 0)
+				break;
+			ssize_t r = read(fd, snap + slen, sizeof(snap) - 1 - slen);
+			if (r <= 0)
+				break;
+			slen += (size_t)r;
+			snap[slen] = '\0';
+		}
+		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_snapshot",
+					   strstr(snap, "snapshot_begin") && strstr(snap, "snapshot_end"),
+					   "snapshot lines");
 		monitor_send(&mon, "%s", "{\"test\":true}");
 		struct pollfd pfd		 = {.fd = fd, .events = POLLIN};
 		char		  buf[64]	 = {0};

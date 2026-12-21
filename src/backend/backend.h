@@ -551,9 +551,28 @@ struct backend {
 	status_code (*attention_dense)(backend *self, const dense_attention_desc *d);
 	status_code (*im2col3x3)(backend *self, const im2col_desc *d);
 	status_code (*upsample_shortcut_add)(backend *self, const upsample_shortcut_desc *d);
-	int			sample_max_vocab;
-	const char *desc;
+	_Atomic uint64_t busy_ns;
+	_Atomic uint64_t busy_calls;
+	_Atomic uint64_t sample_busy_ns;
+	_Atomic uint64_t sample_time_ns;
+	int				 sample_max_vocab;
+	const char		*desc;
 };
+
+extern _Atomic int g_backend_busy_enabled;
+
+void backend_busy_set_enabled(int enabled);
+
+static inline int backend_busy_enabled(void) {
+	return atomic_load_explicit(&g_backend_busy_enabled, memory_order_relaxed);
+}
+
+static inline void backend_busy_add(backend *b, uint64_t ns) {
+	if (!b || !ns)
+		return;
+	atomic_fetch_add_explicit(&b->busy_ns, ns, memory_order_relaxed);
+	atomic_fetch_add_explicit(&b->busy_calls, 1, memory_order_relaxed);
+}
 
 static inline int device_sample_plan(int top_k, float top_p, float min_p, int vocab, int *k_eff) {
 	bool k_active = top_k > 0 && top_k < vocab;
