@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
 	INFO("listening on http://%s:%d", a.server_host, a.server_port);
 	INFO("model: %s", config_get()->model);
 	INFO("endpoints: GET /health | GET /v1/models | POST /v1/chat/completions | "
-		 "POST /v1/completions");
+		 "POST /v1/completions | POST /v1/audio/speech");
 
 	openai_wait_for_signal();
 

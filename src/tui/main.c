@@ -79,11 +79,7 @@ static int run_saved_config(saved_config *sc, bool server_mode) {
 		return diffusion_run(&files, &params, &out, false);
 	}
 
-	if (tts_probe(sc->model)) {
-		if (server_mode) {
-			fprintf(stderr, "kappai: server mode is not supported for TTS models\n");
-			return 1;
-		}
+	if (!server_mode && tts_probe(sc->model)) {
 		tts_files	files;
 		tts_params	params;
 		const char *out_dir;

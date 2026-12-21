@@ -12,6 +12,7 @@
 #include "sampler.h"
 #include "task.h"
 #include "toolcall.h"
+#include "tts/tts.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -28,6 +29,8 @@
 #define MAX_BODY_BYTES (32 * 1024 * 1024)
 #define SSE_POLL_SEC 1
 #define TASK_STACK_BYTES ((size_t)16 << 20)
+#define SPEECH_INPUT_MAX 8192
+#define WAV_HEADER_BYTES 44
 
 typedef struct {
 	bool	 stream;
@@ -187,6 +190,9 @@ struct openai_state {
 	context *ctx;
 
 	decision_model *decision;
+
+	tts_model	   *tts;
+	pthread_mutex_t tts_mtx;
 
 	char *model_id;
 	char *api_key;
@@ -802,6 +808,8 @@ static json_object *root_body(openai_state *st) {
 	json_object_array_add(eps, json_object_new_string("GET /v1/models"));
 	json_object_array_add(eps, json_object_new_string("POST /v1/chat/completions"));
 	json_object_array_add(eps, json_object_new_string("POST /v1/completions"));
+	if (st->tts)
+		json_object_array_add(eps, json_object_new_string("POST /v1/audio/speech"));
 	if (st->decision)
 		json_object_array_add(eps, json_object_new_string("POST /v1/systemone"));
 	json_object_object_add(root, "endpoints", eps);
@@ -821,7 +829,9 @@ static json_object *models_body(openai_state *st) {
 	json_object *in	  = json_object_new_array();
 	json_object *out  = json_object_new_array();
 	json_object_array_add(in, json_object_new_string("text"));
-	json_object_array_add(out, json_object_new_string(st->decision ? "decisions" : "text"));
+	json_object_array_add(out, json_object_new_string(st->decision ? "decisions"
+													  : st->tts	   ? "audio"
+																   : "text"));
 	json_object_object_add(arch, "input_modalities", in);
 	json_object_object_add(arch, "output_modalities", out);
 	json_object_object_add(m, "architecture", arch);
@@ -1923,6 +1933,10 @@ static enum MHD_Result handle_post(openai_state *st, struct MHD_Connection *conn
 		return respond_auth_failure(st, conn);
 	if (st->decision)
 		return respond_decision_only(conn);
+	if (st->tts)
+		return respond_json(
+			conn, MHD_HTTP_NOT_IMPLEMENTED,
+			error_body("This model is a TTS model, use /v1/audio/speech", "not_supported_error"));
 
 	DEBUG("request body [%s] (%zu bytes): %.4096s",
 		  chat_api ? "/v1/chat/completions" : "/v1/completions", rc->body.len,
@@ -2072,6 +2086,72 @@ static enum MHD_Result handle_systemone(openai_state *st, struct MHD_Connection 
 	return respond_json(conn, MHD_HTTP_OK, systemone_body(rc));
 }
 
+static enum MHD_Result respond_audio(struct MHD_Connection *conn, const char *data, size_t len,
+									 const char *mime) {
+	struct MHD_Response *resp =
+		MHD_create_response_from_buffer(len, (void *)data, MHD_RESPMEM_MUST_COPY);
+	MHD_add_response_header(resp, MHD_HTTP_HEADER_CONTENT_TYPE, mime);
+	add_cors(resp);
+	enum MHD_Result r = MHD_queue_response(conn, MHD_HTTP_OK, resp);
+	MHD_destroy_response(resp);
+	return r;
+}
+
+static enum MHD_Result synthesize(openai_state *st, struct MHD_Connection *conn, const char *input,
+								  bool raw) {
+	tts_params params = {.text = input,
+						 .seed = config_get()->seed ? config_get()->seed : time_us()};
+	float	  *pcm	  = NULL;
+	int		   n = 0, rate = 0;
+	pthread_mutex_lock(&st->tts_mtx);
+	status_code s = tts_generate(st->tts, &params, &pcm, &n, &rate);
+	pthread_mutex_unlock(&st->tts_mtx);
+	if (s != OK)
+		return respond_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+							error_body("synthesis failed", "server_error"));
+	size_t len = 0;
+	char  *wav = tts_encode_wav(pcm, n, rate, &len);
+	xfree(pcm);
+	if (!wav)
+		return respond_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+							error_body("out of memory", "server_error"));
+	size_t			skip = raw ? WAV_HEADER_BYTES : 0;
+	enum MHD_Result r =
+		respond_audio(conn, wav + skip, len - skip, raw ? "audio/pcm" : "audio/wav");
+	free(wav);
+	return r;
+}
+
+static enum MHD_Result route_speech(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
+									const char *url, const char *method) {
+	UNUSED(url);
+	UNUSED(method);
+	if (!check_auth(st, conn))
+		return respond_auth_failure(st, conn);
+	if (!st->tts)
+		return respond_json(conn, MHD_HTTP_NOT_IMPLEMENTED,
+							error_body("This model is not a TTS model", "not_supported_error"));
+	const char	*err  = NULL;
+	json_object *body = parse_body_object(rc, &err);
+	if (!body)
+		return respond_json(conn, MHD_HTTP_BAD_REQUEST, error_body(err, "invalid_request_error"));
+	const char	   *input  = json_get_str(body, "input", "");
+	const char	   *format = json_get_str(body, "response_format", "wav");
+	bool			raw	   = strcmp(format, "pcm") == 0;
+	enum MHD_Result r;
+	if (!input[0] || strlen(input) >= SPEECH_INPUT_MAX)
+		r = respond_json(conn, MHD_HTTP_BAD_REQUEST,
+						 error_body("'input' must be 1-8191 bytes", "invalid_request_error"));
+	else if (!raw && strcmp(format, "wav") != 0)
+		r = respond_json(
+			conn, MHD_HTTP_BAD_REQUEST,
+			error_body("'response_format' must be 'wav' or 'pcm'", "invalid_request_error"));
+	else
+		r = synthesize(st, conn, input, raw);
+	json_object_put(body);
+	return r;
+}
+
 static enum MHD_Result route_health(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
 									const char *url, const char *method) {
 	UNUSED(st);
@@ -2139,7 +2219,12 @@ static enum MHD_Result route_props(openai_state *st, struct MHD_Connection *conn
 	if (!check_auth(st, conn))
 		return respond_auth_failure(st, conn);
 	json_object *root = json_object_new_object();
-	json_object *dgs  = json_object_new_object();
+	if (st->tts) {
+		json_set_str(root, "model_alias", st->model_id);
+		json_set_str(root, "build_info", "kappai");
+		return respond_json(conn, MHD_HTTP_OK, root);
+	}
+	json_object *dgs = json_object_new_object();
 	json_set_int(dgs, "n_ctx", st->ctx->n_ctx);
 	json_object_object_add(root, "default_generation_settings", dgs);
 	json_set_str(root, "model_alias", st->model_id);
@@ -2158,6 +2243,7 @@ static const route routes[] = {
 	{"POST", "/v1/completions", route_text_completions},
 	{"POST", "/v1/systemone", route_systemone},
 	{"GET", "/v1/models", route_models},
+	{"POST", "/v1/audio/speech", route_speech},
 };
 
 static enum MHD_Result handle_request(void *cls, struct MHD_Connection *conn, const char *url,
@@ -2233,6 +2319,22 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	atomic_store_explicit(&st->shutting_down, false, memory_order_relaxed);
 	pthread_mutex_init(&st->sch_mtx, NULL);
 	pthread_cond_init(&st->sch_cv, NULL);
+	pthread_mutex_init(&st->tts_mtx, NULL);
+
+	if (tts_probe(config_get()->model)) {
+		tts_files files = {
+			.model = config_get()->model, .vocoder = args->vocoder, .device = config_get()->device};
+		char err[256];
+		st->tts = tts_open(&files, err, sizeof(err));
+		if (!st->tts) {
+			ERROR("openai: %s", err);
+			xfree(st->model_id);
+			xfree(st->api_key);
+			xfree(st);
+			return NULL;
+		}
+		return st;
+	}
 
 	st->slots_cap = args->server_slots > 0 ? args->server_slots : 1;
 	st->slots	  = xnew0(oa_slot, (size_t)st->slots_cap);
@@ -2351,7 +2453,10 @@ void openai_free(openai_state *st) {
 	if (!st)
 		return;
 	openai_stop(st);
-	pthread_join(st->worker, NULL);
+	if (!st->tts)
+		pthread_join(st->worker, NULL);
+	tts_close(st->tts);
+	pthread_mutex_destroy(&st->tts_mtx);
 	compute_scratch_free(&st->decode.scratch);
 	for (int i = 0; i < st->n_slots; i++)
 		if (st->slots[i].owns)

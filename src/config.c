@@ -146,6 +146,7 @@ void config_usage(FILE *fp, bool is_server) {
 
 	if (is_server) {
 		fprintf(fp, "Server:\n"
+					"  --vocoder <path>         vocoder GGUF for TTS models\n"
 					"  --host <addr>            bind address (default: 127.0.0.1)\n"
 					"  --port <n>               listen port (default: 8080)\n"
 					"  --api-key <key>          require 'Authorization: Bearer <key>' on /v1 "
@@ -422,7 +423,8 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_MTP,
 		OPT_MTP_DRAFT,
 		OPT_TPOOL_SPIN,
-		OPT_TPOOL_DONE_SPIN
+		OPT_TPOOL_DONE_SPIN,
+		OPT_VOCODER
 	};
 
 	cli_option_desc opts[] = {
@@ -464,6 +466,7 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"ngl", OPT_NGL, CLI_OPT_INT, &cfg->ngl, -1, INT_MAX},
 		{"metrics", OPT_METRICS, CLI_OPT_METRICS, NULL, 0, 0},
 		{"warmup", OPT_WARMUP, CLI_OPT_BOOL_FLAG, &a->warmup, 0, 0},
+		{"vocoder", OPT_VOCODER, CLI_OPT_STRING, &a->vocoder, 0, 0},
 		{"host", OPT_HOST, CLI_OPT_STRING, &a->server_host, 0, 0},
 		{"port", OPT_PORT, CLI_OPT_PORT, NULL, 0, 0},
 		{"api-key", OPT_API_KEY, CLI_OPT_STRING, &a->server_api_key, 0, 0},

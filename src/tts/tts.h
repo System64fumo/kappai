@@ -45,6 +45,7 @@ void		tts_close(tts_model *m);
 status_code tts_generate(tts_model *m, const tts_params *p, float **pcm, int *n_samples,
 						 int *sample_rate);
 status_code tts_write_wav(const char *path, const float *pcm, int n_samples, int sample_rate);
+char	   *tts_encode_wav(const float *pcm, int n_samples, int sample_rate, size_t *len);
 int			tts_run(const tts_files *files, const tts_params *params, const char *out_path,
 					const char *out_dir, bool debug);
 

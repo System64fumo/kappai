@@ -1062,6 +1062,7 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	if (!cfg->mtp_device)
 		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
 	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;
+	a->vocoder	   = sc->vocoder[0] ? sc->vocoder : NULL;
 
 	a->system		  = sc->system;
 	a->temperature	  = sc->temperature;
@@ -1079,9 +1080,13 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->server_slots = a->server_slots;
 }
 
+static const char *primary_device(const saved_config *sc) {
+	return sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
+}
+
 void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, diffusion_params *p,
 							  diffusion_output *out) {
-	const char *dit = sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
+	const char *dit = primary_device(sc);
 	const char *vae =
 		sc->hcs.enabled && sc->diffusion_vae_device[0] ? sc->diffusion_vae_device : dit;
 	const char *llm =
@@ -1109,12 +1114,10 @@ void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, di
 
 void sc_materialize_tts(const saved_config *sc, tts_files *files, tts_params *params,
 						const char **out_dir) {
-	const char *device =
-		sc->hcs.enabled && sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
 	*files = (tts_files){
 		.model	 = sc->model,
 		.vocoder = sc->vocoder,
-		.device	 = device,
+		.device	 = primary_device(sc),
 	};
 	*params	 = (tts_params){.seed = sc->seed};
 	*out_dir = sc->output_dir;
