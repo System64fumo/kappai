@@ -397,13 +397,7 @@ status_code context_init(context *c, const config *cfg) {
 	c->device_hist_slot =
 		__atomic_fetch_add(&g_next_hist_slot, 1, __ATOMIC_RELAXED) % DEVICE_SAMPLE_SLOTS;
 
-	const char *mon_path =
-		cfg->monitor ? (cfg->monitor[0] ? cfg->monitor : "/tmp/kappai.monitor") : NULL;
-	if (mon_path) {
-		monitor_init(&c->monitor, mon_path);
-		atomic_store(&g_monitor, &c->monitor);
-	} else
-		monitor_reset(&c->monitor);
+	c->monitor = cfg->monitor ? monitor_acquire(cfg->monitor) : NULL;
 
 	status_code s	   = ERR_INVALID_ARG;
 	backend	   *mtp_be = NULL;
@@ -422,6 +416,7 @@ status_code context_init(context *c, const config *cfg) {
 			backend_best_device(best, sizeof(best));
 		const char *requested = auto_device ? best : cfg->device;
 		if (backend_parse_device(requested, name, sizeof(name), &device_index) != 0) {
+			monitor_release(c->monitor);
 			ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", requested);
 			return ERR_INVALID_ARG;
 		}
@@ -430,21 +425,22 @@ status_code context_init(context *c, const config *cfg) {
 	}
 	if (s != OK) {
 		ERROR("failed to initialize device '%s'", cfg->device ? cfg->device : "auto");
+		monitor_release(c->monitor);
 		return s;
 	}
 	backend_host_use(c->backend);
 	backend_set_fallback_warn(0);
 
-	monitor_emit_load_phase_backend(&c->monitor, cfg->device);
+	monitor_emit_load_phase_backend(c->monitor, cfg->device);
 
-	monitor_emit_load_phase_model_start(&c->monitor, cfg->model);
+	monitor_emit_load_phase_model_start(c->monitor, cfg->model);
 
 	uint64_t load_t0 = time_us();
 	s				 = model_load_parse(&c->m, cfg->model, c->backend, cfg->use_mmap, cfg->repack,
 										cfg->preparsed_gguf);
 	if (s != OK) {
 		ERROR("failed to parse model '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_backend;
 	}
 	c->m.max_batch = MAX(cfg->server_slots, 1);
@@ -551,24 +547,24 @@ status_code context_init(context *c, const config *cfg) {
 	s = model_upload_weights(&c->m);
 	if (s != OK) {
 		ERROR("failed to upload weights for '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
 		ERROR("failed to build recipe for '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 	s = model_ngram_cache_init(&c->m);
 	if (s != OK) {
 		ERROR("failed to allocate n-gram row cache");
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 
 	uint64_t load_us = time_us() - load_t0;
-	monitor_emit_load_phase_model_done(&c->monitor, load_us / 1000, c->m.n_layers, c->m.dim,
+	monitor_emit_load_phase_model_done(c->monitor, load_us / 1000, c->m.n_layers, c->m.dim,
 									   c->m.vocab_size);
 
 	s = tokenizer_init(&c->tok, &c->m.gctx);
@@ -683,7 +679,7 @@ status_code context_init(context *c, const config *cfg) {
 	if (cfg->mtp && mtp_init(c, cfg, mtp_be) != OK)
 		WARN("mtp: unavailable, running without multi-token prediction");
 
-	monitor_log_listening(&c->monitor);
+	monitor_log_listening(c->monitor);
 	return OK;
 
 fail_kv:
@@ -700,8 +696,7 @@ fail_model:
 	c->mem_store = NULL;
 fail_backend:
 	context_destroy_extra_backends(c);
-	monitor_free(&c->monitor);
-	atomic_store(&g_monitor, NULL);
+	monitor_release(c->monitor);
 	context_release_backend(c);
 	return s;
 }
@@ -711,8 +706,7 @@ void context_free(context *c) {
 		return;
 	context_idle_prefill_wait(c);
 	context_release_thread(c);
-	monitor_free(&c->monitor);
-	atomic_store(&g_monitor, NULL);
+	monitor_release(c->monitor);
 	sampler_free(&c->samp);
 	mtp_free(c);
 	coop_close(c->coop);
@@ -1504,16 +1498,16 @@ int32_t context_sample_next(context *c) {
 static void sub_token_cb(int layer_idx, int n_layers, int token_progress, int batched, void *ud) {
 	UNUSED(batched);
 	context *c = ud;
-	if (!monitor_active(&c->monitor))
+	if (!monitor_active(c->monitor))
 		return;
 	moe_stats_summary ms;
 	moe_stream_summarize(&c->m, &ms);
-	monitor_record_layer_event(&c->monitor, &c->layer_tracker, layer_idx, n_layers, token_progress,
+	monitor_record_layer_event(c->monitor, &c->layer_tracker, layer_idx, n_layers, token_progress,
 							   &ms);
 }
 
 static void monitor_setup_cb(context *c, const char *phase, int token_idx, int phase_tokens) {
-	if (!monitor_active(&c->monitor))
+	if (!monitor_active(c->monitor))
 		return;
 	monitor_begin_phase(&c->layer_tracker, phase, token_idx, phase_tokens);
 	compute_set_layer_progress_cb(&c->scratch, sub_token_cb, c);
@@ -1542,10 +1536,10 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 	for (int i = 0; max_tokens < 0 || i < max_tokens; i++) {
 		if (c->interrupt)
 			break;
-		if (monitor_active(&c->monitor)) {
+		if (monitor_active(c->monitor)) {
 			uint64_t now_us = time_us();
 			if (now_us - last_poll_us >= MONITOR_POLL_INTERVAL_US) {
-				monitor_poll(&c->monitor);
+				monitor_poll(c->monitor);
 				last_poll_us = now_us;
 			}
 		}
@@ -1616,7 +1610,7 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 		if (pn < 0)
 			pn = 0;
 		piece[pn] = '\0';
-		if (on_token || monitor_active(&c->monitor)) {
+		if (on_token || monitor_active(c->monitor)) {
 			if (!ttft_captured) {
 				if (out_ttft_us)
 					*out_ttft_us = time_us() - ttft_start_us;
@@ -1624,8 +1618,8 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 			}
 			if (on_token)
 				on_token(tok, piece, pn, ud);
-			if (monitor_active(&c->monitor))
-				monitor_emit_token(&c->monitor, i, tok, c->kv.n_pos - 1 - (spec_fed ? 1 : 0), piece,
+			if (monitor_active(c->monitor))
+				monitor_emit_token(c->monitor, i, tok, c->kv.n_pos - 1 - (spec_fed ? 1 : 0), piece,
 								   pn);
 		}
 		generated++;
@@ -1670,11 +1664,11 @@ static void send_generation_end(context *c, int generated, double pf_tps, double
 								double ttft_ms) {
 	moe_stats_summary ms;
 	moe_stream_summarize(&c->m, &ms);
-	monitor_emit_end(&c->monitor, generated, pf_tps, dec_tps, ttft_ms, &ms);
+	monitor_emit_end(c->monitor, generated, pf_tps, dec_tps, ttft_ms, &ms);
 }
 
 void context_monitor_send_start(context *c) {
-	monitor_emit_start(&c->monitor, c->m.arch_info ? c->m.arch_info->gguf_name : "?", c->m.n_layers,
+	monitor_emit_start(c->monitor, c->m.arch_info ? c->m.arch_info->gguf_name : "?", c->m.n_layers,
 					   c->m.dim, c->n_ctx, c->m.vocab_size,
 					   c->m.arch_info ? c->m.arch_info->is_moe : 0, c->m.moe.n_experts,
 					   c->m.moe.n_experts_used);
@@ -1724,7 +1718,7 @@ static prefill_result context_prefill_tokens_internal(context *c, const int32_t 
 	if (observe_tokens)
 		for (int i = 0; i < n_tokens; i++)
 			sampler_observe(&c->samp, tokens[i]);
-	monitor_emit_prefill(&c->monitor, n_tokens, result.us / 1000, result.tps);
+	monitor_emit_prefill(c->monitor, n_tokens, result.us / 1000, result.tps);
 	return result;
 }
 

@@ -155,23 +155,22 @@ void config_usage(FILE *fp, bool is_server) {
 					"(default: 4)\n");
 	}
 
-	fprintf(fp,
-			"Tools / debug:\n"
-			"  --list-devices           list available compute devices and exit\n"
-			"  --dump-metadata          print raw GGUF metadata and exit\n"
-			"  --debug-prompt           print exact tokens/text fed to the model for every "
-			"prefill (chat turns, idle prefill, warmup, cache resync)\n"
-			"  --grep-vocab <substr>    print vocab entries containing <substr> and exit\n"
-			"  --monitor [path]         enable monitoring socket (default: /tmp/kappai.monitor)\n"
-			"  --time                   print per-stage timing breakdown\n"
-			"  --debug-forward          print per-layer activation stats for first token\n"
-			"  --tpool-spin <us>        worker wake spin budget in microseconds (default: "
-			"20)\n"
-			"  --tpool-done-spin <us>   completion spin budget in microseconds (default: "
-			"20)\n"
-			"  --debug                  enable debug-level logging\n"
-			"  --disable-failsafes      skip memory guardrails (unsafe; debug only)\n"
-			"  -h, --help               show this help\n");
+	fprintf(fp, "Tools / debug:\n"
+				"  --list-devices           list available compute devices and exit\n"
+				"  --dump-metadata          print raw GGUF metadata and exit\n"
+				"  --debug-prompt           print exact tokens/text fed to the model for every "
+				"prefill (chat turns, idle prefill, warmup, cache resync)\n"
+				"  --grep-vocab <substr>    print vocab entries containing <substr> and exit\n"
+				"  --monitor [host:port]    enable JSON monitoring (default: 127.0.0.1:8765)\n"
+				"  --time                   print per-stage timing breakdown\n"
+				"  --debug-forward          print per-layer activation stats for first token\n"
+				"  --tpool-spin <us>        worker wake spin budget in microseconds (default: "
+				"20)\n"
+				"  --tpool-done-spin <us>   completion spin budget in microseconds (default: "
+				"20)\n"
+				"  --debug                  enable debug-level logging\n"
+				"  --disable-failsafes      skip memory guardrails (unsafe; debug only)\n"
+				"  -h, --help               show this help\n");
 }
 
 void cli_args_defaults(cli_args *a) {

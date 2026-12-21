@@ -236,7 +236,7 @@ static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 		return !st->probe_diffusion && !st->probe_tts;
 	}
 	if (strcmp(name, "main") == 0) {
-		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitor") == 0)
+		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitoring") == 0)
 			return true;
 		if (strcmp(f->key, "vocoder") == 0)
 			return st->probe_tts;

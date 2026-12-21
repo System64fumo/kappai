@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "moe/moe_stream.h"
+#include "monitor/address.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -13,21 +14,23 @@ typedef struct monitor {
 	int				fd;
 	int				clients[MONITOR_MAX_CLIENTS];
 	_Atomic int		n_clients;
-	char			path[256];
+	char			address[MONITOR_ADDRESS_MAX];
 	pthread_mutex_t mtx;
 } monitor;
 
-status_code monitor_init(monitor *mon, const char *path);
+status_code monitor_init(monitor *mon, const char *address);
 
 void monitor_log_listening(const monitor *mon);
-
-void monitor_reset(monitor *mon);
 
 void monitor_send(monitor *mon, const char *json_fmt, ...) __attribute__((format(printf, 2, 3)));
 
 void monitor_poll(monitor *mon);
 
 void monitor_free(monitor *mon);
+
+monitor *monitor_acquire(const char *address);
+
+void monitor_release(monitor *mon);
 
 static inline int monitor_active(const monitor *mon) {
 	return mon && mon->fd >= 0;

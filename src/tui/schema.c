@@ -117,7 +117,8 @@ static const field_desc MAIN_FIELDS[] = {
 	S_MODEL_PATH("mtp_model", "MTP model",
 				 "GGUF holding the MTP head; shown when the main model has none", mtp_model,
 				 SC_PATH_MAX, "language"),
-	S_STR("monitor", "Monitor socket", "monitoring socket path, empty = off", monitor, SC_PATH_MAX),
+	S_BOOL("monitoring", "Monitoring", "stream events to the monitor address set in settings",
+		   monitoring),
 };
 
 static const field_desc DIFFUSION_FIELDS[] = {
@@ -1036,7 +1037,7 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->model		  = sc->model[0] ? sc->model : NULL;
 	cfg->repack		  = sc->repack[0] ? sc->repack : NULL;
 	cfg->moe_pin_list = sc->moe_pin_list[0] ? sc->moe_pin_list : NULL;
-	cfg->monitor	  = sc->monitor[0] ? sc->monitor : NULL;
+	cfg->monitor	  = sc->monitoring ? tui_settings_get()->monitor_address : NULL;
 	cfg->seed		  = sc->seed;
 	cfg->ctx_size	  = sc->ctx_size;
 	hcs_materialize(&sc->hcs, sc->model, cfg);

@@ -9,16 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "json.h"
+#include "monitor/address.h"
 
 #include <curses.h>
 #include <json-c/json.h>
 
-#define DEFAULT_PATH "/tmp/kappai.monitor"
 #define MAX_OUTPUT 16384
 #define MAX_EXPERTS 512
 #define MAX_LAYERS 128
@@ -1000,39 +999,48 @@ static void process_event(monitor_state *st, struct json_object *root) {
 	}
 }
 
-static int connect_monitor(const char *path, int retry_ms, int max_wait_ms) {
-	uint64_t waited = 0;
-	while (1) {
-		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (fd < 0) {
-			perror("socket");
-			return -1;
-		}
-		struct sockaddr_un addr;
-		memset(&addr, 0, sizeof(addr));
-		addr.sun_family = AF_UNIX;
-		strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+static int try_connect(const struct addrinfo *list) {
+	for (const struct addrinfo *ai = list; ai; ai = ai->ai_next) {
+		int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (fd < 0)
+			continue;
+		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
 			return fd;
+		int saved = errno;
 		close(fd);
+		errno = saved;
+	}
+	return -1;
+}
+
+static int connect_monitor(const char *address, int retry_ms, int max_wait_ms) {
+	struct addrinfo *list;
+	int				 rc = monitor_resolve(address, 0, &list);
+	if (rc != 0) {
+		fprintf(stderr, "Invalid monitor address %s: %s\n", address, gai_strerror(rc));
+		return -1;
+	}
+	int		 fd		= -1;
+	uint64_t waited = 0;
+	while (g_running && (fd = try_connect(list)) < 0) {
 		if (max_wait_ms >= 0 && waited >= (uint64_t)max_wait_ms) {
-			fprintf(stderr, "Cannot connect to %s: %s\n", path, strerror(errno));
-			return -1;
+			fprintf(stderr, "Cannot connect to %s: %s\n", address, strerror(errno));
+			break;
 		}
 		if (waited == 0)
-			fprintf(stderr, "Waiting for monitor socket at %s...\n", path);
+			fprintf(stderr, "Waiting for monitor at %s...\n", address);
 		usleep((useconds_t)retry_ms * 1000);
 		waited += retry_ms;
-		if (!g_running)
-			return -1;
 	}
+	freeaddrinfo(list);
+	return fd;
 }
 
 int main(int argc, char **argv) {
-	const char *path = (argc > 1) ? argv[1] : DEFAULT_PATH;
+	const char *address = (argc > 1) ? argv[1] : MONITOR_DEFAULT_ADDRESS;
 	signal(SIGINT, on_sigint);
 
-	int fd = connect_monitor(path, 200, 10000);
+	int fd = connect_monitor(address, 200, 10000);
 	if (fd < 0)
 		return 1;
 
