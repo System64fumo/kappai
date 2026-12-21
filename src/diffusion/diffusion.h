@@ -64,6 +64,8 @@ typedef struct {
 	const char					*preview_path;
 	float						 preview_interval;
 	const volatile sig_atomic_t *interrupt;
+	void (*on_preview)(const diffusion_image *img, void *data);
+	void *preview_data;
 } diffusion_params;
 
 void diffusion_register(const diffusion_ops *ops);
@@ -84,6 +86,7 @@ status_code diffusion_generate(diffusion_model *dm, const diffusion_params *p,
 							   diffusion_image *out);
 
 status_code diffusion_image_write_png(const char *path, const diffusion_image *img);
+char	   *diffusion_image_encode_png(const diffusion_image *img, size_t *len);
 void		diffusion_image_free(diffusion_image *img);
 
 #endif

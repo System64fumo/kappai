@@ -147,6 +147,10 @@ void config_usage(FILE *fp, bool is_server) {
 	if (is_server) {
 		fprintf(fp, "Server:\n"
 					"  --vocoder <path>         vocoder GGUF for TTS models\n"
+					"  --vae <path>             VAE for diffusion models\n"
+					"  --llm <path>             text encoder for diffusion models\n"
+					"  --steps <n>              default diffusion steps\n"
+					"  --cfg-scale <f>          default diffusion guidance\n"
 					"  --host <addr>            bind address (default: 127.0.0.1)\n"
 					"  --port <n>               listen port (default: 8080)\n"
 					"  --api-key <key>          require 'Authorization: Bearer <key>' on /v1 "
@@ -190,6 +194,7 @@ void cli_args_defaults(cli_args *a) {
 	a->server_host	= "127.0.0.1";
 	a->server_port	= 8080;
 	a->server_slots = CONFIG_DEFAULT_SERVER_SLOTS;
+	a->image		= diffusion_params_defaults();
 }
 
 int parse_bool_token(const char *s) {
@@ -424,7 +429,11 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_MTP_DRAFT,
 		OPT_TPOOL_SPIN,
 		OPT_TPOOL_DONE_SPIN,
-		OPT_VOCODER
+		OPT_VOCODER,
+		OPT_VAE,
+		OPT_LLM,
+		OPT_STEPS,
+		OPT_CFG_SCALE
 	};
 
 	cli_option_desc opts[] = {
@@ -467,6 +476,10 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"metrics", OPT_METRICS, CLI_OPT_METRICS, NULL, 0, 0},
 		{"warmup", OPT_WARMUP, CLI_OPT_BOOL_FLAG, &a->warmup, 0, 0},
 		{"vocoder", OPT_VOCODER, CLI_OPT_STRING, &a->vocoder, 0, 0},
+		{"vae", OPT_VAE, CLI_OPT_STRING, &a->diffusion.vae, 0, 0},
+		{"llm", OPT_LLM, CLI_OPT_STRING, &a->diffusion.llm, 0, 0},
+		{"steps", OPT_STEPS, CLI_OPT_INT, &a->image.steps, 1, 1000},
+		{"cfg-scale", OPT_CFG_SCALE, CLI_OPT_FLOAT, &a->image.cfg_scale, 0.0, 100.0},
 		{"host", OPT_HOST, CLI_OPT_STRING, &a->server_host, 0, 0},
 		{"port", OPT_PORT, CLI_OPT_PORT, NULL, 0, 0},
 		{"api-key", OPT_API_KEY, CLI_OPT_STRING, &a->server_api_key, 0, 0},

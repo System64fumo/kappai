@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "decision.h"
+#include "diffusion/diffusion.h"
 #include "engine.h"
 #include "json-c/json.h"
 #include "json.h"
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +33,8 @@
 #define TASK_STACK_BYTES ((size_t)16 << 20)
 #define SPEECH_INPUT_MAX 8192
 #define WAV_HEADER_BYTES 44
+#define IMAGE_COUNT_MAX 4
+#define IMAGE_DIM_MAX 2048
 
 typedef struct {
 	bool	 stream;
@@ -191,8 +195,11 @@ struct openai_state {
 
 	decision_model *decision;
 
-	tts_model	   *tts;
-	pthread_mutex_t tts_mtx;
+	tts_model		*tts;
+	diffusion_model *diffusion;
+	diffusion_params image_defaults;
+	pthread_mutex_t	 media_mtx;
+	atomic_int		 media_jobs;
 
 	char *model_id;
 	char *api_key;
@@ -810,6 +817,8 @@ static json_object *root_body(openai_state *st) {
 	json_object_array_add(eps, json_object_new_string("POST /v1/completions"));
 	if (st->tts)
 		json_object_array_add(eps, json_object_new_string("POST /v1/audio/speech"));
+	if (st->diffusion)
+		json_object_array_add(eps, json_object_new_string("POST /v1/images/generations"));
 	if (st->decision)
 		json_object_array_add(eps, json_object_new_string("POST /v1/systemone"));
 	json_object_object_add(root, "endpoints", eps);
@@ -829,9 +838,10 @@ static json_object *models_body(openai_state *st) {
 	json_object *in	  = json_object_new_array();
 	json_object *out  = json_object_new_array();
 	json_object_array_add(in, json_object_new_string("text"));
-	json_object_array_add(out, json_object_new_string(st->decision ? "decisions"
-													  : st->tts	   ? "audio"
-																   : "text"));
+	json_object_array_add(out, json_object_new_string(st->decision	  ? "decisions"
+													  : st->tts		  ? "audio"
+													  : st->diffusion ? "image"
+																	  : "text"));
 	json_object_object_add(arch, "input_modalities", in);
 	json_object_object_add(arch, "output_modalities", out);
 	json_object_object_add(m, "architecture", arch);
@@ -1933,10 +1943,9 @@ static enum MHD_Result handle_post(openai_state *st, struct MHD_Connection *conn
 		return respond_auth_failure(st, conn);
 	if (st->decision)
 		return respond_decision_only(conn);
-	if (st->tts)
-		return respond_json(
-			conn, MHD_HTTP_NOT_IMPLEMENTED,
-			error_body("This model is a TTS model, use /v1/audio/speech", "not_supported_error"));
+	if (st->tts || st->diffusion)
+		return respond_json(conn, MHD_HTTP_NOT_IMPLEMENTED,
+							error_body("This model does not generate text", "not_supported_error"));
 
 	DEBUG("request body [%s] (%zu bytes): %.4096s",
 		  chat_api ? "/v1/chat/completions" : "/v1/completions", rc->body.len,
@@ -2103,9 +2112,9 @@ static enum MHD_Result synthesize(openai_state *st, struct MHD_Connection *conn,
 						 .seed = config_get()->seed ? config_get()->seed : time_us()};
 	float	  *pcm	  = NULL;
 	int		   n = 0, rate = 0;
-	pthread_mutex_lock(&st->tts_mtx);
+	pthread_mutex_lock(&st->media_mtx);
 	status_code s = tts_generate(st->tts, &params, &pcm, &n, &rate);
-	pthread_mutex_unlock(&st->tts_mtx);
+	pthread_mutex_unlock(&st->media_mtx);
 	if (s != OK)
 		return respond_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
 							error_body("synthesis failed", "server_error"));
@@ -2148,6 +2157,219 @@ static enum MHD_Result route_speech(openai_state *st, struct MHD_Connection *con
 			error_body("'response_format' must be 'wav' or 'pcm'", "invalid_request_error"));
 	else
 		r = synthesize(st, conn, input, raw);
+	json_object_put(body);
+	return r;
+}
+
+static char *base64_encode(const uint8_t *data, size_t len) {
+	static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	char			 *out	  = xmalloc((len + 2) / 3 * 4 + 1);
+	char			 *w		  = out;
+	for (size_t i = 0; i < len; i += 3) {
+		size_t	 n = len - i;
+		uint32_t v = (uint32_t)data[i] << 16 | (n > 1 ? (uint32_t)data[i + 1] << 8 : 0) |
+					 (n > 2 ? data[i + 2] : 0);
+		*w++	   = table[v >> 18];
+		*w++	   = table[(v >> 12) & 63];
+		*w++	   = n > 1 ? table[(v >> 6) & 63] : '=';
+		*w++	   = n > 2 ? table[v & 63] : '=';
+	}
+	*w = '\0';
+	return out;
+}
+
+static const char *parse_image_request(json_object *body, diffusion_params *p, int *count) {
+	p->prompt		   = json_get_str(body, "prompt", "");
+	p->negative_prompt = json_get_str(body, "negative_prompt", p->negative_prompt);
+	const char	*size  = json_get_str(body, "size", "auto");
+	json_object *value = json_get(body, "steps");
+	if (value)
+		p->steps = json_object_get_int(value);
+	if ((value = json_get(body, "cfg_scale")))
+		p->cfg_scale = (float)json_object_get_double(value);
+	if ((value = json_get(body, "seed")))
+		p->seed = (uint64_t)json_object_get_int64(value);
+	*count = (value = json_get(body, "n")) ? json_object_get_int(value) : 1;
+
+	if (!p->prompt[0])
+		return "'prompt' is required";
+	if (strcmp(json_get_str(body, "response_format", "b64_json"), "b64_json") != 0)
+		return "only 'b64_json' responses are supported";
+	if (*count < 1 || *count > IMAGE_COUNT_MAX)
+		return "'n' must be between 1 and 4";
+	if (strcmp(size, "auto") != 0 && sscanf(size, "%dx%d", &p->width, &p->height) != 2)
+		return "'size' must be WIDTHxHEIGHT";
+	if (p->width > IMAGE_DIM_MAX || p->height > IMAGE_DIM_MAX)
+		return "'size' is too large";
+	return diffusion_params_error(p);
+}
+
+static char *encode_image(const diffusion_image *img) {
+	size_t len = 0;
+	char  *png = diffusion_image_encode_png(img, &len);
+	if (!png)
+		return NULL;
+	char *encoded = base64_encode((const uint8_t *)png, len);
+	free(png);
+	return encoded;
+}
+
+static char *generate_image(openai_state *st, const diffusion_params *p) {
+	diffusion_image img = {0};
+	pthread_mutex_lock(&st->media_mtx);
+	status_code s = diffusion_generate(st->diffusion, p, &img);
+	pthread_mutex_unlock(&st->media_mtx);
+	if (s != OK)
+		return NULL;
+	char *encoded = encode_image(&img);
+	diffusion_image_free(&img);
+	return encoded;
+}
+
+static enum MHD_Result generate_images(openai_state *st, struct MHD_Connection *conn,
+									   diffusion_params *p, int count) {
+	json_object *list = json_object_new_array();
+	for (int i = 0; i < count; i++, p->seed++) {
+		char *encoded = generate_image(st, p);
+		if (!encoded) {
+			json_object_put(list);
+			return respond_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+								error_body("image generation failed", "server_error"));
+		}
+		json_object *item = json_object_new_object();
+		json_set_str(item, "b64_json", encoded);
+		json_object_array_add(list, item);
+		xfree(encoded);
+	}
+	json_object *root = json_object_new_object();
+	json_object_object_add(root, "created", json_object_new_int64((int64_t)time(NULL)));
+	json_object_object_add(root, "data", list);
+	return respond_json(conn, MHD_HTTP_OK, root);
+}
+
+typedef struct {
+	openai_state		 *st;
+	json_object			 *body;
+	diffusion_params	  params;
+	int					  count, fd, previews;
+	volatile sig_atomic_t cancel;
+} image_job;
+
+static void send_event(image_job *job, const char *type, json_object *event) {
+	json_set_str(event, "type", type);
+	str_builder sb	 = {0};
+	const char *data = json_object_to_json_string_ext(event, JSON_C_TO_STRING_PLAIN);
+	sb_putb(&sb, "data: ", 6);
+	sb_putb(&sb, data, strlen(data));
+	sb_putb(&sb, "\n\n", 2);
+	for (size_t sent = 0; sent < sb.len;) {
+		ssize_t n = send(job->fd, sb.p + sent, sb.len - sent, MSG_NOSIGNAL);
+		if (n <= 0) {
+			job->cancel = 1;
+			break;
+		}
+		sent += (size_t)n;
+	}
+	xfree(sb.p);
+	json_object_put(event);
+}
+
+static void send_image_event(image_job *job, const char *type, const char *encoded) {
+	json_object *event = json_object_new_object();
+	json_set_str(event, "b64_json", encoded);
+	send_event(job, type, event);
+}
+
+static void on_image_preview(const diffusion_image *img, void *data) {
+	image_job *job	   = data;
+	char	  *encoded = encode_image(img);
+	if (encoded && job->previews)
+		send_image_event(job, "image_generation.partial_image", encoded);
+	xfree(encoded);
+	if (shutting_down(job->st))
+		job->cancel = 1;
+}
+
+static void *image_stream_main(void *arg) {
+	image_job	 *job = arg;
+	openai_state *st  = job->st;
+	for (int i = 0; i < job->count && !job->cancel; i++, job->params.seed++) {
+		char *encoded = generate_image(st, &job->params);
+		if (encoded) {
+			send_image_event(job, "image_generation.completed", encoded);
+			xfree(encoded);
+			continue;
+		}
+		json_object *event = error_body("image generation failed", "server_error");
+		send_event(job, "error", event);
+		break;
+	}
+	close(job->fd);
+	json_object_put(job->body);
+	xfree(job);
+	atomic_fetch_sub(&st->media_jobs, 1);
+	return NULL;
+}
+
+static enum MHD_Result stream_images(openai_state *st, struct MHD_Connection *conn,
+									 json_object *body, const diffusion_params *p, int count) {
+	int fds[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+		json_object_put(body);
+		return respond_json(conn, MHD_HTTP_INTERNAL_SERVER_ERROR,
+							error_body("cannot open stream", "server_error"));
+	}
+	image_job *job = xcalloc(1, sizeof(*job));
+	*job		  = (image_job){.st = st, .body = body, .params = *p, .count = count, .fd = fds[1]};
+	job->previews = json_object_get_int(json_get(body, "partial_images"));
+	job->params.on_preview		 = on_image_preview;
+	job->params.preview_data	 = job;
+	job->params.preview_interval = 1.0f;
+	job->params.interrupt		 = &job->cancel;
+
+	pthread_t thread;
+	atomic_fetch_add(&st->media_jobs, 1);
+	if (pthread_create(&thread, NULL, image_stream_main, job) != 0) {
+		atomic_fetch_sub(&st->media_jobs, 1);
+		close(fds[0]);
+		close(fds[1]);
+		json_object_put(body);
+		xfree(job);
+		return respond_json(conn, MHD_HTTP_SERVICE_UNAVAILABLE,
+							error_body("cannot start generation", "server_error"));
+	}
+	pthread_detach(thread);
+	struct MHD_Response *resp = MHD_create_response_from_pipe(fds[0]);
+	MHD_add_response_header(resp, MHD_HTTP_HEADER_CONTENT_TYPE, "text/event-stream");
+	add_cors(resp);
+	enum MHD_Result r = MHD_queue_response(conn, MHD_HTTP_OK, resp);
+	MHD_destroy_response(resp);
+	return r;
+}
+
+static enum MHD_Result route_images(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
+									const char *url, const char *method) {
+	UNUSED(url);
+	UNUSED(method);
+	if (!check_auth(st, conn))
+		return respond_auth_failure(st, conn);
+	if (!st->diffusion)
+		return respond_json(
+			conn, MHD_HTTP_NOT_IMPLEMENTED,
+			error_body("This model is not a diffusion model", "not_supported_error"));
+	const char	*err  = NULL;
+	json_object *body = parse_body_object(rc, &err);
+	if (!body)
+		return respond_json(conn, MHD_HTTP_BAD_REQUEST, error_body(err, "invalid_request_error"));
+	diffusion_params params = st->image_defaults;
+	int				 count	= 1;
+	err						= parse_image_request(body, &params, &count);
+	params.seed				= params.seed ? params.seed : time_us();
+	if (!err && json_object_get_boolean(json_get(body, "stream")))
+		return stream_images(st, conn, body, &params, count);
+	enum MHD_Result r =
+		err ? respond_json(conn, MHD_HTTP_BAD_REQUEST, error_body(err, "invalid_request_error"))
+			: generate_images(st, conn, &params, count);
 	json_object_put(body);
 	return r;
 }
@@ -2219,7 +2441,7 @@ static enum MHD_Result route_props(openai_state *st, struct MHD_Connection *conn
 	if (!check_auth(st, conn))
 		return respond_auth_failure(st, conn);
 	json_object *root = json_object_new_object();
-	if (st->tts) {
+	if (st->tts || st->diffusion) {
 		json_set_str(root, "model_alias", st->model_id);
 		json_set_str(root, "build_info", "kappai");
 		return respond_json(conn, MHD_HTTP_OK, root);
@@ -2244,6 +2466,7 @@ static const route routes[] = {
 	{"POST", "/v1/systemone", route_systemone},
 	{"GET", "/v1/models", route_models},
 	{"POST", "/v1/audio/speech", route_speech},
+	{"POST", "/v1/images/generations", route_images},
 };
 
 static enum MHD_Result handle_request(void *cls, struct MHD_Connection *conn, const char *url,
@@ -2319,7 +2542,26 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	atomic_store_explicit(&st->shutting_down, false, memory_order_relaxed);
 	pthread_mutex_init(&st->sch_mtx, NULL);
 	pthread_cond_init(&st->sch_cv, NULL);
-	pthread_mutex_init(&st->tts_mtx, NULL);
+	pthread_mutex_init(&st->media_mtx, NULL);
+
+	if (diffusion_probe(config_get()->model)) {
+		diffusion_files files = args->diffusion;
+		files.diffusion_model = config_get()->model;
+		if (!files.device)
+			files.device = config_get()->device;
+		char err[256] = "diffusion models need both a VAE and an LLM file";
+		if (files.vae && files.vae[0] && files.llm && files.llm[0])
+			st->diffusion = diffusion_open(&files, err, sizeof(err));
+		if (!st->diffusion) {
+			ERROR("openai: %s", err);
+			xfree(st->model_id);
+			xfree(st->api_key);
+			xfree(st);
+			return NULL;
+		}
+		st->image_defaults = args->image;
+		return st;
+	}
 
 	if (tts_probe(config_get()->model)) {
 		tts_files files = {
@@ -2453,10 +2695,13 @@ void openai_free(openai_state *st) {
 	if (!st)
 		return;
 	openai_stop(st);
-	if (!st->tts)
+	if (!st->tts && !st->diffusion)
 		pthread_join(st->worker, NULL);
+	while (atomic_load(&st->media_jobs))
+		usleep(10000);
 	tts_close(st->tts);
-	pthread_mutex_destroy(&st->tts_mtx);
+	diffusion_close(st->diffusion);
+	pthread_mutex_destroy(&st->media_mtx);
 	compute_scratch_free(&st->decode.scratch);
 	for (int i = 0; i < st->n_slots; i++)
 		if (st->slots[i].owns)

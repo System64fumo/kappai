@@ -158,7 +158,10 @@ static void write_preview(const diffusion_ops *ops, const diffusion_params *p, c
 	ops->preview(x0, shape, &small);
 	image_resize(&small, p->width, p->height, &full);
 	image_drop_opaque_alpha(&full);
-	diffusion_image_write_png(p->preview_path, &full);
+	if (p->preview_path)
+		diffusion_image_write_png(p->preview_path, &full);
+	if (p->on_preview)
+		p->on_preview(&full, p->preview_data);
 	diffusion_image_free(&small);
 	diffusion_image_free(&full);
 }
@@ -215,7 +218,8 @@ status_code diffusion_generate(diffusion_model *dm, const diffusion_params *p,
 	float *x		= xnew(float, n);
 	float *v		= xnew(float, n);
 	float *v_uncond = guided ? xnew(float, n) : NULL;
-	float *x0		= p->preview_path ? xnew(float, n) : NULL;
+	bool   preview	= p->preview_path || p->on_preview;
+	float *x0		= preview ? xnew(float, n) : NULL;
 	float *sigmas	= xnew(float, (size_t)(p->steps + 1));
 	compute_sigmas(&ops->schedule, shape.lw * shape.lh, p->steps, sigmas);
 	fill_noise(x, n, p->seed);
@@ -232,7 +236,7 @@ status_code diffusion_generate(diffusion_model *dm, const diffusion_params *p,
 			break;
 		log_range("velocity", v, n);
 		uint64_t now = time_us();
-		if (p->preview_path &&
+		if (preview &&
 			(!last_preview || (double)(now - last_preview) / 1e6 >= p->preview_interval)) {
 			for (size_t j = 0; j < n; j++)
 				x0[j] = x[j] - sigmas[i] * v[j];
