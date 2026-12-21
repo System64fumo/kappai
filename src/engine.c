@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "decision.h"
+#include "diffusion/diffusion.h"
 #include "loader/loader.h"
 #include "tts/tts.h"
 
@@ -362,9 +363,9 @@ static int engine_load(context *ctx, cli_args *a) {
 		return ERR_UNSUPPORTED;
 	}
 
-	if (tts_probe(ec->model)) {
+	if (tts_probe(ec->model) || diffusion_probe(ec->model)) {
 		if (!a->is_server) {
-			ERROR("TTS models run with kappai-tts or kappai-server");
+			ERROR("TTS and diffusion models run with their own tool or kappai-server");
 			return ERR_UNSUPPORTED;
 		}
 		if (has_preparsed)

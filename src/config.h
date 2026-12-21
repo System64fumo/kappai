@@ -1,6 +1,7 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include "diffusion/diffusion.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,7 +135,9 @@ typedef struct {
 	const char *server_api_key;
 	int			server_slots;
 
-	const char *vocoder;
+	const char		*vocoder;
+	diffusion_files	 diffusion;
+	diffusion_params image;
 
 	bool is_server;
 } cli_args;

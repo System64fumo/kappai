@@ -67,11 +67,7 @@ static int run_saved_config(saved_config *sc, bool server_mode) {
 		return 1;
 	}
 
-	if (diffusion_probe(sc->model)) {
-		if (server_mode) {
-			fprintf(stderr, "kappai: server mode is not supported for diffusion models\n");
-			return 1;
-		}
+	if (!server_mode && diffusion_probe(sc->model)) {
 		diffusion_files	 files;
 		diffusion_params params;
 		diffusion_output out;
