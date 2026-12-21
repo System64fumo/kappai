@@ -134,6 +134,8 @@ typedef struct {
 	const char *server_api_key;
 	int			server_slots;
 
+	const char *vocoder;
+
 	bool is_server;
 } cli_args;
 

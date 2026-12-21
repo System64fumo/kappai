@@ -1,6 +1,7 @@
 #include "engine.h"
 #include "decision.h"
 #include "loader/loader.h"
+#include "tts/tts.h"
 
 #include "backend/backend.h"
 #include "common.h"
@@ -361,6 +362,17 @@ static int engine_load(context *ctx, cli_args *a) {
 		return ERR_UNSUPPORTED;
 	}
 
+	if (tts_probe(ec->model)) {
+		if (!a->is_server) {
+			ERROR("TTS models run with kappai-tts or kappai-server");
+			return ERR_UNSUPPORTED;
+		}
+		if (has_preparsed)
+			gguf_free(&preparsed);
+		memset(ctx, 0, sizeof(*ctx));
+		return OK;
+	}
+
 	const char *model_base = path_basename(ec->model);
 
 	DEBUG("model path: %s", ec->model);
@@ -475,5 +487,6 @@ int engine_run(context *ctx, cli_args *a) {
 }
 
 void engine_shutdown(context *ctx) {
-	context_free(ctx);
+	if (ctx->m.arch_info)
+		context_free(ctx);
 }
