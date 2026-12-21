@@ -59,7 +59,7 @@ typedef struct {
 	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
 	sampler				  samp;
 	chat_template_state	  chat;
-	monitor				  monitor;
+	monitor				 *monitor;
 	mem_topology		  topo;
 	kvcache				  kv;
 	model				  m;

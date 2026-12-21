@@ -38,7 +38,6 @@ typedef struct {
 	char preview_path[SC_PATH_MAX];
 	char repack[SC_TEXT_MAX];
 	char moe_pin_list[SC_PINLIST_MAX];
-	char monitor[SC_PATH_MAX];
 	char metrics[SC_METRICS_MAX];
 	char system[SC_SYSTEM_MAX];
 	char host[SC_HOST_MAX];
@@ -74,6 +73,7 @@ typedef struct {
 	bool reasoning;
 	bool warmup;
 	bool mtp;
+	bool monitoring;
 } saved_config;
 
 typedef enum {

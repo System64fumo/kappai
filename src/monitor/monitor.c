@@ -15,13 +15,10 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 static int	monitor_maybe_emit(void);
 static void monitor_emit(monitor *mon, const char *json_fmt, ...)
 	__attribute__((format(printf, 2, 3)));
-
-#define MONITOR_DEFAULT_PATH "/tmp/kappai.monitor"
 
 static int monitor_socket_prepare(int fd) {
 #if !defined(__linux__)
@@ -101,7 +98,7 @@ static int monitor_maybe_emit(void) {
 	return 1;
 }
 
-void monitor_reset(monitor *mon) {
+static void monitor_reset(monitor *mon) {
 	memset(mon, 0, sizeof(*mon));
 	mon->fd = -1;
 	for (int i = 0; i < MONITOR_MAX_CLIENTS; i++)
@@ -109,64 +106,52 @@ void monitor_reset(monitor *mon) {
 	pthread_mutex_init(&mon->mtx, NULL);
 }
 
-status_code monitor_init(monitor *mon, const char *path) {
+static int monitor_listen(const struct addrinfo *ai) {
+#if defined(__linux__)
+	int fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+#else
+	int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+#endif
+	if (fd < 0)
+		return -1;
+	int enabled = 1;
+	if (monitor_socket_prepare(fd) == 0 &&
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) == 0 &&
+		bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 4) == 0)
+		return fd;
+	int saved = errno;
+	close(fd);
+	errno = saved;
+	return -1;
+}
+
+status_code monitor_init(monitor *mon, const char *address) {
 	monitor_reset(mon);
 
-	const char *sock_path = (path && path[0]) ? path : MONITOR_DEFAULT_PATH;
-	snprintf(mon->path, sizeof(mon->path), "%s", sock_path);
+	const char *requested = (address && address[0]) ? address : MONITOR_DEFAULT_ADDRESS;
+	snprintf(mon->address, sizeof(mon->address), "%s", requested);
 
-#if defined(__linux__)
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-#else
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-#endif
-	if (fd < 0) {
-		WARN("monitor: socket() failed: %s", strerror(errno));
+	struct addrinfo *list;
+	int				 rc = monitor_resolve(requested, AI_PASSIVE, &list);
+	if (rc != 0) {
+		WARN("monitor: invalid address '%s': %s", requested, gai_strerror(rc));
+		return ERR_INVALID_ARG;
+	}
+	for (struct addrinfo *ai = list; ai && mon->fd < 0; ai = ai->ai_next)
+		mon->fd = monitor_listen(ai);
+	int saved = errno;
+	freeaddrinfo(list);
+	if (mon->fd < 0) {
+		WARN("monitor: cannot listen on %s: %s", mon->address, strerror(saved));
 		return ERR_IO;
 	}
-	if (monitor_socket_prepare(fd) < 0) {
-		WARN("monitor: socket setup failed: %s", strerror(errno));
-		close(fd);
-		return ERR_IO;
-	}
-
-	struct sockaddr_un addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	size_t path_len = strlen(mon->path);
-	if (path_len >= sizeof(addr.sun_path)) {
-		WARN("monitor: socket path too long (%zu bytes, max %zu): %s", path_len,
-			 sizeof(addr.sun_path) - 1, mon->path);
-		close(fd);
-		return ERR_IO;
-	}
-	memcpy(addr.sun_path, mon->path, path_len + 1);
-
-	unlink(mon->path);
-
-	socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1);
-	if (bind(fd, (struct sockaddr *)&addr, addr_len) < 0) {
-		WARN("monitor: bind(%s) failed: %s", mon->path, strerror(errno));
-		close(fd);
-		return ERR_IO;
-	}
-
-	if (listen(fd, 4) < 0) {
-		WARN("monitor: listen() failed: %s", strerror(errno));
-		close(fd);
-		unlink(mon->path);
-		return ERR_IO;
-	}
-
-	mon->fd = fd;
-	atomic_store_explicit(&mon->n_clients, 0, memory_order_relaxed);
 	atomic_fetch_add_explicit(&g_monitors_listening, 1, memory_order_relaxed);
 	return OK;
 }
 
 void monitor_log_listening(const monitor *mon) {
 	if (mon && mon->fd >= 0)
-		INFO("monitor: listening on %s", mon->path);
+		INFO("monitor: listening on %s", mon->address);
 }
 
 void monitor_poll(monitor *mon) {
@@ -259,11 +244,41 @@ void monitor_free(monitor *mon) {
 		mon->fd = -1;
 		atomic_fetch_sub_explicit(&g_monitors_listening, 1, memory_order_relaxed);
 	}
-	if (mon->path[0])
-		unlink(mon->path);
 	atomic_store_explicit(&mon->n_clients, 0, memory_order_relaxed);
 	pthread_mutex_unlock(&mon->mtx);
 	pthread_mutex_destroy(&mon->mtx);
+}
+
+static monitor		   g_instance;
+static int			   g_instance_refs;
+static pthread_mutex_t g_instance_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+monitor *monitor_acquire(const char *address) {
+	pthread_mutex_lock(&g_instance_mtx);
+	if (g_instance_refs == 0) {
+		if (monitor_init(&g_instance, address) != OK) {
+			monitor_free(&g_instance);
+			pthread_mutex_unlock(&g_instance_mtx);
+			return NULL;
+		}
+		atomic_store(&g_monitor, &g_instance);
+	} else if (address[0] && strcmp(address, g_instance.address) != 0) {
+		WARN("monitor: already listening on %s, ignoring %s", g_instance.address, address);
+	}
+	g_instance_refs++;
+	pthread_mutex_unlock(&g_instance_mtx);
+	return &g_instance;
+}
+
+void monitor_release(monitor *mon) {
+	if (!mon)
+		return;
+	pthread_mutex_lock(&g_instance_mtx);
+	if (--g_instance_refs == 0) {
+		atomic_store(&g_monitor, NULL);
+		monitor_free(&g_instance);
+	}
+	pthread_mutex_unlock(&g_instance_mtx);
 }
 
 static void append_moe_json(char *buf, size_t cap, const moe_stats_summary *moe) {
