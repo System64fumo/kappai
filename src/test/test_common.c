@@ -898,7 +898,7 @@ void test_parity_compare_status(op_family fam, const char *label, const float *y
 		record_result(fam, label, v, detail);
 		return;
 	}
-	test_parity_compare(fam, label, y_ref, y_got, n, "loose");
+	test_parity_compare(fam, label, y_ref, y_got, n, "exact");
 }
 
 void print_summary_table(void) {
@@ -1025,6 +1025,9 @@ void usage(const char *prog) {
 		"  --arch NAME        restrict --archs to one architecture (repeatable)\n"
 		"  --quant TYPE       restrict --archs to one quant (repeatable; default: all)\n"
 		"                     choose from: %s\n"
+		"  --no-flash         disable flash attention in --archs mode\n"
+		"  --trace            print first diverging op trace in --archs mode\n"
+		"  --verbose          print per-layer and per-step details in --archs mode\n"
 		"  -h, --help         this message\n"
 		"\n"
 		"Available devices: ",

@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
@@ -323,7 +325,7 @@ void main() {
 				}
 #endif
 				precise float wd = (IQX_SCALE * d_w) * xd;
-				acc0			 = fma(wd, float(total), acc0);
+				acc0			 = kfma(wd, float(total), acc0);
 			}
 		}
 		barrier();
@@ -468,7 +470,7 @@ void load_x_tile(int tile_start, int tile_len, uint x_off) {
 			sumi += dotPacked4x8EXT(w_lo, x_lo);                                                   \
 			sumi += dotPacked4x8EXT(w_hi, x_hi);                                                   \
 		}                                                                                          \
-		return fma(d, float(sumi), acc);                                                           \
+		return kfma(d, float(sumi), acc);                                                          \
 	}
 
 DEFINE_DOT_BLOCK(w0)
@@ -538,7 +540,7 @@ void main() {
 
 			int q[32];
 			for (int j = 0; j < 32; j++) {
-				int val = round_away(x_shared[x_base + j] * id);
+				int val = round_even(x_shared[x_base + j] * id);
 				if (val > 127)
 					val = 127;
 				if (val < -127)
@@ -741,7 +743,7 @@ void main() {
 					tot += dl * sum;
 				}
 				precise float wd = (d_w)*xd;
-				acc0			 = fma(wd, float(tot), acc0);
+				acc0			 = kfma(wd, float(tot), acc0);
 			}
 		}
 		barrier();
@@ -855,7 +857,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc0 = fma(xd, d * float(sumi) - dmin * float(summ), acc0);
+				acc0 = kfma(xd, d * float(sumi) - dmin * float(summ), acc0);
 			}
 		}
 
@@ -900,7 +902,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc1 = fma(xd, d * float(sumi) - dmin * float(summ), acc1);
+				acc1 = kfma(xd, d * float(sumi) - dmin * float(summ), acc1);
 			}
 		}
 #endif
@@ -1051,9 +1053,9 @@ void main() {
 				}
 #endif
 #if QX_HAS_MIN
-				acc[r] = fma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, acc[r]);
+				acc[r] = kfma(half_to_float(w0_read_u16(block_off + 2u)), s_xq, acc[r]);
 #endif
-				acc[r] = fma(d, float(sumi), acc[r]);
+				acc[r] = kfma(d, float(sumi), acc[r]);
 			}
 		}
 		barrier();
@@ -1141,7 +1143,7 @@ void main() {
 						int	 q3	   = int((qword >> uint((l & 3) * 8 + 2 * j)) & 3u);
 						int	 hb	   = int((hword >> uint((l & 3) * 8)) & 0xFFu);
 						int	 q	   = q3 - ((hb & int(mask)) != 0 ? 0 : 4);
-						lane[l]	   = fma(dl * float(q), x_shared[xbase + g * 16 + l], lane[l]);
+						lane[l]	   = kfma(dl * float(q), x_shared[xbase + g * 16 + l], lane[l]);
 					}
 				}
 			}
@@ -1259,7 +1261,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc0 = fma(xd, d * float(sumi) - dmin * float(summ), acc0);
+				acc0 = kfma(xd, d * float(sumi) - dmin * float(summ), acc0);
 			}
 		}
 
@@ -1304,7 +1306,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc1 = fma(xd, d * float(sumi) - dmin * float(summ), acc1);
+				acc1 = kfma(xd, d * float(sumi) - dmin * float(summ), acc1);
 			}
 		}
 #endif
@@ -1457,7 +1459,7 @@ void main() {
 					summ += m1 * (xq_bsums[ib] + xq_bsums[ib + 1]);
 					ib += 2;
 				}
-				acc = fma(xd, d * float(sumi) - dmin * float(summ), acc);
+				acc = kfma(xd, d * float(sumi) - dmin * float(summ), acc);
 			}
 		}
 		barrier();
@@ -1601,7 +1603,7 @@ void main() {
 						acc1_l += s * l1;
 					}
 				}
-				acc0 = fma(d, float(acc0_l + acc1_l), acc0);
+				acc0 = kfma(d, float(acc0_l + acc1_l), acc0);
 			}
 		}
 
@@ -1651,7 +1653,7 @@ void main() {
 						acc1_l += s * l1;
 					}
 				}
-				acc1 = fma(d, float(acc0_l + acc1_l), acc1);
+				acc1 = kfma(d, float(acc0_l + acc1_l), acc1);
 			}
 		}
 #endif
@@ -1739,7 +1741,7 @@ void main() {
 					int qv = int(w0_read_u32(qs_off + uint(w4 * 4)));
 					sumi += dotPacked4x8EXT(qv, int(xq_packed[wp + w4]));
 				}
-				acc[r] = fma(d * dx_scale, float(sumi), acc[r]);
+				acc[r] = kfma(d * dx_scale, float(sumi), acc[r]);
 			}
 		}
 		barrier();

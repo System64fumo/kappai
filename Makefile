@@ -262,7 +262,7 @@ VK_MATMUL := matmul_q4_0 matmul_q4_1 matmul_q5_0 matmul_q5_1 matmul_q8_0 matmul_
              matmul_q6_k matmul_iq3_s matmul_iq2_s matmul_iq2_xxs \
              matmul_iq3_xxs matmul_iq4_xs
 VK_QCORE := q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl
-VK_KQ    := q4_k q5_k q6_k
+VK_KQ    := q4_k q5_k q6_k q3_k
 VK_DENSE := f32 f16 bf16
 
 VK_TYPES := $(VK_QCORE) $(VK_KQ) $(VK_DENSE)
@@ -282,6 +282,7 @@ $(call vk,matmul_iq2_xxs_repacked_iq,matmul_repacked_iq,-DIQ2_XXS -DREPACKED_GRO
 $(call vk,matmul_iq2_s_repacked_iq,matmul_repacked_iq,-DIQ2_S -DREPACKED_GROUP_BYTES=1168u -DREPACKED_QS_OFFSET=144u -DREPACKED_BLOCK_BYTES=146u)
 $(call vk,matmul_iq3_xxs_repacked_iq,matmul_repacked_iq,-DIQ3_XXS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DREPACKED_BLOCK_BYTES=136u)
 $(call vk,matmul_iq3_s_repacked_iq,matmul_repacked_iq,-DIQ3_S -DREPACKED_GROUP_BYTES=1072u -DREPACKED_QS_OFFSET=48u -DREPACKED_BLOCK_BYTES=134u)
+$(call vk,matmul_q4_k_repacked_iq_tile,matmul_repacked_iq_tile,-DQ4_K -DREPACKED_GROUP_BYTES=1152u -DREPACKED_QS_OFFSET=0u)
 $(call vk,matmul_q5_k_repacked_iq_tile,matmul_repacked_iq_tile,-DQ5_K -DREPACKED_GROUP_BYTES=1440u -DREPACKED_QS_OFFSET=0u)
 $(call vk,matmul_iq4_xs_repacked_iq_tile,matmul_repacked_iq_tile,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u)
 $(call vk,matmul_iq4_xs_repacked_iq_tile_m1,matmul_repacked_iq_tile,-DIQ4_XS -DREPACKED_GROUP_BYTES=1104u -DREPACKED_QS_OFFSET=80u -DMAX_COLS=1 -DROWS=128)
@@ -324,6 +325,9 @@ $(call vk,kq_matvec_q4_k_repacked_nocache,matvec,-DMV_KQ $(call def,q4_k) -DREPA
 $(call vk,kq_matvec_q6_k_repacked,matvec,-DMV_KQ $(call def,q6_k) -DREPACKED)
 $(call vk,kq_matvec_q5_k_repacked,matvec,-DMV_KQ $(call def,q5_k) -DREPACKED)
 $(foreach t,$(VK_DENSE),$(call vk,dense_matvec_$(t),matvec,-DMV_DENSE $(call def,$(t))))
+$(foreach t,f32 f16 bf16,$(call vk,dense_rp_mv_$(t),dense_rp,-DMODE_MV $(call def,$(t))))
+$(foreach t,f32 f16 bf16,$(call vk,dense_rp_gemm_$(t),dense_rp,-DMODE_GEMM $(call def,$(t))))
+$(foreach t,f32 f16 bf16,$(call vk,dense_rp_gemmn_$(t),dense_rp,-DMODE_GEMM -DNARROW $(call def,$(t))))
 $(call vk,q8k_quant,q8_quant,-DQ8K)
 $(call vk,rope_batch,rope,-DBATCHED)
 $(call vk,rope_ext_batch,rope,-DHAS_FF -DBATCHED)
@@ -331,16 +335,29 @@ $(call vk,rope_qk_batch,rope_qk,-DBATCHED)
 $(call vk,attention_batch,attention,-DBATCHED)
 $(call vk,attention_flash_batch,attention_flash,-DBATCHED)
 $(call vk,ffn_activate_batch,ffn_activate,-DBATCHED)
+$(call vk,ffn_activate_batch_f64,ffn_activate,-DBATCHED -DLIBM_FP64)
+$(call vk,ffn_activate_fused_batch_f64,ffn_activate_fused_batch,-DLIBM_FP64)
 $(call vk,elementwise_batch,elementwise,-DBATCHED)
+$(foreach s,hc_pre_coef hc_pre_mix kda_gate kda_out gdn_heads attention_flash,$(call vk,$(s)_f64,$(s),-DLIBM_FP64))
+$(call vk,qk_norm_rope_f64,qk_norm_rope,-DLIBM_FP64)
+$(call vk,elementwise_batch_f64,elementwise,-DBATCHED -DLIBM_FP64)
+$(call vk,mla_kv_put_f64,mla_kv_put,-DLIBM_FP64)
+$(call vk,attention_flash_batch_f64,attention_flash,-DBATCHED -DLIBM_FP64)
+$(call vk,moe_router_f64,moe_router,-DLIBM_FP64)
 
 $(call rms,,-DHAS_WEIGHT)
 $(call rms,_noweight,)
 $(call rms,_per_head,-DHAS_WEIGHT -DPER_HEAD)
 $(call rms,_sg,-DHAS_WEIGHT -DUSE_SUBGROUP)
 $(call rms,_noweight_sg,-DUSE_SUBGROUP)
+$(call vk,rmsnorm_batch_f64,rmsnorm,-DBATCHED -DHAS_WEIGHT -DLIBM_FP64)
+$(call vk,rmsnorm_noweight_batch_f64,rmsnorm,-DBATCHED -DLIBM_FP64)
+$(call vk,rmsnorm_sg_batch_f64,rmsnorm,-DBATCHED -DHAS_WEIGHT -DUSE_SUBGROUP -DLIBM_FP64)
+$(call vk,rmsnorm_noweight_sg_batch_f64,rmsnorm,-DBATCHED -DUSE_SUBGROUP -DLIBM_FP64)
 $(call rms,_per_head_sg,-DHAS_WEIGHT -DPER_HEAD -DUSE_SUBGROUP)
 $(call rms,_noweight_per_head_sg,-DPER_HEAD -DUSE_SUBGROUP)
 $(call rms,_add,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL)
+$(call vk,rmsnorm_add_batch_f64,rmsnorm,-DBATCHED -DHAS_WEIGHT -DADD_RESIDUAL -DLIBM_FP64)
 $(call rms,_sg_quant,-DHAS_WEIGHT -DUSE_SUBGROUP -DQUANT_OUT)
 $(call rms,_add_norm,-DHAS_WEIGHT -DUSE_SUBGROUP -DADD_RESIDUAL -DNORM2 -DQUANT_OUT)
 $(call rms,_noweight_per_head,-DPER_HEAD)

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) buffer VecBuf {
@@ -63,14 +65,14 @@ void main() {
 		vec4 v1 = vec4(
 			vec[vec_row_off + base + j + half_dim + 0], vec[vec_row_off + base + j + half_dim + 1],
 			vec[vec_row_off + base + j + half_dim + 2], vec[vec_row_off + base + j + half_dim + 3]);
-		vec[vec_row_off + base + j + 0]			   = v0.x * c.x - v1.x * s.x;
-		vec[vec_row_off + base + j + 1]			   = v0.y * c.y - v1.y * s.y;
-		vec[vec_row_off + base + j + 2]			   = v0.z * c.z - v1.z * s.z;
-		vec[vec_row_off + base + j + 3]			   = v0.w * c.w - v1.w * s.w;
-		vec[vec_row_off + base + j + half_dim + 0] = v0.x * s.x + v1.x * c.x;
-		vec[vec_row_off + base + j + half_dim + 1] = v0.y * s.y + v1.y * c.y;
-		vec[vec_row_off + base + j + half_dim + 2] = v0.z * s.z + v1.z * c.z;
-		vec[vec_row_off + base + j + half_dim + 3] = v0.w * s.w + v1.w * c.w;
+		vec[vec_row_off + base + j + 0]			   = rope_lo(v0.x, v1.x, c.x, s.x);
+		vec[vec_row_off + base + j + 1]			   = rope_lo(v0.y, v1.y, c.y, s.y);
+		vec[vec_row_off + base + j + 2]			   = rope_lo(v0.z, v1.z, c.z, s.z);
+		vec[vec_row_off + base + j + 3]			   = rope_lo(v0.w, v1.w, c.w, s.w);
+		vec[vec_row_off + base + j + half_dim + 0] = rope_hi(v0.x, v1.x, c.x, s.x);
+		vec[vec_row_off + base + j + half_dim + 1] = rope_hi(v0.y, v1.y, c.y, s.y);
+		vec[vec_row_off + base + j + half_dim + 2] = rope_hi(v0.z, v1.z, c.z, s.z);
+		vec[vec_row_off + base + j + half_dim + 3] = rope_hi(v0.w, v1.w, c.w, s.w);
 		return;
 	}
 
@@ -92,8 +94,8 @@ void main() {
 		float s						= sin(angle);
 		float v0					= vec[vec_row_off + base + j];
 		float v1					= vec[vec_row_off + base + j + half_dim];
-		vec[vec_row_off + base + j] = v0 * c - v1 * s;
-		vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+		vec[vec_row_off + base + j] = rope_lo(v0, v1, c, s);
+		vec[vec_row_off + base + j + half_dim] = rope_hi(v0, v1, c, s);
 	} else {
 		int	  rope_off = pos * half_dim + j;
 		float c		   = rcos[rope_off];
@@ -101,13 +103,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0							   = vec[vec_row_off + base + j];
 			float v1							   = vec[vec_row_off + base + j + half_dim];
-			vec[vec_row_off + base + j]			   = v0 * c - v1 * s;
-			vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+			vec[vec_row_off + base + j]			   = rope_lo(v0, v1, c, s);
+			vec[vec_row_off + base + j + half_dim] = rope_hi(v0, v1, c, s);
 		} else {
 			float v0							= vec[vec_row_off + base + 2 * j];
 			float v1							= vec[vec_row_off + base + 2 * j + 1];
-			vec[vec_row_off + base + 2 * j]		= v0 * c - v1 * s;
-			vec[vec_row_off + base + 2 * j + 1] = v0 * s + v1 * c;
+			vec[vec_row_off + base + 2 * j]		= rope_lo(v0, v1, c, s);
+			vec[vec_row_off + base + 2 * j + 1] = rope_hi(v0, v1, c, s);
 		}
 	}
 #else
@@ -118,13 +120,13 @@ void main() {
 	if (params.neox != 0) {
 		float v0							   = vec[vec_row_off + base + j];
 		float v1							   = vec[vec_row_off + base + j + half_dim];
-		vec[vec_row_off + base + j]			   = v0 * c - v1 * s;
-		vec[vec_row_off + base + j + half_dim] = v0 * s + v1 * c;
+		vec[vec_row_off + base + j]			   = rope_lo(v0, v1, c, s);
+		vec[vec_row_off + base + j + half_dim] = rope_hi(v0, v1, c, s);
 	} else {
 		float v0							= vec[vec_row_off + base + 2 * j];
 		float v1							= vec[vec_row_off + base + 2 * j + 1];
-		vec[vec_row_off + base + 2 * j]		= v0 * c - v1 * s;
-		vec[vec_row_off + base + 2 * j + 1] = v0 * s + v1 * c;
+		vec[vec_row_off + base + 2 * j]		= rope_lo(v0, v1, c, s);
+		vec[vec_row_off + base + 2 * j + 1] = rope_hi(v0, v1, c, s);
 	}
 #endif
 }

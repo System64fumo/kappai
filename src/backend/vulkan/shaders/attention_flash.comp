@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #extension GL_GOOGLE_include_directive : enable
 
 layout(local_size_x_id = 3) in;
@@ -47,12 +50,16 @@ const int DPL		  = HEAD_DIM / LANES;
 const int KSTRIDE	  = HEAD_DIM + 4;
 const int MAX_DPL	  = 16;
 const int PART_STRIDE = MAX_DPL + 2;
+const int CHUNKS	  = (HEAD_DIM + 63) / 64;
 
 shared float q_tile[HEADS_PER_WG * HEAD_DIM];
 shared float k_tile[TILE_T * KSTRIDE];
 shared float v_tile[TILE_T * HEAD_DIM];
 shared float s_tile[HEADS_PER_WG * TILE_T];
 shared float part[HEADS_PER_WG * T_SPLIT * LANES * PART_STRIDE];
+shared float s_red[HEADS_PER_WG * TILE_T * CHUNKS * 16];
+shared float s_ms[HEADS_PER_WG * TILE_T];
+shared float s_vs[HEADS_PER_WG * TILE_T];
 
 void main() {
 	const uint tid	 = gl_LocalInvocationID.x;
@@ -77,7 +84,14 @@ void main() {
 	const int  pos		 = params.pos;
 #endif
 
-	const int  attn_start = params.attn_start;
+	int attn_start = params.attn_start;
+#ifdef BATCHED
+	if (attn_start > 0) {
+		const int window = params.pos + params.m - attn_start;
+		const int row_start = pos + 1 - window;
+		attn_start = row_start > 0 ? row_start : 0;
+	}
+#endif
 	const uint stride_head =
 		(params.kv_q8 != 0) ? uint(params.kv_row_bytes) : uint(params.stride_head_dim);
 	const uint kv_base = params.layer_off + uint(kvh) * uint(params.n_ctx) * stride_head;
@@ -91,7 +105,7 @@ void main() {
 	}
 	barrier();
 
-	precise float M = neg_max_float();
+	precise float M = uintBitsToFloat(0xFF800000u);
 	precise float S = 0.0;
 	precise float vkq[MAX_DPL];
 	for (int i = 0; i < DPL; i++)
@@ -103,6 +117,37 @@ void main() {
 		const int tile_len	 = tile_t1 - tile_t0;
 		const int words_tile = tile_len * words_head;
 
+		if (params.kv_q8 == 0) {
+			for (int base = int(tid); base < words_tile; base += 4 * LOCAL_SIZE_X) {
+				uint kw[4];
+				uint vw[4];
+				for (int u = 0; u < 4; u++) {
+					const int idx = base + u * LOCAL_SIZE_X;
+					kw[u]		  = 0u;
+					vw[u]		  = 0u;
+					if (idx < words_tile) {
+						const int  t  = idx / words_head;
+						const int  dw = idx % words_head;
+						const uint ko = kv_base + uint(tile_t0 + t) * stride_head + uint(dw * 2);
+						kw[u]		  = kcache[ko >> 1u];
+						vw[u]		  = vcache[ko >> 1u];
+					}
+				}
+				for (int u = 0; u < 4; u++) {
+					const int idx = base + u * LOCAL_SIZE_X;
+					if (idx < words_tile) {
+						const int  t  = idx / words_head;
+						const int  d0 = (idx % words_head) * 2;
+						const vec2 kf = vec2(unpackHalf2x16(kw[u]));
+						const vec2 vf = vec2(unpackHalf2x16(vw[u]));
+						k_tile[t * KSTRIDE + d0]		 = kf.x;
+						k_tile[t * KSTRIDE + d0 + 1]	 = kf.y;
+						v_tile[t * HEAD_DIM + d0]		 = vf.x;
+						v_tile[t * HEAD_DIM + d0 + 1] = vf.y;
+					}
+				}
+			}
+		} else {
 		for (int idx = int(tid); idx < words_tile; idx += LOCAL_SIZE_X) {
 			const int t	 = idx / words_head;
 			const int dw = idx % words_head;
@@ -154,41 +199,152 @@ void main() {
 				v_tile[t * HEAD_DIM + d1] = sv1 * float(qv1);
 			}
 		}
+		}
 		barrier();
 
+		if (T_SPLIT == 1) {
+			for (int pair = lane; pair < tile_len * 16; pair += LANES) {
+				const int t	 = pair >> 4;
+				const int l	 = pair & 15;
+				const int kb = t * KSTRIDE;
+				const int qb = hslot * HEAD_DIM;
+				for (int ci = 0; ci < CHUNKS; ci++) {
+					const int c = ci * 64;
+					const int n = min(64, HEAD_DIM - c);
+					float	  pl = 0.0;
+					for (int jb = 0; jb < n; jb += 16)
+						if (jb + l < n)
+							pl = kfma(q_tile[qb + c + jb + l], k_tile[kb + c + jb + l], pl);
+					s_red[((hslot * TILE_T + t) * CHUNKS + ci) * 16 + l] = pl;
+				}
+			}
+			barrier();
+
+			for (int t = lane; t < tile_len; t += LANES) {
+				float sh = 0.0;
+				float sl = 0.0;
+				for (int ci = 0; ci < CHUNKS; ci++) {
+					const int rb = ((hslot * TILE_T + t) * CHUNKS + ci) * 16;
+					float	  L[16];
+					for (int l = 0; l < 16; l++)
+						L[l] = s_red[rb + l];
+					for (int l = 0; l < 8; l++)
+						L[l] += L[l + 8];
+					for (int l = 0; l < 4; l++)
+						L[l] += L[l + 4];
+					precise float r01 = L[0] + L[1];
+					precise float r23 = L[2] + L[3];
+					precise float r	  = r01 + r23;
+					dd_add_f(sh, sl, r);
+				}
+				precise float acc = sh + sl;
+				s_tile[hs + t]	  = acc * params.scale;
+			}
+			barrier();
+
+			for (int t = lane; t < tile_len; t += LANES) {
+				precise float Mb = M;
+				for (int j = 0; j < t; j++) {
+					const float sj = s_tile[hs + j];
+					if (sj > Mb)
+						Mb = sj;
+				}
+				const precise float score = s_tile[hs + t];
+				precise float		ms	  = 1.0;
+				precise float		vs	  = 1.0;
+				if (score > Mb)
+					ms = libm_expf(Mb - score);
+				else
+					vs = libm_expf(score - Mb);
+				s_ms[hs + t] = ms;
+				s_vs[hs + t] = vs;
+			}
+			barrier();
+
+			for (int t = 0; t < tile_len; t++) {
+				const precise float ms = s_ms[hs + t];
+				const precise float vs = s_vs[hs + t];
+				const int			vb = t * HEAD_DIM + lane * DPL;
+				for (int i = 0; i < DPL; i += 4) {
+					const vec4	  vv = vec4(v_tile[vb + i], v_tile[vb + i + 1], v_tile[vb + i + 2],
+											v_tile[vb + i + 3]);
+					precise float t0 = vkq[i] * ms;
+					precise float t1 = vkq[i + 1] * ms;
+					precise float t2 = vkq[i + 2] * ms;
+					precise float t3 = vkq[i + 3] * ms;
+					vkq[i]			 = kfma(vv.x, vs, t0);
+					vkq[i + 1]		 = kfma(vv.y, vs, t1);
+					vkq[i + 2]		 = kfma(vv.z, vs, t2);
+					vkq[i + 3]		 = kfma(vv.w, vs, t3);
+				}
+				S = kfma(S, ms, vs);
+			}
+			for (int j = 0; j < tile_len; j++) {
+				const float sj = s_tile[hs + j];
+				if (sj > M)
+					M = sj;
+			}
+			barrier();
+		} else {
 		for (int t = slot; t < tile_len; t += T_SPLIT * LANES) {
-			precise float acc = 0.0;
-			const int	  kb  = t * KSTRIDE;
-			const int	  qb  = hslot * HEAD_DIM;
-			for (int d = 0; d < HEAD_DIM; d += 4)
-				acc += dot(vec4(q_tile[qb + d], q_tile[qb + d + 1], q_tile[qb + d + 2],
-								q_tile[qb + d + 3]),
-						   vec4(k_tile[kb + d], k_tile[kb + d + 1], k_tile[kb + d + 2],
-								k_tile[kb + d + 3]));
-			s_tile[hs + t] = acc * params.scale;
+			const int kb = t * KSTRIDE;
+			const int qb = hslot * HEAD_DIM;
+			float	  sh = 0.0;
+			float	  sl = 0.0;
+			for (int c = 0; c < HEAD_DIM; c += 64) {
+				const int n = min(64, HEAD_DIM - c);
+				float	  L[16];
+				for (int l = 0; l < 16; l++)
+					L[l] = 0.0;
+				for (int jb = 0; jb < n; jb += 16)
+					for (int l = 0; l < 16; l++)
+						if (jb + l < n)
+							L[l] = kfma(q_tile[qb + c + jb + l], k_tile[kb + c + jb + l], L[l]);
+				for (int l = 0; l < 8; l++)
+					L[l] += L[l + 8];
+				for (int l = 0; l < 4; l++)
+					L[l] += L[l + 4];
+				precise float r01 = L[0] + L[1];
+				precise float r23 = L[2] + L[3];
+				precise float r	  = r01 + r23;
+				dd_add_f(sh, sl, r);
+			}
+			precise float acc = sh + sl;
+			s_tile[hs + t]	  = acc * params.scale;
 		}
 		barrier();
 
 		for (int t = tslot; t < tile_len; t += T_SPLIT) {
 			const precise float score = s_tile[hs + t];
-			const precise float m_new = max(M, score);
-			const precise float ms	  = num_exp(M - m_new);
-			const precise float vs	  = num_exp(score - m_new);
+			precise float		ms	  = 1.0;
+			precise float		vs	  = 1.0;
+			precise float		m_new = M;
+			if (score > M) {
+				m_new = score;
+				ms	  = libm_expf(M - m_new);
+			} else {
+				vs = libm_expf(score - M);
+			}
 
 			const int vb = t * HEAD_DIM + lane * DPL;
 			for (int i = 0; i < DPL; i += 4) {
-				const vec4 vv = vec4(v_tile[vb + i], v_tile[vb + i + 1], v_tile[vb + i + 2],
-									 v_tile[vb + i + 3]);
-				vkq[i]		  = vkq[i] * ms + vv.x * vs;
-				vkq[i + 1]	  = vkq[i + 1] * ms + vv.y * vs;
-				vkq[i + 2]	  = vkq[i + 2] * ms + vv.z * vs;
-				vkq[i + 3]	  = vkq[i + 3] * ms + vv.w * vs;
+				const vec4	  vv = vec4(v_tile[vb + i], v_tile[vb + i + 1], v_tile[vb + i + 2],
+										v_tile[vb + i + 3]);
+				precise float t0 = vkq[i] * ms;
+				precise float t1 = vkq[i + 1] * ms;
+				precise float t2 = vkq[i + 2] * ms;
+				precise float t3 = vkq[i + 3] * ms;
+				vkq[i]			 = kfma(vv.x, vs, t0);
+				vkq[i + 1]		 = kfma(vv.y, vs, t1);
+				vkq[i + 2]		 = kfma(vv.z, vs, t2);
+				vkq[i + 3]		 = kfma(vv.w, vs, t3);
 			}
 
-			S = S * ms + vs;
+			S = kfma(S, ms, vs);
 			M = m_new;
 		}
 		barrier();
+		}
 	}
 
 	const int part_lane = (hslot * T_SPLIT) * LANES + lane;
@@ -209,16 +365,16 @@ void main() {
 	precise float s_all = 0.0;
 	for (int sidx = 0; sidx < T_SPLIT; sidx++) {
 		const int off = (part_lane + sidx * LANES) * PART_STRIDE;
-		s_all += part[off + DPL + 1] * num_exp(part[off + DPL] - m_all);
+		s_all += part[off + DPL + 1] * libm_expf(part[off + DPL] - m_all);
 	}
-	const precise float inv_s = s_all > 0.0 ? 1.0 / s_all : 0.0;
+	const precise float inv_s = s_all > 0.0 ? div_exact(1.0, s_all) : 0.0;
 
 	const uint d0 = q_base + uint(lane * DPL);
 	for (int i = 0; i < DPL; i++) {
 		precise float acc = 0.0;
 		for (int sidx = 0; sidx < T_SPLIT; sidx++) {
 			const int off = (part_lane + sidx * LANES) * PART_STRIDE;
-			acc += part[off + i] * num_exp(part[off + DPL] - m_all);
+			acc += part[off + i] * libm_expf(part[off + DPL] - m_all);
 		}
 		out_[d0 + uint(i)] = acc * inv_s;
 	}

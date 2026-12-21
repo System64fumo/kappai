@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #include "common.glsl"
 layout(local_size_x = 128) in;
 
@@ -55,9 +58,12 @@ void main() {
 	case MODE_PLE_COMBINE:
 		dst[row_off + i] = (dst[row_off + i] + src1[row_off + i]) * params.scale;
 		break;
-	case MODE_SOFTCAP:
-		dst[row_off + i] = params.scale * num_tanh(dst[row_off + i] / params.scale);
+	case MODE_SOFTCAP: {
+		precise float inv_cap = div_exact(1.0, params.scale);
+		precise float arg	  = dst[row_off + i] * inv_cap;
+		dst[row_off + i]	  = params.scale * num_tanh(arg);
 		break;
+	}
 	case MODE_SPLIT_QGATE: {
 		uint head_dim_v	  = uint(params._pad);
 		uint within_head  = i % head_dim_v;

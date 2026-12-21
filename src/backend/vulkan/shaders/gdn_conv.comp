@@ -33,16 +33,38 @@ void main() {
 	int hist = params.kernel - 1;
 	if (hist > MAX_HIST)
 		return;
-	int	  wbase = c * params.kernel;
+	int wbase = c * params.kernel;
+	if (hist == 3) {
+		float h0 = params.reset != 0 ? 0.0 : conv_state[c * hist + 0];
+		float h1 = params.reset != 0 ? 0.0 : conv_state[c * hist + 1];
+		float h2 = params.reset != 0 ? 0.0 : conv_state[c * hist + 2];
+		for (int t = 0; t < params.n_tokens; t++) {
+			float		  m					  = mixed[t * params.conv_dim + c];
+			precise float p0				  = h0 * conv_w[wbase + 0];
+			precise float p1				  = h1 * conv_w[wbase + 1];
+			precise float p2				  = h2 * conv_w[wbase + 2];
+			precise float p3				  = m * conv_w[wbase + 3];
+			precise float sum				  = ((p0 + p1) + p2) + p3;
+			h0								  = h1;
+			h1								  = h2;
+			h2								  = m;
+			conv_out[t * params.conv_dim + c] = num_silu(sum);
+		}
+		conv_state[c * hist + 0] = h0;
+		conv_state[c * hist + 1] = h1;
+		conv_state[c * hist + 2] = h2;
+		return;
+	}
 	float st[MAX_HIST];
 	for (int k = 0; k < hist; k++)
 		st[k] = params.reset != 0 ? 0.0 : conv_state[c * hist + k];
 	for (int t = 0; t < params.n_tokens; t++) {
-		float m	  = mixed[t * params.conv_dim + c];
-		float sum = m * conv_w[wbase + hist];
+		float		  m	  = mixed[t * params.conv_dim + c];
+		precise float sum = m * conv_w[wbase + hist];
 		for (int k = 0; k < hist; k++) {
-			sum += st[k] * conv_w[wbase + k];
-			st[k] = (k + 1 < hist) ? st[k + 1] : m;
+			precise float pr = st[k] * conv_w[wbase + k];
+			sum				 = sum + pr;
+			st[k]			 = (k + 1 < hist) ? st[k + 1] : m;
 		}
 		conv_out[t * params.conv_dim + c] = num_silu(sum);
 	}

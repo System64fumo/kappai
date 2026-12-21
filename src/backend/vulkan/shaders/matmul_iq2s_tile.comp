@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -136,7 +138,7 @@ void main() {
 					continue;
 				float		  dx = uintBitsToFloat(sx[(col)*XQ_WORDS + 64u]);
 				precise float wd = (0.125 * dw) * dx;
-				acc[ni][mi]		 = fma(wd, float(tot[mi]), acc[ni][mi]);
+				acc[ni][mi]		 = kfma(wd, float(tot[mi]), acc[ni][mi]);
 			}
 		}
 		barrier();

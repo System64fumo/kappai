@@ -1,4 +1,9 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
 
 #define WG 64
 #define MAX_HEAD_DIM 1024
@@ -35,7 +40,11 @@ layout(push_constant) uniform Params {
 pc;
 
 shared float s_v[MAX_HEAD_DIM];
+#ifdef LIBM_FP64
+shared double s_ss_d[WG];
+#else
 shared float s_ss[WG];
+#endif
 
 void main() {
 	uint tid	  = gl_LocalInvocationID.x;
@@ -48,6 +57,25 @@ void main() {
 	uint stride	  = uint((is_q ? pc.n_heads : pc.n_kv_heads) * head_dim);
 	uint base	  = row * stride + uint(h * head_dim);
 
+#ifdef LIBM_FP64
+	double my_sum = 0.0LF;
+	for (int i = int(tid); i < head_dim; i += WG) {
+		float		  v = is_q ? q[base + uint(i)] : k[base + uint(i)];
+		s_v[i]			  = v;
+		precise float p = v * v;
+		my_sum += double(p);
+	}
+	s_ss_d[tid] = my_sum;
+	barrier();
+	for (uint r = uint(WG) / 2u; r > 0u; r >>= 1u) {
+		if (tid < r)
+			s_ss_d[tid] += s_ss_d[tid + r];
+		barrier();
+	}
+	float mean = float(s_ss_d[0] / double(head_dim));
+	precise float vv = mean + pc.eps;
+	float inv = vv > 0.0 ? div_exact(1.0, num_sqrt(vv)) : 0.0;
+#else
 	float my_sum = 0.0;
 	for (int i = int(tid); i < head_dim; i += WG) {
 		float v = is_q ? q[base + uint(i)] : k[base + uint(i)];
@@ -62,8 +90,12 @@ void main() {
 		barrier();
 	}
 	float inv = 1.0 / sqrt(s_ss[0] / float(head_dim) + pc.eps);
-	for (int i = int(tid); i < head_dim; i += WG)
-		s_v[i] = s_v[i] * inv * (is_q ? qw[i] : kw[i]);
+#endif
+	for (int i = int(tid); i < head_dim; i += WG) {
+		precise float xs = kfma(s_v[i], inv, 0.0);
+		precise float nw = kfma(xs, is_q ? qw[i] : kw[i], 0.0);
+		s_v[i]			 = nw;
+	}
 	barrier();
 
 	for (int j = int(tid); j < half_dim; j += WG) {
@@ -74,8 +106,8 @@ void main() {
 		int	  i1 = pc.neox != 0 ? j + half_dim : 2 * j + 1;
 		float a	 = s_v[i0];
 		float b	 = s_v[i1];
-		float oa = a * c - b * s;
-		float ob = a * s + b * c;
+		float oa = rope_lo(a, b, c, s);
+		float ob = rope_hi(a, b, c, s);
 		if (is_q) {
 			q[base + uint(i0)] = oa;
 			q[base + uint(i1)] = ob;

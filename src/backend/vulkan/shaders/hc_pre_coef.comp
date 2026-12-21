@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #include "common.glsl"
 
 layout(local_size_x = 1) in;
@@ -29,43 +32,53 @@ float sigmoidf(float v) {
 	return num_sigmoid(v);
 }
 
+float sum4(float a, float b, float c, float d) {
+	precise float s01 = a + b;
+	precise float s23 = c + d;
+	return s01 + s23;
+}
+
 void main() {
 	int hc = params.n_hc;
-	for (int h = 0; h < hc; h++)
-		coef[h] = 2.0 * sigmoidf(fma(mixes[hc + h], scale[1], base[hc + h]));
+	for (int h = 0; h < hc; h++) {
+		float		  mixv = float(double(mixes[hc + h]) * double(scale[1]) + double(base[hc + h]));
+		precise float sg   = sigmoidf(mixv);
+		coef[h]			   = 2.0 * sg;
+	}
 
 	float comb[MAX_HC * MAX_HC];
 	for (int j = 0; j < hc * hc; j++)
-		comb[j] = mixes[2 * hc + j] * scale[2] + base[2 * hc + j];
+		comb[j] = float(double(mixes[2 * hc + j]) * double(scale[2]) + double(base[2 * hc + j]));
 
 	for (int src = 0; src < hc; src++) {
 		float mx = comb[src * hc];
 		for (int d = 1; d < hc; d++)
 			mx = max(mx, comb[src * hc + d]);
-		float sum = 0.0;
-		for (int d = 0; d < hc; d++) {
-			comb[src * hc + d] = num_exp(comb[src * hc + d] - mx);
-			sum += comb[src * hc + d];
-		}
 		for (int d = 0; d < hc; d++)
-			comb[src * hc + d] = comb[src * hc + d] / sum + params.eps;
+			comb[src * hc + d] = num_exp(comb[src * hc + d] - mx);
+		precise float sum =
+			sum4(comb[src * hc], comb[src * hc + 1], comb[src * hc + 2], comb[src * hc + 3]);
+		for (int d = 0; d < hc; d++) {
+			precise float q	   = div_exact(comb[src * hc + d], sum);
+			comb[src * hc + d] = q + params.eps;
+		}
 	}
 	for (int it = 0; it < params.iters; it++) {
 		if (it > 0) {
 			for (int src = 0; src < hc; src++) {
-				float sum = params.eps;
+				precise float t	  = sum4(comb[src * hc], comb[src * hc + 1], comb[src * hc + 2],
+										 comb[src * hc + 3]);
+				precise float sum = params.eps + t;
 				for (int d = 0; d < hc; d++)
-					sum += comb[src * hc + d];
-				for (int d = 0; d < hc; d++)
-					comb[src * hc + d] /= sum;
+					comb[src * hc + d] = div_exact(comb[src * hc + d], sum);
 			}
 		}
 		for (int d = 0; d < hc; d++) {
-			float sum = params.eps;
+			precise float sum = params.eps;
 			for (int src = 0; src < hc; src++)
 				sum += comb[src * hc + d];
 			for (int src = 0; src < hc; src++)
-				comb[src * hc + d] /= sum;
+				comb[src * hc + d] = div_exact(comb[src * hc + d], sum);
 		}
 	}
 	for (int j = 0; j < hc * hc; j++)

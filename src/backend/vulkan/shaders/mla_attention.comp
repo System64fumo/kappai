@@ -41,13 +41,19 @@ params;
 
 #define MAX_QK_HEAD 512
 #define MAX_KV_LORA 512
-#define TILE_T 8
+#define SLOTS 4
+#define TILE_T 64
+#define MAX_PER_THREAD (MAX_KV_LORA / 64)
 
 shared float s_q[MAX_QK_HEAD];
 shared float s_qabs[MAX_KV_LORA];
-shared float s_lat[TILE_T * MAX_KV_LORA];
-shared float s_sc[TILE_T];
-shared float s_e[TILE_T];
+shared float s_lat[MAX_KV_LORA];
+shared float s_score[TILE_T];
+shared float s_ms[TILE_T];
+shared float s_vs[TILE_T];
+shared float s_lane[SLOTS][16];
+shared float s_lane_rope[SLOTS][16];
+shared float s_sc[SLOTS];
 
 float unpack16_w(uint bits, int wtype) {
 	if (wtype == 1)
@@ -69,6 +75,13 @@ float wv(uint e) {
 	return unpack16_w((word >> ((e & 1u) * 16u)) & 0xFFFFu, params.vwtype);
 }
 
+float dot_lane(float lane[16]) {
+	for (int s = 8; s >= 4; s >>= 1)
+		for (int l = 0; l < s; l++)
+			lane[l] += lane[l + s];
+	return (lane[0] + lane[1]) + (lane[2] + lane[3]);
+}
+
 void main() {
 	int	 h		= int(gl_WorkGroupID.x);
 	int	 tid	= int(gl_LocalInvocationID.x);
@@ -85,89 +98,142 @@ void main() {
 		s_q[d] = q[uint(h * params.qk_head + d)];
 	barrier();
 	for (int j = tid; j < half_r; j += 64) {
-		float c				  = cos_t[uint(params.pos * half_r + j)];
-		float s				  = sin_t[uint(params.pos * half_r + j)];
-		float a				  = s_q[nope + 2 * j];
-		float b				  = s_q[nope + 2 * j + 1];
-		s_q[nope + 2 * j]	  = a * c - b * s;
-		s_q[nope + 2 * j + 1] = a * s + b * c;
+		float		  c		  = cos_t[uint(params.pos * half_r + j)];
+		float		  s		  = sin_t[uint(params.pos * half_r + j)];
+		float		  a		  = s_q[nope + 2 * j];
+		float		  b		  = s_q[nope + 2 * j + 1];
+		precise float bs	  = b * s;
+		float		  nbs	  = uintBitsToFloat(floatBitsToUint(bs) ^ 0x80000000u);
+		precise float r0	  = kfma(a, c, nbs);
+		precise float bc	  = b * c;
+		precise float r1	  = kfma(a, s, bc);
+		s_q[nope + 2 * j]	  = r0;
+		s_q[nope + 2 * j + 1] = r1;
 	}
 	barrier();
 
 	for (int r = tid; r < kl; r += 64) {
-		float acc = 0.0;
-		for (int d = 0; d < nope; d++)
-			acc += wq(kb_row + uint(r * nope + d)) * s_q[d];
-		s_qabs[r] = acc;
+		float lane[16];
+		for (int l = 0; l < 16; l++)
+			lane[l] = 0.0;
+		for (int d = 0; d < nope; d++) {
+			int l	= d & 15;
+			lane[l] = kfma(wq(kb_row + uint(r * nope + d)), s_q[d], lane[l]);
+		}
+		s_qabs[r] = dot_lane(lane);
 	}
 	barrier();
 
-	float m_run = uintBitsToFloat(0xFF800000u);
-	float l_run = 0.0;
-	float acc[8];
-	for (int k = 0; k < 8; k++)
-		acc[k] = 0.0;
+	int	  nr = (kl + 63) / 64;
+	float vkq[MAX_PER_THREAD];
+	for (int j = 0; j < MAX_PER_THREAD; j++)
+		vkq[j] = 0.0;
+	float M = uintBitsToFloat(0xFF800000u);
+	float S = 0.0;
+
+	int slot = tid / 16;
+	int lane = tid % 16;
 
 	for (int t0 = 0; t0 < n_pos; t0 += TILE_T) {
 		int tlen = min(TILE_T, n_pos - t0);
-		for (int idx = tid; idx < tlen * kl; idx += 64)
-			s_lat[idx] =
-				kv_cache[params.layer_off + uint(t0 + idx / kl) * uint(tot) + uint(idx % kl)];
-		if (tid < tlen) {
-			uint  base = params.layer_off + uint(t0 + tid) * uint(tot);
-			float sc   = 0.0;
-			for (int i = 0; i < kl; i++)
-				sc += kv_cache[base + uint(i)] * s_qabs[i];
-			for (int j = 0; j < half_r; j++) {
-				float c	 = cos_t[uint((t0 + tid) * half_r + j)];
-				float s	 = sin_t[uint((t0 + tid) * half_r + j)];
-				float k0 = kv_cache[base + uint(kl + 2 * j)];
-				float k1 = kv_cache[base + uint(kl + 2 * j + 1)];
-				sc += s_q[nope + 2 * j] * (k0 * c - k1 * s) +
-					  s_q[nope + 2 * j + 1] * (k0 * s + k1 * c);
+		for (int base = 0; base < tlen; base += SLOTS) {
+			int tt = base + slot;
+			if (tt < tlen) {
+				int		   t	 = t0 + tt;
+				const uint baseC = params.layer_off + uint(t * tot);
+				float	   lv	 = 0.0;
+				for (int r = lane; r < kl; r += 16)
+					lv = kfma(s_qabs[r], kv_cache[baseC + uint(r)], lv);
+				float rv = 0.0;
+				for (int r = lane; r < rope; r += 16) {
+					int			  j	   = r / 2;
+					float		  c	   = cos_t[uint(t * half_r + j)];
+					float		  s	   = sin_t[uint(t * half_r + j)];
+					float		  k0   = kv_cache[baseC + uint(kl + 2 * j)];
+					float		  k1   = kv_cache[baseC + uint(kl + 2 * j + 1)];
+					precise float k1s  = k1 * s;
+					float		  nk1s = uintBitsToFloat(floatBitsToUint(k1s) ^ 0x80000000u);
+					precise float kr0  = kfma(k0, c, nk1s);
+					precise float k1c  = k1 * c;
+					precise float kr1  = kfma(k0, s, k1c);
+					float		  kr   = (r & 1) == 0 ? kr0 : kr1;
+					rv				   = kfma(s_q[nope + r], kr, rv);
+				}
+				s_lane[slot][lane]		= lv;
+				s_lane_rope[slot][lane] = rv;
+			} else {
+				s_lane[slot][lane]		= 0.0;
+				s_lane_rope[slot][lane] = 0.0;
 			}
-			s_sc[tid] = sc * params.scale;
+			barrier();
+			if (lane == 0 && tt < tlen) {
+				float L[16];
+				float R[16];
+				for (int l = 0; l < 16; l++) {
+					L[l] = s_lane[slot][l];
+					R[l] = s_lane_rope[slot][l];
+				}
+				float d1	= dot_lane(L);
+				float d2	= dot_lane(R);
+				s_score[tt] = (d1 + d2) * params.scale;
+			}
+			barrier();
+		}
+
+		if (tid == 0) {
+			for (int tt = 0; tt < tlen; tt++) {
+				float sc = s_score[tt];
+				float ms = 1.0;
+				float vs = 1.0;
+				if (sc > M) {
+					float Mold = M;
+					M		   = sc;
+					ms		   = num_exp(Mold - M);
+				} else {
+					vs = num_exp(sc - M);
+				}
+				S		 = kfma(S, ms, vs);
+				s_ms[tt] = ms;
+				s_vs[tt] = vs;
+			}
 		}
 		barrier();
 
-		float m_tile = uintBitsToFloat(0xFF800000u);
-		for (int t = 0; t < tlen; t++)
-			m_tile = max(m_tile, s_sc[t]);
-		float m_new	 = max(m_run, m_tile);
-		float alpha	 = (m_new == m_run) ? 1.0 : num_exp(m_run - m_new);
-		float l_tile = 0.0;
-		m_run		 = m_new;
-		for (int t = 0; t < tlen; t++)
-			l_tile += num_exp(s_sc[t] - m_new);
-		l_run = l_run * alpha + l_tile;
-		if (tid < tlen) {
-			float e	 = num_exp(s_sc[tid] - m_new);
-			s_e[tid] = e;
-		}
-		barrier();
-
-		for (int k = 0; k < 8; k++) {
-			int i = tid + k * 64;
-			if (i >= kl)
-				break;
-			acc[k] *= alpha;
-			for (int t = 0; t < tlen; t++)
-				acc[k] += s_e[t] * s_lat[t * kl + i];
+		for (int tt = 0; tt < tlen; tt++) {
+			float ms = s_ms[tt];
+			float vs = s_vs[tt];
+			int	  t	 = t0 + tt;
+			for (int j = 0; j < nr; j++) {
+				int r = tid + 64 * j;
+				if (r < kl) {
+					if (ms != 1.0)
+						vkq[j] *= ms;
+					vkq[j] = kfma(kv_cache[params.layer_off + uint(t * tot) + uint(r)], vs, vkq[j]);
+				}
+			}
 		}
 		barrier();
 	}
 
-	float inv = l_run > 0.0 ? 1.0 / l_run : 0.0;
-	for (int k = 0; k < 8; k++) {
-		int i = tid + k * 64;
-		if (i < kl)
-			s_lat[i] = acc[k];
+	if (tid == 0)
+		s_sc[0] = S == 0.0 ? 0.0 : div_exact(1.0, S);
+	barrier();
+	float S_inv = s_sc[0];
+	for (int j = 0; j < nr; j++) {
+		int r = tid + 64 * j;
+		if (r < kl)
+			s_lat[r] = vkq[j];
 	}
 	barrier();
+
 	for (int d = tid; d < params.v_head; d += 64) {
-		float o = 0.0;
-		for (int i = 0; i < kl; i++)
-			o += s_lat[i] * wv(vb_row + uint(d * kl + i));
-		out_[uint(h * params.v_head + d)] = o * inv;
+		float alane[16];
+		for (int l = 0; l < 16; l++)
+			alane[l] = 0.0;
+		for (int r = 0; r < kl; r++) {
+			int l	 = r & 15;
+			alane[l] = kfma(wv(vb_row + uint(d * kl + r)), s_lat[r], alane[l]);
+		}
+		out_[uint(h * params.v_head + d)] = dot_lane(alane) * S_inv;
 	}
 }

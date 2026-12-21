@@ -1,0 +1,640 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef BF16
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
+
+#include "kfma.glsl"
+
+layout(local_size_x_id = 0) in;
+
+#ifdef F32
+layout(set = 0, binding = 0) readonly buffer W {
+	vec4 w4[];
+};
+#else
+layout(set = 0, binding = 0) readonly buffer W {
+	uvec2 w4[];
+};
+#endif
+layout(set = 0, binding = 1) readonly buffer X {
+	vec4 x4[];
+};
+layout(set = 0, binding = 2) buffer Y {
+	float y[];
+};
+layout(set = 0, binding = 3) readonly buffer R {
+	float res[];
+};
+
+layout(push_constant) uniform Params {
+	int n;
+	int k4;
+	int m;
+	int res_mode;
+}
+pc;
+
+vec4 wload(uint i) {
+#ifdef F32
+	return w4[i];
+#elif defined(BF16)
+	uvec2 v = w4[i];
+	return vec4(uintBitsToFloat(v.x << 16u), uintBitsToFloat(v.x & 0xFFFF0000u),
+				uintBitsToFloat(v.y << 16u), uintBitsToFloat(v.y & 0xFFFF0000u));
+#else
+	uvec2 v = w4[i];
+	return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+#endif
+}
+
+vec4 vfma(vec4 a, vec4 b, vec4 c) {
+	return vec4(kfma(a.x, b.x, c.x), kfma(a.y, b.y, c.y), kfma(a.z, b.z, c.z), kfma(a.w, b.w, c.w));
+}
+
+void store_out(uint row, uint col, uint n, float v) {
+	uint yi = col * n + row;
+	if (pc.res_mode == 1)
+		y[yi] = v + res[row];
+	else if (pc.res_mode == 2)
+		y[yi] += v;
+	else
+		y[yi] = v;
+}
+
+#ifdef BF16
+float bf16_round(float f) {
+	uint u = floatBitsToUint(f);
+	if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+		return uintBitsToFloat(((u >> 16u) | 64u) << 16u);
+	u += 0x7FFFu + ((u >> 16u) & 1u);
+	return uintBitsToFloat((u >> 16u) << 16u);
+}
+
+vec4 bf16_round4(vec4 v) {
+	return vec4(bf16_round(v.x), bf16_round(v.y), bf16_round(v.z), bf16_round(v.w));
+}
+
+double f2d(float f) {
+	uint u = floatBitsToUint(f);
+	uint e = (u >> 23u) & 0xFFu;
+	if (e == 0u || e == 255u)
+		return double(f);
+	uint hi = (u & 0x80000000u) | ((e + 896u) << 20u) | ((u & 0x7FFFFFu) >> 3u);
+	uint lo = (u & 7u) << 29u;
+	return packDouble2x32(uvec2(lo, hi));
+}
+
+double dfma4(vec4 a, vec4 b, double acc) {
+	acc = fma(f2d(a.x), f2d(b.x), acc);
+	acc = fma(f2d(a.y), f2d(b.y), acc);
+	acc = fma(f2d(a.z), f2d(b.z), acc);
+	acc = fma(f2d(a.w), f2d(b.w), acc);
+	return acc;
+}
+#endif
+
+#ifdef MODE_MV
+#ifndef BF16
+
+#define MV_UNR 4u
+
+void main() {
+	uint tid  = gl_LocalInvocationID.x;
+	uint q	  = tid & 3u;
+	uint g	  = tid >> 2u;
+	uint n	  = uint(pc.n);
+	uint k4	  = uint(pc.k4);
+	uint row  = gl_WorkGroupID.x * (gl_WorkGroupSize.x >> 2u) + g;
+	uint wrow = min(row, n - 1u) * k4;
+
+	vec4 acc = vec4(0.0);
+	for (uint i0 = q; i0 < k4; i0 += 4u * MV_UNR) {
+		vec4 wv[MV_UNR];
+		vec4 xv[MV_UNR];
+		for (uint u = 0u; u < MV_UNR; u++) {
+			uint i = min(i0 + 4u * u, k4 - 1u);
+			wv[u]  = wload(wrow + i);
+			xv[u]  = x4[i];
+		}
+		for (uint u = 0u; u < MV_UNR; u++) {
+			bool valid = i0 + 4u * u < k4;
+			vec4 na	   = vfma(wv[u], xv[u], acc);
+			acc		   = valid ? na : acc;
+		}
+	}
+	acc += subgroupShuffleXor(acc, 2u);
+	acc += subgroupShuffleXor(acc, 1u);
+	if (q != 0u || row >= n)
+		return;
+	precise float s01 = acc.x + acc.y;
+	precise float s23 = acc.z + acc.w;
+	store_out(row, 0u, n, s01 + s23);
+}
+
+#else
+
+#define MV_UNR 8u
+
+shared double s_bf[32u * 4u];
+
+void main() {
+	uint tid  = gl_LocalInvocationID.x;
+	uint q	  = tid & 3u;
+	uint g	  = tid >> 2u;
+	uint n	  = uint(pc.n);
+	uint k4	  = uint(pc.k4);
+	uint row  = gl_WorkGroupID.x * (gl_WorkGroupSize.x >> 2u) + g;
+	uint wrow = min(row, n - 1u) * k4;
+
+	double acc = 0.0LF;
+	for (uint i0 = q; i0 < k4; i0 += 4u * MV_UNR) {
+		vec4 wv[MV_UNR];
+		vec4 xv[MV_UNR];
+		for (uint u = 0u; u < MV_UNR; u++) {
+			uint i = min(i0 + 4u * u, k4 - 1u);
+			wv[u]  = wload(wrow + i);
+			xv[u]  = bf16_round4(x4[i]);
+		}
+		for (uint u = 0u; u < MV_UNR; u++) {
+			bool valid = i0 + 4u * u < k4;
+			double na  = dfma4(wv[u], xv[u], acc);
+			acc		   = valid ? na : acc;
+		}
+	}
+	s_bf[g * 4u + q] = acc;
+	barrier();
+	if (q != 0u || row >= n)
+		return;
+	double s0 = s_bf[g * 4u + 0u] + s_bf[g * 4u + 2u];
+	double s1 = s_bf[g * 4u + 1u] + s_bf[g * 4u + 3u];
+	store_out(row, 0u, n, float(s0 + s1));
+}
+
+#endif
+#endif
+
+#ifdef MODE_GEMM
+#ifdef BF16
+
+#if defined(F32)
+#define KS 4u
+#define BK 16u
+#define TM 8u
+#define TN 8u
+#ifdef NARROW
+#define TX 4u
+#define TY 4u
+#else
+#define TX 8u
+#define TY 8u
+#endif
+#elif defined(F16)
+#define KS 16u
+#define BK 32u
+#define TM 8u
+#define TN 8u
+#ifdef NARROW
+#define TX 2u
+#define TY 4u
+#else
+#define TX 4u
+#define TY 4u
+#endif
+#else
+#define KS 1u
+#define BK 16u
+#define TM 4u
+#define TY 16u
+#define TX 8u
+#ifdef NARROW
+#define TN 4u
+#else
+#define TN 8u
+#endif
+#endif
+
+#define BM (TY * TM)
+#define BN (TX * TN)
+#define WGSZ (KS * TX * TY)
+#define KV (BK / 4u)
+#define NA ((BM * KV + WGSZ - 1u) / WGSZ)
+#define NB ((BN * KV + WGSZ - 1u) / WGSZ)
+
+shared vec4 sA[2][BK * BM / 4u];
+shared vec4 sB[2][BK * BN / 4u];
+
+void lds_put(bool isA, uint buf, uint kq, uint row, vec4 v) {
+	uint ld = isA ? BM : BN;
+	for (uint q = 0u; q < 4u; q++) {
+		uint idx = (kq * 4u + q) * ld + row;
+		if (isA)
+			sA[buf][idx >> 2u][idx & 3u] = v[q];
+		else
+			sB[buf][idx >> 2u][idx & 3u] = v[q];
+	}
+}
+
+vec4 a_load(uint gr, uint gk, uint n, uint k4) {
+	if (gr < n && gk < k4)
+		return wload(gr * k4 + gk);
+	return vec4(0.0);
+}
+
+vec4 b_load(uint gc, uint gk, uint m, uint k4) {
+	if (gc < m && gk < k4) {
+#ifdef BF16
+		return bf16_round4(x4[gc * k4 + gk]);
+#else
+		return x4[gc * k4 + gk];
+#endif
+	}
+	return vec4(0.0);
+}
+
+void main() {
+	uint tid  = gl_LocalInvocationID.x;
+	uint s	  = tid % KS;
+	uint t2	  = tid / KS;
+	uint tx	  = t2 % TX;
+	uint ty	  = t2 / TX;
+	uint n	  = uint(pc.n);
+	uint m	  = uint(pc.m);
+	uint k4	  = uint(pc.k4);
+	uint row0 = gl_WorkGroupID.x * BM;
+	uint col0 = gl_WorkGroupID.y * BN;
+	uint nkb  = (k4 + KV - 1u) / KV;
+
+#ifdef BF16
+	float ahi[TM][TN];
+	float alo[TM][TN];
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++) {
+			ahi[i][j] = 0.0;
+			alo[i][j] = 0.0;
+		}
+#else
+	float acc[TM][TN];
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++)
+			acc[i][j] = 0.0;
+#endif
+
+	vec4 ra[NA];
+	vec4 rb[NB];
+
+	for (uint e = 0u; e < NA; e++) {
+		uint idx = tid + e * WGSZ;
+		if (idx < BM * KV)
+			lds_put(true, 0u, idx % KV, idx / KV, a_load(row0 + idx / KV, idx % KV, n, k4));
+	}
+	for (uint e = 0u; e < NB; e++) {
+		uint idx = tid + e * WGSZ;
+		if (idx < BN * KV)
+			lds_put(false, 0u, idx % KV, idx / KV, b_load(col0 + idx / KV, idx % KV, m, k4));
+	}
+	barrier();
+
+	for (uint kb = 0u; kb < nkb; kb++) {
+		uint cur  = kb & 1u;
+		uint nxt  = cur ^ 1u;
+		bool more = kb + 1u < nkb;
+		if (more) {
+			for (uint e = 0u; e < NA; e++) {
+				uint idx = tid + e * WGSZ;
+				ra[e]	 = idx < BM * KV ? a_load(row0 + idx / KV, (kb + 1u) * KV + idx % KV, n, k4)
+										 : vec4(0.0);
+			}
+			for (uint e = 0u; e < NB; e++) {
+				uint idx = tid + e * WGSZ;
+				rb[e]	 = idx < BN * KV ? b_load(col0 + idx / KV, (kb + 1u) * KV + idx % KV, m, k4)
+										 : vec4(0.0);
+			}
+		}
+		for (uint t = 0u; t < BK / KS; t++) {
+			uint  kk = t * KS + s;
+			float a[TM];
+			float b[TN];
+			for (uint i4 = 0u; i4 < TM / 4u; i4++) {
+				vec4 v			= sA[cur][(kk * BM + ty * TM) / 4u + i4];
+				a[i4 * 4u + 0u] = v.x;
+				a[i4 * 4u + 1u] = v.y;
+				a[i4 * 4u + 2u] = v.z;
+				a[i4 * 4u + 3u] = v.w;
+			}
+			for (uint j4 = 0u; j4 < TN / 4u; j4++) {
+				vec4 v			= sB[cur][(kk * BN + tx * TN) / 4u + j4];
+				b[j4 * 4u + 0u] = v.x;
+				b[j4 * 4u + 1u] = v.y;
+				b[j4 * 4u + 2u] = v.z;
+				b[j4 * 4u + 3u] = v.w;
+			}
+#ifdef BF16
+			for (uint i = 0u; i < TM; i++) {
+				for (uint j = 0u; j < TN; j++) {
+					precise float p	 = a[i] * b[j];
+					precise float h	 = ahi[i][j];
+					precise float s	 = h + p;
+					precise float bb = s - h;
+					precise float e	 = (h - (s - bb)) + (p - bb);
+					alo[i][j] += e;
+					ahi[i][j] = s;
+				}
+			}
+#else
+			for (uint i = 0u; i < TM; i++)
+				for (uint j = 0u; j < TN; j++)
+					acc[i][j] = kfma(a[i], b[j], acc[i][j]);
+#endif
+		}
+#ifdef BF16
+		for (uint i = 0u; i < TM; i++)
+			for (uint j = 0u; j < TN; j++) {
+				precise float h	 = ahi[i][j];
+				precise float l	 = alo[i][j];
+				precise float h2 = h + l;
+				precise float l2 = l - (h2 - h);
+				alo[i][j] = l2;
+				ahi[i][j] = h2;
+			}
+#endif
+		if (more) {
+			for (uint e = 0u; e < NA; e++) {
+				uint idx = tid + e * WGSZ;
+				if (idx < BM * KV)
+					lds_put(true, nxt, idx % KV, idx / KV, ra[e]);
+			}
+			for (uint e = 0u; e < NB; e++) {
+				uint idx = tid + e * WGSZ;
+				if (idx < BN * KV)
+					lds_put(false, nxt, idx % KV, idx / KV, rb[e]);
+			}
+		}
+		barrier();
+	}
+
+#ifdef F16
+	if (gl_SubgroupSize < KS) {
+		for (uint i = 0u; i < TM; i++)
+			for (uint j = 0u; j < TN; j++) {
+				float v = acc[i][j];
+				barrier();
+				sA[0][tid >> 2u][tid & 3u] = v;
+				barrier();
+				if (s == 0u) {
+					float L[16];
+					for (uint l = 0u; l < 16u; l++) {
+						uint idx = tid + l;
+						L[l]	 = sA[0][idx >> 2u][idx & 3u];
+					}
+					for (uint l = 0u; l < 8u; l++)
+						L[l] += L[l + 8u];
+					for (uint l = 0u; l < 4u; l++)
+						L[l] += L[l + 4u];
+					precise float s01 = L[0] + L[1];
+					precise float s23 = L[2] + L[3];
+					uint		  row = row0 + ty * TM + i;
+					uint		  col = col0 + tx * TN + j;
+					if (row < n && col < m)
+						store_out(row, col, n, s01 + s23);
+				}
+			}
+		return;
+	}
+#endif
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++) {
+			uint row = row0 + ty * TM + i;
+			uint col = col0 + tx * TN + j;
+#ifdef BF16
+			if (row < n && col < m)
+				store_out(row, col, n, ahi[i][j] + alo[i][j]);
+#else
+			float v = acc[i][j];
+#ifdef F32
+			v += subgroupShuffleXor(v, 1u);
+			precise float t0 = v;
+			v				 = t0 + subgroupShuffleXor(t0, 2u);
+#else
+			v += subgroupShuffleXor(v, 8u);
+			v += subgroupShuffleXor(v, 4u);
+			v += subgroupShuffleXor(v, 1u);
+			v += subgroupShuffleXor(v, 2u);
+#endif
+			if (s == 0u && row < n && col < m)
+				store_out(row, col, n, v);
+#endif
+		}
+}
+
+#else
+
+#if defined(F32)
+#define KS 1u
+#define KG 4u
+#define TM 4u
+#ifdef NARROW
+#define TX 16u
+#define TY 8u
+#define TN 2u
+#else
+#define TX 16u
+#define TY 16u
+#define TN 4u
+#endif
+#else
+#define KS 4u
+#define KG 4u
+#define TM 4u
+#define TN 4u
+#ifdef NARROW
+#define TX 4u
+#define TY 8u
+#else
+#define TX 8u
+#define TY 8u
+#endif
+#endif
+#define BM (TY * TM)
+#define BN (TX * TN)
+#define WGSZ (TX * TY * KS)
+#define NA ((BM * KG + WGSZ - 1u) / WGSZ)
+#define NB ((BN * KG + WGSZ - 1u) / WGSZ)
+#ifdef BF16
+#define BXLOAD(v) bf16_round4(v)
+#else
+#define BXLOAD(v) (v)
+#endif
+
+shared vec4 sA[2][BM * KG];
+shared vec4 sB[2][BN * KG];
+
+void main() {
+	uint tid  = gl_LocalInvocationID.x;
+	uint s	  = tid % KS;
+	uint t2	  = tid / KS;
+	uint tx	  = t2 % TX;
+	uint ty	  = t2 / TX;
+	uint n	  = uint(pc.n);
+	uint m	  = uint(pc.m);
+	uint k4	  = uint(pc.k4);
+	uint row0 = gl_WorkGroupID.x * BM;
+	uint col0 = gl_WorkGroupID.y * BN;
+	uint nkb  = (k4 + KG - 1u) / KG;
+
+#ifdef BF16
+	double acc[TM][TN];
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++)
+			acc[i][j] = 0.0LF;
+#else
+	vec4 acc[TM][TN];
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++)
+			acc[i][j] = vec4(0.0);
+#endif
+
+	vec4 ra[NA];
+	vec4 rb[NB];
+
+	for (uint e = 0u; e < NA; e++) {
+		uint idx = tid + e * WGSZ;
+		vec4 v	 = vec4(0.0);
+		if (idx < BM * KG) {
+			uint gr = row0 + idx / KG;
+			uint gk = idx % KG;
+			if (gr < n && gk < k4)
+				v = wload(gr * k4 + gk);
+			sA[0][(idx % KG) * BM + (idx / KG)] = v;
+		}
+	}
+	for (uint e = 0u; e < NB; e++) {
+		uint idx = tid + e * WGSZ;
+		vec4 v	 = vec4(0.0);
+		if (idx < BN * KG) {
+			uint gc = col0 + idx / KG;
+			uint gk = idx % KG;
+			if (gc < m && gk < k4)
+				v = BXLOAD(x4[gc * k4 + gk]);
+			sB[0][(idx % KG) * BN + (idx / KG)] = v;
+		}
+	}
+	barrier();
+
+	for (uint kb = 0u; kb < nkb; kb++) {
+		uint cur  = kb & 1u;
+		uint nxt  = cur ^ 1u;
+		bool more = kb + 1u < nkb;
+		if (more) {
+			for (uint e = 0u; e < NA; e++) {
+				uint idx = tid + e * WGSZ;
+				vec4 v	 = vec4(0.0);
+				if (idx < BM * KG) {
+					uint gr = row0 + idx / KG;
+					uint gk = (kb + 1u) * KG + idx % KG;
+					if (gr < n && gk < k4)
+						v = wload(gr * k4 + gk);
+				}
+				ra[e] = v;
+			}
+			for (uint e = 0u; e < NB; e++) {
+				uint idx = tid + e * WGSZ;
+				vec4 v	 = vec4(0.0);
+				if (idx < BN * KG) {
+					uint gc = col0 + idx / KG;
+					uint gk = (kb + 1u) * KG + idx % KG;
+					if (gc < m && gk < k4)
+						v = BXLOAD(x4[gc * k4 + gk]);
+				}
+				rb[e] = v;
+			}
+		}
+#ifdef BF16
+		for (uint c = 0u; c < 4u; c++) {
+			vec4 a[TM];
+			vec4 b[TN];
+			for (uint i = 0u; i < TM; i++)
+				a[i] = sA[cur][c * BM + i * TY + ty];
+			for (uint j = 0u; j < TN; j++)
+				b[j] = sB[cur][c * BN + j * TX + tx];
+			for (uint i = 0u; i < TM; i++)
+				for (uint j = 0u; j < TN; j++)
+					acc[i][j] = dfma4(a[i], b[j], acc[i][j]);
+		}
+#elif defined(F32)
+		for (uint c = 0u; c < KG; c++) {
+			vec4 a[TM];
+			vec4 b[TN];
+			for (uint i = 0u; i < TM; i++)
+				a[i] = sA[cur][c * BM + i * TY + ty];
+			for (uint j = 0u; j < TN; j++)
+				b[j] = sB[cur][c * BN + j * TX + tx];
+			for (uint i = 0u; i < TM; i++)
+				for (uint j = 0u; j < TN; j++)
+					acc[i][j] = vfma(a[i], b[j], acc[i][j]);
+		}
+#else
+		{
+			vec4 a[TM];
+			vec4 b[TN];
+			for (uint i = 0u; i < TM; i++)
+				a[i] = sA[cur][s * BM + i * TY + ty];
+			for (uint j = 0u; j < TN; j++)
+				b[j] = sB[cur][s * BN + j * TX + tx];
+			for (uint i = 0u; i < TM; i++)
+				for (uint j = 0u; j < TN; j++)
+					acc[i][j] = vfma(a[i], b[j], acc[i][j]);
+		}
+#endif
+		if (more) {
+			for (uint e = 0u; e < NA; e++) {
+				uint idx = tid + e * WGSZ;
+				if (idx < BM * KG)
+					sA[nxt][(idx % KG) * BM + (idx / KG)] = ra[e];
+			}
+			for (uint e = 0u; e < NB; e++) {
+				uint idx = tid + e * WGSZ;
+				if (idx < BN * KG)
+					sB[nxt][(idx % KG) * BN + (idx / KG)] = rb[e];
+			}
+		}
+		barrier();
+	}
+
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++) {
+#ifdef BF16
+			uint row = row0 + i * TY + ty;
+			uint col = col0 + j * TX + tx;
+			if (row < n && col < m)
+				store_out(row, col, n, float(acc[i][j]));
+			continue;
+#else
+			vec4 a = acc[i][j];
+#endif
+#if !defined(F32) && !defined(BF16)
+			a += subgroupShuffleXor(a, 2u);
+			a += subgroupShuffleXor(a, 1u);
+#endif
+#ifndef BF16
+			uint row = row0 + i * TY + ty;
+			uint col = col0 + j * TX + tx;
+#endif
+#if !defined(F32) && !defined(BF16)
+			if (s != 0u)
+				continue;
+#endif
+#ifndef BF16
+			if (row >= n || col >= m)
+				continue;
+			precise float s01 = a.x + a.y;
+			precise float s23 = a.z + a.w;
+			store_out(row, col, n, s01 + s23);
+#endif
+		}
+}
+
+#endif
+#endif

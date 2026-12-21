@@ -76,8 +76,12 @@ uint rp_w16(uint byte_off) {
 }
 
 uint rp_w32(uint byte_off) {
+#ifdef RP_W32_ALIAS
+	return w32[byte_off >> 2u];
+#else
 	uint i = byte_off >> 1u;
 	return uint(W16[i]) | (uint(W16[i + 1u]) << 16u);
+#endif
 }
 
 void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,

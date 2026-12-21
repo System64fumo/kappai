@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
@@ -119,16 +121,26 @@ void accum_iq(uint base, uint r, uint ncols, uint col0, uint bi, inout float acc
 	}
 	for (uint c = 0u; c < ncols; c++) {
 #if defined(IQ2_XXS) || defined(IQ2_S)
-		acc[c] = fma(dw * s_dx[c] * 0.125, float(total[c]), acc[c]);
+		acc[c] = kfma(dw * s_dx[c] * 0.125, float(total[c]), acc[c]);
 #elif defined(IQ3_XXS)
-		acc[c] = fma(dw * s_dx[c] * 0.25, float(total[c]), acc[c]);
+		acc[c] = kfma(dw * s_dx[c] * 0.25, float(total[c]), acc[c]);
 #else
-		acc[c] = fma(dw * s_dx[c], float(total[c]), acc[c]);
+		acc[c] = kfma(dw * s_dx[c], float(total[c]), acc[c]);
 #endif
 	}
 }
 
 #if defined(Q4_K)
+void q4k_scale_min(uint se, uint j, out int sc, out int mn) {
+	if (j < 4u) {
+		sc = int(rd8(se + j) & 63u);
+		mn = int(rd8(se + j + 4u) & 63u);
+	} else {
+		sc = int((rd8(se + j + 4u) & 0xFu) | ((rd8(se + j - 4u) >> 6u) << 4u));
+		mn = int((rd8(se + j + 4u) >> 4u) | ((rd8(se + j) >> 6u) << 4u));
+	}
+}
+
 void accum_q4k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 	uint  d	  = rd16(base + r * 2u);
 	uint  dm  = rd16(base + 16u + r * 2u);
@@ -136,38 +148,49 @@ void accum_q4k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 	uint  qb  = base + 128u + r * 128u;
 	float dw  = half_to_float(d);
 	float dmw = half_to_float(dm);
-	for (uint sub = 0u; sub < 8u; sub++) {
-		uint g4	  = sub >> 1u;
-		uint hsel = sub & 1u;
-		uint wp[8];
-		uint qbase = qb + g4 * 32u;
-		for (uint g = 0u; g < 8u; g++) {
-			uint c0 = (rd8(qbase + g * 4u + 0u) >> (4u * hsel)) & 0xFu;
-			uint c1 = (rd8(qbase + g * 4u + 1u) >> (4u * hsel)) & 0xFu;
-			uint c2 = (rd8(qbase + g * 4u + 2u) >> (4u * hsel)) & 0xFu;
-			uint c3 = (rd8(qbase + g * 4u + 3u) >> (4u * hsel)) & 0xFu;
-			wp[g]	= pack_code(int(c0), int(c1), int(c2), int(c3));
+	int	  summ[MAX_COLS];
+	for (uint c = 0u; c < MAX_COLS; c++)
+		summ[c] = 0;
+	for (uint g = 0u; g < 4u; g++) {
+		uint wp0[8];
+		uint wp1[8];
+		uint qbase = qb + g * 32u;
+		for (uint j = 0u; j < 8u; j++) {
+			uint b0 = rd8(qbase + j * 4u + 0u);
+			uint b1 = rd8(qbase + j * 4u + 1u);
+			uint b2 = rd8(qbase + j * 4u + 2u);
+			uint b3 = rd8(qbase + j * 4u + 3u);
+			wp0[j]	= pack_code(int(b0 & 0xFu), int(b1 & 0xFu), int(b2 & 0xFu), int(b3 & 0xFu));
+			wp1[j]	= pack_code(int(b0 >> 4u), int(b1 >> 4u), int(b2 >> 4u), int(b3 >> 4u));
 		}
-		uint sb0 = rd8(se + sub);
-		uint sb1 = rd8(se + ((sub + 4u) & 7u));
-		uint sb2 = rd8(se + sub + 4u);
-		uint sc;
-		uint mn;
-		if (sub < 4u) {
-			sc = sb0 & 63u;
-			mn = sb2 & 63u;
-		} else {
-			sc = (sb2 & 0xFu) | ((sb1 >> 6u) << 4u);
-			mn = (sb2 >> 4u) | ((sb0 >> 6u) << 4u);
+		int s0, s1, m0, m1;
+		q4k_scale_min(se, 2u * g + 0u, s0, m0);
+		q4k_scale_min(se, 2u * g + 1u, s1, m1);
+		for (uint c = 0u; c < MAX_COLS; c++) {
+			if (c >= ncols)
+				continue;
+			uint xoff0 = c * SX_WORDS + (2u * g + 0u) * 8u;
+			uint xoff1 = xoff0 + 8u;
+			int	 dot0  = 0;
+			int	 dot1  = 0;
+			for (uint j = 0u; j < 8u; j++) {
+				dot0 += dotPacked4x8EXT(int(wp0[j]), int(s_xq[xoff0 + j]));
+				dot1 += dotPacked4x8EXT(int(wp1[j]), int(s_xq[xoff1 + j]));
+			}
+			precise float dx = s_dx[c];
+			acc[c]			 = kfma(dx * dw, float((s0 * dot0) + (s1 * dot1)), acc[c]);
+			int b0			 = int(s_xq[c * XQ_WORDS + 65u + 2u * g + 0u]);
+			int b1			 = int(s_xq[c * XQ_WORDS + 65u + 2u * g + 1u]);
+			summ[c] += m0 * b0;
+			summ[c] += m1 * b1;
 		}
-		for (uint c = 0u; c < ncols; c++) {
-			uint xoff = c * SX_WORDS + sub * 8u;
-			int	 sum  = 0;
-			for (uint g = 0u; g < 8u; g++)
-				sum += dotPacked4x8EXT(int(wp[g]), int(s_xq[xoff + g]));
-			int bsum = int(s_xq[c * XQ_WORDS + 65u + sub]);
-			acc[c] += s_dx[c] * (dw * float(sc * sum) - dmw * float(mn * bsum));
-		}
+	}
+	for (uint c = 0u; c < MAX_COLS; c++) {
+		if (c >= ncols)
+			continue;
+		precise float dmin = s_dx[c] * dmw;
+		precise float prod = float(summ[c]) * dmin;
+		acc[c]			   = acc[c] - prod;
 	}
 }
 #endif
@@ -175,38 +198,68 @@ void accum_q4k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 void accum_q5k(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
 	uint  d	  = rd16(base + r * 2u);
 	uint  dm  = rd16(base + 16u + r * 2u);
+	uint  se  = base + 32u + r * 16u;
 	uint  qh  = base + 160u + r * 32u;
 	uint  qb  = base + 416u + r * 128u;
 	float dw  = half_to_float(d);
 	float dmw = half_to_float(dm);
-	for (uint sub = 0u; sub < 8u; sub++) {
-		uint g4	  = sub >> 1u;
-		uint hsel = sub & 1u;
-		uint wp[8];
-		uint qbase = qb + g4 * 32u;
-		for (uint g = 0u; g < 8u; g++) {
-			uint c0 = (rd8(qbase + g * 4u + 0u) >> (4u * hsel)) & 0xFu;
-			uint c1 = (rd8(qbase + g * 4u + 1u) >> (4u * hsel)) & 0xFu;
-			uint c2 = (rd8(qbase + g * 4u + 2u) >> (4u * hsel)) & 0xFu;
-			uint c3 = (rd8(qbase + g * 4u + 3u) >> (4u * hsel)) & 0xFu;
-			uint h0 = (rd8(qh + g * 4u + 0u) >> (2u * g4 + hsel)) & 1u;
-			uint h1 = (rd8(qh + g * 4u + 1u) >> (2u * g4 + hsel)) & 1u;
-			uint h2 = (rd8(qh + g * 4u + 2u) >> (2u * g4 + hsel)) & 1u;
-			uint h3 = (rd8(qh + g * 4u + 3u) >> (2u * g4 + hsel)) & 1u;
-			wp[g]	= pack_code(int(c0 + h0 * 16u), int(c1 + h1 * 16u), int(c2 + h2 * 16u),
-								int(c3 + h3 * 16u));
+	int	  summ[MAX_COLS];
+	for (uint c = 0u; c < MAX_COLS; c++)
+		summ[c] = 0;
+	for (uint g = 0u; g < 4u; g++) {
+		uint wp0[8];
+		uint wp1[8];
+		uint qbase = qb + g * 32u;
+		uint hbit0 = 2u * g;
+		uint hbit1 = hbit0 + 1u;
+		for (uint j = 0u; j < 8u; j++) {
+			uint b0 = rd8(qbase + j * 4u + 0u);
+			uint b1 = rd8(qbase + j * 4u + 1u);
+			uint b2 = rd8(qbase + j * 4u + 2u);
+			uint b3 = rd8(qbase + j * 4u + 3u);
+			uint h0 = rd8(qh + j * 4u + 0u);
+			uint h1 = rd8(qh + j * 4u + 1u);
+			uint h2 = rd8(qh + j * 4u + 2u);
+			uint h3 = rd8(qh + j * 4u + 3u);
+			wp0[j] = pack_code(int((b0 & 0xFu) + (((h0 >> hbit0) & 1u) << 4u)),
+							   int((b1 & 0xFu) + (((h1 >> hbit0) & 1u) << 4u)),
+							   int((b2 & 0xFu) + (((h2 >> hbit0) & 1u) << 4u)),
+							   int((b3 & 0xFu) + (((h3 >> hbit0) & 1u) << 4u)));
+			wp1[j] = pack_code(int((b0 >> 4u) + (((h0 >> hbit1) & 1u) << 4u)),
+							   int((b1 >> 4u) + (((h1 >> hbit1) & 1u) << 4u)),
+							   int((b2 >> 4u) + (((h2 >> hbit1) & 1u) << 4u)),
+							   int((b3 >> 4u) + (((h3 >> hbit1) & 1u) << 4u)));
 		}
-		uint se = base + 32u + r * 16u + g4 * 4u + hsel * 2u;
-		int	 sc = int(rd8(se));
-		int	 mn = int(rd8(se + 1u));
-		for (uint c = 0u; c < ncols; c++) {
-			uint xoff = c * XQ_WORDS + sub * 8u;
-			int	 sum  = 0;
-			for (uint g = 0u; g < 8u; g++)
-				sum += dotPacked4x8EXT(int(wp[g]), int(s_xq[xoff + g]));
-			int bsum = int(s_xq[c * XQ_WORDS + 65u + sub]);
-			acc[c] += s_dx[c] * (dw * float(sc * sum) - dmw * float(mn * bsum));
+		uint sg = se + g * 4u;
+		int	 s0 = int(rd8(sg + 0u));
+		int	 m0 = int(rd8(sg + 1u));
+		int	 s1 = int(rd8(sg + 2u));
+		int	 m1 = int(rd8(sg + 3u));
+		for (uint c = 0u; c < MAX_COLS; c++) {
+			if (c >= ncols)
+				continue;
+			uint xoff0 = c * SX_WORDS + (2u * g + 0u) * 8u;
+			uint xoff1 = xoff0 + 8u;
+			int	 dot0  = 0;
+			int	 dot1  = 0;
+			for (uint j = 0u; j < 8u; j++) {
+				dot0 += dotPacked4x8EXT(int(wp0[j]), int(s_xq[xoff0 + j]));
+				dot1 += dotPacked4x8EXT(int(wp1[j]), int(s_xq[xoff1 + j]));
+			}
+			precise float dx = s_dx[c];
+			acc[c]			 = kfma(dx * dw, float((s0 * dot0) + (s1 * dot1)), acc[c]);
+			int b0			 = int(s_xq[c * XQ_WORDS + 65u + 2u * g + 0u]);
+			int b1			 = int(s_xq[c * XQ_WORDS + 65u + 2u * g + 1u]);
+			summ[c] += m0 * b0;
+			summ[c] += m1 * b1;
 		}
+	}
+	for (uint c = 0u; c < MAX_COLS; c++) {
+		if (c >= ncols)
+			continue;
+		precise float dmin = s_dx[c] * dmw;
+		precise float prod = float(summ[c]) * dmin;
+		acc[c]			   = acc[c] - prod;
 	}
 }
 
@@ -252,7 +305,9 @@ void main() {
 	}
 
 	if (row < n) {
-		for (uint c = 0u; c < ncols; c++) {
+		for (uint c = 0u; c < MAX_COLS; c++) {
+			if (c >= ncols)
+				continue;
 			uint  yi = (col0 + c) * n + row;
 			float v	 = acc[c];
 			if (pc.res_mode == 1)

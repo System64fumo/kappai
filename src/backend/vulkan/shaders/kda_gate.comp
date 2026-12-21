@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -37,7 +40,7 @@ void main() {
 		if (params.use_lower_bound != 0) {
 			g[i] = params.lower_bound * sigmoidf(-(t * ssm_a[h]));
 		} else {
-			float sp = t > 20.0 ? t : log(1.0 + num_exp(t));
+			float sp = num_softplus(t);
 			g[i]	 = sp * ssm_a[h];
 		}
 		return;

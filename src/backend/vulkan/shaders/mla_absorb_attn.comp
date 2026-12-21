@@ -31,6 +31,13 @@ shared float s_qa[MAX_LORA];
 shared float s_lat[MAX_LORA];
 shared float s_sc[64];
 
+float dot_lane(float lane[16]) {
+	for (int s = 8; s >= 4; s >>= 1)
+		for (int l = 0; l < s; l++)
+			lane[l] += lane[l + s];
+	return (lane[0] + lane[1]) + (lane[2] + lane[3]);
+}
+
 void main() {
 	int tid = int(gl_LocalInvocationID.x);
 	int h	= int(gl_WorkGroupID.x);
@@ -40,6 +47,70 @@ void main() {
 	for (int r = tid; r < R; r += 64)
 		s_qa[r] = q_abs[h * R + r];
 	barrier();
+
+	if (params.n_pos <= MAX_LORA) {
+		for (int t = tid; t < params.n_pos; t += 64) {
+			float lane[16];
+			for (int l = 0; l < 16; l++)
+				lane[l] = 0.0;
+			for (int r = 0; r < R; r++) {
+				int idx	  = r & 15;
+				lane[idx] = kfma(s_qa[r], cache[t * R + r], lane[idx]);
+			}
+			s_lat[t] = dot_lane(lane) * params.scale;
+		}
+		barrier();
+
+		float mx = uintBitsToFloat(0xFF800000u);
+		for (int t = 0; t < params.n_pos; t++)
+			mx = max(mx, s_lat[t]);
+		for (int t = tid; t < params.n_pos; t += 64)
+			s_lat[t] = num_exp(s_lat[t] - mx);
+		barrier();
+
+		if (tid == 0) {
+			float sum = 0.0;
+			for (int t = 0; t < params.n_pos; t++)
+				sum += s_lat[t];
+			s_sc[0] = sum;
+		}
+		barrier();
+		float sum = s_sc[0];
+		for (int t = tid; t < params.n_pos; t += 64)
+			s_lat[t] = div_exact(s_lat[t], sum);
+		barrier();
+
+		float latv[MAX_PER_THREAD];
+		for (int j = 0; j < nr; j++) {
+			int r = tid + 64 * j;
+			if (r < R) {
+				float acc = 0.0;
+				for (int t = 0; t < params.n_pos; t++)
+					acc = kfma(cache[t * R + r], s_lat[t], acc);
+				latv[j] = acc;
+			}
+		}
+		barrier();
+		for (int j = 0; j < nr; j++) {
+			int r = tid + 64 * j;
+			if (r < R)
+				s_lat[r] = latv[j];
+		}
+		barrier();
+
+		for (int d = tid; d < params.v_head; d += 64) {
+			int	  row = (h * params.v_head + d) * R;
+			float lane[16];
+			for (int l = 0; l < 16; l++)
+				lane[l] = 0.0;
+			for (int r = 0; r < R; r++) {
+				int idx	  = r & 15;
+				lane[idx] = kfma(v_b[row + r], s_lat[r], lane[idx]);
+			}
+			ho[h * params.v_head + d] = dot_lane(lane);
+		}
+		return;
+	}
 
 	float acc[MAX_PER_THREAD];
 	for (int j = 0; j < MAX_PER_THREAD; j++)
@@ -51,10 +122,14 @@ void main() {
 		int	  t = t0 + tid;
 		float s = -1e30;
 		if (t < params.n_pos) {
-			float d = 0.0;
-			for (int r = 0; r < R; r++)
-				d += s_qa[r] * cache[t * R + r];
-			s = d * params.scale;
+			float lane[16];
+			for (int k = 0; k < 16; k++)
+				lane[k] = 0.0;
+			for (int r = 0; r < R; r++) {
+				int idx	  = r & 15;
+				lane[idx] = kfma(s_qa[r], cache[t * R + r], lane[idx]);
+			}
+			s = dot_lane(lane) * params.scale;
 		}
 		s_sc[tid] = s;
 		barrier();
@@ -75,7 +150,7 @@ void main() {
 			for (int j = 0; j < nr; j++) {
 				int r = tid + 64 * j;
 				if (r < R)
-					acc[j] += p * cache[base + r];
+					acc[j] = kfma(cache[base + r], p, acc[j]);
 			}
 		}
 		m = mnew;
@@ -85,15 +160,19 @@ void main() {
 	for (int j = 0; j < nr; j++) {
 		int r = tid + 64 * j;
 		if (r < R)
-			s_lat[r] = acc[j] / l;
+			s_lat[r] = div_exact(acc[j], l);
 	}
 	barrier();
 
 	for (int d = tid; d < params.v_head; d += 64) {
 		int	  row = (h * params.v_head + d) * R;
-		float s	  = 0.0;
-		for (int r = 0; r < R; r++)
-			s += v_b[row + r] * s_lat[r];
-		ho[h * params.v_head + d] = s;
+		float lane[16];
+		for (int l2 = 0; l2 < 16; l2++)
+			lane[l2] = 0.0;
+		for (int r = 0; r < R; r++) {
+			int idx	  = r & 15;
+			lane[idx] = kfma(v_b[row + r], s_lat[r], lane[idx]);
+		}
+		ho[h * params.v_head + d] = dot_lane(lane);
 	}
 }

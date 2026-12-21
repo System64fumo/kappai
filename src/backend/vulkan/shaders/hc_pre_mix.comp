@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -32,8 +35,9 @@ void main() {
 		return;
 	float acc = 0.0;
 	for (int h = 0; h < params.n_hc; h++) {
-		float pre = num_sigmoid(fma(mixes[h], scale[0], base[h])) + params.eps;
-		acc += pre * stream[h * params.dim + i];
+		float mixv = float(double(mixes[h]) * double(scale[0]) + double(base[h]));
+		float pre  = num_sigmoid(mixv) + params.eps;
+		acc		   = kfma(pre, stream[h * params.dim + i], acc);
 	}
 	x[i] = acc;
 }

@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #ifdef USE_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -85,33 +88,43 @@ params;
 
 shared float partial[256];
 
-float block_sum(float sum) {
-	uint tid = gl_LocalInvocationID.x;
-#ifdef USE_SUBGROUP
-	float sg = subgroupAdd(sum);
-	if (gl_SubgroupInvocationID == 0u)
-		partial[gl_SubgroupID] = sg;
-	barrier();
-	uint n_subgroups = (uint(gl_WorkGroupSize.x) + gl_SubgroupSize - 1u) / gl_SubgroupSize;
-	if (tid == 0u) {
-		float total = 0.0;
-		for (uint i = 0u; i < n_subgroups; i++)
-			total += partial[i];
-		partial[0] = total;
-	}
-	barrier();
-	return partial[0];
-#else
-	barrier();
-	partial[tid] = sum;
+shared float partial_lo[256];
+#ifdef LIBM_FP64
+shared double partial_d[256];
+double		  block_sum_d(double v) {
+	uint tid	   = gl_LocalInvocationID.x;
+	partial_d[tid] = v;
 	barrier();
 	for (uint stride = 128u; stride > 0u; stride >>= 1u) {
 		if (tid < stride)
-			partial[tid] += partial[tid + stride];
+			partial_d[tid] += partial_d[tid + stride];
 		barrier();
 	}
-	return partial[0];
+	double r = partial_d[0];
+	barrier();
+	return r;
+}
 #endif
+
+void block_sum_dd(inout float hi, inout float lo) {
+	uint tid = gl_LocalInvocationID.x;
+	barrier();
+	partial[tid]	= hi;
+	partial_lo[tid] = lo;
+	barrier();
+	for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+		if (tid < stride) {
+			float h = partial[tid];
+			float l = partial_lo[tid];
+			dd_add_dd(h, l, partial[tid + stride], partial_lo[tid + stride]);
+			partial[tid]	= h;
+			partial_lo[tid] = l;
+		}
+		barrier();
+	}
+	hi = partial[0];
+	lo = partial_lo[0];
+	barrier();
 }
 
 void main() {
@@ -140,48 +153,80 @@ void main() {
 	uint y_off = row * uint(params.n);
 #endif
 
-	float sum = 0.0;
+#ifdef LIBM_FP64
+	double sum_d = 0.0;
 	for (int i = int(tid); i < n; i += 256) {
-		float v = x[x_off + uint(i)];
-		sum		= fma(v, v, sum);
+		float		  v = x[x_off + uint(i)];
+		precise float p = v * v;
+		sum_d += double(p);
+	}
+	sum_d		= block_sum_d(sum_d);
+	float mean	= float(sum_d / double(n));
+	float v		= mean + params.eps;
+	float scale = v > 0.0 ? div_exact(1.0, num_sqrt(v)) : 0.0;
+#else
+	float sum_hi = 0.0;
+	float sum_lo = 0.0;
+	for (int i = int(tid); i < n; i += 256) {
+		float		  v = x[x_off + uint(i)];
+		precise float p = v * v;
+		dd_add_f(sum_hi, sum_lo, p);
 	}
 
-	sum = block_sum(sum);
+	block_sum_dd(sum_hi, sum_lo);
 
-	float scale = num_rms_scale(sum, n, params.eps);
+	float scale = num_rms_scale_dd(sum_hi, sum_lo, n, params.eps);
+#endif
 
 #ifdef NORM2
-	float sum2 = 0.0;
+#ifdef LIBM_FP64
+	double sum2_d = 0.0;
+#else
+	float sum2_hi = 0.0;
+	float sum2_lo = 0.0;
+#endif
 #endif
 	for (int i = int(tid); i < n; i += 256) {
-		float xv = x[x_off + uint(i)];
-		float result;
+		float		  xv = x[x_off + uint(i)];
+		precise float result;
+		precise float xs = kfma(xv, scale, 0.0);
 #ifdef HAS_WEIGHT
-		result = xv * scale * w[i];
+		precise float nw = kfma(xs, w[i], 0.0);
+		result			 = nw;
 #else
-		result = xv * scale;
+		result = xs;
 #endif
 #ifdef ADD_RESIDUAL
-#ifdef HAS_WEIGHT
-		result = fma(xv * scale, w[i], residual[x_off + uint(i)]) * params.os;
-#else
-		result = (xv * scale + residual[x_off + uint(i)]) * params.os;
-#endif
+		precise float sum = residual[x_off + uint(i)] + result;
+		result			  = sum * params.os;
 #endif
 		y[y_off + uint(i)] = result;
 #ifdef QUANT_OUT
 		s_y[i] = result;
 #endif
 #ifdef NORM2
-		sum2 = fma(result, result, sum2);
+		precise float p2 = result * result;
+#ifdef LIBM_FP64
+		sum2_d += double(p2);
+#else
+		dd_add_f(sum2_hi, sum2_lo, p2);
+#endif
 #endif
 	}
 
 #ifdef NORM2
-	sum2		 = block_sum(sum2);
-	float scale2 = num_rms_scale(sum2, n, params.eps);
+#ifdef LIBM_FP64
+	sum2_d		 = block_sum_d(sum2_d);
+	float mean2	 = float(sum2_d / double(n));
+	float v2	 = mean2 + params.eps;
+	float scale2 = v2 > 0.0 ? div_exact(1.0, num_sqrt(v2)) : 0.0;
+#else
+	block_sum_dd(sum2_hi, sum2_lo);
+	float scale2 = num_rms_scale_dd(sum2_hi, sum2_lo, n, params.eps);
+#endif
 	for (int i = int(tid); i < n; i += 256) {
-		float r2			= s_y[i] * scale2 * w2[i];
+		precise float r2a	= kfma(s_y[i], scale2, 0.0);
+		precise float r2	= kfma(r2a, w2[i], 0.0);
 		y2[y_off + uint(i)] = r2;
 		s_y[i]				= r2;
 	}
@@ -201,7 +246,7 @@ void main() {
 		for (uint wd = 0u; wd < 8u; wd++) {
 			uint packed = 0u;
 			for (uint j = 0u; j < 4u; j++) {
-				int q = clamp(round_away(s_y[b * 32u + wd * 4u + j] * inv), -127, 127);
+				int q = clamp(round_even(s_y[b * 32u + wd * 4u + j] * inv), -127, 127);
 				sum += q;
 				packed |= (uint(q) & 0xFFu) << (8u * j);
 			}

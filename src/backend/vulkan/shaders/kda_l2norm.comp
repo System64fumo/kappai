@@ -1,4 +1,6 @@
 #version 450
+#include "common.glsl"
+
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) buffer XBuf {
@@ -11,22 +13,34 @@ layout(push_constant) uniform Params {
 }
 params;
 
-shared float s_ss[64];
+shared float s_lane[16];
+shared float s_sc[1];
 
 void main() {
-	int	  tid  = int(gl_LocalInvocationID.x);
-	int	  base = int(gl_WorkGroupID.x) * params.head_dim;
-	float my   = 0.0;
-	for (int i = tid; i < params.head_dim; i += 64)
-		my += x[base + i] * x[base + i];
-	s_ss[tid] = my;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
-		barrier();
+	int tid	 = int(gl_LocalInvocationID.x);
+	int base = int(gl_WorkGroupID.x) * params.head_dim;
+	if (tid < 16) {
+		float lv = 0.0;
+		for (int i = tid; i < params.head_dim; i += 16) {
+			float v = x[base + i];
+			lv		= kfma(v, v, lv);
+		}
+		s_lane[tid] = lv;
 	}
-	float inv = 1.0 / sqrt(s_ss[0] + params.eps);
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_lane[l];
+		for (int s = 8; s >= 4; s >>= 1)
+			for (int l = 0; l < s; l++)
+				L[l] += L[l + s];
+		float dot = (L[0] + L[1]) + (L[2] + L[3]);
+		float v	  = dot + params.eps;
+		s_sc[0]	  = div_exact(1.0, num_sqrt(v));
+	}
+	barrier();
+	float inv = s_sc[0];
 	for (int i = tid; i < params.head_dim; i += 64)
-		x[base + i] *= inv;
+		x[base + i] = x[base + i] * inv;
 }

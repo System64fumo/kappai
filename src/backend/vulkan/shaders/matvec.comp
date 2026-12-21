@@ -37,10 +37,20 @@ layout(push_constant) uniform Params {
 }
 pc;
 
+#ifdef REPACKED
+layout(set = 0, binding = 4) readonly buffer W32 {
+	uint w32[];
+};
+#define RP_W32_ALIAS
+#endif
+
+#include "kfma.glsl"
 #include "qblock.glsl"
 
-shared float s_red[16 * MAX_SUBGROUPS];
-shared float s_part[8 * 64];
+#define MV_LPR 8u
+#define MV_ROWS 32u
+#define MV_UNR 4u
+#define MV_STEP (2u * MV_UNR)
 
 void main() {
 	qblock_init();
@@ -50,85 +60,105 @@ void main() {
 	uint n	  = uint(pc.n);
 	uint m	  = uint(pc.m);
 	uint kb	  = uint(pc.kb);
-	uint row0 = gl_WorkGroupID.x * ROWS;
 	uint col0 = gl_WorkGroupID.y * COLS;
+	uint lr	  = tid / MV_LPR;
+	uint li	  = tid % MV_LPR;
+	uint part = li & 3u;
+	uint bsl  = li >> 2u;
+	uint row  = gl_WorkGroupID.x * MV_ROWS + lr;
+	uint rowc = min(row, n - 1u);
 
-	uint wrow[ROWS];
-	for (uint r = 0u; r < ROWS; r++)
-		wrow[r] = min(row0 + r, n - 1u);
 	uint xcol[COLS];
 	for (uint c = 0u; c < COLS; c++)
 		xcol[c] = min(col0 + c, m - 1u) * kb;
 
-	float acc[ROWS * COLS];
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		acc[i] = 0.0;
+	float acc[COLS];
+	for (uint c = 0u; c < COLS; c++)
+		acc[c] = 0.0;
 
-	for (uint it = tid; it < kb * 4u; it += WG) {
-		uint  bi = it >> 2u;
-		uint  pp = it & 3u;
-		uint  xa[COLS];
-		uint  xb[COLS];
-		float dx[COLS];
-		float sx[COLS];
-		for (uint c = 0u; c < COLS; c++) {
-			uint base = (xcol[c] + bi) * XQ_BLOCK_WORDS;
-			xa[c]	  = xq[base + XW_A(pp)];
-			xb[c]	  = xq[base + XW_B(pp)];
-			dx[c]	  = uintBitsToFloat(xq[base + XQ_D_WORD]);
-			sx[c]	  = uintBitsToFloat(xq[base + XQ_S_WORD]);
-		}
-		for (uint r = 0u; r < ROWS; r++) {
-			uint  wa, wb;
-			float d, mn;
-			load_wpart_row(wrow[r], bi, pp, wa, wb, d, mn);
-			for (uint c = 0u; c < COLS; c++) {
-				int sumi =
-					dotPacked4x8EXT(int(wa), int(xa[c])) + dotPacked4x8EXT(int(wb), int(xb[c]));
-				float a = acc[r * COLS + c];
+	for (uint t0 = 0u; t0 < kb; t0 += MV_STEP) {
+		uint  wa[MV_UNR], wb[MV_UNR];
+		float dw[MV_UNR], mn[MV_UNR];
+		uint  xa[MV_UNR * COLS], xb[MV_UNR * COLS];
+		float dx[MV_UNR * COLS];
 #ifdef HAS_MIN
-				if (pp == 0u)
-					a += mn * sx[c];
+		float sx[MV_UNR * COLS];
 #endif
-				acc[r * COLS + c] = fma(d * dx[c], float(sumi), a);
+		for (uint u = 0u; u < MV_UNR; u++) {
+			uint bi = min(t0 + 2u * u + bsl, kb - 1u);
+			load_wpart_row(rowc, bi, part, wa[u], wb[u], dw[u], mn[u]);
+			for (uint c = 0u; c < COLS; c++) {
+				uint base		  = (xcol[c] + bi) * XQ_BLOCK_WORDS;
+				xa[u * COLS + c] = xq[base + XW_A(part)];
+				xb[u * COLS + c] = xq[base + XW_B(part)];
+				dx[u * COLS + c] = uintBitsToFloat(xq[base + XQ_D_WORD]);
+#ifdef HAS_MIN
+				sx[u * COLS + c] = uintBitsToFloat(xq[base + XQ_S_WORD]);
+#endif
+			}
+		}
+		for (uint u = 0u; u < MV_UNR; u++) {
+			uint b0 = t0 + 2u * u;
+			if (b0 >= kb)
+				break;
+			bool has_pair = b0 + 1u < kb;
+			for (uint c = 0u; c < COLS; c++) {
+				uint  k		= u * COLS + c;
+				int	  sumi	= dotPacked4x8EXT(int(wa[u]), int(xa[k])) +
+							  dotPacked4x8EXT(int(wb[u]), int(xb[k]));
+				sumi += subgroupShuffleXor(sumi, 1u);
+				sumi += subgroupShuffleXor(sumi, 2u);
+				float fs = float(sumi);
+#ifdef HAS_MIN
+				float dd = dw[u] * dx[k];
+				float o_dd = subgroupShuffleXor(dd, 4u);
+				float o_fs = subgroupShuffleXor(fs, 4u);
+				float o_mn = subgroupShuffleXor(mn[u], 4u);
+				float o_sx = subgroupShuffleXor(sx[k], 4u);
+				if (li == 0u) {
+					acc[c] = kfma(mn[u], sx[k], acc[c]);
+					acc[c] = kfma(dd, fs, acc[c]);
+					if (has_pair) {
+						acc[c] = kfma(o_mn, o_sx, acc[c]);
+						acc[c] = kfma(o_dd, o_fs, acc[c]);
+					}
+				}
+#elif defined(IQ4_NL)
+				precise float pr	= (dw[u] * dx[k]) * fs;
+				float		  o_pr = subgroupShuffleXor(pr, 4u);
+				if (li == 0u) {
+					acc[c] = acc[c] + pr;
+					if (has_pair)
+						acc[c] = acc[c] + o_pr;
+				}
+#else
+				float dd	 = dw[u] * dx[k];
+				float o_dd = subgroupShuffleXor(dd, 4u);
+				float o_fs = subgroupShuffleXor(fs, 4u);
+				if (li == 0u) {
+					acc[c] = kfma(dd, fs, acc[c]);
+					if (has_pair)
+						acc[c] = kfma(o_dd, o_fs, acc[c]);
+				}
+#endif
 			}
 		}
 	}
 
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint i = 0u; i < ROWS * COLS; i++)
-			s_part[i * 64 + tid] = acc[i];
-	} else {
-		for (uint i = 0u; i < ROWS * COLS; i++) {
-			float v = subgroupAdd(acc[i]);
-			if (subgroupElect())
-				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
-		}
-	}
-	barrier();
-	if (tid >= ROWS * COLS)
+	if (li != 0u || row >= n)
 		return;
-	uint r	 = tid / COLS;
-	uint c	 = tid % COLS;
-	uint row = row0 + r;
-	uint col = col0 + c;
-	if (row >= n || col >= m)
-		return;
-	float v = 0.0;
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint s = 0u; s < WG; s++)
-			v += s_part[tid * 64 + s];
-	} else {
-		for (uint s = 0u; s < gl_NumSubgroups; s++)
-			v += s_red[tid * MAX_SUBGROUPS + s];
+	for (uint c = 0u; c < COLS; c++) {
+		uint col = col0 + c;
+		if (col >= m)
+			continue;
+		uint yi = col * n + row;
+		if (pc.res_mode == 1)
+			y[yi] = acc[c] + res[row];
+		else if (pc.res_mode == 2)
+			y[yi] += acc[c];
+		else
+			y[yi] = acc[c];
 	}
-	uint yi = col * n + row;
-	if (pc.res_mode == 1)
-		y[yi] = v + res[row];
-	else if (pc.res_mode == 2)
-		y[yi] += v;
-	else
-		y[yi] = v;
 }
 #endif
 
@@ -256,7 +286,8 @@ void scale_min(uvec3 s, uint g, out int sc0, out int sc1, out int mn0, out int m
 	mn1 = int(mns >> 8u);
 }
 
-float block_part(uint row, uint bi, uint part, xpart xp) {
+void block_part(uint row, uint bi, uint part, xpart xp, out int o_sumi, out int o_summ,
+				out vec2 o_dm) {
 	uint g = part >> 1u;
 #ifdef REPACKED
 #ifdef Q5_K
@@ -306,10 +337,9 @@ float block_part(uint row, uint bi, uint part, xpart xp) {
 #else
 	scale_min(hdr.yzw, g, s0, s1, m0, m1);
 #endif
-	int	 sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
-	int	 summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
-	vec2 dm	  = unpackHalf2x16(hdr.x);
-	return xp.d * (dm.x * float(sumi) - dm.y * float(summ));
+	o_sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
+	o_summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
+	o_dm   = unpackHalf2x16(hdr.x);
 }
 #if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
 #define HDR_MAX_KB 32u
@@ -318,7 +348,8 @@ shared uint s_hdr_q4k[HDR_MAX_ROWS * HDR_MAX_KB * 5u];
 #endif
 
 #if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
-float block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp) {
+void block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp, out int o_sumi,
+						   out int o_summ, out vec2 o_dm) {
 	uint  g	   = part >> 1u;
 	uint  r	   = row & 7u;
 	uint  si   = (lr * uint(pc.kb) + bi) * 5u;
@@ -330,10 +361,9 @@ float block_part_q4k_cached(uint row, uint lr, uint bi, uint part, xpart xp) {
 	uvec4 h	   = (q >> 4u) & 0x0F0F0F0Fu;
 	int	  s0, s1, m0, m1;
 	scale_min(hdr.yzw, g, s0, s1, m0, m1);
-	int	 sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
-	int	 summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
-	vec2 dm	  = unpackHalf2x16(hdr.x);
-	return xp.d * (dm.x * float(sumi) - dm.y * float(summ));
+	o_sumi = s0 * dot4(l, xp.lo) + s1 * dot4(h, xp.hi);
+	o_summ = m0 * xp.sum_lo + m1 * xp.sum_hi;
+	o_dm   = unpackHalf2x16(hdr.x);
 }
 #endif
 
@@ -451,137 +481,230 @@ int block_sum(uint b, uint xbase, uint p) {
 }
 #endif
 
-shared float s_red[16 * MAX_SUBGROUPS];
-shared float s_part[8 * 64];
+#include "kfma.glsl"
+
+#ifdef Q3_K
+#define Q3K_BLOCK_U16 55u
+
+uint q3k_byte(uint b16, uint off) {
+	return (uint(w16[b16 + (off >> 1u)]) >> ((off & 1u) * 8u)) & 0xFFu;
+}
+
+uint q3k_w32(uint b16, uint off) {
+	return q3k_byte(b16, off) | (q3k_byte(b16, off + 1u) << 8u) | (q3k_byte(b16, off + 2u) << 16u) |
+		   (q3k_byte(b16, off + 3u) << 24u);
+}
+
+int xq8(uint xbase, uint idx) {
+	return bitfieldExtract(int(xq[xbase + (idx >> 2u)]), int((idx & 3u) * 8u), 8);
+}
+
+int q3k_total(uint b16, uint xbase) {
+	uint a0	   = q3k_w32(b16, 96u);
+	uint a1	   = q3k_w32(b16, 100u);
+	uint tmp   = q3k_w32(b16, 104u);
+	uint k0	   = (a0 & 0x0F0F0F0Fu) | (((tmp >> 0u) & 0x03030303u) << 4u);
+	uint k1	   = (a1 & 0x0F0F0F0Fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+	uint k2	   = ((a0 >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+	uint k3	   = ((a1 >> 4u) & 0x0F0F0F0Fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+	int	 total = 0;
+	for (uint hf = 0u; hf < 2u; hf++) {
+		for (uint j = 0u; j < 4u; j++) {
+			uint mask = 1u << (j + 4u * hf);
+			int	 acc0 = 0;
+			int	 acc1 = 0;
+			for (uint l = 0u; l < 16u; l++) {
+				uint qa = q3k_byte(b16, 32u + hf * 32u + l);
+				uint qb = q3k_byte(b16, 32u + hf * 32u + 16u + l);
+				uint ha = q3k_byte(b16, l);
+				uint hb = q3k_byte(b16, 16u + l);
+				int	 q0 = int((qa >> (2u * j)) & 3u) - (((ha & mask) != 0u) ? 0 : 4);
+				int	 q1 = int((qb >> (2u * j)) & 3u) - (((hb & mask) != 0u) ? 0 : 4);
+				acc0 += q0 * xq8(xbase, hf * 128u + j * 32u + l);
+				acc1 += q1 * xq8(xbase, hf * 128u + j * 32u + 16u + l);
+			}
+			uint si	 = hf * 8u + 2u * j;
+			uint sw0 = si < 4u ? k0 : si < 8u ? k1 : si < 12u ? k2 : k3;
+			uint sw1 = (si + 1u) < 4u ? k0 : (si + 1u) < 8u ? k1 : (si + 1u) < 12u ? k2 : k3;
+			int	 s0	 = int((sw0 >> ((si & 3u) * 8u)) & 0xFFu) - 32;
+			int	 s1	 = int((sw1 >> (((si + 1u) & 3u) * 8u)) & 0xFFu) - 32;
+			total += s0 * acc0 + s1 * acc1;
+		}
+	}
+	return total;
+}
+#endif
+
+#if defined(Q3_K)
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	uint n	  = uint(pc.n);
+	uint m	  = uint(pc.m);
+	uint kb	  = uint(pc.kb);
+	uint row  = gl_WorkGroupID.x * WG + lane;
+	uint rowc = min(row, n - 1u);
+	uint col0 = gl_WorkGroupID.y * COLS;
+
+	uint xcol[COLS];
+	for (uint c = 0u; c < COLS; c++)
+		xcol[c] = min(col0 + c, m - 1u) * kb;
+
+	float acc[COLS];
+	for (uint c = 0u; c < COLS; c++)
+		acc[c] = 0.0;
+
+	for (uint bi = 0u; bi < kb; bi++) {
+		for (uint c = 0u; c < COLS; c++) {
+			uint		  xbase = (xcol[c] + bi) * XQ_BLOCK_WORDS;
+			uint		  b16	= (rowc * kb + bi) * Q3K_BLOCK_U16;
+			float		  d		= unpackHalf2x16(uint(w16[b16 + 54u])).x;
+			float		  dxv	= uintBitsToFloat(xq[xbase + 64u]);
+			precise float dd	= d * dxv;
+			precise float term	= dd * float(q3k_total(b16, xbase));
+			acc[c]				= acc[c] + term;
+		}
+	}
+
+	if (row >= n)
+		return;
+	for (uint c = 0u; c < COLS; c++) {
+		uint col = col0 + c;
+		if (col >= m)
+			continue;
+		uint yi = col * n + row;
+		if (pc.res_mode == 1)
+			y[yi] = acc[c] + res[row];
+		else if (pc.res_mode == 2)
+			y[yi] += acc[c];
+		else
+			y[yi] = acc[c];
+	}
+}
+#else
+#if defined(Q4_K) || defined(Q5_K)
+#define KQ_TILE 4u
+#define KQ_FIELDS 7u
+#else
+#define KQ_TILE 8u
+#define KQ_FIELDS 2u
+#endif
+#define KQ_ROWS 32u
+#define KQ_LPR 8u
+#define KQ_MAX_COLS 4u
+shared float s_kq[KQ_ROWS * KQ_MAX_COLS * KQ_TILE * KQ_FIELDS];
+uint kq_off(uint r, uint c, uint j) {
+	return (((r * KQ_MAX_COLS + c) * KQ_TILE + j) * KQ_FIELDS);
+}
 
 void main() {
 	uint tid  = gl_LocalInvocationID.x;
 	uint n	  = uint(pc.n);
 	uint m	  = uint(pc.m);
 	uint kb	  = uint(pc.kb);
-	uint row0 = gl_WorkGroupID.x * ROWS;
 	uint col0 = gl_WorkGroupID.y * COLS;
+	uint lr	  = tid / KQ_LPR;
+	uint part = tid % KQ_LPR;
+	uint row  = gl_WorkGroupID.x * KQ_ROWS + lr;
+	uint rowc = min(row, n - 1u);
 
-	float acc[ROWS * COLS];
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		acc[i] = 0.0;
-
-#if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
-	bool hdr_cached = pc.m > 1 && kb <= HDR_MAX_KB;
-	if (hdr_cached) {
-		for (uint idx = tid; idx < ROWS * kb * 5u; idx += WG) {
-			uint r	  = idx / (kb * 5u);
-			uint rm	  = idx - r * kb * 5u;
-			uint bi	  = rm / 5u;
-			uint f	  = rm - bi * 5u;
-			uint row  = min(row0 + r, n - 1u);
-			uint rr	  = row & 7u;
-			uint base = (row >> 3u) * kb * 1152u + bi * 1152u;
-			uint v;
-			if (f == 0u)
-				v = rp_u16(base + rr * 2u);
-			else if (f == 1u)
-				v = rp_u16(base + 16u + rr * 2u);
-			else
-				v = rp_w32(base + 32u + rr * 12u + (f - 2u) * 4u);
-			s_hdr_q4k[idx] = v;
-		}
-		barrier();
-	}
-#endif
-
-#if defined(Q4_K) || defined(Q5_K)
 	uint xcol[COLS];
 	for (uint c = 0u; c < COLS; c++)
 		xcol[c] = min(col0 + c, m - 1u) * kb;
 
-	for (uint it = tid; it < kb * PARTS; it += WG) {
-		uint  bi = it / PARTS;
-		uint  pp = it % PARTS;
-		xpart xp[COLS];
-		for (uint c = 0u; c < COLS; c++)
-			xp[c] = load_xpart(xcol[c] + bi, pp >> 1u, pp & 1u);
-		for (uint r = 0u; r < ROWS; r++) {
-			uint row = min(row0 + r, n - 1u);
+	float acc[COLS];
+	for (uint c = 0u; c < COLS; c++)
+		acc[c] = 0.0;
+
+	for (uint t0 = 0u; t0 < kb; t0 += KQ_TILE) {
+		uint tlen = min(KQ_TILE, kb - t0);
+		for (uint j = 0u; j < tlen; j++) {
+			uint bi = t0 + j;
 			for (uint c = 0u; c < COLS; c++) {
-#if defined(REPACKED) && defined(Q4_K) && !defined(Q4K_NO_CACHE)
-				if (hdr_cached)
-					acc[r * COLS + c] += block_part_q4k_cached(row, r, bi, pp, xp[c]);
-				else
+#if defined(Q4_K) || defined(Q5_K)
+				xpart xp = load_xpart(xcol[c] + bi, part >> 1u, part & 1u);
+				int	  si = 0;
+				int	  sm = 0;
+				vec2  dm = vec2(0.0);
+				block_part(rowc, bi, part, xp, si, sm, dm);
+				int tpair = si + subgroupShuffleXor(si, 1u);
+				sm += subgroupShuffleXor(sm, 1u);
+				sm += subgroupShuffleXor(sm, 2u);
+				sm += subgroupShuffleXor(sm, 4u);
+				uint off = kq_off(lr, c, j);
+				if ((part & 1u) == 0u)
+					s_kq[off + 2u + (part >> 1u)] = float(tpair);
+				if (part == 0u) {
+					s_kq[off + 0u] = xp.d * dm.x;
+					s_kq[off + 1u] = xp.d * dm.y;
+					s_kq[off + 6u] = float(sm);
+				}
+#else
+				uint  xbase = (xcol[c] + bi) * XQ_BLOCK_WORDS;
+				int	  si	= 0;
+				float d;
+#ifdef REPACKED
+				uint base = (rowc >> 3u) * kb * 1680u + bi * 1680u;
+				si += block_sum_rp(base, rowc & 7u, xbase, part);
+				si += block_sum_rp(base, rowc & 7u, xbase, part + 8u);
+				d = unpackHalf2x16(uint(w16[(base + 1664u + (rowc & 7u) * 2u) >> 1u])).x;
+#else
+				uint b = (rowc * kb + bi) * BLOCK_U16;
+				si += block_sum(b, xbase, part);
+				si += block_sum(b, xbase, part + 8u);
+				d = unpackHalf2x16(wq16(b + 104u)).x;
 #endif
-					acc[r * COLS + c] += block_part(row, bi, pp, xp[c]);
+				si += subgroupShuffleXor(si, 1u);
+				si += subgroupShuffleXor(si, 2u);
+				si += subgroupShuffleXor(si, 4u);
+				if (part == 0u) {
+					uint  off	   = kq_off(lr, c, j);
+					float xd	   = uintBitsToFloat(xq[xbase + 64u]);
+					s_kq[off + 0u] = d * xd;
+					s_kq[off + 1u] = float(si);
+				}
+#endif
 			}
 		}
-	}
+		barrier();
+		if (tid < KQ_ROWS) {
+			for (uint j = 0u; j < tlen; j++) {
+				for (uint c = 0u; c < COLS; c++) {
+					uint off = kq_off(tid, c, j);
+#if defined(Q4_K) || defined(Q5_K)
+					float dd = s_kq[off + 0u];
+					float dn = s_kq[off + 1u];
+					for (uint g = 0u; g < 4u; g++)
+						acc[c] = kfma(dd, s_kq[off + 2u + g], acc[c]);
+					precise float prod = s_kq[off + 6u] * dn;
+					acc[c]			   = acc[c] - prod;
 #else
-	for (uint it = tid; it < kb * PARTS; it += WG) {
-		uint bi = it / PARTS;
-		uint pp = it % PARTS;
-		for (uint r = 0u; r < ROWS; r++) {
-			uint row = min(row0 + r, n - 1u);
-			for (uint c = 0u; c < COLS; c++) {
-				uint xbase = (min(col0 + c, m - 1u) * kb + bi) * XQ_BLOCK_WORDS;
-#ifdef REPACKED
-				uint base = (row >> 3u) * kb * 1680u + bi * 1680u;
-				int	 part = block_sum_rp(base, row & 7u, xbase, pp);
-#else
-				uint b	  = (row * kb + bi) * BLOCK_U16;
-				int	 part = block_sum(b, xbase, pp);
+					acc[c] = kfma(s_kq[off + 0u], s_kq[off + 1u], acc[c]);
 #endif
-				part += subgroupShuffleXor(part, 1u);
-				part += subgroupShuffleXor(part, 2u);
-				part += subgroupShuffleXor(part, 4u);
-				part += subgroupShuffleXor(part, 8u);
-				if (pp != 0u)
-					continue;
-#ifdef REPACKED
-				float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
-#else
-				float d = unpackHalf2x16(wq16(b + 104u)).x;
-#endif
-				acc[r * COLS + c] =
-					fma(d * uintBitsToFloat(xq[xbase + 64u]), float(part), acc[r * COLS + c]);
+				}
 			}
 		}
+		barrier();
 	}
 
-#endif
-
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint i = 0u; i < ROWS * COLS; i++)
-			s_part[i * 64 + tid] = acc[i];
-	} else {
-		for (uint i = 0u; i < ROWS * COLS; i++) {
-			float v = subgroupAdd(acc[i]);
-			if (subgroupElect())
-				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
-		}
-	}
-	barrier();
-	if (tid >= ROWS * COLS)
+	if (tid >= KQ_ROWS)
 		return;
-	uint r	 = tid / COLS;
-	uint c	 = tid % COLS;
-	uint row = row0 + r;
-	uint col = col0 + c;
-	if (row >= n || col >= m)
+	uint arow = gl_WorkGroupID.x * KQ_ROWS + tid;
+	if (arow >= n)
 		return;
-	float v = 0.0;
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint s = 0u; s < WG; s++)
-			v += s_part[tid * 64 + s];
-	} else {
-		for (uint s = 0u; s < gl_NumSubgroups; s++)
-			v += s_red[tid * MAX_SUBGROUPS + s];
+	for (uint c = 0u; c < COLS; c++) {
+		uint col = col0 + c;
+		if (col >= m)
+			continue;
+		uint yi = col * n + arow;
+		if (pc.res_mode == 1)
+			y[yi] = acc[c] + res[arow];
+		else if (pc.res_mode == 2)
+			y[yi] += acc[c];
+		else
+			y[yi] = acc[c];
 	}
-	uint yi = col * n + row;
-	if (pc.res_mode == 1)
-		y[yi] = v + res[row];
-	else if (pc.res_mode == 2)
-		y[yi] += v;
-	else
-		y[yi] = v;
 }
+#endif
 #endif
 
 #if defined(MV_DENSE)
@@ -627,66 +750,207 @@ vec4 wload(uint i) {
 #endif
 }
 
-shared float s_red[16 * MAX_SUBGROUPS];
-shared float s_part[8 * 64];
+#include "kfma.glsl"
+
+shared float s_lane[(WG / 4u) * 16u];
+
+#if defined(F32) || defined(F16)
+#ifdef F32
+#define TM 4u
+#define LANES 4u
+#else
+#define TM 2u
+#define LANES 16u
+#endif
+#define TN TM
+#define BM (8u * TM)
+#define BN (8u * TM)
+#define BK 16u
+shared float sA[BM * (BK + 1u)];
+shared float sB[BN * (BK + 1u)];
+
+void gemm() {
+	uint tid  = gl_LocalInvocationID.x;
+	uint ty	  = tid >> 3u;
+	uint tx	  = tid & 7u;
+	uint n	  = uint(pc.n);
+	uint m	  = uint(pc.m);
+	uint k4	  = uint(pc.k4);
+	uint row0 = gl_WorkGroupID.x * BM;
+	uint col0 = gl_WorkGroupID.y * BN;
+
+	float acc[TM * TN * LANES];
+	for (uint i = 0u; i < TM * TN * LANES; i++)
+		acc[i] = 0.0;
+
+	for (uint k0 = 0u; k0 < k4 * 4u; k0 += BK) {
+		for (uint e = tid; e < BM * (BK / 4u); e += 64u) {
+			uint r	= e / (BK / 4u);
+			uint kq = e % (BK / 4u);
+			uint gr = row0 + r;
+			uint gk = k0 / 4u + kq;
+			vec4 v	= vec4(0.0);
+			if (gr < n && gk < k4)
+				v = wload(gr * k4 + gk);
+			uint o	   = r * (BK + 1u) + kq * 4u;
+			sA[o]	   = v.x;
+			sA[o + 1u] = v.y;
+			sA[o + 2u] = v.z;
+			sA[o + 3u] = v.w;
+		}
+		for (uint e = tid; e < BN * (BK / 4u); e += 64u) {
+			uint r	= e / (BK / 4u);
+			uint kq = e % (BK / 4u);
+			uint gc = col0 + r;
+			uint gk = k0 / 4u + kq;
+			vec4 v	= vec4(0.0);
+			if (gc < m && gk < k4)
+				v = x4[gc * k4 + gk];
+			uint o	   = r * (BK + 1u) + kq * 4u;
+			sB[o]	   = v.x;
+			sB[o + 1u] = v.y;
+			sB[o + 2u] = v.z;
+			sB[o + 3u] = v.w;
+		}
+		barrier();
+		for (uint kk = 0u; kk < BK; kk++) {
+			uint  lane = kk & (LANES - 1u);
+			float a[TM];
+			float b[TN];
+			for (uint i = 0u; i < TM; i++)
+				a[i] = sA[(ty * TM + i) * (BK + 1u) + kk];
+			for (uint j = 0u; j < TN; j++)
+				b[j] = sB[(tx * TN + j) * (BK + 1u) + kk];
+			for (uint i = 0u; i < TM; i++)
+				for (uint j = 0u; j < TN; j++) {
+					uint ai = (i * TN + j) * LANES + lane;
+					acc[ai] = kfma(a[i], b[j], acc[ai]);
+				}
+		}
+		barrier();
+	}
+
+	for (uint i = 0u; i < TM; i++)
+		for (uint j = 0u; j < TN; j++) {
+			uint row = row0 + ty * TM + i;
+			uint col = col0 + tx * TN + j;
+			if (row >= n || col >= m)
+				continue;
+			uint  ab = (i * TN + j) * LANES;
+			float result;
+#ifdef F32
+			precise float s01 = acc[ab] + acc[ab + 1u];
+			precise float s23 = acc[ab + 2u] + acc[ab + 3u];
+			result			  = s01 + s23;
+#else
+			for (uint l = 0u; l < 8u; l++)
+				acc[ab + l] += acc[ab + l + 8u];
+			for (uint l = 0u; l < 4u; l++)
+				acc[ab + l] += acc[ab + l + 4u];
+			precise float s01 = acc[ab] + acc[ab + 1u];
+			precise float s23 = acc[ab + 2u] + acc[ab + 3u];
+			result			  = s01 + s23;
+#endif
+			uint yi = col * n + row;
+			if (pc.res_mode == 1)
+				y[yi] = result + res[row];
+			else if (pc.res_mode == 2)
+				y[yi] += result;
+			else
+				y[yi] = result;
+		}
+}
+#endif
 
 void main() {
+#if defined(F32) || defined(F16)
+	if (COLS >= 16u) {
+		gemm();
+		return;
+	}
+#endif
 	uint tid  = gl_LocalInvocationID.x;
+	uint q	  = tid & 3u;
+	uint g	  = tid >> 2u;
 	uint n	  = uint(pc.n);
 	uint m	  = uint(pc.m);
 	uint k4	  = uint(pc.k4);
 	uint row0 = gl_WorkGroupID.x * ROWS;
 	uint col0 = gl_WorkGroupID.y * COLS;
+	uint r	  = g / COLS;
+	uint c	  = g % COLS;
+	uint row  = row0 + r;
+	uint col  = col0 + c;
+	uint wrow = min(row, n - 1u) * k4;
+	uint xrow = min(col, m - 1u) * k4;
 
-	float acc[ROWS * COLS];
-	for (uint i = 0u; i < ROWS * COLS; i++)
-		acc[i] = 0.0;
+	float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+	float result = 0.0;
 
-	for (uint i = tid; i < k4; i += WG) {
-		vec4 xv[COLS];
-		for (uint c = 0u; c < COLS; c++)
-			xv[c] = x4[min(col0 + c, m - 1u) * k4 + i];
-		for (uint r = 0u; r < ROWS; r++) {
-			vec4 wv = wload(min(row0 + r, n - 1u) * k4 + i);
-			for (uint c = 0u; c < COLS; c++)
-				acc[r * COLS + c] += dot(wv, xv[c]);
+#if defined(F32)
+	if (m >= 2u) {
+		if (q == 0u) {
+			for (uint i = 0u; i < k4; i++) {
+				vec4 wv = wload(wrow + i);
+				vec4 xv = x4[xrow + i];
+				a0		= kfma(wv.x, xv.x, a0);
+				a1		= kfma(wv.y, xv.y, a1);
+				a2		= kfma(wv.z, xv.z, a2);
+				a3		= kfma(wv.w, xv.w, a3);
+			}
+			precise float s01 = a0 + a1;
+			precise float s23 = a2 + a3;
+			result			  = s01 + s23;
+		}
+	} else
+#endif
+	{
+		for (uint i0 = q; i0 < k4; i0 += 4u * 8u) {
+			vec4 wv[8];
+			vec4 xv[8];
+			for (uint u = 0u; u < 8u; u++) {
+				uint i = i0 + 4u * u;
+				if (i < k4) {
+					wv[u] = wload(wrow + i);
+					xv[u] = x4[xrow + i];
+				}
+			}
+			for (uint u = 0u; u < 8u; u++) {
+				if (i0 + 4u * u >= k4)
+					break;
+				a0 = kfma(wv[u].x, xv[u].x, a0);
+				a1 = kfma(wv[u].y, xv[u].y, a1);
+				a2 = kfma(wv[u].z, xv[u].z, a2);
+				a3 = kfma(wv[u].w, xv[u].w, a3);
+			}
+		}
+		s_lane[g * 16u + q * 4u]	  = a0;
+		s_lane[g * 16u + q * 4u + 1u] = a1;
+		s_lane[g * 16u + q * 4u + 2u] = a2;
+		s_lane[g * 16u + q * 4u + 3u] = a3;
+		barrier();
+		if (q == 0u) {
+			float L[16];
+			for (uint l = 0u; l < 16u; l++)
+				L[l] = s_lane[g * 16u + l];
+			for (uint l = 0u; l < 8u; l++)
+				L[l] += L[l + 8u];
+			for (uint l = 0u; l < 4u; l++)
+				L[l] += L[l + 4u];
+			precise float s01 = L[0] + L[1];
+			precise float s23 = L[2] + L[3];
+			result			  = s01 + s23;
 		}
 	}
-
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint i = 0u; i < ROWS * COLS; i++)
-			s_part[i * 64 + tid] = acc[i];
-	} else {
-		for (uint i = 0u; i < ROWS * COLS; i++) {
-			float v = subgroupAdd(acc[i]);
-			if (subgroupElect())
-				s_red[i * MAX_SUBGROUPS + gl_SubgroupID] = v;
-		}
-	}
-	barrier();
-	if (tid >= ROWS * COLS)
+	if (q != 0u || row >= n || col >= m)
 		return;
-	uint r	 = tid / COLS;
-	uint c	 = tid % COLS;
-	uint row = row0 + r;
-	uint col = col0 + c;
-	if (row >= n || col >= m)
-		return;
-	float v = 0.0;
-	if (SHARED_REDUCE_ENABLED) {
-		for (uint s = 0u; s < WG; s++)
-			v += s_part[tid * 64 + s];
-	} else {
-		for (uint s = 0u; s < gl_NumSubgroups; s++)
-			v += s_red[tid * MAX_SUBGROUPS + s];
-	}
 	uint yi = col * n + row;
 	if (pc.res_mode == 1)
-		y[yi] = v + res[row];
+		y[yi] = result + res[row];
 	else if (pc.res_mode == 2)
-		y[yi] += v;
+		y[yi] += result;
 	else
-		y[yi] = v;
+		y[yi] = result;
 }
 #endif
 

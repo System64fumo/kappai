@@ -1,4 +1,7 @@
 #version 450
+#ifdef LIBM_FP64
+#extension GL_ARB_gpu_shader_fp64 : require
+#endif
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -19,24 +22,51 @@ layout(push_constant) uniform Params {
 }
 params;
 
-shared float s_ss[64];
+shared float s_lane[16];
+shared float s_sc[1];
 
 void main() {
-	int	  tid  = int(gl_LocalInvocationID.x);
-	int	  base = int(gl_WorkGroupID.x) * params.head_dim;
-	float my   = 0.0;
-	for (int i = tid; i < params.head_dim; i += 64)
-		my += o[base + i] * o[base + i];
-	s_ss[tid] = my;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
-		barrier();
+	int tid	 = int(gl_LocalInvocationID.x);
+	int base = int(gl_WorkGroupID.x) * params.head_dim;
+#ifdef LIBM_FP64
+	if (tid == 0) {
+		double ss = 0.0;
+		for (int i = 0; i < params.head_dim; i++) {
+			float v = o[base + i];
+			ss += double(v * v);
+		}
+		float mean = float(ss / double(params.head_dim));
+		float v	   = mean + params.eps;
+		s_sc[0]	   = v > 0.0 ? div_exact(1.0, num_sqrt(v)) : 0.0;
 	}
-	float inv = 1.0 / sqrt(s_ss[0] / float(params.head_dim) + params.eps);
+#else
+	if (tid < 16) {
+		float lv = 0.0;
+		for (int i = tid; i < params.head_dim; i += 16) {
+			float v = o[base + i];
+			lv		= kfma(v, v, lv);
+		}
+		s_lane[tid] = lv;
+	}
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_lane[l];
+		for (int s = 8; s >= 4; s >>= 1)
+			for (int l = 0; l < s; l++)
+				L[l] += L[l + s];
+		float dot  = (L[0] + L[1]) + (L[2] + L[3]);
+		float mean = div_exact(dot, float(params.head_dim));
+		float v	   = mean + params.eps;
+		s_sc[0]	   = v > 0.0 ? div_exact(1.0, num_sqrt(v)) : 0.0;
+	}
+#endif
+	barrier();
+	float scale = s_sc[0];
 	for (int i = tid; i < params.head_dim; i += 64) {
-		float gv	= gate[base + i];
-		o[base + i] = o[base + i] * inv * norm_w[i] * num_sigmoid(gv);
+		precise float normed = kfma(o[base + i], scale, 0.0);
+		precise float nw	 = kfma(normed, norm_w[i], 0.0);
+		o[base + i]			 = kfma(nw, num_sigmoid(gate[base + i]), 0.0);
 	}
 }

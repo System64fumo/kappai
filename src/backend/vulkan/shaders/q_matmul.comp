@@ -31,6 +31,7 @@ layout(push_constant) uniform Params {
 }
 pc;
 
+#include "kfma.glsl"
 #include "qblock.glsl"
 
 shared uvec4 s_w[2u * BM];
@@ -120,9 +121,14 @@ void main() {
 				for (uint j = 0u; j < 4u; j++) {
 					float a = acc[i * 4u + j];
 #ifdef HAS_MIN
-					a = fma(mwi, s_sx[tc * 4u + j], a);
+					a = kfma(mwi, s_sx[tc * 4u + j], a);
 #endif
-					acc[i * 4u + j] = fma(dwi * s_dx[tc * 4u + j], float(sumi[i * 4u + j]), a);
+#ifdef IQ4_NL
+					precise float pr = (dwi * s_dx[tc * 4u + j]) * float(sumi[i * 4u + j]);
+					acc[i * 4u + j]	 = a + pr;
+#else
+					acc[i * 4u + j] = kfma(dwi * s_dx[tc * 4u + j], float(sumi[i * 4u + j]), a);
+#endif
 				}
 			}
 		}
