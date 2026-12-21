@@ -588,10 +588,10 @@ static status_code qwen4_hc_mix(exec_ctx *ctx, const weight_ref *norm, const wei
 	if (!stream || !x || !wn || !wd || !wu || (with_inject && !coef))
 		return ERR_INVALID_ARG;
 
-	float	   *xn	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *lo	  = xmalloc((size_t)(hclr + hc) * sizeof(float));
-	float	   *gate  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *mixed = xmalloc((size_t)dim * sizeof(float));
+	float	   *xn	  = xnew(float, (size_t)hcd);
+	float	   *lo	  = xnew(float, (size_t)(hclr + hc));
+	float	   *gate  = xnew(float, (size_t)hcd);
+	float	   *mixed = xnew(float, (size_t)dim);
 	status_code st	  = OK;
 	if (!xn || !lo || !gate || !mixed)
 		st = ERR_OUT_OF_MEMORY;

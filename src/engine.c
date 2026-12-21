@@ -35,7 +35,7 @@ static int g_stdout_isatty = 0;
 static context *g_ctx = NULL;
 
 static void on_sigint(int sig) {
-	(void)sig;
+	UNUSED(sig);
 	if (g_ctx) {
 		g_ctx->interrupt = 1;
 	}

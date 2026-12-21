@@ -166,7 +166,7 @@ static bool read_key(reader *r, char *key, size_t cap) {
 	memcpy(key, r->p + r->pos, (size_t)len);
 	key[len] = '\0';
 	r->pos += (size_t)len;
-	(void)cap;
+	UNUSED(cap);
 	return true;
 }
 

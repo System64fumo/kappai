@@ -58,7 +58,7 @@ layout(std430, binding = 4) readonly buffer UpBuf {
 layout(location = 12) uniform int u_act;
 
 float xin(uint i) {
-	float g = xs(i);
+	float		  g = xs(i);
 	precise float a = u_act == 1 ? gelu_tanh(g) : silu(g);
 	return a * up[i];
 }
@@ -158,10 +158,10 @@ void main(void) {
 		}
 	} else {
 		for (uint d0 = 4u * q; d0 < kk; d0 += 32u) {
-			vec4 wa = weight4(wrow + d0);
-			uint d1 = d0 + 16u;
+			vec4 wa	   = weight4(wrow + d0);
+			uint d1	   = d0 + 16u;
 			bool has_b = d1 < kk;
-			vec4 wb = has_b ? weight4(wrow + d1) : vec4(0.0);
+			vec4 wb	   = has_b ? weight4(wrow + d1) : vec4(0.0);
 			for (int j = 0; j < MT; j++) {
 				uint xr = min(cbase + uint(j), mb - 1u) * kk;
 				vec4 xa = xin4(xr + d0);
@@ -216,11 +216,11 @@ void main(void) {
 #endif
 		barrier();
 		if (tid < uint(CG * ROWS)) {
-			uint  cg2  = tid >> 4u;
-			uint  rr   = tid & 15u;
-			uint  row  = row0 + rr;
-			uint  col  = col0 + cg2 * uint(MT) + uint(j);
-			uint  base = (cg2 * uint(ROWS) + rr) * uint(LANES);
+			uint cg2  = tid >> 4u;
+			uint rr	  = tid & 15u;
+			uint row  = row0 + rr;
+			uint col  = col0 + cg2 * uint(MT) + uint(j);
+			uint base = (cg2 * uint(ROWS) + rr) * uint(LANES);
 			if (int(row) < u_n && col < mb) {
 				float v;
 #ifdef BF16

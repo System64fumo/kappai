@@ -25,7 +25,7 @@ static status_code gen_trace_after(void *ud, const exec_ctx *ctx, int op_index, 
 		return OK;
 	if (be->synchronize)
 		be->synchronize(be);
-	float *data = xmalloc((size_t)n * sizeof(float));
+	float *data = xnew(float, (size_t)n);
 	if (be->buffer_read_f32(be, b, data, n) != OK) {
 		xfree(data);
 		return OK;
@@ -45,7 +45,7 @@ static status_code gen_trace_after(void *ud, const exec_ctx *ctx, int op_index, 
 				in_n = in_n / ctx->m->n_ctx * ctx->rows.n_rows;
 			backend *ibe = ib->owner ? ib->owner : ctx->layer_be;
 			if (ibe && ibe->buffer_read_f32) {
-				float *ind = xmalloc((size_t)in_n * sizeof(float));
+				float *ind = xnew(float, (size_t)in_n);
 				if ((!ibe->synchronize || (ibe->synchronize(ibe), 1)) &&
 					ibe->buffer_read_f32(ibe, ib, ind, in_n) == OK) {
 					for (int i = 0; i < in_n; i++) {
@@ -120,7 +120,7 @@ static void *alloc_q4_k_weights(int rows, int cols) {
 }
 
 static void *alloc_f32_weights(int n, float bias) {
-	float *p = xmalloc((size_t)n * sizeof(float));
+	float *p = xnew(float, (size_t)n);
 	seed_test_rng(0xABCDULL + (uint64_t)n);
 	fill_random_f32(p, n, 1.0f);
 	for (int i = 0; i < n; i++)
@@ -270,7 +270,7 @@ static void *synth_alloc_q4_k(int rows, int cols) {
 }
 
 static float *synth_alloc_f32(int n) {
-	return xmalloc((size_t)n * sizeof(float));
+	return xnew(float, (size_t)n);
 }
 
 static void synth_fill_q4_k(void *p, int rows, int cols) {
@@ -348,10 +348,10 @@ static void synth_alloc_layer(layer_weights *L, int li, const synth_cfg *cfg, mo
 		L->ffn_post_norm_2_w.host_ptr = synth_alloc_f32(cfg->dim);
 
 		int expert_block = cfg->dim * cfg->moe_intermediate;
-		L->experts		 = xcalloc((size_t)E, sizeof(struct expert_desc));
-		float *exp_gate	 = xmalloc((size_t)E * expert_block * sizeof(float));
-		float *exp_up	 = xmalloc((size_t)E * expert_block * sizeof(float));
-		float *exp_down	 = xmalloc((size_t)E * expert_block * sizeof(float));
+		L->experts		 = xnew0(struct expert_desc, (size_t)E);
+		float *exp_gate	 = xnew(float, (size_t)E *expert_block);
+		float *exp_up	 = xnew(float, (size_t)E *expert_block);
+		float *exp_down	 = xnew(float, (size_t)E *expert_block);
 		for (int e = 0; e < E; e++) {
 			float *base					= exp_gate + ((size_t)e * expert_block);
 			L->experts[e].gate_w		= base;
@@ -955,7 +955,7 @@ static void synth_upload_layer(model *m, int li) {
 
 static synth_model *synth_model_build(backend *a, model_arch arch, const synth_cfg *cfg,
 									  int n_ctx) {
-	synth_model *sm = xcalloc(1, sizeof(synth_model));
+	synth_model *sm = xnew0(synth_model, 1);
 	model		*m	= &sm->m;
 	sm->n_layers	= cfg->n_layers;
 	sm->n_ctx		= n_ctx;
@@ -1035,9 +1035,9 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 		m->head_dim						   = hd_global;
 		m->rope_dim						   = cfg->n_heads * hd_global / 2;
 		m->sliding_window				   = m->arch_info->sliding_window_period > 0 ? hd_swa : 0;
-		m->layer_dims.is_global_layer	   = xcalloc((size_t)cfg->n_layers, sizeof(uint8_t));
-		m->layer_dims.ffn_lengths		   = xcalloc((size_t)cfg->n_layers, sizeof(int32_t));
-		m->layer_dims.n_kv_heads_per_layer = xcalloc((size_t)cfg->n_layers, sizeof(int32_t));
+		m->layer_dims.is_global_layer	   = xnew0(uint8_t, (size_t)cfg->n_layers);
+		m->layer_dims.ffn_lengths		   = xnew0(int32_t, (size_t)cfg->n_layers);
+		m->layer_dims.n_kv_heads_per_layer = xnew0(int32_t, (size_t)cfg->n_layers);
 		for (int li = 0; li < cfg->n_layers; li++) {
 			int period							   = m->arch_info->sliding_window_period;
 			m->layer_dims.is_global_layer[li]	   = period > 0 && (li % period) == (period - 1);
@@ -1089,7 +1089,7 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 	weight_alloc(a, WCLASS_MATMUL, &d_out, &m->output_w.buf);
 	m->output_w.type = GGML_TYPE_Q4_K;
 
-	m->layers = xcalloc((size_t)cfg->n_layers, sizeof(layer_weights));
+	m->layers = xnew0(layer_weights, (size_t)cfg->n_layers);
 
 	g_synth_build_cfg	= cfg;
 	uint64_t layer_seed = 0xFEEDULL;
@@ -1108,7 +1108,7 @@ static synth_model *synth_model_build(backend *a, model_arch arch, const synth_c
 }
 
 static void synth_free_layer(layer_weights *L, int li) {
-	(void)li;
+	UNUSED(li);
 	backend *a = L->attn_norm_w.buf.owner;
 	if (a) {
 		synth_weight_free(&L->attn_norm_w.buf);
@@ -1234,10 +1234,8 @@ static void synth_model_free(synth_model *sm) {
 	xfree(sm->output_norm_raw);
 	xfree(sm->output_w_raw);
 	xfree(sm->m.layers);
-	xfree(sm->m.layer_backends);
-	sm->m.layer_backends = NULL;
-	xfree(sm->m.wrefs_by_layer);
-	sm->m.wrefs_by_layer = NULL;
+	XFREE(sm->m.layer_backends);
+	XFREE(sm->m.wrefs_by_layer);
 	xfree(sm->m.layer_dims.is_global_layer);
 	xfree(sm->m.layer_dims.ffn_lengths);
 	xfree(sm->m.layer_dims.n_kv_heads_per_layer);
@@ -1256,13 +1254,13 @@ static void test_arch_pipeline(backend *ref, backend *tgt, const synth_cfg *cfg,
 	synth_model *sm_ref = synth_model_build(ref, ARCH_LLAMA, cfg, n_ctx);
 	synth_model *sm_tgt = synth_model_build(tgt, ARCH_LLAMA, cfg, n_ctx);
 
-	int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 	seed_test_rng(0xBEEFULL);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
-	float *logits_ref = xmalloc((size_t)cfg->vocab * sizeof(float));
-	float *logits_tgt = xmalloc((size_t)cfg->vocab * sizeof(float));
+	float *logits_ref = xnew(float, (size_t)cfg->vocab);
+	float *logits_tgt = xnew(float, (size_t)cfg->vocab);
 
 	{
 		kvcache kv;
@@ -1330,8 +1328,8 @@ static void test_arch_single_layer(backend *ref, backend *tgt, const synth_cfg *
 	synth_model *sm_tgt = synth_model_build(tgt, ARCH_LLAMA, &one, n_ctx);
 
 	int32_t tok		   = 7;
-	float  *logits_ref = xmalloc((size_t)one.vocab * sizeof(float));
-	float  *logits_tgt = xmalloc((size_t)one.vocab * sizeof(float));
+	float  *logits_ref = xnew(float, (size_t)one.vocab);
+	float  *logits_tgt = xnew(float, (size_t)one.vocab);
 
 	{
 		kvcache kv;
@@ -1380,13 +1378,13 @@ static void test_arch_decode_chain(backend *ref, backend *tgt, const synth_cfg *
 	synth_model *sm_ref = synth_model_build(ref, ARCH_LLAMA, cfg, n_ctx);
 	synth_model *sm_tgt = synth_model_build(tgt, ARCH_LLAMA, cfg, n_ctx);
 
-	int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 	seed_test_rng(0xDEC01ULL);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
-	float *logits_ref = xmalloc((size_t)cfg->vocab * sizeof(float));
-	float *logits_tgt = xmalloc((size_t)cfg->vocab * sizeof(float));
+	float *logits_ref = xnew(float, (size_t)cfg->vocab);
+	float *logits_tgt = xnew(float, (size_t)cfg->vocab);
 
 	kvcache kv_ref;
 	kvcache_init(&kv_ref, &sm_ref->m, n_ctx, KV_QUANT_F16);
@@ -1467,13 +1465,13 @@ static void test_arch_batch_vs_single(backend *ref, model_arch arch, const synth
 	synth_model *sm_batch  = synth_model_build(ref, arch, cfg, n_ctx);
 	synth_model *sm_single = synth_model_build(ref, arch, cfg, n_ctx);
 
-	int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 	seed_test_rng(0xBA7C9B9ULL + (uint64_t)arch);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
-	float *logits_batch	 = xmalloc((size_t)cfg->vocab * sizeof(float));
-	float *logits_single = xmalloc((size_t)cfg->vocab * sizeof(float));
+	float *logits_batch	 = xnew(float, (size_t)cfg->vocab);
+	float *logits_single = xnew(float, (size_t)cfg->vocab);
 
 	kvcache kv_batch, kv_single;
 	kvcache_init(&kv_batch, &sm_batch->m, n_ctx, KV_QUANT_F16);
@@ -1558,12 +1556,12 @@ static void test_arch_chunked_prefill(backend *ref, model_arch arch, const synth
 
 	synth_model *sm_whole	= synth_model_build(ref, arch, cfg, n_ctx);
 	synth_model *sm_chunked = synth_model_build(ref, arch, cfg, n_ctx);
-	int32_t		*prompt		= xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t		*prompt		= xnew(int32_t, (size_t)n_prefill);
 	seed_test_rng(0xC4A9CULL + (uint64_t)arch);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
-	float *logits_whole	  = xcalloc((size_t)cfg->vocab, sizeof(float));
-	float *logits_chunked = xcalloc((size_t)cfg->vocab, sizeof(float));
+	float *logits_whole	  = xnew0(float, (size_t)cfg->vocab);
+	float *logits_chunked = xnew0(float, (size_t)cfg->vocab);
 
 	status_code st = prefill_in_chunks(sm_whole, prompt, n_prefill, n_prefill, n_ctx, logits_whole);
 	if (st == OK)
@@ -1608,13 +1606,13 @@ static void test_arch_decode_batch_vs_single(backend *ref, model_arch arch, cons
 	synth_model *sm_batch  = synth_model_build(ref, arch, cfg, n_ctx);
 	synth_model *sm_single = synth_model_build(ref, arch, cfg, n_ctx);
 
-	kvcache	 *kv_batch		= xcalloc((size_t)n_seqs, sizeof(kvcache));
-	kvcache	 *kv_single		= xcalloc((size_t)n_seqs, sizeof(kvcache));
-	kvcache **kv_ptrs		= xcalloc((size_t)n_seqs, sizeof(kvcache *));
-	int32_t	 *tokens		= xmalloc((size_t)n_seqs * sizeof(int32_t));
-	int		 *positions		= xmalloc((size_t)n_seqs * sizeof(int));
-	float	 *logits_batch	= xcalloc((size_t)n_seqs * vocab, sizeof(float));
-	float	 *logits_single = xcalloc((size_t)n_seqs * vocab, sizeof(float));
+	kvcache	 *kv_batch		= xnew0(kvcache, (size_t)n_seqs);
+	kvcache	 *kv_single		= xnew0(kvcache, (size_t)n_seqs);
+	kvcache **kv_ptrs		= xnew0(kvcache *, (size_t)n_seqs);
+	int32_t	 *tokens		= xnew(int32_t, (size_t)n_seqs);
+	int		 *positions		= xnew(int, (size_t)n_seqs);
+	float	 *logits_batch	= xnew0(float, (size_t)n_seqs *vocab);
+	float	 *logits_single = xnew0(float, (size_t)n_seqs *vocab);
 
 	compute_scratch s_batch, s_single;
 	compute_scratch_init(&s_batch);
@@ -1692,12 +1690,12 @@ static void test_arch_decode_needs_logits(backend *ref, model_arch arch, const s
 
 	synth_model *sm = synth_model_build(ref, arch, cfg, n_ctx);
 
-	kvcache	 *kv	  = xcalloc((size_t)n_seqs, sizeof(kvcache));
-	kvcache **kv_ptrs = xcalloc((size_t)n_seqs, sizeof(kvcache *));
-	int32_t	 *tokens  = xmalloc((size_t)n_seqs * sizeof(int32_t));
-	int		 *pos	  = xmalloc((size_t)n_seqs * sizeof(int));
-	float	 *full	  = xcalloc((size_t)n_seqs * vocab, sizeof(float));
-	float	 *subset  = xcalloc((size_t)n_seqs * vocab, sizeof(float));
+	kvcache	 *kv	  = xnew0(kvcache, (size_t)n_seqs);
+	kvcache **kv_ptrs = xnew0(kvcache *, (size_t)n_seqs);
+	int32_t	 *tokens  = xnew(int32_t, (size_t)n_seqs);
+	int		 *pos	  = xnew(int, (size_t)n_seqs);
+	float	 *full	  = xnew0(float, (size_t)n_seqs *vocab);
+	float	 *subset  = xnew0(float, (size_t)n_seqs *vocab);
 
 	compute_scratch s;
 	compute_scratch_init(&s);
@@ -1817,14 +1815,14 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 	int			 n_ctx = n_prefill + n_decode + 8;
 	synth_model *sm	   = synth_model_build(ref, arch, cfg, n_ctx);
 
-	int32_t *tokens = xmalloc((size_t)(n_prefill + n_decode) * sizeof(int32_t));
+	int32_t *tokens = xnew(int32_t, (size_t)(n_prefill + n_decode));
 	seed_test_rng(0x5A117ULL + (uint64_t)arch);
 	for (int i = 0; i < n_prefill + n_decode; i++)
 		tokens[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
 	size_t per_run	  = (size_t)(n_decode + 1) * (size_t)cfg->vocab;
-	float *logits_ref = xcalloc(per_run, sizeof(float));
-	float *logits_mix = xcalloc(per_run, sizeof(float));
+	float *logits_ref = xnew0(float, per_run);
+	float *logits_mix = xnew0(float, per_run);
 
 	status_code st =
 		run_decode_steps(sm, tokens, n_prefill, n_decode, n_ctx, cfg->vocab, logits_ref);
@@ -1887,14 +1885,14 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 	int			 n_ctx = n_prefill + n_decode + 8;
 	synth_model *sm	   = synth_model_build(ref, arch, cfg, n_ctx);
 
-	int32_t *tokens = xmalloc((size_t)(n_prefill + n_decode) * sizeof(int32_t));
+	int32_t *tokens = xnew(int32_t, (size_t)(n_prefill + n_decode));
 	seed_test_rng(0x5A117ULL + (uint64_t)arch);
 	for (int i = 0; i < n_prefill + n_decode; i++)
 		tokens[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
 	size_t per_run	  = (size_t)(n_decode + 1) * (size_t)cfg->vocab;
-	float *logits_ref = xcalloc(per_run, sizeof(float));
-	float *logits_mix = xcalloc(per_run, sizeof(float));
+	float *logits_ref = xnew0(float, per_run);
+	float *logits_mix = xnew0(float, per_run);
 
 	status_code st =
 		run_decode_steps(sm, tokens, n_prefill, n_decode, n_ctx, cfg->vocab, logits_ref);
@@ -1955,13 +1953,13 @@ static void test_arch_error_compounding(backend *ref, backend *tgt, const synth_
 		synth_model *sm_ref = synth_model_build(ref, ARCH_LLAMA, &cfg, n_ctx);
 		synth_model *sm_tgt = synth_model_build(tgt, ARCH_LLAMA, &cfg, n_ctx);
 
-		int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+		int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 		seed_test_rng(0xC0B01ULL);
 		for (int i = 0; i < n_prefill; i++)
 			prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg.vocab);
 
-		float *logits_ref = xmalloc((size_t)cfg.vocab * sizeof(float));
-		float *logits_tgt = xmalloc((size_t)cfg.vocab * sizeof(float));
+		float *logits_ref = xnew(float, (size_t)cfg.vocab);
+		float *logits_tgt = xnew(float, (size_t)cfg.vocab);
 
 		{
 			kvcache kv;
@@ -2090,13 +2088,13 @@ static void test_arch_generate(backend *ref, backend *tgt, model_arch arch, cons
 	synth_model *sm_ref = synth_model_build(ref, arch, cfg, n_ctx);
 	synth_model *sm_tgt = tgt ? synth_model_build(tgt, arch, cfg, n_ctx) : NULL;
 
-	int32_t *prompt = xmalloc((size_t)n_prefill * sizeof(int32_t));
+	int32_t *prompt = xnew(int32_t, (size_t)n_prefill);
 	seed_test_rng(0x9E3779B9ULL + (uint64_t)arch);
 	for (int i = 0; i < n_prefill; i++)
 		prompt[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
 
-	float *logits_ref = xmalloc((size_t)cfg->vocab * sizeof(float));
-	float *logits_tgt = tgt ? xmalloc((size_t)cfg->vocab * sizeof(float)) : NULL;
+	float *logits_ref = xnew(float, (size_t)cfg->vocab);
+	float *logits_tgt = tgt ? xnew(float, (size_t)cfg->vocab) : NULL;
 
 	kvcache			kv_ref;
 	status_code		kv_ref_status = kvcache_init(&kv_ref, &sm_ref->m, n_ctx, KV_QUANT_F16);

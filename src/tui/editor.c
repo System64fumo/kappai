@@ -1702,7 +1702,7 @@ static void editor_edit_count(editor_state *st, const char *title, int device, s
 static void editor_edit_pins(editor_state *st, hcs_device *d);
 
 static int editor_validate_priority(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	int parsed;
 	if (!value[0] || hcs_parse_priority(value, &parsed) == 0)
 		return 0;

@@ -263,7 +263,7 @@ static void ref_load(ref_eng *r, const char *path, int n_ctx) {
 	if (model_load_backend_ex_repack(&r->m, path, r->be, 0, NULL) != OK)
 		abort();
 	r->vocab  = r->m.vocab_size;
-	r->logits = xmalloc((size_t)r->vocab * sizeof(float));
+	r->logits = xnew(float, (size_t)r->vocab);
 	if (kvcache_init(&r->kv, &r->m, n_ctx, KV_QUANT_F16) != OK)
 		abort();
 	compute_scratch_init(&r->s);
@@ -320,7 +320,7 @@ static void t_chunked_vs_unchunked(void) {
 		context_free(&c);
 		return;
 	}
-	int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+	int32_t *ids = xnew(int32_t, (strlen(render) + 16));
 	int n = tokenizer_encode_with_specials(&c.tok, render, 0, ids, (int)strlen(render) + 8, NULL);
 
 	int ck	  = orch_chunk_size(&c);
@@ -328,7 +328,7 @@ static void t_chunked_vs_unchunked(void) {
 	xfree(render);
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
-	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
+	float		  *lg_orch = xnew(float, (size_t)c.m.vocab_size);
 	memcpy(lg_orch, compute_logits_host_view(&c.scratch), (size_t)c.m.vocab_size * sizeof(float));
 
 	ref_eng r;
@@ -441,7 +441,7 @@ static void t_batch_boundary_lengths(void) {
 			int32_t *ids = NULL;
 			int		 n	 = 0;
 			if (ok) {
-				ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+				ids = xnew(int32_t, (strlen(render) + 16));
 				n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
 				prefill_result pf = context_prefill_tokens(&t, ids, n, "prefill", true);
@@ -494,7 +494,7 @@ static void t_batch_boundary_lengths(void) {
 				all_ok = 0;
 				continue;
 			}
-			int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+			int32_t *ids = xnew(int32_t, (strlen(render) + 16));
 			int n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
 			xfree(render);
@@ -601,7 +601,7 @@ static void t_prefix_reuse_accounting(void) {
 				  (na == (int)c.kv.n_pos + 1 && full[strlen(full) - 1] == '\n'))) {
 				cont_ok = 0;
 			} else {
-				float *lg	  = xmalloc((size_t)r.vocab * sizeof(float));
+				float *lg	  = xnew(float, (size_t)r.vocab);
 				int	   cached = (int)c.kv.n_pos;
 				for (int i = 0; i < cached; i++) {
 					status_code st = compute_forward(&r.m, &r.kv, &r.s, all[i], i, 0,
@@ -826,7 +826,7 @@ static void t_interrupt_mid_decode_continues(void) {
 	}
 
 	int32_t ids2[512];
-	(void)ids2;
+	UNUSED(ids2);
 	int32_t full2  = -1;
 	int32_t delta2 = orch_expected_delta_full(&c, "user", "next question", 1, &full2);
 	memset(&cap, 0, sizeof(cap));
@@ -1199,7 +1199,7 @@ static void t_shared_memory_roundtrip(void) {
 			 summary.covered == 2 && mem_store_role_of(store, host) == MEM_ROLE_SHARED &&
 			 mem_store_role_of(store, dev) == MEM_ROLE_SHARED;
 
-		float *x = xmalloc((size_t)k * sizeof(float));
+		float *x = xnew(float, (size_t)k);
 		for (int i = 0; i < k; i++)
 			x[i] = (float)((i * 13) % 29 - 14) * 0.01f;
 		buffer_alloc_f32(host, k, &x_host);
@@ -1209,8 +1209,8 @@ static void t_shared_memory_roundtrip(void) {
 		host->buffer_write_f32(host, &x_host, x, k);
 		dev->buffer_write_f32(dev, &x_dev, x, k);
 
-		float *yh = xmalloc((size_t)n * sizeof(float));
-		float *yd = xmalloc((size_t)n * sizeof(float));
+		float *yh = xnew(float, (size_t)n);
+		float *yd = xnew(float, (size_t)n);
 		ok = ok && host->matmul(host, &w_host, GGML_TYPE_F32, &x_host, &y_host, n, k) == OK &&
 			 dev->matmul(dev, &w_dev, GGML_TYPE_F32, &x_dev, &y_dev, n, k) == OK &&
 			 host->buffer_read_f32(host, &y_host, yh, n) == OK &&
@@ -1299,7 +1299,7 @@ typedef struct {
 } host_step_capture;
 
 static status_code host_logits_step(void *ud, int32_t token, int pos, float *logits_out) {
-	(void)token;
+	UNUSED(token);
 	host_step_capture *cap = ud;
 	context			  *c   = cap->c;
 	float			  *dst = logits_out ? logits_out : c->scratch.logits_host;
@@ -1309,8 +1309,8 @@ static status_code host_logits_step(void *ud, int32_t token, int pos, float *log
 }
 
 static void host_step_token(int32_t id, const char *piece, int pn, void *ud) {
-	(void)piece;
-	(void)pn;
+	UNUSED(piece);
+	UNUSED(pn);
 	host_step_capture *cap = ud;
 	if (cap->n < (int)ARRAY_LEN(cap->ids))
 		cap->ids[cap->n++] = id;

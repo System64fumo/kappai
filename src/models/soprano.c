@@ -82,7 +82,7 @@ static float *tensor_to_f32(const gguf_tensor *t) {
 	size_t n = 1;
 	for (uint32_t i = 0; i < t->n_dims; i++)
 		n *= (size_t)t->dims[i];
-	float *out = xmalloc(n * sizeof(float));
+	float *out = xnew(float, n);
 	if (t->type == GGML_TYPE_F32) {
 		memcpy(out, t->data, n * sizeof(float));
 	} else if (t->type == GGML_TYPE_F16) {
@@ -238,7 +238,7 @@ typedef struct {
 
 static void layernorm_frames(int begin, int end, int tid, void *ctx) {
 	soprano_norm_job *j = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int i = begin; i < end; i++) {
 		float mean = 0.0f;
 		for (int k = 0; k < j->c; k++)
@@ -272,7 +272,7 @@ typedef struct {
 
 static void linear_rows(int begin, int end, int tid, void *ctx) {
 	soprano_linear_job *j = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int o = begin; o < end; o++) {
 		float *dst = j->out + (size_t)o * j->t;
 		float  bv  = j->l->b[o];
@@ -302,7 +302,7 @@ typedef struct {
 
 static void depthwise3_channels(int begin, int end, int tid, void *ctx) {
 	soprano_dw_job *j = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int c = begin; c < end; c++) {
 		const float *w	 = j->l->w + (size_t)c * 3;
 		float		 bv	 = j->l->b[c];
@@ -327,7 +327,7 @@ static void depthwise3(tpool *pool, float *out, const float *in, const soprano_l
 
 static void gelu_chunk(int begin, int end, int tid, void *ctx) {
 	float *x = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int i = begin; i < end; i++) {
 		float z = x[i];
 		x[i]	= 0.5f * z * (1.0f + erff(z * 0.7071067811865476f));
@@ -342,7 +342,7 @@ typedef struct {
 
 static void gamma_add_channels(int begin, int end, int tid, void *ctx) {
 	soprano_gamma_job *j = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int ch = begin; ch < end; ch++) {
 		float g = j->gamma[ch];
 		for (int i = 0; i < j->t; i++) {
@@ -408,7 +408,7 @@ typedef struct {
 
 static void upsample_frames(int begin, int end, int tid, void *ctx) {
 	soprano_upsample_job *j = ctx;
-	(void)tid;
+	UNUSED(tid);
 	for (int o = begin; o < end; o++) {
 		float p	 = (float)o * (float)(j->n_frames - 1) / (float)(j->n_up - 1);
 		int	  i0 = (int)p;
@@ -429,14 +429,14 @@ static status_code vocos_decode(tpool *pool, const soprano_vocos *v, const float
 	int n_up = SOPRANO_UPSCALE * (n_frames - 1) + 1;
 	int c	 = v->n_input;
 
-	float				*x	= xmalloc((size_t)c * n_up * sizeof(float));
+	float				*x	= xnew(float, (size_t)c *n_up);
 	soprano_upsample_job up = {
 		.features = features, .x = x, .n_frames = n_frames, .n_up = n_up, .c = c};
 	tpool_parallel_for(pool, n_up, 8, upsample_frames, &up);
 
-	float *h   = xmalloc((size_t)v->n_hidden * n_up * sizeof(float));
-	float *tmp = xmalloc((size_t)v->blocks[0].pw1.n_out * n_up * sizeof(float));
-	float *res = xmalloc((size_t)v->n_hidden * n_up * sizeof(float));
+	float *h   = xnew(float, (size_t)v->n_hidden *n_up);
+	float *tmp = xnew(float, (size_t)v->blocks[0].pw1.n_out *n_up);
+	float *res = xnew(float, (size_t)v->n_hidden *n_up);
 
 	linear(pool, h, x, &v->input, n_up);
 	layernorm(pool, h, v->norm_w, v->norm_b, v->n_hidden, n_up, v->eps);
@@ -446,7 +446,7 @@ static status_code vocos_decode(tpool *pool, const soprano_vocos *v, const float
 		memcpy(res, h, (size_t)v->n_hidden * n_up * sizeof(float));
 		depthwise3(pool, tmp, h, &b->dw, n_up);
 		layernorm(pool, tmp, b->norm_w, b->norm_b, v->n_hidden, n_up, v->eps);
-		float *pw = xmalloc((size_t)b->pw1.n_out * n_up * sizeof(float));
+		float *pw = xnew(float, (size_t)b->pw1.n_out *n_up);
 		linear(pool, pw, tmp, &b->pw1, n_up);
 		tpool_parallel_for(pool, (int)((size_t)b->pw1.n_out * n_up), 4096, gelu_chunk, pw);
 		linear(pool, h, pw, &b->pw2, n_up);
@@ -455,17 +455,17 @@ static status_code vocos_decode(tpool *pool, const soprano_vocos *v, const float
 	}
 
 	layernorm(pool, h, v->out_norm_w, v->out_norm_b, v->n_hidden, n_up, v->eps);
-	float *spec = xmalloc((size_t)v->n_out * n_up * sizeof(float));
+	float *spec = xnew(float, (size_t)v->n_out *n_up);
 	linear(pool, spec, h, &v->output, n_up);
 
 	int	   n_fft = v->n_fft;
 	int	   hop	 = SOPRANO_HOP;
 	int	   total = hop * (n_up - 1) + n_fft;
-	float *acc	 = xcalloc((size_t)total, sizeof(float));
-	float *env	 = xcalloc((size_t)total, sizeof(float));
-	float *win	 = xmalloc((size_t)n_fft * sizeof(float));
-	float *re	 = xmalloc((size_t)n_fft * sizeof(float));
-	float *im	 = xmalloc((size_t)n_fft * sizeof(float));
+	float *acc	 = xnew0(float, (size_t)total);
+	float *env	 = xnew0(float, (size_t)total);
+	float *win	 = xnew(float, (size_t)n_fft);
+	float *re	 = xnew(float, (size_t)n_fft);
+	float *im	 = xnew(float, (size_t)n_fft);
 	for (int i = 0; i < n_fft; i++)
 		win[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / (float)n_fft);
 
@@ -493,7 +493,7 @@ static status_code vocos_decode(tpool *pool, const soprano_vocos *v, const float
 
 	int	   out_len = (n_up - 1) * hop;
 	int	   start   = n_fft / 2;
-	float *out	   = xmalloc((size_t)out_len * sizeof(float));
+	float *out	   = xnew(float, (size_t)out_len);
 	for (int i = 0; i < out_len; i++) {
 		size_t idx = (size_t)start + i;
 		float  e   = env[idx];
@@ -595,7 +595,7 @@ static status_code soprano_generate(tts_model *base, const tts_params *p, float 
 	context_reset(&s->ctx);
 
 	int		 max_ids = SOPRANO_CTX;
-	int32_t *ids	 = xmalloc((size_t)max_ids * sizeof(int32_t));
+	int32_t *ids	 = xnew(int32_t, (size_t)max_ids);
 	int		 n_body =
 		tokenizer_encode_with_specials(&s->ctx.tok, p->text, 0, ids + 2, max_ids - 3, NULL);
 	if (n_body < 0) {
@@ -622,8 +622,8 @@ static status_code soprano_generate(tts_model *base, const tts_params *p, float 
 
 	int			dim		 = s->ctx.m.dim;
 	int			out_size = model_output_size(&s->ctx.m);
-	float	   *logits	 = xmalloc((size_t)out_size * sizeof(float));
-	float	   *hidden	 = xmalloc((size_t)n_prompt * dim * sizeof(float));
+	float	   *logits	 = xnew(float, (size_t)out_size);
+	float	   *hidden	 = xnew(float, (size_t)n_prompt *dim);
 	status_code st = compute_forward_batch_ex(&s->ctx.m, &s->ctx.kv, &s->ctx.scratch, ids, n_prompt,
 											  0, s->ctx.flash_attn, NULL, false, logits, hidden);
 	if (st != OK) {
@@ -634,7 +634,7 @@ static status_code soprano_generate(tts_model *base, const tts_params *p, float 
 	}
 
 	int			 max_gen  = SOPRANO_CTX - n_prompt - 1;
-	float		*features = xmalloc((size_t)max_gen * dim * sizeof(float));
+	float		*features = xnew(float, (size_t)max_gen *dim);
 	int			 n_feat	  = 0;
 	int			 pos	  = n_prompt;
 	const float *h_state  = hidden + (size_t)(n_prompt - 1) * dim;
@@ -663,7 +663,7 @@ static status_code soprano_generate(tts_model *base, const tts_params *p, float 
 		return ERR_INTERNAL;
 	}
 
-	float *norm = xmalloc((size_t)dim * sizeof(float));
+	float *norm = xnew(float, (size_t)dim);
 	read_vector(s->ctx.backend, &s->ctx.m.output_norm_w, norm, dim);
 	for (int r = 0; r < n_feat; r++) {
 		float *row = features + (size_t)r * dim;

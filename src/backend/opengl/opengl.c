@@ -890,8 +890,7 @@ static status_code gl_build_pipeline(const char *src, const char *name, gl_pipel
 		with_gelu = gl_shader_with_define(src, "GELU_TABLE", 1);
 		if (with_gelu)
 			src = with_gelu;
-	}
-	else if (strstr(src, "#include ")) {
+	} else if (strstr(src, "#include ")) {
 		ERROR("gl: failed to resolve shader includes for pipeline '%s'", name);
 		return ERR_FORMAT;
 	}
@@ -1623,8 +1622,8 @@ static int gl_device_uma(int device_index) {
 static void gl_release_thread(backend *self);
 
 static status_code gl_init(backend *self, int device_index) {
-	(void)device_index;
-	gl_priv *p = xcalloc(1, sizeof(gl_priv));
+	UNUSED(device_index);
+	gl_priv *p = xnew0(gl_priv, 1);
 	self->priv = p;
 
 	int node = gl_render_node_at(device_index);
@@ -1664,14 +1663,15 @@ static status_code gl_init(backend *self, int device_index) {
 
 	gl_gelu_table_enabled = 0;
 	if (p->ctx.max_ssbo_bindings > GL_GELU_BINDING) {
-		float *table = xmalloc((size_t)65536 * sizeof(float));
+		float *table = xnew(float, (size_t)65536);
 		for (uint32_t i = 0; i < 65536u; i++) {
 			float x		= num_f16_to_f32((uint16_t)i);
 			float inner = fmaf(0.044715f * x, x, 1.0f);
-			float y		= 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * inner));
-			table[i]	= num_f16_to_f32(num_f32_to_f16(y));
+			float y	 = 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * inner));
+			table[i] = num_f16_to_f32(num_f32_to_f16(y));
 		}
-		p->gelu_table = gl_buf_alloc_ex(p, (size_t)65536 * sizeof(float), GL_STATIC_DRAW, table, false, NULL);
+		p->gelu_table =
+			gl_buf_alloc_ex(p, (size_t)65536 * sizeof(float), GL_STATIC_DRAW, table, false, NULL);
 		xfree(table);
 		if (p->gelu_table)
 			gl_gelu_table_enabled = 1;
@@ -1755,38 +1755,56 @@ static status_code gl_init(backend *self, int device_index) {
 								  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQK, GGML_TYPE_Q6_K, 4, 256},
 		[GL_PIPE_MATMUL_IQ3_S] = {"matmul_iq3_s", gl_shader_matmul_iq2_xxs_src, GL_PIPE_F_USES_XQK,
 								  GGML_TYPE_IQ3_S, 32, 256},
-		[GL_PIPE_MATMUL_IQ3_S_REPACKED] = {"matmul_iq3_s_repacked", gl_shader_matmul_iq2_xxs_src,
-										   GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
-										   GGML_TYPE_IQ3_S_REPACKED, 32, 256},
-		[GL_PIPE_MATMUL_IQ4_XS_REPACKED] = {"matmul_iq4_xs_repacked", gl_shader_matmul_iq2_xxs_src,
-										   GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
-										   GGML_TYPE_IQ4_XS_REPACKED, 32, 256},
-		[GL_PIPE_MATMUL_IQ2_XXS_REPACKED] = {"matmul_iq2_xxs_repacked", gl_shader_matmul_iq2_xxs_src,
-										   GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
-										   GGML_TYPE_IQ2_XXS_REPACKED, 32, 256},
-		[GL_PIPE_MATMUL_IQ2_S_REPACKED] = {"matmul_iq2_s_repacked", gl_shader_matmul_iq2_xxs_src,
-										   GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
-										   GGML_TYPE_IQ2_S_REPACKED, 32, 256},
-		[GL_PIPE_MATMUL_IQ3_XXS_REPACKED] = {"matmul_iq3_xxs_repacked", gl_shader_matmul_iq2_xxs_src,
-										   GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
-										   GGML_TYPE_IQ3_XXS_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ3_S_REPACKED]	  = {"matmul_iq3_s_repacked", gl_shader_matmul_iq2_xxs_src,
+											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
+											 GGML_TYPE_IQ3_S_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ4_XS_REPACKED]  = {"matmul_iq4_xs_repacked", gl_shader_matmul_iq2_xxs_src,
+											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
+											 GGML_TYPE_IQ4_XS_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ2_XXS_REPACKED] = {"matmul_iq2_xxs_repacked",
+											 gl_shader_matmul_iq2_xxs_src,
+											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
+											 GGML_TYPE_IQ2_XXS_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ2_S_REPACKED]	  = {"matmul_iq2_s_repacked", gl_shader_matmul_iq2_xxs_src,
+											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
+											 GGML_TYPE_IQ2_S_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ3_XXS_REPACKED] = {"matmul_iq3_xxs_repacked",
+											 gl_shader_matmul_iq2_xxs_src,
+											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
+											 GGML_TYPE_IQ3_XXS_REPACKED, 32, 256},
 		[GL_PIPE_MATMUL_Q3_K] = {"matmul_q3_k", gl_shader_matmul_iq2_xxs_src,
 								 GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID, GGML_TYPE_Q3_K, 32, 256},
 		[GL_PIPE_MATMUL_Q3_K_REPACKED] = {"matmul_q3_k_repacked", gl_shader_matmul_iq2_xxs_src,
 										  GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
 										  GGML_TYPE_Q3_K_REPACKED, 32, 256},
-		[GL_PIPE_MATMUL_IQ4_XS_REPACKED_TILED] = {"matmul_iq4_xs_repacked_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_REPACKED, UINT32_MAX, 32, 256},
-		[GL_PIPE_MATMUL_IQ2_XXS_REPACKED_TILED] = {"matmul_iq2_xxs_repacked_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_REPACKED, UINT32_MAX, 32, 256},
-		[GL_PIPE_MATMUL_IQ2_S_REPACKED_TILED] = {"matmul_iq2_s_repacked_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_REPACKED, UINT32_MAX, 32, 256},
-		[GL_PIPE_MATMUL_IQ3_XXS_REPACKED_TILED] = {"matmul_iq3_xxs_repacked_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_REPACKED, UINT32_MAX, 32, 256},
+		[GL_PIPE_MATMUL_IQ4_XS_REPACKED_TILED]	= {"matmul_iq4_xs_repacked_tiled",
+												   gl_shader_matmul_iq2_xxs_src,
+												   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK |
+													   GL_PIPE_F_REPACKED,
+												   UINT32_MAX, 32, 256},
+		[GL_PIPE_MATMUL_IQ2_XXS_REPACKED_TILED] = {"matmul_iq2_xxs_repacked_tiled",
+												   gl_shader_matmul_iq2_xxs_src,
+												   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK |
+													   GL_PIPE_F_REPACKED,
+												   UINT32_MAX, 32, 256},
+		[GL_PIPE_MATMUL_IQ2_S_REPACKED_TILED]	= {"matmul_iq2_s_repacked_tiled",
+												   gl_shader_matmul_iq2_xxs_src,
+												   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK |
+													   GL_PIPE_F_REPACKED,
+												   UINT32_MAX, 32, 256},
+		[GL_PIPE_MATMUL_IQ3_XXS_REPACKED_TILED] = {"matmul_iq3_xxs_repacked_tiled",
+												   gl_shader_matmul_iq2_xxs_src,
+												   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK |
+													   GL_PIPE_F_REPACKED,
+												   UINT32_MAX, 32, 256},
 		[GL_PIPE_MATMUL_Q3_K_TILED] = {"matmul_q3_k_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID, UINT32_MAX, 32, 256},
-		[GL_PIPE_MATMUL_Q3_K_REPACKED_TILED] = {"matmul_q3_k_repacked_tiled", gl_shader_matmul_iq2_xxs_src,
-									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_REPACKED, UINT32_MAX, 32, 256},
+									   GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID,
+									   UINT32_MAX, 32, 256},
+		[GL_PIPE_MATMUL_Q3_K_REPACKED_TILED] = {"matmul_q3_k_repacked_tiled",
+												gl_shader_matmul_iq2_xxs_src,
+												GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK |
+													GL_PIPE_F_REPACKED,
+												UINT32_MAX, 32, 256},
 		[GL_PIPE_MATMUL_IQ2_S]	 = {"matmul_iq2_s", gl_shader_matmul_iq2_xxs_src,
 									GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID, GGML_TYPE_IQ2_S, 32,
 									256},
@@ -1875,7 +1893,8 @@ static status_code gl_init(backend *self, int device_index) {
 											  gl_shader_ffn_activate_fused_batch_src, 0, UINT32_MAX,
 											  1, 0},
 		[GL_PIPE_ATTENTION]				   = {"attention", p->attention_src, 0, UINT32_MAX, 1, 0},
-		[GL_PIPE_ATTENTION_FLASH]		   = {"attention_flash", gl_shader_attention_flash_src, 0, UINT32_MAX, 1, 0},
+		[GL_PIPE_ATTENTION_FLASH]		   = {"attention_flash", gl_shader_attention_flash_src, 0,
+											  UINT32_MAX, 1, 0},
 		[GL_PIPE_ATTENTION_MERGE]		   = {"attention_merge", gl_shader_attention_merge_src, 0,
 											  UINT32_MAX, 1, 0},
 		[GL_PIPE_ATTENTION_BATCH] = {"attention_batch", p->attention_batch_src, 0, UINT32_MAX, 1,
@@ -1918,7 +1937,8 @@ static status_code gl_init(backend *self, int device_index) {
 											 GL_PIPE_F_MM | GL_PIPE_F_USES_XQ | GL_PIPE_F_REPACKED,
 											 UINT32_MAX, GL_MM_TILE, 32},
 		[GL_PIPE_MATMUL_MM_IQ4_NL_REPACKED] = {"matmul_mm_iq4_nl_repacked", gl_shader_matmul_mm_src,
-											   GL_PIPE_F_MM | GL_PIPE_F_USES_XQ | GL_PIPE_F_REPACKED,
+											   GL_PIPE_F_MM | GL_PIPE_F_USES_XQ |
+												   GL_PIPE_F_REPACKED,
 											   UINT32_MAX, GL_MM_TILE, 32},
 		[GL_PIPE_MATMUL_MM_Q4_1_REPACKED] = {"matmul_mm_q4_1_repacked", gl_shader_matmul_mm_src,
 											 GL_PIPE_F_MM | GL_PIPE_F_USES_XQ | GL_PIPE_F_REPACKED,
@@ -1929,8 +1949,8 @@ static status_code gl_init(backend *self, int device_index) {
 		[GL_PIPE_MATMUL_MM_Q5_1_REPACKED] = {"matmul_mm_q5_1_repacked", gl_shader_matmul_mm_src,
 											 GL_PIPE_F_MM | GL_PIPE_F_USES_XQ | GL_PIPE_F_REPACKED,
 											 UINT32_MAX, GL_MM_TILE, 32},
-		[GL_PIPE_MATMUL_F32_ACT]   = {"matmul_f32_act", gl_shader_matmul_dense_src,
-									  GL_PIPE_F_FUSED_ACT, UINT32_MAX, 16, 0},
+		[GL_PIPE_MATMUL_F32_ACT]		  = {"matmul_f32_act", gl_shader_matmul_dense_src,
+											 GL_PIPE_F_FUSED_ACT, UINT32_MAX, 16, 0},
 		[GL_PIPE_QUANTIZE_X_NORM] = {"rmsnorm_quantize", gl_shader_quantize_x_src, 0, UINT32_MAX, 1,
 									 0},
 		[GL_PIPE_LAYERNORM_MODULATE] = {"layernorm_modulate", gl_shader_layernorm_modulate_src, 0,
@@ -2055,9 +2075,9 @@ static status_code gl_init(backend *self, int device_index) {
 		}
 		if (defs[i].flags & GL_PIPE_F_TILED) {
 			bool  dense_tile = i == GL_PIPE_MATMUL_F32_TILED || i == GL_PIPE_MATMUL_F16_TILED ||
-							  i == GL_PIPE_MATMUL_BF16_TILED;
+							   i == GL_PIPE_MATMUL_BF16_TILED;
 			char *with_cols	 = gl_shader_with_define(tuned_src ? tuned_src : defs[i].src, "MT",
-														 dense_tile ? GL_DENSE_MT : GL_MATMUL_COLS);
+													 dense_tile ? GL_DENSE_MT : GL_MATMUL_COLS);
 			if (with_cols && dense_tile) {
 				char *with_cg = gl_shader_with_define(with_cols, "CG", gl_dense_cg(&p->ctx));
 				xfree(with_cols);
@@ -2097,9 +2117,9 @@ static status_code gl_init(backend *self, int device_index) {
 			(p->ctx.max_shared_bytes >= GL_MM_SHARED_BYTES && p->ctx.max_wg_size >= GL_MM_THREADS &&
 			 p->ctx.max_wg_invocations >= GL_MM_THREADS))
 			s = gl_build_pipeline(tuned_src ? tuned_src : defs[i].src, defs[i].name, &p->pipes[i]);
-		p->pipes[i].src			= defs[i].src;
-		p->pipes[i].flags		= defs[i].flags;
-		p->pipes[i].w_type		= defs[i].w_type;
+		p->pipes[i].src		  = defs[i].src;
+		p->pipes[i].flags	  = defs[i].flags;
+		p->pipes[i].w_type	  = defs[i].w_type;
 		p->pipes[i].tile_cols = (defs[i].flags & GL_PIPE_F_TILED) ? GL_MATMUL_COLS : 1;
 		if (i == GL_PIPE_MATMUL_F32_TILED || i == GL_PIPE_MATMUL_F16_TILED ||
 			i == GL_PIPE_MATMUL_BF16_TILED)
@@ -2256,14 +2276,7 @@ static void gl_free(backend *self) {
 }
 
 static int gl_type_is_repacked(uint32_t type) {
-	return type == GGML_TYPE_Q4_0_REPACKED || type == GGML_TYPE_Q8_0_REPACKED ||
-		   type == GGML_TYPE_IQ4_NL_REPACKED || type == GGML_TYPE_Q4_K_REPACKED ||
-		   type == GGML_TYPE_Q5_K_REPACKED || type == GGML_TYPE_Q6_K_REPACKED ||
-		   type == GGML_TYPE_Q4_1_REPACKED || type == GGML_TYPE_Q5_0_REPACKED ||
-		   type == GGML_TYPE_Q5_1_REPACKED || type == GGML_TYPE_IQ3_S_REPACKED ||
-		   type == GGML_TYPE_IQ4_XS_REPACKED || type == GGML_TYPE_IQ2_XXS_REPACKED ||
-		   type == GGML_TYPE_IQ2_S_REPACKED || type == GGML_TYPE_IQ3_XXS_REPACKED ||
-		   type == GGML_TYPE_Q3_K_REPACKED;
+	return repack_supported(type);
 }
 
 static int gl_matmul_pipe_for_type(gl_priv *p, uint32_t w_type, gl_pipeline **out_pipe,
@@ -4034,7 +4047,7 @@ static gl_rope_cache *gl_rope_cache_range(gl_priv *p, const float *cos_base, con
 		size_t offset = (size_t)first_missing * (size_t)half;
 		int	   floats = (last_missing - first_missing + 1) * half;
 		if (freq_factors) {
-			float *tbl = xmalloc((size_t)floats * 2 * sizeof(float));
+			float *tbl = xnew(float, (size_t)floats * 2);
 			gl_rope_freq_rows(freq_factors, half, theta, first_missing,
 							  last_missing - first_missing + 1, tbl, tbl + floats);
 			gl_upload_row(slot->cos_buf, offset, tbl, floats);
@@ -4201,7 +4214,7 @@ static status_code gl_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 
 static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								  uint32_t *re_type_out) {
-	(void)self;
+	UNUSED(self);
 	uint32_t re_type = 0;
 	if (d1 % 8 == 0) {
 		if (type == GGML_TYPE_Q4_0 && d0 % 32 == 0)
@@ -4593,7 +4606,7 @@ static status_code gl_matmul_dispatch(gl_priv *p, gl_pipeline *pipe, int block_s
 
 static status_code gl_host_weight_view(gl_priv *p, const buffer *w, size_t bytes, buffer *view,
 									   void **heap) {
-	(void)p;
+	UNUSED(p);
 	*heap	   = NULL;
 	*view	   = *w;
 	gl_buf *gb = as_glbuf(w);
@@ -4909,7 +4922,7 @@ static void gl_kv_store_free(gl_priv *p, gl_kv_store *st) {
 }
 
 static gl_kv_store *gl_kv_store_new(gl_priv *p) {
-	gl_kv_wrap *w = xcalloc(1, sizeof(gl_kv_wrap));
+	gl_kv_wrap *w = xnew0(gl_kv_wrap, 1);
 	w->hdr.owner  = p;
 	w->hdr.usage  = GL_KV_STORE_USAGE;
 	return &w->st;
@@ -4927,7 +4940,7 @@ static void gl_buf_zero(gl_buf *b) {
 
 static status_code gl_kv_store_alloc(gl_priv *p, gl_kv_store *st, int n_layers,
 									 size_t layer_bytes) {
-	st->layers = xcalloc((size_t)n_layers, sizeof(gl_buf *));
+	st->layers = xnew0(gl_buf *, (size_t)n_layers);
 	for (int i = 0; i < n_layers; i++) {
 		st->layers[i] = gl_buf_alloc_ex(p, layer_bytes, GL_DYNAMIC_COPY, NULL, false, NULL);
 		if (!st->layers[i])
@@ -5416,7 +5429,7 @@ static status_code gl_kv_put_mla(backend *self, buffer *kv_cache, int layer, int
 								 int qk_rope, int n_ctx, float eps) {
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
-	(void)n_ctx;
+	UNUSED(n_ctx);
 	if (kv_lora <= 0 && qk_rope <= 0)
 		return OK;
 	if (!p->pipes[GL_PIPE_MLA_KV_PUT].program)
@@ -5469,7 +5482,7 @@ static status_code gl_attention_mla(backend *self, const buffer *q, const buffer
 									uint32_t k_b_type, uint32_t v_b_type, float scale) {
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
-	(void)n_ctx;
+	UNUSED(n_ctx);
 	if (qk_nope < 0 || kv_lora < 0 || kv_lora > GL_MLA_MAX_KV_LORA || (qk_rope & 1) ||
 		qk_head != qk_nope + qk_rope || qk_head > GL_MLA_MAX_QK_HEAD || pos < 0 || n_heads <= 0 ||
 		qk_head < 0) {
@@ -5528,7 +5541,7 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 											  int pos, int n_heads, int n_kv_heads, int n_active,
 											  int head_dim, int n_ctx, float scale,
 											  int attn_start) {
-	(void)n_kv_heads;
+	UNUSED(n_kv_heads);
 	gl_priv *p = self->priv;
 
 	gl_buffer_sync_to_host(q);
@@ -5555,7 +5568,7 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 
 	if (p->fb_scores_cap < (size_t)n_pos) {
 		xfree(p->fb_scores);
-		p->fb_scores = xmalloc((size_t)n_pos * sizeof(float));
+		p->fb_scores = xnew(float, (size_t)n_pos);
 		if (!p->fb_scores) {
 			p->fb_scores_cap = 0;
 			xfree(k_host);
@@ -5575,7 +5588,7 @@ static status_code gl_attention_host_fallback(backend *self, const buffer *q, co
 				: (size_t)((head_dim + KV_Q8_0_BLOCK - 1) / KV_Q8_0_BLOCK * KV_Q8_0_BLOCK_BYTES);
 		if (p->fb_rowbuf_cap < (size_t)head_dim) {
 			xfree(p->fb_rowbuf);
-			p->fb_rowbuf = xmalloc((size_t)head_dim * sizeof(float));
+			p->fb_rowbuf = xnew(float, (size_t)head_dim);
 			if (!p->fb_rowbuf) {
 				p->fb_rowbuf_cap = 0;
 				xfree(k_host);
@@ -5692,7 +5705,8 @@ static status_code gl_attention_impl(backend *self, const buffer *q, const buffe
 	gl_buf_sync_to_device(qbuf);
 	gl_buf_sync_to_device(obuf);
 
-	if (p->attn_flash_req && !kv_q8 && head_dim <= 512 && p->pipes[GL_PIPE_ATTENTION_FLASH].program) {
+	if (p->attn_flash_req && !kv_q8 && head_dim <= 512 &&
+		p->pipes[GL_PIPE_ATTENTION_FLASH].program) {
 		gl_buf *qb = as_glbuf(q);
 		gl_buf_sync_to_device(qb);
 		gl_buf_sync_to_device(as_glbuf(out));
@@ -5823,13 +5837,13 @@ static status_code gl_attention(backend *self, const buffer *q, const buffer *k_
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
 	p->attn_flash_req = flash_attn;
-	int n_active = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
+	int n_active	  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
 	if (n_active != n_kv_heads)
 		return gl_attention_host_fallback(self, q, k_cache, v_cache, out, layer, pos, n_heads,
 										  n_kv_heads, n_active, head_dim, n_ctx, scale, 0);
 	status_code attn_s = gl_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads,
 										   n_kv_heads, head_dim, n_ctx, scale, 0);
-	p->attn_flash_req = 0;
+	p->attn_flash_req  = 0;
 	return attn_s;
 }
 
@@ -5841,16 +5855,16 @@ static status_code gl_attention_swa(backend *self, const buffer *q, const buffer
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
 	p->attn_flash_req = flash_attn;
-	int n_active   = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
-	int n_pos	   = pos + 1;
-	int attn_start = 0;
+	int n_active	  = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
+	int n_pos		  = pos + 1;
+	int attn_start	  = 0;
 	if (sliding_window > 0 && n_pos > sliding_window)
 		attn_start = n_pos - sliding_window;
 	if (n_active != n_kv_heads)
 		return gl_attention_host_fallback(self, q, k_cache, v_cache, out, layer, pos, n_heads,
 										  n_kv_heads, n_active, head_dim, n_ctx, scale, attn_start);
-	status_code swa_s = gl_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads, n_kv_heads,
-							 head_dim, n_ctx, scale, attn_start);
+	status_code swa_s = gl_attention_impl(self, q, k_cache, v_cache, out, layer, pos, n_heads,
+										  n_kv_heads, head_dim, n_ctx, scale, attn_start);
 	p->attn_flash_req = 0;
 	return swa_s;
 }
@@ -6058,8 +6072,9 @@ static status_code gl_attention_batch(backend *self, const buffer *q, const buff
 		}
 		return OK;
 	}
-	status_code batch_s = gl_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
-								   n_kv_heads, head_dim, n_ctx, scale, 0, m, 0);
+	status_code batch_s =
+		gl_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+								n_kv_heads, head_dim, n_ctx, scale, 0, m, 0);
 	p->attn_flash_req = 0;
 	return batch_s;
 }
@@ -6081,8 +6096,8 @@ static status_code gl_attention_swa_batch(backend *self, const buffer *q, const 
 			buffer		qv = buffer_slice(q, (size_t)i * qrow, qrow);
 			buffer		ov = buffer_slice(out, (size_t)i * qrow, qrow);
 			status_code s = gl_attention_swa(self, &qv, k_cache, v_cache, &ov, layer, pos_start + i,
-											 n_heads, n_kv_heads, head_dim, n_ctx, flash_attn, scale,
-											 sliding_window, n_kv_heads_active);
+											 n_heads, n_kv_heads, head_dim, n_ctx, flash_attn,
+											 scale, sliding_window, n_kv_heads_active);
 			if (s != OK)
 				return s;
 		}
@@ -6092,9 +6107,9 @@ static status_code gl_attention_swa_batch(backend *self, const buffer *q, const 
 	int attn_start = 0;
 	if (sliding_window > 0 && n_pos > sliding_window)
 		attn_start = n_pos - sliding_window;
-	status_code batch_s = gl_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
-								   n_kv_heads, head_dim, n_ctx, scale, attn_start, m,
-								   sliding_window);
+	status_code batch_s =
+		gl_attention_batch_impl(self, q, k_cache, v_cache, out, layer, pos_start, n_heads,
+								n_kv_heads, head_dim, n_ctx, scale, attn_start, m, sliding_window);
 	p->attn_flash_req = 0;
 	return batch_s;
 }
@@ -6203,7 +6218,7 @@ static status_code gl_matmul_ffn_down(backend *self, const buffer *w, uint32_t w
 	if (s == OK)
 		s = gl_matmul(self, w, w_type, &act, y, n, k);
 	self->buffer_free(self, &act);
-	(void)p;
+	UNUSED(p);
 	return s;
 }
 
@@ -6239,7 +6254,7 @@ static status_code gl_matmul_ffn_down_batch(backend *self, const buffer *w, uint
 	if (s == OK)
 		s = gl_matmul_batch(self, w, w_type, &act, y, n, k, m);
 	self->buffer_free(self, &act);
-	(void)p;
+	UNUSED(p);
 	return s;
 }
 
@@ -6331,7 +6346,7 @@ static status_code gl_moe_activate(backend *self, const buffer *gate, const buff
 
 static status_code gl_dequant_row(backend *self, uint32_t type, const void *src, int n_elems,
 								  float *dst) {
-	(void)self;
+	UNUSED(self);
 	if (!src || !dst || n_elems <= 0)
 		return ERR_INVALID_ARG;
 	backend_report_host_fallback(self, "dequant_row", HFB_OP_NOT_NATIVE,

@@ -53,8 +53,7 @@ void main(void) {
 		dd_add_square(hi, lo, v);
 	}
 	float inv = rms_reduce_scale(tid, hi, lo, head_dim, u_eps);
-	for (int i = int(tid); i < head_dim; i += WG)
-	{
+	for (int i = int(tid); i < head_dim; i += WG) {
 		precise float t = s_v[i] * inv;
 		s_v[i]			= t * (is_q ? qw[i] : kw[i]);
 	}

@@ -891,7 +891,7 @@ static float *parity_decode(parity_sess *p, int *count) {
 	int32_t toks[PARITY_TOKENS];
 	parity_tokens(toks);
 	int	   vocab = p->m.vocab_size;
-	float *out	 = xcalloc((size_t)PARITY_TOKENS * (size_t)vocab, sizeof(float));
+	float *out	 = xnew0(float, (size_t)PARITY_TOKENS *(size_t)vocab);
 	int	   ok	 = 1;
 	for (int i = 0; ok && i < PARITY_TOKENS; i++)
 		ok = compute_forward(&p->m, &p->kv[0], &p->s, toks[i], i, 0, out + (size_t)i * vocab) == OK;
@@ -902,7 +902,7 @@ static float *parity_batch(parity_sess *p, int *count) {
 	int32_t toks[PARITY_TOKENS];
 	parity_tokens(toks);
 	int	   vocab = p->m.vocab_size;
-	float *out	 = xcalloc((size_t)vocab, sizeof(float));
+	float *out	 = xnew0(float, (size_t)vocab);
 	int ok = compute_forward_batch(&p->m, &p->kv[0], &p->s, toks, PARITY_TOKENS, 0, 0, out) == OK;
 	return parity_finish(out, ok, vocab, count);
 }
@@ -912,7 +912,7 @@ static float *parity_multiseq(parity_sess *p, int *count) {
 	parity_tokens(toks);
 	kvcache *caches[PARITY_SEQS] = {&p->kv[0], &p->kv[1]};
 	int		 vocab				 = p->m.vocab_size;
-	float	*out = xcalloc((size_t)PARITY_TOKENS * PARITY_SEQS * (size_t)vocab, sizeof(float));
+	float	*out = xnew0(float, (size_t)PARITY_TOKENS * PARITY_SEQS * (size_t)vocab);
 	int		 ok	 = 1;
 	for (int i = 0; ok && i < PARITY_TOKENS; i++) {
 		int32_t step_tokens[PARITY_SEQS] = {toks[i], toks[(i + 5) % PARITY_TOKENS]};

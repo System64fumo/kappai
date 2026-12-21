@@ -14,7 +14,7 @@ typedef struct {
 } portability_job;
 
 static void portability_chunk(int begin, int end, int tid, void *ud) {
-	(void)tid;
+	UNUSED(tid);
 	portability_job *job = ud;
 	atomic_fetch_add(&job->completed, end - begin);
 }
@@ -24,8 +24,8 @@ typedef struct {
 } roster_job;
 
 static void roster_chunk(int begin, int end, int tid, void *ud) {
-	(void)begin;
-	(void)end;
+	UNUSED(begin);
+	UNUSED(end);
 	roster_job *job = ud;
 	atomic_fetch_or(&job->tids, 1u << tid);
 }

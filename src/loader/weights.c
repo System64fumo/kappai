@@ -134,7 +134,7 @@ static bool convert_plain_to_f32(const gguf_tensor *t, size_t n, float *dst) {
 
 float *tensor_to_f32(backend *be, const gguf_tensor *t) {
 	size_t n   = tensor_elems(t);
-	float *dst = xmalloc(n * sizeof(float));
+	float *dst = xnew(float, n);
 	if (convert_plain_to_f32(t, n, dst))
 		return dst;
 	if (!backend_has_cap(be, BCAP_IS_HOST))
@@ -174,7 +174,7 @@ status_code tensor_upload_f32(backend *be, const gguf_tensor *t, size_t first, s
 	if (!host)
 		return ERR_FORMAT;
 
-	float *tmp = xmalloc(n_deq * sizeof(float));
+	float *tmp = xnew(float, n_deq);
 	if (host->dequant_row(host, t->type, src, (int)n_deq, tmp) != OK) {
 		xfree(tmp);
 		return ERR_FORMAT;

@@ -516,8 +516,8 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	case GGML_TYPE_IQ3_S:
 	case GGML_TYPE_IQ3_S_REPACKED: {
 		static _Thread_local quant_scratch qs = {NULL, 0};
-		if (!qs.q8_buf)
-			tlocal_register((void **)&qs.q8_buf);
+		if (!qs.q8_buf.p)
+			tlocal_register((void **)&qs.q8_buf.p);
 		switch (w_type) {
 		case GGML_TYPE_Q4_0:
 			matmul_q4_q8_f32(w, x, y, n, k, &qs);
@@ -588,7 +588,7 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 		break;
 	}
 
-	float *row_buf = xmalloc((size_t)k * sizeof(float));
+	float *row_buf = xnew(float, (size_t)k);
 	memset(row_buf, 0, (size_t)k * sizeof(float));
 
 	for (int i = 0; i < n; i++) {
@@ -858,13 +858,13 @@ float softmax_masked(float *restrict scores, int n_valid) {
 void moe_activate_silu(float *restrict act, const float *restrict gate, const float *restrict up,
 					   int n, float gs, float us) {
 	for (int i = 0; i < n; i++)
-		act[i] = silu(gate[i] * gs) * (up[i] * us);
+		act[i] = num_silu(gate[i] * gs) * (up[i] * us);
 }
 
 void moe_activate_gelu(float *restrict act, const float *restrict gate, const float *restrict up,
 					   int n, float gs, float us) {
 	for (int i = 0; i < n; i++)
-		act[i] = gelu_tanh(gate[i] * gs) * (up[i] * us);
+		act[i] = num_gelu_tanh(gate[i] * gs) * (up[i] * us);
 }
 
 #define MATMUL_IQ_QONLY_SCALAR(name, block_t, tot_fn, factor)                                      \

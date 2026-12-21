@@ -212,11 +212,11 @@ status_code diffusion_generate(diffusion_model *dm, const diffusion_params *p,
 		return s;
 	}
 
-	float *x		= xmalloc(n * sizeof(float));
-	float *v		= xmalloc(n * sizeof(float));
-	float *v_uncond = guided ? xmalloc(n * sizeof(float)) : NULL;
-	float *x0		= p->preview_path ? xmalloc(n * sizeof(float)) : NULL;
-	float *sigmas	= xmalloc((size_t)(p->steps + 1) * sizeof(float));
+	float *x		= xnew(float, n);
+	float *v		= xnew(float, n);
+	float *v_uncond = guided ? xnew(float, n) : NULL;
+	float *x0		= p->preview_path ? xnew(float, n) : NULL;
+	float *sigmas	= xnew(float, (size_t)(p->steps + 1));
 	compute_sigmas(&ops->schedule, shape.lw * shape.lh, p->steps, sigmas);
 	fill_noise(x, n, p->seed);
 

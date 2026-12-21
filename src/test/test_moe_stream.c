@@ -24,7 +24,7 @@ static void moe_load(moe_sess *r, const char *path, int n_ctx) {
 	if (model_load_backend_ex_repack(&r->m, path, r->be, 1, NULL) != OK)
 		abort();
 	r->vocab  = r->m.vocab_size;
-	r->logits = xmalloc((size_t)r->vocab * sizeof(float));
+	r->logits = xnew(float, (size_t)r->vocab);
 	if (kvcache_init(&r->kv, &r->m, n_ctx, KV_QUANT_F16) != OK)
 		abort();
 	compute_scratch_init(&r->s);
@@ -151,7 +151,7 @@ void run_moe_stream_tests(void) {
 						  "no MoE layer in synthetic model");
 		} else {
 			int				 n_k   = MOE_MAX_TOPK + 36;
-			int				*ids   = xmalloc((size_t)n_k * sizeof(int));
+			int				*ids   = xnew(int, (size_t)n_k);
 			moe_expert_slot *slots = xcalloc((size_t)n_k, sizeof(*slots));
 			int				 n_e   = streamed.m.moe.n_experts > 0 ? streamed.m.moe.n_experts : 1;
 			for (int k = 0; k < n_k; k++)
@@ -170,8 +170,7 @@ void run_moe_stream_tests(void) {
 			moe_stream_release_slots(&streamed.m, last_moe_layer, slots, n_k);
 			for (int k = 0; k < n_k; k++) {
 				if (slots[k].owned && slots[k].heap_buf) {
-					xfree(slots[k].heap_buf);
-					slots[k].heap_buf = NULL;
+					XFREE(slots[k].heap_buf);
 				}
 			}
 			snprintf(detail, sizeof(detail),

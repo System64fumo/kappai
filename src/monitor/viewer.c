@@ -92,7 +92,7 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 
 static void on_sigint(int sig) {
-	(void)sig;
+	UNUSED(sig);
 	g_running = 0;
 }
 
@@ -496,7 +496,7 @@ static int render_top(WINDOW *win, monitor_state *st, int cols) {
 }
 
 static void render_loading(WINDOW *win, monitor_state *st, int y0, int max_y, int cols) {
-	(void)cols;
+	UNUSED(cols);
 	if (y0 >= max_y)
 		return;
 	int n	  = st->n_load_steps;

@@ -167,8 +167,7 @@ static void mtp_free_buffers(mtp_state *st) {
 	xfree(st->tok_buf);
 	xfree(st->queue_hid);
 	xfree(st->queue_tok);
-	xfree(st->carry_buf.p);
-	st->carry_buf.p	  = NULL;
+	XFREE(st->carry_buf.p);
 	st->carry_buf.cap = 0;
 	for (int i = 0; st->snapshot && i < st->snap_n; i++)
 		xfree(st->snapshot[i]);
@@ -196,20 +195,20 @@ static status_code mtp_alloc_buffers(mtp_state *st, const context *c) {
 	int out_sz		   = model_output_size(&c->m);
 	int head_sz		   = model_output_size(&st->head.m);
 	st->rows_cap	   = rows;
-	st->pending_hidden = xcalloc((size_t)dim, sizeof(float));
-	st->hid_main	   = xcalloc((size_t)rows * dim, sizeof(float));
-	st->hid_head	   = xcalloc((size_t)rows * dim, sizeof(float));
-	st->x_buf		   = xcalloc((size_t)rows * dim, sizeof(float));
-	st->cat_buf		   = xcalloc((size_t)rows * 2 * dim, sizeof(float));
-	st->norm_buf	   = xcalloc((size_t)rows * dim, sizeof(float));
-	st->head_logits	   = xcalloc((size_t)head_sz, sizeof(float));
-	st->verify_logits  = xcalloc((size_t)(MTP_MAX_DRAFT + 1) * out_sz, sizeof(float));
-	st->tok_buf		   = xcalloc((size_t)rows, sizeof(int32_t));
-	st->queue_hid	   = xcalloc((size_t)MTP_QUEUE_MAX * dim, sizeof(float));
-	st->queue_tok	   = xcalloc((size_t)MTP_QUEUE_MAX, sizeof(int32_t));
-	st->snapshot	   = xcalloc((size_t)c->m.n_layers, sizeof(float *));
-	st->snapshot_bytes = xcalloc((size_t)c->m.n_layers, sizeof(size_t));
-	st->ckpt		   = xcalloc((size_t)c->m.n_layers, sizeof(float *));
+	st->pending_hidden = xnew0(float, (size_t)dim);
+	st->hid_main	   = xnew0(float, (size_t)rows *dim);
+	st->hid_head	   = xnew0(float, (size_t)rows *dim);
+	st->x_buf		   = xnew0(float, (size_t)rows *dim);
+	st->cat_buf		   = xnew0(float, (size_t)rows * 2 * dim);
+	st->norm_buf	   = xnew0(float, (size_t)rows *dim);
+	st->head_logits	   = xnew0(float, (size_t)head_sz);
+	st->verify_logits  = xnew0(float, (size_t)(MTP_MAX_DRAFT + 1) * out_sz);
+	st->tok_buf		   = xnew0(int32_t, (size_t)rows);
+	st->queue_hid	   = xnew0(float, (size_t)MTP_QUEUE_MAX *dim);
+	st->queue_tok	   = xnew0(int32_t, (size_t)MTP_QUEUE_MAX);
+	st->snapshot	   = xnew0(float *, (size_t)c->m.n_layers);
+	st->snapshot_bytes = xnew0(size_t, (size_t)c->m.n_layers);
+	st->ckpt		   = xnew0(float *, (size_t)c->m.n_layers);
 	st->snap_n		   = c->m.n_layers;
 	return OK;
 }

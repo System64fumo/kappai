@@ -130,8 +130,7 @@ static void tlocal_cleanup(void *v) {
 	tlocal_slot *s = v;
 	while (s) {
 		if (s->ptr && *s->ptr) {
-			xfree(*s->ptr);
-			*s->ptr = NULL;
+			XFREE(*s->ptr);
 		}
 		tlocal_slot *n = s->next;
 		xfree(s);
@@ -172,7 +171,7 @@ static bool tpool_pin_current(int cpu) {
 	CPU_SET(cpu, &set);
 	return sched_setaffinity(0, sizeof(set), &set) == 0;
 #else
-	(void)cpu;
+	UNUSED(cpu);
 	return false;
 #endif
 }

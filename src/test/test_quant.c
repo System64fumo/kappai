@@ -1,7 +1,7 @@
 #include "test_core.h"
 
 static int quant_dequant_supported(backend *ref, uint32_t type) {
-	(void)type;
+	UNUSED(type);
 	return ref && ref->dequant_row;
 }
 
@@ -21,8 +21,8 @@ void test_quant_determinism(backend *ref, const qtype_info *qt) {
 	int	   n_blocks = 8;
 	int	   n		= n_blocks * qt->block;
 	void  *blocks	= xcalloc((size_t)n_blocks, qt->bytes);
-	float *dst1		= xmalloc((size_t)n * sizeof(float));
-	float *dst2		= xmalloc((size_t)n * sizeof(float));
+	float *dst1		= xnew(float, (size_t)n);
+	float *dst2		= xnew(float, (size_t)n);
 
 	seed_test_rng(0xD0DEULL + qt->type);
 	fill_random_blocks(blocks, n_blocks, qt->bytes, qt->type);
@@ -63,7 +63,7 @@ void test_quant_finiteness(backend *ref, const qtype_info *qt) {
 	int	   n_blocks = 32;
 	int	   n		= n_blocks * qt->block;
 	void  *blocks	= xcalloc((size_t)n_blocks, qt->bytes);
-	float *dst		= xmalloc((size_t)n * sizeof(float));
+	float *dst		= xnew(float, (size_t)n);
 
 	seed_test_rng(0xF1F0ULL + qt->type);
 	fill_random_blocks(blocks, n_blocks, qt->bytes, qt->type);
@@ -79,7 +79,7 @@ void test_quant_finiteness(backend *ref, const qtype_info *qt) {
 		snprintf(detail, sizeof(detail), "%d elements, |max|=%.4e", n, mx);
 		record_result(OPFAM_QUANT, label, V_PASS, detail);
 	} else {
-		float *zeros = xcalloc((size_t)n, sizeof(float));
+		float *zeros = xnew0(float, (size_t)n);
 		compute_debug(zeros, dst, n);
 		xfree(zeros);
 		snprintf(detail, sizeof(detail), "%d/%d non-finite values", nf, n);
@@ -117,9 +117,9 @@ void test_quant_q8_0_roundtrip(backend *ref) {
 	}
 	int	   n		= 256;
 	int	   n_blocks = n / 32;
-	float *src		= xmalloc((size_t)n * sizeof(float));
+	float *src		= xnew(float, (size_t)n);
 	void  *qblocks	= xmalloc((size_t)n_blocks * 34);
-	float *dst		= xmalloc((size_t)n * sizeof(float));
+	float *dst		= xnew(float, (size_t)n);
 
 	seed_test_rng(0xB80ULL);
 	fill_random_f32(src, n, 2.0f);
@@ -208,7 +208,7 @@ static void test_repack_backend_matmul_parity(backend *ref, const repack_spec *s
 		return;
 	}
 
-	float *x = xmalloc((size_t)k * sizeof(float));
+	float *x = xnew(float, (size_t)k);
 	fill_random_f32(x, k, 1.0f);
 
 	tensor_desc wd_src = {.host_data = src, .type = s->src_type, .n_dims = 2, .dims = {k, n}};
@@ -221,11 +221,11 @@ static void test_repack_backend_matmul_parity(backend *ref, const repack_spec *s
 	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &yb);
 	ref->buffer_write_f32(ref, &xb, x, k);
 
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
+	float *y_got = xnew(float, (size_t)n);
 	ref->matmul(ref, &w_src, s->src_type, &xb, &yb, n, k);
 	ref->buffer_read_f32(ref, &yb, y_ref, n);
-	float *poison = xmalloc((size_t)n * sizeof(float));
+	float *poison = xnew(float, (size_t)n);
 	for (int i = 0; i < n; i++)
 		poison[i] = (float)NAN;
 	ref->buffer_write_f32(ref, &yb, poison, n);
@@ -271,7 +271,7 @@ static void test_repack_backend_multi_parity(backend *ref, const repack_spec *s,
 		return;
 	}
 
-	float *x = xmalloc((size_t)k * sizeof(float));
+	float *x = xnew(float, (size_t)k);
 	fill_random_f32(x, k, 1.0f);
 
 	tensor_desc wd_s0 = {.host_data = src, .type = s->src_type, .n_dims = 2, .dims = {k, total}};
@@ -303,12 +303,12 @@ static void test_repack_backend_multi_parity(backend *ref, const repack_spec *s,
 	buffer		 *y_dst_list[2] = {&y0, &y1};
 	int			  n_out[2]		= {n1, n2};
 
-	float *y_ref = xmalloc((size_t)total * sizeof(float));
-	float *y_got = xmalloc((size_t)total * sizeof(float));
+	float *y_ref = xnew(float, (size_t)total);
+	float *y_got = xnew(float, (size_t)total);
 	ref->matmul_multi(ref, w_src_list, wt_src, &xb, y_src_list, n_out, k, 2);
 	ref->buffer_read_f32(ref, &y0, y_ref, n1);
 	ref->buffer_read_f32(ref, &y1, y_ref + n1, n2);
-	float *poison = xmalloc((size_t)total * sizeof(float));
+	float *poison = xnew(float, (size_t)total);
 	for (int i = 0; i < total; i++)
 		poison[i] = (float)NAN;
 	ref->buffer_write_f32(ref, &y0, poison, n1);
@@ -349,7 +349,7 @@ static void test_repack_backend_batch_parity(backend *ref, const repack_spec *s,
 		return;
 	}
 
-	float *x = xmalloc((size_t)k * (size_t)m * sizeof(float));
+	float *x = xnew(float, (size_t)k *(size_t)m);
 	for (int t = 0; t < m; t++)
 		fill_random_f32(x + (size_t)t * k, k, 1.0f);
 
@@ -363,11 +363,11 @@ static void test_repack_backend_batch_parity(backend *ref, const repack_spec *s,
 	ref->buffer_alloc_scratch(ref, (size_t)n * (size_t)m * sizeof(float), &yb);
 	ref->buffer_write_f32(ref, &xb, x, k * m);
 
-	float *y_ref = xmalloc((size_t)n * (size_t)m * sizeof(float));
-	float *y_got = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n *(size_t)m);
+	float *y_got = xnew(float, (size_t)n *(size_t)m);
 	ref->matmul_batch(ref, &w_src, s->src_type, &xb, &yb, n, k, m);
 	ref->buffer_read_f32(ref, &yb, y_ref, n * m);
-	float *poison = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *poison = xnew(float, (size_t)n *(size_t)m);
 	for (int i = 0; i < n * m; i++)
 		poison[i] = (float)NAN;
 	ref->buffer_write_f32(ref, &yb, poison, n * m);
@@ -401,10 +401,10 @@ static void test_matmul_multi3_parity(backend *ref, backend *tgt, int n0, int n1
 	const size_t   row_sz = ggml_row_size(type, k);
 	const size_t   blk	  = row_sz / (size_t)(k / 32);
 	const int	   total  = (n0 + n1 + n2) * m;
-	float		  *x	  = xmalloc((size_t)k * (size_t)m * sizeof(float));
-	float		  *y_ref  = xmalloc((size_t)total * sizeof(float));
-	float		  *y_got  = xmalloc((size_t)total * sizeof(float));
-	float		  *poison = xmalloc((size_t)total * sizeof(float));
+	float		  *x	  = xnew(float, (size_t)k *(size_t)m);
+	float		  *y_ref  = xnew(float, (size_t)total);
+	float		  *y_got  = xnew(float, (size_t)total);
+	float		  *poison = xnew(float, (size_t)total);
 	for (int i = 0; i < total; i++)
 		poison[i] = (float)NAN;
 	for (int t = 0; t < m; t++)
@@ -560,7 +560,7 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 	test_repack_base_type(qt->type, &base_type);
 	size_t base_row_stride = ggml_row_size(base_type, (size_t)dim);
 
-	float *ref_all = xmalloc((size_t)vocab * dim * sizeof(float));
+	float *ref_all = xnew(float, (size_t)vocab *dim);
 	for (int row = 0; row < vocab; row++) {
 		float	   *dst = ref_all + ((size_t)row * dim);
 		const void *row_blocks =
@@ -586,7 +586,7 @@ void test_dequant_parity_cross(backend *ref, backend *tgt, const qtype_info *qt,
 	tgt->buffer_alloc_weight(tgt, &wd, &w_tgt);
 	tgt->buffer_alloc_scratch(tgt, (size_t)dim * sizeof(float), &out_tgt);
 
-	float *tgt_all = xmalloc((size_t)vocab * dim * sizeof(float));
+	float *tgt_all = xnew(float, (size_t)vocab *dim);
 
 	int			worst_row	   = 0;
 	float		worst_max_abs  = -1.0f;
@@ -681,7 +681,7 @@ void test_dequant_weight_parity(backend *ref, backend *tgt, const qtype_info *qt
 	}
 
 	const size_t row_stride = ggml_row_size(qt->type, (size_t)k);
-	float		*ref_all	= xmalloc((size_t)n_rows * k * sizeof(float));
+	float		*ref_all	= xnew(float, (size_t)n_rows *k);
 	for (int r = 0; r < n_rows; r++)
 		ref->dequant_row(ref, qt->type, (const uint8_t *)blocks + (size_t)r * row_stride, k,
 						 ref_all + (size_t)r * k);
@@ -702,7 +702,7 @@ void test_dequant_weight_parity(backend *ref, backend *tgt, const qtype_info *qt
 		return;
 	}
 
-	float *tgt_all = xmalloc((size_t)n_rows * k * sizeof(float));
+	float *tgt_all = xnew(float, (size_t)n_rows *k);
 	tgt->buffer_read_f32(tgt, &out, tgt_all, n_rows * k);
 
 	int	  worst_row = 0;

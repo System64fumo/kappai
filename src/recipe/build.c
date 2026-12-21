@@ -189,7 +189,7 @@ static void recipe_specialize_geometry(model_recipe *r, const model *m) {
 			fill_layer_geom(r->layer.ops, n_ops, layer_geom_of(m, 0));
 			return;
 		}
-		r->per_layer_ops = xcalloc((size_t)m->n_layers * n_ops, sizeof(recipe_op));
+		r->per_layer_ops = xnew0(recipe_op, (size_t)m->n_layers * n_ops);
 		for (int li = 0; li < m->n_layers; li++)
 			memcpy(&r->per_layer_ops[(size_t)li * n_ops], r->layer.ops,
 				   (size_t)n_ops * sizeof(recipe_op));

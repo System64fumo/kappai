@@ -383,21 +383,21 @@ static void parse_sampling_params(json_object *root, oa_req_params *p) {
 	if (so)
 		p->include_usage = json_get_bool(so, "include_usage", false);
 
-	double d	   = json_get_num(root, "temperature", 0.80);
-	p->temperature = d < 0 ? 0 : (d > 2 ? 2 : (float)d);
-	d			   = json_get_num(root, "top_p", 0.90);
-	p->top_p	   = d <= 0 ? 1e-3f : (d > 1 ? 1 : (float)d);
-	d			   = json_get_num(root, "min_p", 0.10);
-	p->min_p	   = d < 0 ? 0 : (d > 1 ? 1 : (float)d);
+	double d	   = json_get_num(root, "temperature", CONFIG_DEFAULT_TEMPERATURE);
+	p->temperature = clampf((float)d, 0.0f, 2.0f);
+	d			   = json_get_num(root, "top_p", CONFIG_DEFAULT_TOP_P);
+	p->top_p	   = d <= 0 ? 1e-3f : clampf((float)d, 0.0f, 1.0f);
+	d			   = json_get_num(root, "min_p", CONFIG_DEFAULT_MIN_P);
+	p->min_p	   = clampf((float)d, 0.0f, 1.0f);
 
-	int64_t k = json_get_int(root, "top_k", 40);
-	p->top_k  = k < 0 ? 0 : (int)(k > INT_MAX ? INT_MAX : k);
+	int64_t k = json_get_int(root, "top_k", CONFIG_DEFAULT_TOP_K);
+	p->top_k  = clampi(k, 0, INT_MAX);
 
 	int64_t mt = -1;
 	mt		   = json_get_int(root, "max_completion_tokens", mt);
 	if (mt < 0)
 		mt = json_get_int(root, "max_tokens", -1);
-	p->max_tokens = (int)(mt > 100000000 ? 100000000 : mt);
+	p->max_tokens = clampi(mt, INT_MIN, 100000000);
 
 	p->has_seed = false;
 	int64_t s	= json_get_int(root, "seed", -1);
@@ -428,7 +428,7 @@ static uint64_t oa_message_hash(uint64_t h, const chat_message *m) {
 
 static uint64_t *session_prefix_hash_chain(const oa_req_params *p, size_t *out_len) {
 	size_t	  len	= p->n_messages;
-	uint64_t *chain = xmalloc((len + 1) * sizeof(uint64_t));
+	uint64_t *chain = xnew(uint64_t, (len + 1));
 	uint64_t  h		= FNV1A_OFFSET_BASIS;
 	if (p->tools)
 		h = fnv1a_update_str(h, json_object_to_json_string(p->tools));
@@ -823,12 +823,13 @@ static void sse_prompt_progress(void *ud, const prefill_report *report) {
 	oa_gen *g = (oa_gen *)ud;
 	if (gen_dead(g))
 		return;
-	json_object *chunk	 = chunk_head(g, g->chat_api ? "chat.completion.chunk" : "text_completion");
-	json_object *pp		 = json_object_new_object();
+	json_object *chunk = chunk_head(g, g->chat_api ? "chat.completion.chunk" : "text_completion");
+	json_object *pp	   = json_object_new_object();
 	json_set_int(pp, "total", report->total);
 	json_set_int(pp, "cache", report->cache);
 	json_set_int(pp, "processed", report->processed);
-	json_object_object_add(pp, "time_ms", json_object_new_double((double)(time_us() - g->t_gen_start_us) / 1e3));
+	json_object_object_add(pp, "time_ms",
+						   json_object_new_double((double)(time_us() - g->t_gen_start_us) / 1e3));
 	json_object_object_add(chunk, "choices", json_object_new_array());
 	json_object_object_add(chunk, "prompt_progress", pp);
 	sse_push_chunk(g, chunk);
@@ -1149,9 +1150,9 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 						 .repeat_last_n	 = 0};
 
 	{
-		c->interrupt	 = 0;
-		c->prefill_cb	 = g->streaming && rc->params.return_progress ? sse_prompt_progress : NULL;
-		c->prefill_ud	 = g;
+		c->interrupt  = 0;
+		c->prefill_cb = g->streaming && rc->params.return_progress ? sse_prompt_progress : NULL;
+		c->prefill_ud = g;
 		if (rc->params.has_seed) {
 			sampler_free(&c->samp);
 			sampler_init(&c->samp, rc->params.seed);
@@ -1242,7 +1243,7 @@ static void run_decision(req_ctx *rc, oa_slot *slot) {
 static ssize_t sse_read_cb(void *cls, uint64_t pos, char *buf, size_t max) {
 	req_ctx *rc = (req_ctx *)cls;
 	oa_gen	*g	= &rc->gen;
-	(void)pos;
+	UNUSED(pos);
 
 	pthread_mutex_lock(&g->q_mtx);
 	while (g->q_len == 0 && !g->producer_done && !gen_dead(g)) {
@@ -1283,8 +1284,8 @@ static void sse_free_cb(void *cls) {
 
 static void request_completed(void *cls, struct MHD_Connection *conn, void **con_cls,
 							  enum MHD_RequestTerminationCode toe) {
-	(void)cls;
-	(void)conn;
+	UNUSED(cls);
+	UNUSED(conn);
 	req_ctx *rc = *(req_ctx **)con_cls;
 	if (!rc)
 		return;
@@ -1399,13 +1400,13 @@ static oa_slot *slot_pick_text(openai_state *st, const int32_t *ids, int n, bool
 }
 
 static void slot_record_catalog(openai_state *st, oa_slot *s) {
-	(void)st;
+	UNUSED(st);
 	s->last_ns = time_ns();
 	s->busy	   = false;
 }
 
 static void job_free(openai_state *st, oa_job *j) {
-	(void)st;
+	UNUSED(st);
 	if (!j)
 		return;
 	INFO("job_free j=%p chain=%p", (void *)j, (void *)j->chain);
@@ -1421,8 +1422,7 @@ static void slot_adopt_chat_chain(oa_slot *s, oa_job *j) {
 	for (size_t i = 0; i < cts->n_messages; i++)
 		h = oa_message_hash(h, &cts->messages[i]);
 	s->full_hash = h;
-	xfree(j->chain);
-	j->chain  = NULL;
+	XFREE(j->chain);
 	s->n_msgs = cts->n_messages;
 }
 
@@ -1587,7 +1587,7 @@ static void run_decode_step(openai_state *st) {
 }
 
 static void task_main(server_task *runner, void *ud) {
-	(void)runner;
+	UNUSED(runner);
 	oa_task		 *t	 = ud;
 	openai_state *st = t->st;
 	oa_job		 *j	 = t->job;
@@ -1767,7 +1767,7 @@ static void jobs_cancel(openai_state *st) {
 }
 
 static enum MHD_Result respond_auth_failure(openai_state *st, struct MHD_Connection *conn) {
-	(void)st;
+	UNUSED(st);
 	return respond_json(conn, MHD_HTTP_UNAUTHORIZED,
 						error_body("Invalid API key", "authentication_error"));
 }
@@ -1936,18 +1936,18 @@ static enum MHD_Result handle_systemone(openai_state *st, struct MHD_Connection 
 
 static enum MHD_Result route_health(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
 									const char *url, const char *method) {
-	(void)st;
-	(void)rc;
-	(void)url;
-	(void)method;
+	UNUSED(st);
+	UNUSED(rc);
+	UNUSED(url);
+	UNUSED(method);
 	return respond_json(conn, MHD_HTTP_OK, health_body());
 }
 
 static enum MHD_Result route_root(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
 								  const char *url, const char *method) {
-	(void)rc;
-	(void)url;
-	(void)method;
+	UNUSED(rc);
+	UNUSED(url);
+	UNUSED(method);
 	return respond_json(conn, MHD_HTTP_OK, root_body(st));
 }
 
@@ -1985,9 +1985,9 @@ static enum MHD_Result route_systemone(openai_state *st, struct MHD_Connection *
 
 static enum MHD_Result route_models(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
 									const char *url, const char *method) {
-	(void)rc;
-	(void)url;
-	(void)method;
+	UNUSED(rc);
+	UNUSED(url);
+	UNUSED(method);
 	if (!check_auth(st, conn))
 		return respond_auth_failure(st, conn);
 	return respond_json(conn, MHD_HTTP_OK, models_body(st));
@@ -1995,9 +1995,9 @@ static enum MHD_Result route_models(openai_state *st, struct MHD_Connection *con
 
 static enum MHD_Result route_props(openai_state *st, struct MHD_Connection *conn, req_ctx *rc,
 								   const char *url, const char *method) {
-	(void)rc;
-	(void)url;
-	(void)method;
+	UNUSED(rc);
+	UNUSED(url);
+	UNUSED(method);
 	if (!check_auth(st, conn))
 		return respond_auth_failure(st, conn);
 	json_object *root = json_object_new_object();
@@ -2024,7 +2024,7 @@ static enum MHD_Result handle_request(void *cls, struct MHD_Connection *conn, co
 									  const char *upload_data, size_t *upload_data_size,
 									  void **con_cls) {
 	openai_state *st = (openai_state *)cls;
-	(void)version;
+	UNUSED(version);
 
 	if (*con_cls == NULL) {
 		*con_cls = rc_new(st);
@@ -2091,8 +2091,8 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	pthread_cond_init(&st->sch_cv, NULL);
 
 	st->slots_cap = args->server_slots > 0 ? args->server_slots : 1;
-	st->slots	  = xcalloc((size_t)st->slots_cap, sizeof(oa_slot));
-	st->tasks	  = xcalloc((size_t)st->slots_cap, sizeof(oa_task *));
+	st->slots	  = xnew0(oa_slot, (size_t)st->slots_cap);
+	st->tasks	  = xnew0(oa_task *, (size_t)st->slots_cap);
 	st->n_slots	  = 1;
 	if (context_slot_init(&st->slots[0].sess, st->ctx) != OK) {
 		ERROR("openai: failed to allocate base session slot");

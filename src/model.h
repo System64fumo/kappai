@@ -14,11 +14,13 @@ struct model_recipe;
 typedef struct model_recipe model_recipe;
 
 struct model;
+struct layer_tensor_spec;
 
 typedef struct {
 	status_code (*configure)(struct model *m);
 	status_code (*load_layer)(struct model *m, int li);
 	model_recipe *(*recipe)(const struct model *m);
+	bool (*layer_spec_applies)(const struct model *m, const struct layer_tensor_spec *spec, int li);
 } model_variant;
 
 typedef struct model_tensor_binding model_tensor_binding;
@@ -352,7 +354,18 @@ static inline int model_layer_backend_is_host(const model *m, int li) {
 	return b && backend_has_cap(b, BCAP_IS_HOST);
 }
 
+uint16_t	model_layer_tensor_spec_offset(const struct layer_tensor_spec *spec);
 status_code model_set_layer_backend_range(model *m, int begin, int end, backend *b);
+typedef struct {
+	uint16_t offset;
+	uint8_t	 ndims;
+	uint64_t d0, d1;
+	char	 name[128];
+} model_layer_tensor_desc;
+
+int model_layer_tensor_specs_for_layer(const model *m, int li, model_layer_tensor_desc *out,
+									   int max);
+
 status_code model_build_weight_refs(model *m);
 status_code model_bind_tensor(model *m, int li, uint8_t index, const char *name, int n_dims,
 							  uint64_t d0, uint64_t d1, weight_class wc);

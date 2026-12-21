@@ -26,7 +26,7 @@ void compute_scratch_init(compute_scratch *s) {
 }
 
 static void rope_table_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	rope_table_job *j = ctx;
 	for (int pos = begin; pos < end; pos++) {
 		size_t off = (size_t)pos * (size_t)j->half;
@@ -136,18 +136,15 @@ static void scratch_free_device_buffers(compute_scratch *s) {
 		scratch_mirror *mir = &s->mirror[d];
 		if (mir->bs) {
 			batch_scratch_free(mir->bs);
-			xfree(mir->bs);
-			mir->bs = NULL;
+			XFREE(mir->bs);
 		}
 		mir->be = NULL;
 	}
 	s->n_mirrors	   = 0;
 	s->mirrors_alloced = 0;
-	xfree(s->run.transfer_buf);
-	s->run.transfer_buf		= NULL;
+	XFREE(s->run.transfer_buf);
 	s->run.transfer_buf_cap = 0;
-	xfree(s->logits_host);
-	s->logits_host = NULL;
+	XFREE(s->logits_host);
 	s->logits_view = NULL;
 }
 
@@ -168,10 +165,8 @@ static void scratch_free_host_buffers(compute_scratch *s) {
 	s->moe.all_outs.p	 = NULL;
 	s->moe.scratch.p	 = NULL;
 	s->moe.xb_f.p		 = NULL;
-	xfree(s->moe.slot_buf);
-	s->moe.slot_buf = NULL;
-	xfree(s->moe.slot_dev);
-	s->moe.slot_dev = NULL;
+	XFREE(s->moe.slot_buf);
+	XFREE(s->moe.slot_dev);
 	expert_dev_scratch_release(&s->moe.expert_dev);
 
 	float_buf *buffers[] = {
@@ -187,8 +182,7 @@ static void scratch_free_host_buffers(compute_scratch *s) {
 
 	if (s->bs) {
 		batch_scratch_free(s->bs);
-		xfree(s->bs);
-		s->bs = NULL;
+		XFREE(s->bs);
 	}
 }
 

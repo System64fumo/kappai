@@ -15,7 +15,7 @@
 static volatile sig_atomic_t g_interrupt;
 
 static void on_sigint(int sig) {
-	(void)sig;
+	UNUSED(sig);
 	g_interrupt = 1;
 }
 

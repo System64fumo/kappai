@@ -17,7 +17,7 @@ typedef struct {
 } layernorm_job;
 
 static void layernorm_rows(int begin, int end, int tid, void *data) {
-	(void)tid;
+	UNUSED(tid);
 	layernorm_job *j = data;
 	for (int row = begin; row < end; row++) {
 		const float *x	 = j->x + (size_t)row * j->n;

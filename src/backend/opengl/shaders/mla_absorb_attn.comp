@@ -29,18 +29,18 @@ shared float s_sc[64];
 shared float s_red;
 
 float lane_tree16(float L[16]) {
-	precise float a0 = L[0] + L[8];
-	precise float a1 = L[1] + L[9];
-	precise float a2 = L[2] + L[10];
-	precise float a3 = L[3] + L[11];
-	precise float a4 = L[4] + L[12];
-	precise float a5 = L[5] + L[13];
-	precise float a6 = L[6] + L[14];
-	precise float a7 = L[7] + L[15];
-	precise float b0 = a0 + a4;
-	precise float b1 = a1 + a5;
-	precise float b2 = a2 + a6;
-	precise float b3 = a3 + a7;
+	precise float a0  = L[0] + L[8];
+	precise float a1  = L[1] + L[9];
+	precise float a2  = L[2] + L[10];
+	precise float a3  = L[3] + L[11];
+	precise float a4  = L[4] + L[12];
+	precise float a5  = L[5] + L[13];
+	precise float a6  = L[6] + L[14];
+	precise float a7  = L[7] + L[15];
+	precise float b0  = a0 + a4;
+	precise float b1  = a1 + a5;
+	precise float b2  = a2 + a6;
+	precise float b3  = a3 + a7;
 	precise float s01 = b0 + b1;
 	precise float s23 = b2 + b3;
 	return s01 + s23;
@@ -57,7 +57,7 @@ float score_at(int t, int R) {
 				L[l] = num_fma(s_qa[r], cache[t * R + r], L[l]);
 		}
 	}
-	precise float d = lane_tree16(L);
+	precise float d	 = lane_tree16(L);
 	precise float sc = d * u_scale;
 	return sc;
 }
@@ -74,7 +74,7 @@ void main(void) {
 
 	float mx = uintBitsToFloat(0xFF800000u);
 	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
-		int t = t0 + tid;
+		int t	  = t0 + tid;
 		s_sc[tid] = t < u_n_pos ? score_at(t, R) : uintBitsToFloat(0xFF800000u);
 		barrier();
 		int tile = min(64, u_n_pos - t0);
@@ -84,7 +84,7 @@ void main(void) {
 	}
 	float sum = 0.0;
 	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
-		int t = t0 + tid;
+		int t	  = t0 + tid;
 		s_sc[tid] = t < u_n_pos ? score_at(t, R) : 0.0;
 		barrier();
 		int tile = min(64, u_n_pos - t0);
@@ -99,14 +99,14 @@ void main(void) {
 	for (int j = 0; j < MAX_PER_THREAD; j++)
 		acc[j] = 0.0;
 	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
-		int t = t0 + tid;
+		int t	  = t0 + tid;
 		s_sc[tid] = t < u_n_pos ? score_at(t, R) : 0.0;
 		barrier();
 		int tile = min(64, u_n_pos - t0);
 		for (int k = 0; k < tile; k++) {
-			precise float sd = s_sc[k] - mx;
-			float		  e	 = num_exp(sd);
-			float		  p	 = div_exact(e, sum);
+			precise float sd   = s_sc[k] - mx;
+			float		  e	   = num_exp(sd);
+			float		  p	   = div_exact(e, sum);
 			int			  base = (t0 + k) * R;
 			for (int j = 0; j < nr; j++) {
 				int r = tid + 64 * j;
@@ -125,7 +125,7 @@ void main(void) {
 	barrier();
 
 	for (int d = tid; d < u_v_head; d += 64) {
-		int row = (h * u_v_head + d) * R;
+		int	  row = (h * u_v_head + d) * R;
 		float L[16];
 		for (int l = 0; l < 16; l++)
 			L[l] = 0.0;

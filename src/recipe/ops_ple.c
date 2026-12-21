@@ -77,7 +77,7 @@ static status_code qwen4_ple_build(exec_ctx *ctx) {
 	status_code st = buffer_ensure_scratch(a, &ctx->bs->ple_all, (size_t)n * cols * sizeof(float));
 	if (st != OK)
 		return st;
-	float *emb = xmalloc((size_t)n * cols * sizeof(float));
+	float *emb = xnew(float, (size_t)n *cols);
 	if (!emb)
 		return ERR_OUT_OF_MEMORY;
 	int32_t idx[64];
@@ -160,12 +160,12 @@ status_code op_ple_ngram(exec_ctx *ctx) {
 	const int	kern  = p->conv_kernel;
 	const int	dil	  = p->ngram_size;
 	const int	hist  = (kern - 1) * dil;
-	float	   *cw	  = xmalloc((size_t)kern * hcd * sizeof(float));
-	float	   *key	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *val	  = xmalloc((size_t)dim * sizeof(float));
-	float	   *qry	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *gated = xmalloc((size_t)hcd * sizeof(float));
-	float	   *normd = xmalloc((size_t)hcd * sizeof(float));
+	float	   *cw	  = xnew(float, (size_t)kern *hcd);
+	float	   *key	  = xnew(float, (size_t)hcd);
+	float	   *val	  = xnew(float, (size_t)dim);
+	float	   *qry	  = xnew(float, (size_t)hcd);
+	float	   *gated = xnew(float, (size_t)hcd);
+	float	   *normd = xnew(float, (size_t)hcd);
 	status_code st	  = OK;
 	if (!cw || !key || !val || !qry || !gated || !normd) {
 		st = ERR_OUT_OF_MEMORY;
@@ -231,7 +231,7 @@ static status_code ple_ensure_norm_w(backend *a, compute_scratch *s, model *m,
 	if (st != OK)
 		return st;
 	const weight_ref *norm = &m->layer_dims.per_layer_proj_norm_w;
-	float			 *tmp  = xmalloc((size_t)n_embd_per_layer * sizeof(float));
+	float			 *tmp  = xnew(float, (size_t)n_embd_per_layer);
 	if (!tmp)
 		return ERR_OUT_OF_MEMORY;
 	if (norm->host_ptr) {
@@ -399,10 +399,9 @@ static status_code ple_host_project_row(const ple_build_plan *p, const float *in
 	if (chunk > p->total_ple)
 		chunk = p->total_ple;
 
-	uint8_t *raw = xmalloc(row_bytes * (size_t)chunk);
-	float	*f32 =
-		t->type == GGML_TYPE_F32 ? NULL : xmalloc((size_t)chunk * (size_t)dim * sizeof(float));
-	status_code st = (raw && (t->type == GGML_TYPE_F32 || f32)) ? OK : ERR_OUT_OF_MEMORY;
+	uint8_t	   *raw = xmalloc(row_bytes * (size_t)chunk);
+	float	   *f32 = t->type == GGML_TYPE_F32 ? NULL : xnew(float, (size_t)chunk *(size_t)dim);
+	status_code st	= (raw && (t->type == GGML_TYPE_F32 || f32)) ? OK : ERR_OUT_OF_MEMORY;
 	for (int row0 = 0; row0 < p->total_ple && st == OK; row0 += chunk) {
 		int n_rows = p->total_ple - row0 < chunk ? p->total_ple - row0 : chunk;
 		st		   = gguf_tensor_read_rows(&p->m->gctx, t, (uint64_t)row0, row_bytes, n_rows, raw);
@@ -434,12 +433,10 @@ static void ple_host_finish(const ple_build_plan *p, float *ple, float *proj, in
 	if (!mp->host)
 		mp->host = backend_host();
 	backend *host = mp->host;
-	buffer w_view = buffer_host_view(host, (void *)norm_w,
-									 (size_t)p->n_embd_per_layer * sizeof(float));
-	buffer proj_view2 =
-		buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
-	ple_norm_layers(host, &w_view, &proj_view2, n_rows * p->n_layers, p->n_embd_per_layer,
-					p->eps);
+	buffer	 w_view =
+		buffer_host_view(host, (void *)norm_w, (size_t)p->n_embd_per_layer * sizeof(float));
+	buffer proj_view2 = buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
+	ple_norm_layers(host, &w_view, &proj_view2, n_rows * p->n_layers, p->n_embd_per_layer, p->eps);
 	buffer ple_view = buffer_host_view(host, ple, (size_t)n_rows * p->total_ple * sizeof(float));
 	host->ple_combine(host, &ple_view, &proj_view2, n_rows * p->total_ple, 1.0f);
 }
@@ -539,7 +536,7 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 			return st;
 
 		st = ple_norm_layers(a, &ctx->s->model.ple_proj_norm_w, &proj_buf, n_rows * n_layers,
-						 plan.n_embd_per_layer, plan.eps);
+							 plan.n_embd_per_layer, plan.eps);
 		if (st != OK)
 			return st;
 
@@ -578,7 +575,7 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 	}
 
 	const float *norm_raw = m->layer_dims.per_layer_proj_norm_w.host_ptr;
-	float		*norm_buf = xmalloc((size_t)plan.n_embd_per_layer * sizeof(float));
+	float		*norm_buf = xnew(float, (size_t)plan.n_embd_per_layer);
 	if (!norm_buf)
 		return ERR_OUT_OF_MEMORY;
 	if (norm_raw)

@@ -6,6 +6,7 @@
 #include "loader/gguf.h"
 #include <math.h>
 
+#define MATMUL_MR 8
 #define Q8_0_REPACKED_ROWS 8
 #define Q4_0_REPACKED_ROWS 8
 #define Q8_0_REPACKED_GROUP_BYTES (Q8_0_REPACKED_ROWS * sizeof(uint16_t) + Q8_0_REPACKED_ROWS * 32)
@@ -330,8 +331,7 @@ static inline void matmul_q3_k_repacked_q8_k_qonly_f32_generic(const void *w,
 }
 
 typedef struct {
-	void  *q8_buf;
-	size_t q8_buf_elems;
+	grow_buf q8_buf;
 } quant_scratch;
 
 float cpu_generic_f16_to_f32(uint16_t h);
@@ -378,7 +378,7 @@ static const int8_t iq3_s_repacked_decode[16] = {
 							 int k, quant_scratch *qs) {                                           \
 		int blocks_per_row = k / (qk);                                                             \
 		quant_scratch_ensure(qs, (size_t)blocks_per_row * sizeof(xq_t));                           \
-		xq_t *xq = qs->q8_buf;                                                                     \
+		xq_t *xq = qs->q8_buf.p;                                                                   \
 		quantize_fn(x, xq, k);                                                                     \
 		qonly_fn(w, xq, 0, y, n, n, k, 1);                                                         \
 	}
@@ -714,18 +714,6 @@ static inline float num_dot_f32_bf16(const float *a, const uint16_t *b, int n) {
 
 static inline float attn_block_sum4(const float *w) {
 	return (w[0] + w[1]) + (w[2] + w[3]);
-}
-
-static inline float silu(float x) {
-	return num_silu(x);
-}
-
-static inline float gelu_tanh(float x) {
-	return num_gelu_tanh(x);
-}
-
-static inline float sigmoidf(float x) {
-	return num_sigmoidf(x);
 }
 
 static inline float softplusf(float x) {

@@ -203,7 +203,7 @@ void compute_debug(const float *y_ref, const float *y_got, int n) {
 	float g_mean = g_valid ? (float)(g_sum / n) : 0.0f;
 
 	int	   n_valid_diff = 0;
-	float *diffs		= xmalloc((size_t)n * sizeof(float));
+	float *diffs		= xnew(float, (size_t)n);
 	for (int i = 0; i < n; i++) {
 		if (!isfinite(y_ref[i]) || !isfinite(y_got[i]))
 			continue;

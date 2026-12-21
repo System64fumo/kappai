@@ -19,13 +19,6 @@
 #define GGUF_LOAD_CHUNK_TARGET_BYTES ((size_t)(16 * 1024 * 1024))
 
 typedef struct {
-	uint32_t	type;
-	const char *name;
-	size_t		block_size;
-	size_t		block_elems;
-} ggml_type_info;
-
-typedef struct {
 	const uint8_t *p;
 	const uint8_t *end;
 } gguf_reader;
@@ -74,57 +67,41 @@ void gguf_move(gguf_ctx *dst, gguf_ctx *src) {
 	gguf_ctx_init(src);
 }
 
-static const ggml_type_info *ggml_type_lookup(uint32_t t) {
-	static const ggml_type_info table[] = {
-		[GGML_TYPE_F32]				 = {GGML_TYPE_F32, "f32", 4, 1},
-		[GGML_TYPE_F16]				 = {GGML_TYPE_F16, "f16", 2, 1},
-		[GGML_TYPE_BF16]			 = {GGML_TYPE_BF16, "bf16", 2, 1},
-		[GGML_TYPE_Q4_0]			 = {GGML_TYPE_Q4_0, "q4_0", 18, 32},
-		[GGML_TYPE_Q4_1]			 = {GGML_TYPE_Q4_1, "q4_1", 20, 32},
-		[GGML_TYPE_Q5_0]			 = {GGML_TYPE_Q5_0, "q5_0", 22, 32},
-		[GGML_TYPE_Q5_1]			 = {GGML_TYPE_Q5_1, "q5_1", 24, 32},
-		[GGML_TYPE_Q8_0]			 = {GGML_TYPE_Q8_0, "q8_0", 34, 32},
-		[GGML_TYPE_Q8_1]			 = {GGML_TYPE_Q8_1, "q8_1", 36, 32},
-		[GGML_TYPE_Q3_K]			 = {GGML_TYPE_Q3_K, "q3_K", 110, 256},
-		[GGML_TYPE_Q4_K]			 = {GGML_TYPE_Q4_K, "q4_K", 144, 256},
-		[GGML_TYPE_Q5_K]			 = {GGML_TYPE_Q5_K, "q5_K", 176, 256},
-		[GGML_TYPE_Q6_K]			 = {GGML_TYPE_Q6_K, "q6_K", 210, 256},
-		[GGML_TYPE_IQ4_NL]			 = {GGML_TYPE_IQ4_NL, "iq4_nl", 18, 32},
-		[GGML_TYPE_IQ3_S]			 = {GGML_TYPE_IQ3_S, "iq3_s", 110, 256},
-		[GGML_TYPE_IQ2_XXS]			 = {GGML_TYPE_IQ2_XXS, "iq2_xxs", 66, 256},
-		[GGML_TYPE_IQ3_XXS]			 = {GGML_TYPE_IQ3_XXS, "iq3_xxs", 98, 256},
-		[GGML_TYPE_IQ2_S]			 = {GGML_TYPE_IQ2_S, "iq2_s", 82, 256},
-		[GGML_TYPE_IQ4_XS]			 = {GGML_TYPE_IQ4_XS, "iq4_xs", 136, 256},
-		[GGML_TYPE_Q8_0_REPACKED]	 = {GGML_TYPE_Q8_0_REPACKED, "q8_0_repacked", 34, 32},
-		[GGML_TYPE_Q4_0_REPACKED]	 = {GGML_TYPE_Q4_0_REPACKED, "q4_0_repacked", 18, 32},
-		[GGML_TYPE_IQ3_S_REPACKED]	 = {GGML_TYPE_IQ3_S_REPACKED, "iq3_s_repacked", 134, 256},
-		[GGML_TYPE_IQ4_NL_REPACKED]	 = {GGML_TYPE_IQ4_NL_REPACKED, "iq4_nl_repacked", 18, 32},
-		[GGML_TYPE_Q4_K_REPACKED]	 = {GGML_TYPE_Q4_K_REPACKED, "q4_k_repacked", 144, 256},
-		[GGML_TYPE_Q5_K_REPACKED]	 = {GGML_TYPE_Q5_K_REPACKED, "q5_k_repacked", 180, 256},
-		[GGML_TYPE_Q6_K_REPACKED]	 = {GGML_TYPE_Q6_K_REPACKED, "q6_k_repacked", 210, 256},
-		[GGML_TYPE_Q4_1_REPACKED]	 = {GGML_TYPE_Q4_1_REPACKED, "q4_1_repacked", 20, 32},
-		[GGML_TYPE_Q5_0_REPACKED]	 = {GGML_TYPE_Q5_0_REPACKED, "q5_0_repacked", 22, 32},
-		[GGML_TYPE_Q5_1_REPACKED]	 = {GGML_TYPE_Q5_1_REPACKED, "q5_1_repacked", 24, 32},
-		[GGML_TYPE_IQ2_XXS_REPACKED] = {GGML_TYPE_IQ2_XXS_REPACKED, "iq2_xxs_repacked", 138, 256},
-		[GGML_TYPE_IQ2_S_REPACKED]	 = {GGML_TYPE_IQ2_S_REPACKED, "iq2_s_repacked", 146, 256},
-		[GGML_TYPE_IQ3_XXS_REPACKED] = {GGML_TYPE_IQ3_XXS_REPACKED, "iq3_xxs_repacked", 138, 256},
-		[GGML_TYPE_IQ4_XS_REPACKED]	 = {GGML_TYPE_IQ4_XS_REPACKED, "iq4_xs_repacked", 138, 256},
-		[GGML_TYPE_Q3_K_REPACKED]	 = {GGML_TYPE_Q3_K_REPACKED, "q3_k_repacked", 110, 256},
-		[GGML_TYPE_F32_REPACKED]	 = {GGML_TYPE_F32_REPACKED, "f32_repacked", 4, 1},
-		[GGML_TYPE_F16_REPACKED]	 = {GGML_TYPE_F16_REPACKED, "f16_repacked", 2, 1},
-		[GGML_TYPE_BF16_REPACKED]	 = {GGML_TYPE_BF16_REPACKED, "bf16_repacked", 2, 1},
+const quant_type_info *quant_type_info_for(uint32_t t) {
+	static const quant_type_info table[] = {
+#define QUANT_TYPE_ROW(t, nm, elems, bytes, rep, base, nrows, group, repack, actc, hmin, b32,      \
+					   bitsv, deq, qonly, grp)                                                     \
+	[t] = {.type		  = t,                                                                     \
+		   .name		  = nm,                                                                    \
+		   .block_elems	  = elems,                                                                 \
+		   .block_bytes	  = bytes,                                                                 \
+		   .repacked_type = rep,                                                                   \
+		   .base_type	  = base,                                                                  \
+		   .rows		  = nrows,                                                                 \
+		   .group_bytes	  = group,                                                                 \
+		   .repack_fn	  = repack,                                                                \
+		   .act_class	  = actc,                                                                  \
+		   .has_min		  = hmin,                                                                  \
+		   .is_block32	  = b32,                                                                   \
+		   .bits		  = bitsv},
+#include "quant_types.def"
+#undef QUANT_TYPE_ROW
 	};
 	if (t >= ARRAY_LEN(table))
 		return NULL;
 	return table[t].name ? &table[t] : NULL;
 }
 
+static size_t quant_row_block_bytes(const quant_type_info *info) {
+	return info->rows && info->group_bytes ? info->group_bytes / info->rows : info->block_bytes;
+}
+
 bool ggml_type_loadable(uint32_t t) {
-	return t < GGML_TYPE_Q8_0_REPACKED && ggml_type_lookup(t) != NULL;
+	return t < GGML_TYPE_Q8_0_REPACKED && t != GGML_TYPE_Q8_K && quant_type_info_for(t) != NULL;
 }
 
 const char *ggml_type_name(uint32_t t) {
-	const ggml_type_info *info = ggml_type_lookup(t);
+	const quant_type_info *info = quant_type_info_for(t);
 	return info ? info->name : "?";
 }
 
@@ -340,7 +317,7 @@ static int parse_kv_value(gguf_reader *r, kv_entry *e, uint32_t type, str_arena 
 		if (et == GGUF_TYPE_STRING) {
 			if (!gguf_arr_len_ok(r, n, sizeof(char *)))
 				return -1;
-			char **arr = (char **)xmalloc(n * sizeof(char *));
+			char **arr = (char **)xnew(char *, n);
 			for (uint64_t i = 0; i < n; i++) {
 				gguf_str s;
 				if (gguf_reader_str(r, &s)) {
@@ -803,27 +780,27 @@ const uint32_t ggml_iq3xxs_grid[256] = {
 	0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04};
 
 int ggml_type_block_info(uint32_t type, size_t *block_elems, size_t *block_bytes) {
-	const ggml_type_info *info = ggml_type_lookup(type);
+	const quant_type_info *info = quant_type_info_for(type);
 	if (!info)
 		return 0;
 	if (block_elems)
 		*block_elems = info->block_elems;
 	if (block_bytes)
-		*block_bytes = info->block_size;
+		*block_bytes = quant_row_block_bytes(info);
 	return 1;
 }
 
 size_t ggml_row_size(uint32_t t, size_t n) {
-	const ggml_type_info *info = ggml_type_lookup(t);
+	const quant_type_info *info = quant_type_info_for(t);
 	if (!info)
 		return 0;
-	return ((n + info->block_elems - 1) / info->block_elems) * info->block_size;
+	return ((n + info->block_elems - 1) / info->block_elems) * quant_row_block_bytes(info);
 }
 
 int gguf_tensor_byte_size(const gguf_tensor *t, size_t *out_size) {
 	if (t->n_dims == 0)
 		return -1;
-	const ggml_type_info *info = ggml_type_lookup(t->type);
+	const quant_type_info *info = quant_type_info_for(t->type);
 	if (!info)
 		return -1;
 	if (t->dims[0] % info->block_elems != 0)
@@ -934,7 +911,7 @@ status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *ma
 			goto bad;
 	}
 
-	kv_entry *kv = xcalloc(ctx->n_kv, sizeof(kv_entry));
+	kv_entry *kv = xnew0(kv_entry, ctx->n_kv);
 	for (size_t i = 0; i < ctx->n_kv; i++) {
 		gguf_str key;
 		if (gguf_reader_str(&r, &key)) {
@@ -953,7 +930,7 @@ status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *ma
 		}
 	}
 
-	gguf_tensor *ts = xcalloc(ctx->n_tensors, sizeof(gguf_tensor));
+	gguf_tensor *ts = xnew0(gguf_tensor, ctx->n_tensors);
 	for (size_t i = 0; i < ctx->n_tensors; i++) {
 		gguf_str name;
 		if (gguf_reader_str(&r, &name))
@@ -1017,13 +994,13 @@ status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *ma
 		ts[i].data = (const uint8_t *)ctx->data_start + ts[i].offset;
 	}
 
-	ctx->kv_keys	 = (char **)xcalloc(ctx->n_kv, sizeof(char *));
-	ctx->kv_types	 = xcalloc(ctx->n_kv, sizeof(uint32_t));
-	ctx->kv_vals	 = xcalloc(ctx->n_kv, sizeof(uint64_t));
-	ctx->kv_strs	 = xcalloc(ctx->n_kv, sizeof(gguf_str));
-	ctx->kv_arr_type = xcalloc(ctx->n_kv, sizeof(uint32_t));
-	ctx->kv_arr_len	 = xcalloc(ctx->n_kv, sizeof(uint64_t));
-	ctx->kv_arr_data = (void **)xcalloc(ctx->n_kv, sizeof(void *));
+	ctx->kv_keys	 = (char **)xnew0(char *, ctx->n_kv);
+	ctx->kv_types	 = xnew0(uint32_t, ctx->n_kv);
+	ctx->kv_vals	 = xnew0(uint64_t, ctx->n_kv);
+	ctx->kv_strs	 = xnew0(gguf_str, ctx->n_kv);
+	ctx->kv_arr_type = xnew0(uint32_t, ctx->n_kv);
+	ctx->kv_arr_len	 = xnew0(uint64_t, ctx->n_kv);
+	ctx->kv_arr_data = (void **)xnew0(void *, ctx->n_kv);
 	for (size_t i = 0; i < ctx->n_kv; i++) {
 		ctx->kv_keys[i]		= kv[i].key;
 		ctx->kv_types[i]	= kv[i].type;
@@ -1146,7 +1123,7 @@ static size_t gguf_tensor_slop(const gguf_ctx *ctx, const gguf_tensor *t, size_t
 }
 
 static void gguf_load_chunk_fn(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	gguf_load_job *j = (gguf_load_job *)arg;
 	for (int i = begin; i < end; i++) {
 		if (atomic_load_explicit(&j->first_err, memory_order_relaxed) != OK)
@@ -1204,9 +1181,9 @@ status_code direct_io_probe_fd(int fd, const char *tag, size_t max_align, int ad
 	DEBUG("%s: O_DIRECT enabled (align=%zu)", tag, align);
 	return OK;
 #else
-	(void)max_align;
-	(void)advise_random;
-	(void)out_align;
+	UNUSED(max_align);
+	UNUSED(advise_random);
+	UNUSED(out_align);
 	close(fd);
 	DEBUG("%s: direct I/O unavailable, using buffered reads", tag);
 	return ERR_UNSUPPORTED;
@@ -1251,19 +1228,19 @@ static status_code gguf_build_layer_buckets(gguf_ctx *ctx) {
 	}
 	ctx->max_layer_bucket = max_layer < 0 ? 0 : max_layer;
 	int	 n_buckets		  = ctx->max_layer_bucket + 3;
-	int *counts			  = xcalloc((size_t)n_buckets, sizeof(int));
+	int *counts			  = xnew0(int, (size_t)n_buckets);
 	for (size_t i = 0; i < ctx->n_tensors; i++) {
 		int b = gguf_tensor_bucket(ctx, &ctx->tensors[i]);
 		if (b >= 0)
 			counts[b]++;
 	}
-	int *offsets = xmalloc(((size_t)n_buckets + 1) * sizeof(int));
+	int *offsets = xnew(int, ((size_t)n_buckets + 1));
 	offsets[0]	 = 0;
 	for (int b = 0; b < n_buckets; b++)
 		offsets[b + 1] = offsets[b] + counts[b];
-	int *cursor = xmalloc((size_t)n_buckets * sizeof(int));
+	int *cursor = xnew(int, (size_t)n_buckets);
 	memcpy(cursor, offsets, (size_t)n_buckets * sizeof(int));
-	int *indices = xmalloc(ctx->n_tensors * sizeof(int));
+	int *indices = xnew(int, ctx->n_tensors);
 	for (size_t i = 0; i < ctx->n_tensors; i++) {
 		int b = gguf_tensor_bucket(ctx, &ctx->tensors[i]);
 		if (b >= 0)
@@ -1358,9 +1335,8 @@ status_code gguf_sparse_alloc_tensors(gguf_ctx *ctx, const char *path) {
 
 	if (ret != OK) {
 		for (size_t i = 0; i < ctx->n_tensors; i++) {
-			xfree(ctx->tensors[i].data_alloc);
-			ctx->tensors[i].data_alloc = NULL;
-			ctx->tensors[i].data	   = NULL;
+			XFREE(ctx->tensors[i].data_alloc);
+			ctx->tensors[i].data = NULL;
 		}
 		return ret;
 	}
@@ -1563,8 +1539,7 @@ status_code gguf_set_i32(gguf_ctx *c, const char *key, int32_t value) {
 	c->kv_arr_len[i]  = 0;
 	c->kv_arr_data[i] = NULL;
 	c->n_kv			  = n;
-	xfree(c->kv_hash);
-	c->kv_hash = NULL;
+	XFREE(c->kv_hash);
 	strtab_build(&c->kv_hash, &c->kv_hash_cap, c->n_kv, c->n_kv * 2 + 1, kv_key_at, c->kv_keys,
 				 "metadata key");
 	return OK;
@@ -1582,8 +1557,7 @@ status_code gguf_rename_tensors(gguf_ctx *c,
 		if (to && to != c->tensors[i].name)
 			snprintf(c->tensors[i].name, sizeof(c->tensors[i].name), "%s", to);
 	}
-	xfree(c->tensor_hash);
-	c->tensor_hash = NULL;
+	XFREE(c->tensor_hash);
 	strtab_build(&c->tensor_hash, &c->tensor_hash_cap, c->n_tensors, c->n_tensors * 2,
 				 tensor_name_at, c->tensors, "tensor name");
 	xfree(c->layer_bucket_offsets);

@@ -114,7 +114,7 @@ static void add_custom(model_lib *lib) {
 }
 
 void model_lib_load(model_lib *lib) {
-	lib->items = xcalloc(LIB_MAX_MODELS, sizeof(lib_model));
+	lib->items = xnew0(lib_model, LIB_MAX_MODELS);
 	lib->count = 0;
 	if (tui_models_dir()[0]) {
 		scan_dir(lib, tui_models_dir(), "", 0);
@@ -125,8 +125,7 @@ void model_lib_load(model_lib *lib) {
 }
 
 void model_lib_free(model_lib *lib) {
-	xfree(lib->items);
-	lib->items = NULL;
+	XFREE(lib->items);
 	lib->count = 0;
 }
 

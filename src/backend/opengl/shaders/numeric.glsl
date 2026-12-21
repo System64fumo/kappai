@@ -64,34 +64,33 @@ float div_exact(float a, float b) {
 }
 
 float num_exp_poly(float r) {
-	precise float u = r * r;
-	precise float p = num_fma(uintBitsToFloat(0x3E2AAF33u), r, uintBitsToFloat(0x3EFFFEDBu));
-	precise float q = num_fma(uintBitsToFloat(0x3C072010u), r, uintBitsToFloat(0x3D2B9F17u));
-	p = num_fma(q, u, p);
+	precise float u	  = r * r;
+	precise float p	  = num_fma(uintBitsToFloat(0x3E2AAF33u), r, uintBitsToFloat(0x3EFFFEDBu));
+	precise float q	  = num_fma(uintBitsToFloat(0x3C072010u), r, uintBitsToFloat(0x3D2B9F17u));
+	p				  = num_fma(q, u, p);
 	precise float c0r = uintBitsToFloat(0x3F7FFFF6u) * r;
 	return num_fma(p, u, c0r);
 }
 
 float num_exp(float x) {
-	const float	   rr = 12582912.0;
+	const float	  rr = 12582912.0;
 	precise float z	 = num_fma(x, uintBitsToFloat(0x3FB8AA3Bu), rr);
 	precise float n	 = z - rr;
 	precise float b	 = num_fma(-n, uintBitsToFloat(0x3F317200u), x);
-	b					 = num_fma(-n, uintBitsToFloat(0x35BFBE8Eu), b);
-	uint		  e	 = floatBitsToUint(z) << 23u;
-	float		  k	 = uintBitsToFloat(e + 0x3F800000u);
+	b				 = num_fma(-n, uintBitsToFloat(0x35BFBE8Eu), b);
+	uint  e			 = floatBitsToUint(z) << 23u;
+	float k			 = uintBitsToFloat(e + 0x3F800000u);
 	if (abs(n) <= 126.0)
 		return num_fma(k, num_exp_poly(b), k);
-	uint		  d	 = n <= 0.0 ? 0x82000000u : 0u;
-	float		  s1 = uintBitsToFloat(d + 0x7F000000u);
-	float		  s2 = uintBitsToFloat(e - d);
-	float		  j	 = num_exp_poly(b);
+	uint  d	 = n <= 0.0 ? 0x82000000u : 0u;
+	float s1 = uintBitsToFloat(d + 0x7F000000u);
+	float s2 = uintBitsToFloat(e - d);
+	float j	 = num_exp_poly(b);
 	if (abs(n) > 192.0)
 		return s1 * s1;
 	precise float t = num_fma(s2, j, s2);
 	return t * s1;
 }
-
 
 vec2 num_exp(vec2 x) {
 	return vec2(num_exp(x.x), num_exp(x.y));
@@ -233,7 +232,6 @@ float num_expm1_libm(float x) {
 	return a3 * twopk;
 }
 
-
 float num_silu(float x) {
 	precise float e = num_exp(-x);
 	precise float r = div_exact(x, 1.0 + e);
@@ -243,7 +241,7 @@ float num_silu(float x) {
 uint num_f32_to_f16_bits(float f) {
 	uint bits = floatBitsToUint(f);
 	uint sign = (bits >> 16u) & 0x8000u;
-	uint a	= bits & 0x7FFFFFFFu;
+	uint a	  = bits & 0x7FFFFFFFu;
 	if (a >= 0x7F800000u)
 		return sign | (a > 0x7F800000u ? 0x7E00u : 0x7C00u);
 	if (a >= 0x477FF000u)
@@ -341,19 +339,19 @@ float num_rms_scale(float sum_sq, int n, float eps) {
 }
 
 void dd_add(inout float hi, inout float lo, float bh, float bl) {
-	precise float s	  = hi + bh;
-	precise float bb  = s - hi;
-	precise float t1  = s - bb;
-	precise float t2  = hi - t1;
-	precise float t3  = bh - bb;
-	precise float e	  = t2 + t3;
-	precise float lb  = lo + bl;
-	precise float e2  = e + lb;
-	precise float h2  = s + e2;
-	precise float t4  = h2 - s;
-	precise float l2  = e2 - t4;
-	hi				  = h2;
-	lo				  = l2;
+	precise float s	 = hi + bh;
+	precise float bb = s - hi;
+	precise float t1 = s - bb;
+	precise float t2 = hi - t1;
+	precise float t3 = bh - bb;
+	precise float e	 = t2 + t3;
+	precise float lb = lo + bl;
+	precise float e2 = e + lb;
+	precise float h2 = s + e2;
+	precise float t4 = h2 - s;
+	precise float l2 = e2 - t4;
+	hi				 = h2;
+	lo				 = l2;
 }
 
 void dd_add_square(inout float hi, inout float lo, float v) {
@@ -386,8 +384,30 @@ void dd_mul(float ah, float al, float bh, float bl, out float ph, out float pl) 
 	pl				 = l;
 }
 
-const float GLIBC_TAB_H[32] = float[32](uintBitsToFloat(0x3F800000u), uintBitsToFloat(0x3F82CD87u), uintBitsToFloat(0x3F85AAC3u), uintBitsToFloat(0x3F88980Fu), uintBitsToFloat(0x3F8B95C2u), uintBitsToFloat(0x3F8EA43Au), uintBitsToFloat(0x3F91C3D3u), uintBitsToFloat(0x3F94F4F0u), uintBitsToFloat(0x3F9837F0u), uintBitsToFloat(0x3F9B8D3Au), uintBitsToFloat(0x3F9EF532u), uintBitsToFloat(0x3FA27043u), uintBitsToFloat(0x3FA5FED7u), uintBitsToFloat(0x3FA9A15Bu), uintBitsToFloat(0x3FAD583Fu), uintBitsToFloat(0x3FB123F6u), uintBitsToFloat(0x3FB504F3u), uintBitsToFloat(0x3FB8FBAFu), uintBitsToFloat(0x3FBD08A4u), uintBitsToFloat(0x3FC12C4Du), uintBitsToFloat(0x3FC5672Au), uintBitsToFloat(0x3FC9B9BEu), uintBitsToFloat(0x3FCE248Cu), uintBitsToFloat(0x3FD2A81Eu), uintBitsToFloat(0x3FD744FDu), uintBitsToFloat(0x3FDBFBB8u), uintBitsToFloat(0x3FE0CCDFu), uintBitsToFloat(0x3FE5B907u), uintBitsToFloat(0x3FEAC0C7u), uintBitsToFloat(0x3FEFE4BAu), uintBitsToFloat(0x3FF5257Du), uintBitsToFloat(0x3FFA83B3u));
-const float GLIBC_TAB_L[32] = float[32](uintBitsToFloat(0x00000000u), uintBitsToFloat(0xB34EA7A9u), uintBitsToFloat(0x334F9891u), uintBitsToFloat(0xB37EDA4Bu), uintBitsToFloat(0xB260ABA1u), uintBitsToFloat(0xB3697465u), uintBitsToFloat(0x33675624u), uintBitsToFloat(0xB32E0212u), uintBitsToFloat(0x33231B71u), uintBitsToFloat(0xB30C5563u), uintBitsToFloat(0x33412342u), uintBitsToFloat(0x30C3125Au), uintBitsToFloat(0xB32C9D5Eu), uintBitsToFloat(0xB3162B08u), uintBitsToFloat(0xB22DEAF6u), uintBitsToFloat(0xB37C5AA8u), uintBitsToFloat(0x32CFE77Au), uintBitsToFloat(0x330EC5F7u), uintBitsToFloat(0xB3414FE8u), uintBitsToFloat(0xB2D6663Eu), uintBitsToFloat(0x320AA837u), uintBitsToFloat(0xB37323A2u), uintBitsToFloat(0x3228FC24u), uintBitsToFloat(0xB35C1DAAu), uintBitsToFloat(0xB2D4A58Au), uintBitsToFloat(0xB3504A1Cu), uintBitsToFloat(0xB21EAB59u), uintBitsToFloat(0xB2441BE6u), uintBitsToFloat(0xB24116DEu), uintBitsToFloat(0xB348464Au), uintBitsToFloat(0x32292436u), uintBitsToFloat(0xB2923758u));
+const float GLIBC_TAB_H[32] = float[32](
+	uintBitsToFloat(0x3F800000u), uintBitsToFloat(0x3F82CD87u), uintBitsToFloat(0x3F85AAC3u),
+	uintBitsToFloat(0x3F88980Fu), uintBitsToFloat(0x3F8B95C2u), uintBitsToFloat(0x3F8EA43Au),
+	uintBitsToFloat(0x3F91C3D3u), uintBitsToFloat(0x3F94F4F0u), uintBitsToFloat(0x3F9837F0u),
+	uintBitsToFloat(0x3F9B8D3Au), uintBitsToFloat(0x3F9EF532u), uintBitsToFloat(0x3FA27043u),
+	uintBitsToFloat(0x3FA5FED7u), uintBitsToFloat(0x3FA9A15Bu), uintBitsToFloat(0x3FAD583Fu),
+	uintBitsToFloat(0x3FB123F6u), uintBitsToFloat(0x3FB504F3u), uintBitsToFloat(0x3FB8FBAFu),
+	uintBitsToFloat(0x3FBD08A4u), uintBitsToFloat(0x3FC12C4Du), uintBitsToFloat(0x3FC5672Au),
+	uintBitsToFloat(0x3FC9B9BEu), uintBitsToFloat(0x3FCE248Cu), uintBitsToFloat(0x3FD2A81Eu),
+	uintBitsToFloat(0x3FD744FDu), uintBitsToFloat(0x3FDBFBB8u), uintBitsToFloat(0x3FE0CCDFu),
+	uintBitsToFloat(0x3FE5B907u), uintBitsToFloat(0x3FEAC0C7u), uintBitsToFloat(0x3FEFE4BAu),
+	uintBitsToFloat(0x3FF5257Du), uintBitsToFloat(0x3FFA83B3u));
+const float GLIBC_TAB_L[32] = float[32](
+	uintBitsToFloat(0x00000000u), uintBitsToFloat(0xB34EA7A9u), uintBitsToFloat(0x334F9891u),
+	uintBitsToFloat(0xB37EDA4Bu), uintBitsToFloat(0xB260ABA1u), uintBitsToFloat(0xB3697465u),
+	uintBitsToFloat(0x33675624u), uintBitsToFloat(0xB32E0212u), uintBitsToFloat(0x33231B71u),
+	uintBitsToFloat(0xB30C5563u), uintBitsToFloat(0x33412342u), uintBitsToFloat(0x30C3125Au),
+	uintBitsToFloat(0xB32C9D5Eu), uintBitsToFloat(0xB3162B08u), uintBitsToFloat(0xB22DEAF6u),
+	uintBitsToFloat(0xB37C5AA8u), uintBitsToFloat(0x32CFE77Au), uintBitsToFloat(0x330EC5F7u),
+	uintBitsToFloat(0xB3414FE8u), uintBitsToFloat(0xB2D6663Eu), uintBitsToFloat(0x320AA837u),
+	uintBitsToFloat(0xB37323A2u), uintBitsToFloat(0x3228FC24u), uintBitsToFloat(0xB35C1DAAu),
+	uintBitsToFloat(0xB2D4A58Au), uintBitsToFloat(0xB3504A1Cu), uintBitsToFloat(0xB21EAB59u),
+	uintBitsToFloat(0xB2441BE6u), uintBitsToFloat(0xB24116DEu), uintBitsToFloat(0xB348464Au),
+	uintBitsToFloat(0x32292436u), uintBitsToFloat(0xB2923758u));
 
 float num_expf_libm(float x) {
 	if (x != x)
@@ -401,10 +421,10 @@ float num_expf_libm(float x) {
 	precise float x3 = x * uintBitsToFloat(0xA8800000u);
 	dd_add(zh, zl, x3, 0.0);
 	precise float k = roundEven(zh);
-	float rh, rl;
+	float		  rh, rl;
 	dd_two_sum(zh - k, zl, rh, rl);
 	precise float adj = roundEven(rh);
-	k = k + adj;
+	k				  = k + adj;
 	dd_two_sum(rh - adj, rl, rh, rl);
 	float c0h = uintBitsToFloat(0x35E357C2u), c0l = uintBitsToFloat(0x29391239u);
 	float c1h = uintBitsToFloat(0x3975FE73u), c1l = uintBitsToFloat(0xACF053E1u);
@@ -424,12 +444,12 @@ float num_expf_libm(float x) {
 	float res;
 	if (qi >= 127) {
 		precise float a = yh * 2.0;
-		res = a * uintBitsToFloat(uint(qi + 126) << 23u);
+		res				= a * uintBitsToFloat(uint(qi + 126) << 23u);
 	} else if (qi >= -125) {
 		res = yh * uintBitsToFloat(uint(qi + 127) << 23u);
 	} else {
 		precise float a = yh * uintBitsToFloat(uint(qi + 127 + 24) << 23u);
-		res = a * uintBitsToFloat(uint(127 - 24) << 23u);
+		res				= a * uintBitsToFloat(uint(127 - 24) << 23u);
 	}
 	return res;
 }
@@ -656,7 +676,6 @@ int round_away(float f) {
 	return (f < 0.0) ? -int(r) : int(r);
 }
 
-
 void dd_div(float ah, float al, float bh, float bl, out float qh, out float ql) {
 	float q1 = div_exact(ah, bh);
 	float ph, pl;
@@ -683,7 +702,7 @@ void dd_expm1_pos(float y, out float rh_out, out float rl_out) {
 		rh = y;
 		rl = 0.0;
 	} else {
-		n = roundEven(y * 1.44269504088896341);
+		n		 = roundEven(y * 1.44269504088896341);
 		float p1 = n * uintBitsToFloat(0x3F316000u);
 		dd_two_sum(y, -p1, rh, rl);
 		float p2 = n * uintBitsToFloat(0x3990A000u);
@@ -736,9 +755,9 @@ void dd_expm1_pos(float y, out float rh_out, out float rl_out) {
 }
 
 float num_tanh_cr(float x) {
-	uint  ux  = floatBitsToUint(x);
-	uint  ax  = ux & 0x7FFFFFFFu;
-	bool  neg = (ux & 0x80000000u) != 0u;
+	uint ux	 = floatBitsToUint(x);
+	uint ax	 = ux & 0x7FFFFFFFu;
+	bool neg = (ux & 0x80000000u) != 0u;
 	if (ax > 0x7F800000u)
 		return x;
 	if (ax >= 0x41102CB3u)
@@ -759,14 +778,13 @@ float num_tanh(float x) {
 	return num_tanh_cr(x);
 }
 
-
 float num_log1p_cr(float x) {
 	if (!(x >= 0.0) || x > 1.0e9)
 		return num_log1p(x);
 	if (x == 0.0)
 		return x;
 	if (x < 0.125) {
-		float w = -x;
+		float w	 = -x;
 		float ah = uintBitsToFloat(0x3D70F0F1u);
 		float al = uintBitsToFloat(0xAF70F0F1u);
 		dd_mul(ah, al, w, 0.0, ah, al);

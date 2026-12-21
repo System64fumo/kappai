@@ -35,21 +35,21 @@ void main(void) {
 	for (int k = 0; k < hist; k++)
 		st[k] = u_reset != 0 ? 0.0 : conv_state[c * hist + k];
 	for (int t = 0; t < u_tokens; t++) {
-		float m	  = mixed[t * u_conv_dim + c];
+		float		  m = mixed[t * u_conv_dim + c];
 		precise float sum;
 		if (hist == 3) {
-			precise float p0 = st[0] * conv_w[wbase];
-			precise float p1 = st[1] * conv_w[wbase + 1];
-			precise float p2 = st[2] * conv_w[wbase + 2];
-			precise float p3 = m * conv_w[wbase + 3];
-			precise float s01 = p0 + p1;
+			precise float p0   = st[0] * conv_w[wbase];
+			precise float p1   = st[1] * conv_w[wbase + 1];
+			precise float p2   = st[2] * conv_w[wbase + 2];
+			precise float p3   = m * conv_w[wbase + 3];
+			precise float s01  = p0 + p1;
 			precise float s012 = s01 + p2;
-			sum = s012 + p3;
+			sum				   = s012 + p3;
 		} else {
 			sum = m * conv_w[wbase + hist];
 			for (int k = 0; k < hist; k++) {
 				precise float pk = st[k] * conv_w[wbase + k];
-				sum = sum + pk;
+				sum				 = sum + pk;
 			}
 		}
 		for (int k = 0; k < hist; k++)

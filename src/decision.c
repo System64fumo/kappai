@@ -429,7 +429,7 @@ static void escape_marks_values(jinja_value *v) {
 static status_code decision_encode(tokenizer *tok, const char *text, profile *prof,
 								   int32_t **out_ids, int *out_n) {
 	size_t	 cap = strlen(text) + 1;
-	int32_t *ids = xmalloc(cap * sizeof(int32_t));
+	int32_t *ids = xnew(int32_t, cap);
 	int		 n	 = tokenizer_encode_with_specials(tok, text, 0, ids, (int)cap, prof);
 	if (n < 0) {
 		xfree(ids);
@@ -453,8 +453,8 @@ static status_code decision_assemble(tokenizer *tok, char *prompt, const decisio
 	}
 	decision_piece *pieces	 = xmalloc(max_pieces * sizeof(*pieces));
 	int				n_pieces = 0;
-	int32_t		   *ids		 = xmalloc((size_t)total * sizeof(int32_t));
-	int32_t		   *span	 = xmalloc((strlen(prompt) + 1) * sizeof(int32_t));
+	int32_t		   *ids		 = xnew(int32_t, (size_t)total);
+	int32_t		   *span	 = xnew(int32_t, (strlen(prompt) + 1));
 	str_builder		key		 = {0};
 	int				n_prefix = 0, n_state = 0, n_tail = 0;
 	bool			has_state = false;
@@ -544,7 +544,7 @@ static status_code decision_assemble(tokenizer *tok, char *prompt, const decisio
 			xfree(cache->ids);
 			cache->n_prefix = n_prefix;
 			cache->n		= n_prefix + n_state;
-			cache->ids		= xmalloc((size_t)cache->n * sizeof(int32_t));
+			cache->ids		= xnew(int32_t, (size_t)cache->n);
 			memcpy(cache->ids, *out_ids, (size_t)cache->n * sizeof(int32_t));
 			cache->text	 = key.p ? key.p : xstrdup("");
 			key.p		 = NULL;
@@ -710,7 +710,7 @@ static void label_scores_from_logits(const decision_label *labels, int n_options
 status_code decision_forward_prefill(const decision_model *dm, context *c, const int32_t *ids,
 									 int n, const decision_question *q,
 									 const decision_label *labels, float *scores, int *n_tokens) {
-	(void)dm;
+	UNUSED(dm);
 	if (!labels)
 		return ERR_INVALID_ARG;
 	if (c->session_poisoned || (c->m.arch_info && c->m.arch_info->is_hybrid_recurrent))
@@ -730,7 +730,7 @@ status_code decision_forward_prefill(const decision_model *dm, context *c, const
 status_code decision_forward_masked(const decision_model *dm, context *c, const int32_t *ids, int n,
 									const decision_question *q, const decision_label *labels,
 									float *scores, int *n_tokens) {
-	(void)labels;
+	UNUSED(labels);
 	int32_t		marker = tokenizer_find_token(&c->tok, dm->ops->score_mark);
 	status_code st	   = ERR_FORMAT;
 	if (marker >= 0) {
@@ -802,11 +802,11 @@ static status_code decision_snapshot_capture(const context *c, decision_state_sn
 	if (!decision_hybrid_host_backed(c))
 		return ERR_UNSUPPORTED;
 	if (h->conv_total > 0) {
-		snap->conv = xmalloc(h->conv_total * sizeof(float));
+		snap->conv = xnew(float, h->conv_total);
 		memcpy(snap->conv, h->conv_state, h->conv_total * sizeof(float));
 	}
 	if (h->recurrent_total > 0) {
-		snap->recurrent = xmalloc(h->recurrent_total * sizeof(float));
+		snap->recurrent = xnew(float, h->recurrent_total);
 		memcpy(snap->recurrent, h->recurrent_state, h->recurrent_total * sizeof(float));
 	}
 	return OK;

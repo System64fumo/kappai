@@ -105,7 +105,7 @@ void main(void) {
 		precise float t = xv[j] * id;
 		int			  v = int(roundEven(t));
 		v				= v > 127 ? 127 : (v < -127 ? -127 : v);
-		qv[j] = v;
+		qv[j]			= v;
 		qsum += v;
 	}
 	uint base = uint(row * u_row_words + bi * 44);

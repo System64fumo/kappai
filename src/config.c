@@ -61,7 +61,7 @@ config config_defaults(void) {
 	c.mtp_min_prob		 = 0.0f;
 	c.tpool_spin_us		 = 20;
 	c.tpool_done_spin_us = 20;
-	c.server_slots		 = 4;
+	c.server_slots		 = CONFIG_DEFAULT_SERVER_SLOTS;
 
 	return c;
 }
@@ -178,10 +178,10 @@ void cli_args_defaults(cli_args *a) {
 	memset(a, 0, sizeof(*a));
 
 	a->n_predict	  = -1;
-	a->temperature	  = 0.80f;
-	a->top_k		  = 40;
-	a->top_p		  = 0.90f;
-	a->min_p		  = 0.10f;
+	a->temperature	  = CONFIG_DEFAULT_TEMPERATURE;
+	a->top_k		  = CONFIG_DEFAULT_TOP_K;
+	a->top_p		  = CONFIG_DEFAULT_TOP_P;
+	a->min_p		  = CONFIG_DEFAULT_MIN_P;
 	a->repeat_penalty = 1.0f;
 	a->repeat_last_n  = 64;
 	a->output_stream  = true;
@@ -189,7 +189,7 @@ void cli_args_defaults(cli_args *a) {
 	a->warmup		= true;
 	a->server_host	= "127.0.0.1";
 	a->server_port	= 8080;
-	a->server_slots = 4;
+	a->server_slots = CONFIG_DEFAULT_SERVER_SLOTS;
 }
 
 int parse_bool_token(const char *s) {

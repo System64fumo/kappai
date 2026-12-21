@@ -11,6 +11,7 @@
 #include "recipe.h"
 #include "threadpool.h"
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -22,6 +23,1453 @@
 #include <sys/mman.h>
 
 #define MODEL_READAHEAD_LAYERS 2
+
+typedef enum {
+	LAYER_LOAD_REQUIRED,
+	LAYER_LOAD_OPTIONAL,
+	LAYER_LOAD_ATTN_V,
+} layer_load_mode;
+
+typedef enum {
+	LAYER_UPLOAD_F32,
+	LAYER_UPLOAD_TYPED,
+	LAYER_UPLOAD_REPACK,
+} layer_upload_kind;
+
+typedef enum {
+	LAYER_BE_LAYER,
+	LAYER_BE_HOST,
+	LAYER_BE_HC,
+	LAYER_BE_KDA,
+	LAYER_BE_MLA,
+	LAYER_BE_PLE,
+	LAYER_BE_QWEN4_HOST,
+} layer_upload_backend;
+
+enum {
+	LAYER_VD_NONE = 0,
+	LAYER_VD_REQUIRED,
+	LAYER_VD_IF_PRESENT,
+	LAYER_VD_PRESENT_ONLY,
+};
+
+enum {
+	LAYER_VF_NONE = 0,
+	LAYER_VF_REQUIRED,
+	LAYER_VF_IF_PRESENT,
+};
+
+enum {
+	LAYER_SPEC_SKIP_IF_QKV_FUSED	 = 1u << 0,
+	LAYER_SPEC_SKIP_IF_GATE_UP_FUSED = 1u << 1,
+	LAYER_SPEC_SKIP_IF_SHEXP_FUSED	 = 1u << 2,
+	LAYER_SPEC_UPLOAD_OWN_V			 = 1u << 3,
+	LAYER_SPEC_UPLOAD_IF_LOADED		 = 1u << 4,
+	LAYER_SPEC_LOAD_F32				 = 1u << 5,
+};
+
+typedef struct layer_tensor_spec {
+	weight_idx	widx;
+	uint16_t	offset;
+	uint8_t		ndims;
+	uint8_t		wclass;
+	uint8_t		load_mode;
+	uint8_t		upload_kind;
+	uint8_t		upload_be;
+	uint8_t		validate_dims;
+	uint8_t		validate_f32;
+	uint8_t		flags;
+	const char *fmt;
+	const char *alt_fmt;
+	const char *alt_fmt2;
+	uint64_t (*d0)(const model *m, int i);
+	uint64_t (*d1)(const model *m, int i);
+	bool (*applies)(const model *m, int i);
+	bool (*validate_applies)(const model *m, int i);
+} layer_tensor_spec;
+
+static bool layer_is_rec(const model *m, int i) {
+	return m->arch_info->is_hybrid_recurrent && m->layers && i >= 0 && i < m->n_layers &&
+		   m->layers[i].is_recurrent;
+}
+
+static bool pred_attn_dense(const model *m, int i) {
+	return !layer_is_rec(m, i) && !m->arch_info->is_mla;
+}
+
+static bool pred_attn_dense_k(const model *m, int i) {
+	return pred_attn_dense(m, i) && model_layer_has_kv(m, i);
+}
+
+static bool pred_attn_v_validate(const model *m, int i) {
+	return pred_attn_dense(m, i) && model_layer_has_kv(m, i) && model_layer_has_own_v(m, i);
+}
+
+static bool pred_mla(const model *m, int i) {
+	return m->arch_info->is_mla && !layer_is_rec(m, i);
+}
+
+static bool pred_mla_kda(const model *m, int i) {
+	return pred_mla(m, i) && m->arch_info->is_kda;
+}
+
+static bool pred_mla_non_kda(const model *m, int i) {
+	return pred_mla(m, i) && !m->arch_info->is_kda;
+}
+
+static bool pred_kda_rec(const model *m, int i) {
+	return m->arch_info->is_kda && layer_is_rec(m, i);
+}
+
+static bool pred_qwen4_rec(const model *m, int i) {
+	return m->arch_info->uses_gdn_sigmoid_gate && layer_is_rec(m, i);
+}
+
+static bool pred_hybrid_shortconv(const model *m, int i) {
+	return layer_is_rec(m, i) && m->arch_info->hybrid_shortconv;
+}
+
+static bool pred_hybrid_gdn(const model *m, int i) {
+	return layer_is_rec(m, i) && !m->arch_info->hybrid_shortconv && !m->arch_info->is_kda &&
+		   !m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_not_qwen4(const model *m, int i) {
+	(void)i;
+	return !m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_ffn_norm(const model *m, int i) {
+	(void)i;
+	return !m->arch_info->uses_gdn_sigmoid_gate && !m->arch_info->uses_post_attn_norm_for_ffn;
+}
+
+static bool pred_attn_post_norm(const model *m, int i) {
+	(void)i;
+	return m->arch_info->has_attn_post_norm;
+}
+
+static bool pred_ffn_post_norm(const model *m, int i) {
+	(void)i;
+	return m->arch_info->has_ffn_post_norm;
+}
+
+static bool pred_qk_norm(const model *m, int i) {
+	return m->arch_info->has_qk_norm && !layer_is_rec(m, i);
+}
+
+static bool pred_qk_norm_validate(const model *m, int i) {
+	return pred_qk_norm(m, i) && !m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_qk_norm_k_validate(const model *m, int i) {
+	return pred_qk_norm_validate(m, i) && model_layer_has_kv(m, i);
+}
+
+static bool pred_qk_norm_k(const model *m, int i) {
+	return pred_qk_norm(m, i) && model_layer_has_kv(m, i);
+}
+
+static bool pred_ple(const model *m, int i) {
+	(void)i;
+	return m->has_per_layer_embeddings;
+}
+
+static bool pred_ple_post_norm_validate(const model *m, int i) {
+	(void)i;
+	return m->has_per_layer_embeddings && m->arch_info->has_post_norm_ple;
+}
+
+static bool pred_layer_out_scale(const model *m, int i) {
+	(void)i;
+	return m->arch_info->has_layer_output_scale;
+}
+
+static bool pred_qwen4_hc(const model *m, int i) {
+	(void)i;
+	return m->arch_info->has_hyper_connections && m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_hc(const model *m, int i) {
+	(void)i;
+	return m->arch_info->has_hyper_connections && !m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_ngram_layer(const model *m, int i) {
+	return m->ngram.n_layers == 1 && m->ngram.layers && m->ngram.layers[0] == i;
+}
+
+static bool pred_qwen4_full(const model *m, int i) {
+	return m->arch_info->uses_gdn_sigmoid_gate && !layer_is_rec(m, i);
+}
+
+static bool pred_moe_layer(const model *m, int i) {
+	return model_layer_is_moe(m, i);
+}
+
+static bool pred_qwen4_moe(const model *m, int i) {
+	return m->arch_info->uses_gdn_sigmoid_gate && pred_moe_layer(m, i);
+}
+
+static bool pred_moe_layer_non_qwen4(const model *m, int i) {
+	return pred_moe_layer(m, i) && !m->arch_info->uses_gdn_sigmoid_gate;
+}
+
+static bool pred_moe_shared(const model *m, int i) {
+	return pred_moe_layer(m, i) && m->moe.n_shared_experts > 0;
+}
+
+static bool pred_moe_shared_validate(const model *m, int i) {
+	return pred_moe_layer_non_qwen4(m, i) && m->moe.n_shared_experts > 0;
+}
+
+static bool pred_moe_softmax_router(const model *m, int i) {
+	return pred_moe_layer(m, i) && !m->arch_info->uses_gdn_sigmoid_gate &&
+		   m->arch_info->uses_moe_softmax_router;
+}
+
+static bool pred_moe_ffn_norms(const model *m, int i) {
+	return pred_moe_layer(m, i) && m->arch_info->uses_moe_softmax_router;
+}
+
+static bool pred_moe_norms_validate(const model *m, int i) {
+	return pred_moe_layer_non_qwen4(m, i);
+}
+
+static bool pred_dense_ffn(const model *m, int i) {
+	return !m->arch_info->is_moe || !pred_moe_layer(m, i) ||
+		   m->arch_info->uses_moe_shared_dense_ffn;
+}
+
+static uint64_t d_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->dim;
+}
+
+static uint64_t d_one(const model *m, int i) {
+	(void)m;
+	(void)i;
+	return 1;
+}
+
+static uint64_t d_three(const model *m, int i) {
+	(void)m;
+	(void)i;
+	return 3;
+}
+
+static uint64_t d_head_dim(const model *m, int i) {
+	return (uint64_t)model_layer_head_dim(m, i);
+}
+
+static uint64_t d_q_out(const model *m, int i) {
+	return (uint64_t)m->n_heads * (uint64_t)model_layer_head_dim(m, i);
+}
+
+static uint64_t d_q_weight_out(const model *m, int i) {
+	uint64_t q = d_q_out(m, i);
+	return m->arch_info->has_attn_output_gate ? 2 * q : q;
+}
+
+static uint64_t d_kv_out(const model *m, int i) {
+	return (uint64_t)model_layer_kv_heads(m, i) * (uint64_t)model_layer_head_dim(m, i);
+}
+
+static uint64_t d_intermediate(const model *m, int i) {
+	return (uint64_t)model_layer_intermediate(m, i);
+}
+
+static uint64_t d_hc_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->kda.hc_count * (uint64_t)m->dim;
+}
+
+static uint64_t d_hc_low_rank(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->kda.hc_low_rank;
+}
+
+static uint64_t d_hc_down_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->kda.hc_low_rank + (uint64_t)m->kda.hc_count;
+}
+
+static uint64_t d_hc_mix(const model *m, int i) {
+	(void)i;
+	return (uint64_t)(2 + m->kda.hc_count) * (uint64_t)m->kda.hc_count;
+}
+
+static uint64_t d_hybrid_conv_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.conv_dim;
+}
+
+static uint64_t d_hybrid_value_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.value_dim;
+}
+
+static uint64_t d_hybrid_value_heads(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.n_value_heads;
+}
+
+static uint64_t d_hybrid_conv_kernel(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.conv_kernel;
+}
+
+static uint64_t d_hybrid_value_head_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.value_head_dim;
+}
+
+static uint64_t d_qwen4_qkv_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.conv_dim + (uint64_t)m->hybrid.value_dim;
+}
+
+static uint64_t d_kda_head_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->kda.head_dim;
+}
+
+static uint64_t d_kda_d_inner(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->hybrid.value_dim;
+}
+
+static uint64_t d_kda_heads(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->n_heads;
+}
+
+static uint64_t d_qwen4_beta_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)2 * (uint64_t)m->hybrid.n_value_heads;
+}
+
+static uint64_t d_mla_q_lora(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->mla.q_lora;
+}
+
+static uint64_t d_mla_kv_lora(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->mla.kv_lora;
+}
+
+static uint64_t d_mla_kv_a_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->mla.kv_lora + (uint64_t)m->mla.qk_rope;
+}
+
+static uint64_t d_mla_q_b_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->n_heads * (uint64_t)m->mla.qk_head;
+}
+
+static uint64_t d_mla_kb_rows(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->mla.qk_nope * (uint64_t)m->mla.kv_lora;
+}
+
+static uint64_t d_mla_vb_rows(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->mla.kv_lora * (uint64_t)m->mla.v_head;
+}
+
+static uint64_t d_mla_heads(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->n_heads;
+}
+
+static uint64_t d_mla_wo_rows(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->n_heads * (uint64_t)m->mla.v_head;
+}
+
+static uint64_t d_moe_experts(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->moe.n_experts;
+}
+
+static uint64_t d_moe_sh_inter(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->moe.moe_intermediate * (uint64_t)m->moe.n_shared_experts;
+}
+
+static uint64_t d_ple_embd(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->layer_dims.n_embd_per_layer;
+}
+
+static uint64_t d_ngram_conv_kernel(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->ngram.conv_kernel;
+}
+
+static uint64_t d_qsa_q_cols(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->qsa.n_heads * (uint64_t)m->qsa.head_dim;
+}
+
+static uint64_t d_qsa_head_dim(const model *m, int i) {
+	(void)i;
+	return (uint64_t)m->qsa.head_dim;
+}
+
+#define SPEC_UPLOAD(kind, be) .upload_kind = LAYER_UPLOAD_##kind, .upload_be = LAYER_BE_##be
+
+static const layer_tensor_spec layer_specs[] = {
+	{.widx		= WIDX_ATTN_NORM,
+	 .offset	= offsetof(layer_weights, attn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.attn_norm.weight",
+	 .d0			= d_dim,
+	 .applies		= pred_not_qwen4},
+	{.widx		= WIDX_WQ,
+	 .offset	= offsetof(layer_weights, wq),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .flags			= LAYER_SPEC_SKIP_IF_QKV_FUSED,
+	 .fmt			= "blk.%d.attn_q.weight",
+	 .d0			= d_dim,
+	 .d1			= d_q_weight_out,
+	 .applies		= pred_attn_dense},
+	{.widx		= WIDX_WK,
+	 .offset	= offsetof(layer_weights, wk),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .flags			= LAYER_SPEC_SKIP_IF_QKV_FUSED,
+	 .fmt			= "blk.%d.attn_k.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kv_out,
+	 .applies		= pred_attn_dense_k},
+	{.widx		= WIDX_WV,
+	 .offset	= offsetof(layer_weights, wv),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_ATTN_V,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .flags			   = LAYER_SPEC_SKIP_IF_QKV_FUSED | LAYER_SPEC_UPLOAD_OWN_V,
+	 .fmt			   = "blk.%d.attn_v.weight",
+	 .d0			   = d_dim,
+	 .d1			   = d_kv_out,
+	 .applies		   = pred_attn_dense,
+	 .validate_applies = pred_attn_v_validate},
+	{.widx		= WIDX_WO,
+	 .offset	= offsetof(layer_weights, wo),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_output.weight",
+	 .d0			= d_q_out,
+	 .d1			= d_dim,
+	 .applies		= pred_attn_dense},
+
+	{.widx		= WIDX_WQ,
+	 .offset	= offsetof(layer_weights, wq),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_q.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_WK,
+	 .offset	= offsetof(layer_weights, wk),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_k.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_WV,
+	 .offset	= offsetof(layer_weights, wv),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_v.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_WO,
+	 .offset	= offsetof(layer_weights, wo),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_output.weight",
+	 .d0			= d_kda_d_inner,
+	 .d1			= d_dim,
+	 .applies		= pred_kda_rec},
+
+	{.widx		= WIDX_ATTN_QKV,
+	 .offset	= offsetof(layer_weights, attn_qkv_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.shortconv.in_proj.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hybrid_conv_dim,
+	 .applies		= pred_hybrid_shortconv},
+	{.widx		= WIDX_SSM_OUT,
+	 .offset	= offsetof(layer_weights, ssm_out_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.shortconv.out_proj.weight",
+	 .d0			= d_hybrid_value_dim,
+	 .d1			= d_dim,
+	 .applies		= pred_hybrid_shortconv},
+	{.widx		= WIDX_SSM_CONV1D,
+	 .offset	= offsetof(layer_weights, ssm_conv1d_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.shortconv.conv.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_dim,
+	 .applies		= pred_hybrid_shortconv},
+
+	{.widx		= WIDX_ATTN_QKV,
+	 .offset	= offsetof(layer_weights, attn_qkv_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_qkv.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hybrid_conv_dim,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_ATTN_GATE,
+	 .offset	= offsetof(layer_weights, attn_gate_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_gate.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hybrid_value_dim,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_CONV1D,
+	 .offset	= offsetof(layer_weights, ssm_conv1d_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_GATED_DELTA_NET,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_conv1d.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_hybrid_conv_dim,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_DT,
+	 .offset	= offsetof(layer_weights, ssm_dt_b),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_dt.bias",
+	 .d0			= d_hybrid_value_heads,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_A,
+	 .offset	= offsetof(layer_weights, ssm_a),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_a",
+	 .d0			= d_hybrid_value_heads,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_BETA,
+	 .offset	= offsetof(layer_weights, ssm_beta_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_beta.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hybrid_value_heads,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_ALPHA,
+	 .offset	= offsetof(layer_weights, ssm_alpha_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_alpha.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hybrid_value_heads,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_NORM,
+	 .offset	= offsetof(layer_weights, ssm_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_norm.weight",
+	 .d0			= d_hybrid_value_head_dim,
+	 .applies		= pred_hybrid_gdn},
+	{.widx		= WIDX_SSM_OUT,
+	 .offset	= offsetof(layer_weights, ssm_out_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_out.weight",
+	 .d0			= d_hybrid_value_dim,
+	 .d1			= d_dim,
+	 .applies		= pred_hybrid_gdn},
+
+	{.widx		= WIDX_ATTN_QKV,
+	 .offset	= offsetof(layer_weights, attn_qkv_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_qkv_gate.weight",
+	 .d0			= d_dim,
+	 .d1			= d_qwen4_qkv_cols,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_BETA,
+	 .offset	= offsetof(layer_weights, ssm_beta_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_beta_alpha.weight",
+	 .d0			= d_dim,
+	 .d1			= d_qwen4_beta_cols,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_CONV1D,
+	 .offset	= offsetof(layer_weights, ssm_conv1d_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_GATED_DELTA_NET,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_conv1d.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_hybrid_conv_dim,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_DT,
+	 .offset	= offsetof(layer_weights, ssm_dt_b),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_dt.bias",
+	 .d0			= d_hybrid_value_heads,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_A,
+	 .offset	= offsetof(layer_weights, ssm_a),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_a",
+	 .d0			= d_hybrid_value_heads,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_NORM,
+	 .offset	= offsetof(layer_weights, ssm_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_norm.weight",
+	 .d0			= d_hybrid_value_head_dim,
+	 .applies		= pred_qwen4_rec},
+	{.widx		= WIDX_SSM_OUT,
+	 .offset	= offsetof(layer_weights, ssm_out_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_NONE,
+	 .fmt			= "blk.%d.ssm_out.weight",
+	 .d0			= d_hybrid_value_dim,
+	 .d1			= d_dim,
+	 .applies		= pred_qwen4_rec},
+
+	{.widx		= WIDX_MLA_Q_A,
+	 .offset	= offsetof(layer_weights, q_a_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_q_a.weight",
+	 .d0			= d_dim,
+	 .d1			= d_mla_q_lora,
+	 .applies		= pred_mla},
+	{.widx		= WIDX_MLA_Q_B,
+	 .offset	= offsetof(layer_weights, q_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_q_b.weight",
+	 .d0			= d_mla_q_lora,
+	 .d1			= d_mla_q_b_cols,
+	 .applies		= pred_mla},
+	{.widx		= WIDX_MLA_Q_A_NORM,
+	 .offset	= offsetof(layer_weights, q_a_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.attn_q_a_norm.weight",
+	 .d0			= d_mla_q_lora,
+	 .applies		= pred_mla},
+	{.widx		= WIDX_MLA_KV_A,
+	 .offset	= offsetof(layer_weights, kv_a_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_kv_a_mqa.weight",
+	 .d0			= d_dim,
+	 .d1			= d_mla_kv_a_cols,
+	 .applies		= pred_mla},
+	{.widx		= WIDX_MLA_KV_A_NORM,
+	 .offset	= offsetof(layer_weights, kv_a_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.attn_kv_a_norm.weight",
+	 .alt_fmt		= "blk.%d.attn_kv_a_lora_norm.weight",
+	 .d0			= d_mla_kv_lora,
+	 .applies		= pred_mla},
+	{.widx		= WIDX_MLA_K_B,
+	 .offset	= offsetof(layer_weights, k_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_k_b.weight",
+	 .d0			= d_mla_kb_rows,
+	 .d1			= d_mla_heads,
+	 .applies		= pred_mla_non_kda},
+	{.widx		= WIDX_MLA_V_B,
+	 .offset	= offsetof(layer_weights, v_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_v_b.weight",
+	 .d0			= d_mla_vb_rows,
+	 .d1			= d_mla_heads,
+	 .applies		= pred_mla_non_kda},
+	{.widx		= WIDX_MLA_K_B,
+	 .offset	= offsetof(layer_weights, k_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_k_b.weight",
+	 .d0			= d_mla_kb_rows,
+	 .d1			= d_mla_heads,
+	 .applies		= pred_mla_kda},
+	{.widx		= WIDX_MLA_V_B,
+	 .offset	= offsetof(layer_weights, v_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_v_b.weight",
+	 .d0			= d_mla_vb_rows,
+	 .d1			= d_mla_heads,
+	 .applies		= pred_mla_kda},
+	{.widx		= WIDX_WO,
+	 .offset	= offsetof(layer_weights, wo),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, MLA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.attn_output.weight",
+	 .d0			= d_mla_wo_rows,
+	 .d1			= d_dim,
+	 .applies		= pred_mla},
+
+	{.widx		= WIDX_SSM_F_A,
+	 .offset	= offsetof(layer_weights, kda_f_a_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_f_a.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_head_dim,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_F_B,
+	 .offset	= offsetof(layer_weights, kda_f_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_f_b.weight",
+	 .d0			= d_kda_head_dim,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_G_A,
+	 .offset	= offsetof(layer_weights, kda_g_a_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_g_a.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_head_dim,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_G_B,
+	 .offset	= offsetof(layer_weights, kda_g_b_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_g_b.weight",
+	 .d0			= d_kda_head_dim,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_BETA,
+	 .offset	= offsetof(layer_weights, ssm_beta_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ssm_beta.weight",
+	 .d0			= d_dim,
+	 .d1			= d_kda_heads,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_A,
+	 .offset	= offsetof(layer_weights, ssm_a),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_a",
+	 .d0			= d_kda_heads,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_DT,
+	 .offset	= offsetof(layer_weights, ssm_dt_b),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_dt.bias",
+	 .d0			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_SSM_NORM,
+	 .offset	= offsetof(layer_weights, ssm_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_norm.weight",
+	 .d0			= d_kda_head_dim,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, kda_conv_q_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_PRESENT_ONLY,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_conv1d_q.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, kda_conv_k_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_PRESENT_ONLY,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_conv1d_k.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, kda_conv_v_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, KDA),
+	 .validate_dims = LAYER_VD_PRESENT_ONLY,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ssm_conv1d_v.weight",
+	 .d0			= d_hybrid_conv_kernel,
+	 .d1			= d_kda_d_inner,
+	 .applies		= pred_kda_rec},
+
+	{.widx		= WIDX_FFN_NORM,
+	 .offset	= offsetof(layer_weights, ffn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.ffn_norm.weight",
+	 .d0			= d_dim,
+	 .applies		= pred_ffn_norm},
+	{.widx		= WIDX_POST_ATTN_NORM,
+	 .offset	= offsetof(layer_weights, post_attn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.post_attention_norm.weight",
+	 .d0			= d_dim,
+	 .applies		= pred_attn_post_norm},
+	{.widx		= WIDX_POST_FFN_NORM,
+	 .offset	= offsetof(layer_weights, post_ffn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.post_ffw_norm.weight",
+	 .d0			= d_dim,
+	 .applies		= pred_ffn_post_norm},
+	{.widx		= WIDX_ATTN_Q_NORM,
+	 .offset	= offsetof(layer_weights, attn_q_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .validate_f32	   = LAYER_VF_REQUIRED,
+	 .fmt			   = "blk.%d.attn_q_norm.weight",
+	 .d0			   = d_head_dim,
+	 .applies		   = pred_qk_norm,
+	 .validate_applies = pred_qk_norm_validate},
+	{.widx		= WIDX_ATTN_K_NORM,
+	 .offset	= offsetof(layer_weights, attn_k_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .validate_f32	   = LAYER_VF_REQUIRED,
+	 .fmt			   = "blk.%d.attn_k_norm.weight",
+	 .d0			   = d_head_dim,
+	 .applies		   = pred_qk_norm_k,
+	 .validate_applies = pred_qk_norm_k_validate},
+	{.widx		= WIDX_PLE_POST_NORM,
+	 .offset	= offsetof(layer_weights, ple_post_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .validate_f32	   = LAYER_VF_REQUIRED,
+	 .fmt			   = "blk.%d.post_norm.weight",
+	 .d0			   = d_dim,
+	 .applies		   = pred_ple,
+	 .validate_applies = pred_ple_post_norm_validate},
+	{.widx		= WIDX_PLE_INP_GATE,
+	 .offset	= offsetof(layer_weights, ple_inp_gate_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.inp_gate.weight",
+	 .d0			= d_dim,
+	 .d1			= d_ple_embd,
+	 .applies		= pred_ple},
+	{.widx		= WIDX_PLE_PROJ,
+	 .offset	= offsetof(layer_weights, ple_proj_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.proj.weight",
+	 .d0			= d_ple_embd,
+	 .d1			= d_dim,
+	 .applies		= pred_ple},
+	{.widx		= WIDX_LAYER_OUT_SCALE,
+	 .offset	= offsetof(layer_weights, layer_out_scale_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .flags			= LAYER_SPEC_LOAD_F32,
+	 .fmt			= "blk.%d.layer_output_scale.weight",
+	 .d0			= d_one,
+	 .applies		= pred_layer_out_scale},
+
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_attn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.hc_attn_norm.weight",
+	 .d0			= d_hc_dim,
+	 .applies		= pred_qwen4_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_attn_up_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HC),
+	 .fmt	  = "blk.%d.hc_attn_up.weight",
+	 .d0	  = d_hc_low_rank,
+	 .d1	  = d_hc_dim,
+	 .applies = pred_qwen4_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_attn_down_inject_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HC),
+	 .fmt	  = "blk.%d.hc_attn_down_inject.weight",
+	 .d0	  = d_hc_dim,
+	 .d1	  = d_hc_down_cols,
+	 .applies = pred_qwen4_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_ffn_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.hc_ffn_norm.weight",
+	 .d0			= d_hc_dim,
+	 .applies		= pred_qwen4_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_ffn_up_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HC),
+	 .fmt	  = "blk.%d.hc_ffn_up.weight",
+	 .d0	  = d_hc_low_rank,
+	 .d1	  = d_hc_dim,
+	 .applies = pred_qwen4_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_ffn_down_inject_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HC),
+	 .fmt	  = "blk.%d.hc_ffn_down_inject.weight",
+	 .d0	  = d_hc_dim,
+	 .d1	  = d_hc_down_cols,
+	 .applies = pred_qwen4_hc},
+
+	{.widx		= WIDX_HC_ATTN_FN,
+	 .offset	= offsetof(layer_weights, hc_attn_fn_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.hc_attn_fn.weight",
+	 .d0			= d_hc_dim,
+	 .d1			= d_hc_mix,
+	 .applies		= pred_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_attn_base_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.hc_attn_base.weight",
+	 .d0			= d_hc_mix,
+	 .applies		= pred_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_attn_scale_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.hc_attn_scale.weight",
+	 .d0			= d_three,
+	 .applies		= pred_hc},
+	{.widx		= WIDX_HC_FFN_FN,
+	 .offset	= offsetof(layer_weights, hc_ffn_fn_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.hc_ffn_fn.weight",
+	 .d0			= d_hc_dim,
+	 .d1			= d_hc_mix,
+	 .applies		= pred_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_ffn_base_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.hc_ffn_base.weight",
+	 .d0			= d_hc_mix,
+	 .applies		= pred_hc},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, hc_ffn_scale_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HC),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .validate_f32	= LAYER_VF_REQUIRED,
+	 .fmt			= "blk.%d.hc_ffn_scale.weight",
+	 .d0			= d_three,
+	 .applies		= pred_hc},
+
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_key_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, PLE),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ple_key.weight",
+	 .d0			= d_dim,
+	 .d1			= d_hc_dim,
+	 .applies		= pred_ngram_layer},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_value_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, PLE),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ple_value.weight",
+	 .d0			= d_dim,
+	 .d1			= d_dim,
+	 .applies		= pred_ngram_layer},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_norm_key_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, PLE),
+	 .fmt	  = "blk.%d.ple_norm_key.weight",
+	 .d0	  = d_hc_dim,
+	 .applies = pred_ngram_layer},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_norm_query_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, PLE),
+	 .fmt	  = "blk.%d.ple_norm_query.weight",
+	 .d0	  = d_hc_dim,
+	 .applies = pred_ngram_layer},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_norm_conv_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, PLE),
+	 .fmt	  = "blk.%d.ple_norm_conv.weight",
+	 .d0	  = d_hc_dim,
+	 .applies = pred_ngram_layer},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, ple_conv1d_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, PLE),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ple_conv1d.weight",
+	 .d0			= d_ngram_conv_kernel,
+	 .d1			= d_hc_dim,
+	 .applies		= pred_ngram_layer},
+
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, indexer_q_proj_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HOST),
+	 .fmt	  = "blk.%d.indexer.q_proj.weight",
+	 .d0	  = d_dim,
+	 .d1	  = d_qsa_q_cols,
+	 .applies = pred_qwen4_full},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, indexer_k_proj_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(TYPED, HOST),
+	 .fmt	  = "blk.%d.indexer.k_proj.weight",
+	 .d0	  = d_dim,
+	 .d1	  = d_qsa_head_dim,
+	 .applies = pred_qwen4_full},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, indexer_q_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HOST),
+	 .fmt	  = "blk.%d.indexer.q_norm.weight",
+	 .d0	  = d_qsa_head_dim,
+	 .applies = pred_qwen4_full},
+	{.widx		= WIDX_NONE,
+	 .offset	= offsetof(layer_weights, indexer_k_norm_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HOST),
+	 .fmt	  = "blk.%d.indexer.k_norm.weight",
+	 .d0	  = d_qsa_head_dim,
+	 .applies = pred_qwen4_full},
+
+	{.widx		= WIDX_FFN_GATE_INP,
+	 .offset	= offsetof(layer_weights, router_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .fmt			   = "blk.%d.ffn_gate_inp.weight",
+	 .d0			   = d_dim,
+	 .d1			   = d_moe_experts,
+	 .applies		   = pred_moe_layer,
+	 .validate_applies = pred_moe_layer_non_qwen4},
+	{.widx		= WIDX_EXP_PROBS_BIAS,
+	 .offset	= offsetof(layer_weights, router_bias),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_OPTIONAL,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_f32	   = LAYER_VF_IF_PRESENT,
+	 .flags			   = LAYER_SPEC_UPLOAD_IF_LOADED,
+	 .fmt			   = "blk.%d.exp_probs_b.bias",
+	 .alt_fmt		   = "blk.%d.exp_probs_bias.bias",
+	 .alt_fmt2		   = "blk.%d.ffn_gate_inp.bias",
+	 .applies		   = pred_moe_layer,
+	 .validate_applies = pred_moe_norms_validate},
+	{.widx		= WIDX_FFN_GATE_INP_S,
+	 .offset	= offsetof(layer_weights, router_scale_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(F32, HOST),
+	 .fmt	  = "blk.%d.ffn_gate_inp_shexp.weight",
+	 .d0	  = d_dim,
+	 .applies = pred_qwen4_moe},
+	{.widx		= WIDX_FFN_GATE_INP_S,
+	 .offset	= offsetof(layer_weights, router_scale_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_MISC,
+	 .load_mode = LAYER_LOAD_OPTIONAL,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_f32	   = LAYER_VF_IF_PRESENT,
+	 .flags			   = LAYER_SPEC_UPLOAD_IF_LOADED,
+	 .fmt			   = "blk.%d.ffn_gate_inp.scale",
+	 .d0			   = d_dim,
+	 .applies		   = pred_moe_softmax_router,
+	 .validate_applies = pred_moe_norms_validate},
+	{.widx		= WIDX_SHEXP_GATE,
+	 .offset	= offsetof(layer_weights, shexp_gate_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .flags			   = LAYER_SPEC_SKIP_IF_SHEXP_FUSED,
+	 .fmt			   = "blk.%d.ffn_gate_shexp.weight",
+	 .d0			   = d_dim,
+	 .d1			   = d_moe_sh_inter,
+	 .applies		   = pred_moe_shared,
+	 .validate_applies = pred_moe_shared_validate},
+	{.widx		= WIDX_SHEXP_UP,
+	 .offset	= offsetof(layer_weights, shexp_up_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .flags			   = LAYER_SPEC_SKIP_IF_SHEXP_FUSED,
+	 .fmt			   = "blk.%d.ffn_up_shexp.weight",
+	 .d0			   = d_dim,
+	 .d1			   = d_moe_sh_inter,
+	 .applies		   = pred_moe_shared,
+	 .validate_applies = pred_moe_shared_validate},
+	{.widx		= WIDX_SHEXP_DOWN,
+	 .offset	= offsetof(layer_weights, shexp_down_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims	   = LAYER_VD_REQUIRED,
+	 .fmt			   = "blk.%d.ffn_down_shexp.weight",
+	 .d0			   = d_moe_sh_inter,
+	 .d1			   = d_dim,
+	 .applies		   = pred_moe_shared,
+	 .validate_applies = pred_moe_shared_validate},
+	{.widx		= WIDX_GATE,
+	 .offset	= offsetof(layer_weights, gate_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .flags			= LAYER_SPEC_SKIP_IF_GATE_UP_FUSED,
+	 .fmt			= "blk.%d.ffn_gate.weight",
+	 .d0			= d_dim,
+	 .d1			= d_intermediate,
+	 .applies		= pred_dense_ffn},
+	{.widx		= WIDX_UP,
+	 .offset	= offsetof(layer_weights, up_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .flags			= LAYER_SPEC_SKIP_IF_GATE_UP_FUSED,
+	 .fmt			= "blk.%d.ffn_up.weight",
+	 .d0			= d_dim,
+	 .d1			= d_intermediate,
+	 .applies		= pred_dense_ffn},
+	{.widx		= WIDX_DOWN,
+	 .offset	= offsetof(layer_weights, down_w),
+	 .ndims		= 2,
+	 .wclass	= WCLASS_MATMUL,
+	 .load_mode = LAYER_LOAD_REQUIRED,
+	 SPEC_UPLOAD(REPACK, LAYER),
+	 .validate_dims = LAYER_VD_REQUIRED,
+	 .fmt			= "blk.%d.ffn_down.weight",
+	 .d0			= d_intermediate,
+	 .d1			= d_dim,
+	 .applies		= pred_dense_ffn},
+	{.widx		= WIDX_FFN_PRE_NORM_2,
+	 .offset	= offsetof(layer_weights, ffn_pre_norm_2_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_OPTIONAL,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_f32	   = LAYER_VF_IF_PRESENT,
+	 .flags			   = LAYER_SPEC_UPLOAD_IF_LOADED,
+	 .fmt			   = "blk.%d.pre_ffw_norm_2.weight",
+	 .alt_fmt		   = "blk.%d.ffn_pre_norm_2.weight",
+	 .d0			   = d_dim,
+	 .applies		   = pred_moe_ffn_norms,
+	 .validate_applies = pred_moe_norms_validate},
+	{.widx		= WIDX_FFN_POST_NORM_1,
+	 .offset	= offsetof(layer_weights, ffn_post_norm_1_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_OPTIONAL,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_f32	   = LAYER_VF_IF_PRESENT,
+	 .flags			   = LAYER_SPEC_UPLOAD_IF_LOADED,
+	 .fmt			   = "blk.%d.post_ffw_norm_1.weight",
+	 .alt_fmt		   = "blk.%d.ffn_post_norm_1.weight",
+	 .d0			   = d_dim,
+	 .applies		   = pred_moe_ffn_norms,
+	 .validate_applies = pred_moe_norms_validate},
+	{.widx		= WIDX_FFN_POST_NORM_2,
+	 .offset	= offsetof(layer_weights, ffn_post_norm_2_w),
+	 .ndims		= 1,
+	 .wclass	= WCLASS_NORM,
+	 .load_mode = LAYER_LOAD_OPTIONAL,
+	 SPEC_UPLOAD(F32, LAYER),
+	 .validate_f32	   = LAYER_VF_IF_PRESENT,
+	 .flags			   = LAYER_SPEC_UPLOAD_IF_LOADED,
+	 .fmt			   = "blk.%d.post_ffw_norm_2.weight",
+	 .alt_fmt		   = "blk.%d.ffn_post_norm_2.weight",
+	 .d0			   = d_dim,
+	 .applies		   = pred_moe_ffn_norms,
+	 .validate_applies = pred_moe_norms_validate},
+	{.widx = WIDX_GATE_UP, .offset = offsetof(layer_weights, gate_up_w), .fmt = NULL},
+	{.widx = WIDX_NONE, .offset = offsetof(layer_weights, qkv_w), .fmt = NULL},
+};
+
+#undef SPEC_UPLOAD
 
 struct model_tensor_binding {
 	struct model_tensor_binding *next;
@@ -113,21 +1561,100 @@ static status_code req_f32(const gguf_ctx *g, const char *prefix, const char *su
 	return s;
 }
 
-static const gguf_tensor *find_tensor_fmt(const gguf_ctx *g, char *tname, size_t tname_sz,
-										  const char *fmt, int i)
-	__attribute__((format(printf, 4, 0)));
+typedef enum {
+	META_I32,
+	META_F32,
+} meta_kind;
 
-static const gguf_tensor *find_tensor_fmt(const gguf_ctx *g, char *tname, size_t tname_sz,
-										  const char *fmt, int i) {
+typedef struct {
+	const char *key;
+	const char *alt_key;
+	uint16_t	offset;
+	meta_kind	kind;
+	uint8_t		required;
+	uint8_t		has_def;
+	double		def;
+	double		min;
+	double		max;
+} meta_field;
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	snprintf(tname, tname_sz, fmt, i);
-#pragma GCC diagnostic pop
-	const gguf_tensor *t = gguf_find_tensor(g, tname);
-	if (!t)
-		ERROR("model_load: missing required tensor '%s'", tname);
-	return t;
+static status_code meta_apply(model *m, const gguf_ctx *g, const char *prefix,
+							  const meta_field *fields, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		const meta_field *f		= &fields[i];
+		int32_t			  vi	= 0;
+		float			  vf	= 0;
+		bool			  found = false;
+		if (f->kind == META_I32) {
+			if (akey_i32(g, prefix, f->key, &vi) == OK ||
+				(f->alt_key && akey_i32(g, prefix, f->alt_key, &vi) == OK))
+				found = true;
+		} else {
+			if (akey_f32(g, prefix, f->key, &vf) == OK ||
+				(f->alt_key && akey_f32(g, prefix, f->alt_key, &vf) == OK))
+				found = true;
+		}
+		void *dst = (char *)m + f->offset;
+		if (!found) {
+			if (f->required) {
+				ERROR("model_load: missing required metadata key '%s.%s'", prefix, f->key);
+				return ERR_FORMAT;
+			}
+			if (f->has_def) {
+				if (f->kind == META_I32)
+					*(int32_t *)dst = (int32_t)f->def;
+				else
+					*(float *)dst = (float)f->def;
+			}
+			continue;
+		}
+		double v = f->kind == META_I32 ? (double)vi : (double)vf;
+		if (v < f->min || v > f->max) {
+			ERROR("model: invalid %s.%s=%g (expected %g..%g)", prefix, f->key, v, f->min, f->max);
+			return ERR_FORMAT;
+		}
+		if (f->kind == META_I32)
+			*(int32_t *)dst = vi;
+		else
+			*(float *)dst = vf;
+	}
+	return OK;
+}
+
+static status_code meta_dup_arr_i32(const gguf_ctx *g, const char *key, int expect_n, int32_t **out,
+									int *out_n) {
+	const int32_t *arr = NULL;
+	size_t		   n   = 0;
+	if (gguf_get_arr_i32(g, key, &arr, &n) != OK || n < (size_t)expect_n)
+		return ERR_NOT_FOUND;
+	*out = xnew(int32_t, (size_t)expect_n);
+	memcpy(*out, arr, (size_t)expect_n * sizeof(int32_t));
+	if (out_n)
+		*out_n = (int)n;
+	return OK;
+}
+
+static status_code meta_dup_arr_u64(const gguf_ctx *g, const char *key, int expect_n,
+									uint64_t **out, int *out_n) {
+	const uint64_t *arr = NULL;
+	size_t			n	= 0;
+	if (gguf_get_arr_u64(g, key, &arr, &n) != OK || n < (size_t)expect_n)
+		return ERR_NOT_FOUND;
+	*out = xnew(uint64_t, (size_t)expect_n);
+	memcpy(*out, arr, (size_t)expect_n * sizeof(uint64_t));
+	if (out_n)
+		*out_n = (int)n;
+	return OK;
+}
+
+static status_code meta_dup_arr_f32(const gguf_ctx *g, const char *key, int expect_n, float **out) {
+	const float *arr = NULL;
+	size_t		 n	 = 0;
+	if (gguf_get_arr_f32(g, key, &arr, &n) != OK || n < (size_t)expect_n)
+		return ERR_NOT_FOUND;
+	*out = xnew(float, (size_t)expect_n);
+	memcpy(*out, arr, (size_t)expect_n * sizeof(float));
+	return OK;
 }
 
 static int check_dims_1d(const gguf_ctx *g, const char *name, uint64_t d0) {
@@ -168,31 +1695,6 @@ static int require_dims_2d(const gguf_ctx *g, const char *name, uint64_t d0, uin
 	return 0;
 }
 
-static int require_layer_dims_1d(const gguf_ctx *g, char *tname, size_t tname_sz, const char *fmt,
-								 int i, uint64_t d0) __attribute__((format(printf, 4, 0)));
-
-static int require_layer_dims_1d(const gguf_ctx *g, char *tname, size_t tname_sz, const char *fmt,
-								 int i, uint64_t d0) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	snprintf(tname, tname_sz, fmt, i);
-#pragma GCC diagnostic pop
-	return require_dims_1d(g, tname, d0);
-}
-
-static int require_layer_dims_2d(const gguf_ctx *g, char *tname, size_t tname_sz, const char *fmt,
-								 int i, uint64_t d0, uint64_t d1)
-	__attribute__((format(printf, 4, 0)));
-
-static int require_layer_dims_2d(const gguf_ctx *g, char *tname, size_t tname_sz, const char *fmt,
-								 int i, uint64_t d0, uint64_t d1) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-	snprintf(tname, tname_sz, fmt, i);
-#pragma GCC diagnostic pop
-	return require_dims_2d(g, tname, d0, d1);
-}
-
 static int require_tensor_f32_if_present(const gguf_ctx *g, const char *name) {
 	const gguf_tensor *t = gguf_find_tensor(g, name);
 	if (!t || t->type == GGML_TYPE_F32)
@@ -219,61 +1721,163 @@ static int check_expert_tensor_dims(const gguf_ctx *g, const char *name, uint64_
 	return 0;
 }
 
-static int validate_hc_layer(const model *m, const gguf_ctx *g, int i, char *tname,
-							 size_t tname_sz) {
-	const uint64_t			 hc_dim = (uint64_t)m->kda.hc_count * (uint64_t)m->dim;
-	const uint64_t			 hc_mix = (uint64_t)(2 + m->kda.hc_count) * (uint64_t)m->kda.hc_count;
-	static const char *const sub[]	= {"attn", "ffn"};
-	for (int k = 0; k < 2; k++) {
-		char fmt[64];
-		snprintf(fmt, sizeof(fmt), "blk.%%d.hc_%s_fn.weight", sub[k]);
-		if (require_layer_dims_2d(g, tname, tname_sz, fmt, i, hc_dim, hc_mix))
-			return -1;
-		snprintf(fmt, sizeof(fmt), "blk.%%d.hc_%s_base.weight", sub[k]);
-		if (require_layer_dims_1d(g, tname, tname_sz, fmt, i, hc_mix) ||
-			require_tensor_f32_if_present(g, tname))
-			return -1;
-		snprintf(fmt, sizeof(fmt), "blk.%%d.hc_%s_scale.weight", sub[k]);
-		if (require_layer_dims_1d(g, tname, tname_sz, fmt, i, 3) ||
-			require_tensor_f32_if_present(g, tname))
-			return -1;
-	}
-	return 0;
+static const char *spec_fmt_at(const layer_tensor_spec *sp, int k) {
+	if (k == 0)
+		return sp->fmt;
+	if (k == 1)
+		return sp->alt_fmt;
+	return sp->alt_fmt2;
 }
 
-static int validate_kda_layer(const model *m, const gguf_ctx *g, int i, char *tname,
-							  size_t tname_sz) {
-	const uint64_t d_inner = (uint64_t)m->hybrid.value_dim;
-	const uint64_t hd	   = (uint64_t)m->kda.head_dim;
-	const uint64_t dim	   = (uint64_t)m->dim;
-	if (require_layer_dims_2d(g, tname, tname_sz, "blk.%d.attn_q.weight", i, dim, d_inner) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.attn_k.weight", i, dim, d_inner) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.attn_v.weight", i, dim, d_inner) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.attn_output.weight", i, d_inner, dim) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.ssm_f_a.weight", i, dim, hd) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.ssm_f_b.weight", i, hd, d_inner) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.ssm_g_a.weight", i, dim, hd) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.ssm_g_b.weight", i, hd, d_inner) ||
-		require_layer_dims_2d(g, tname, tname_sz, "blk.%d.ssm_beta.weight", i, dim,
-							  (uint64_t)m->n_heads) ||
-		require_layer_dims_1d(g, tname, tname_sz, "blk.%d.ssm_a", i, (uint64_t)m->n_heads) ||
-		require_layer_dims_1d(g, tname, tname_sz, "blk.%d.ssm_dt.bias", i, d_inner) ||
-		require_layer_dims_1d(g, tname, tname_sz, "blk.%d.ssm_norm.weight", i, hd))
-		return -1;
-	static const char *const f32_names[] = {"ssm_a",
-											"ssm_dt.bias",
-											"ssm_norm.weight",
-											"ssm_conv1d_q.weight",
-											"ssm_conv1d_k.weight",
-											"ssm_conv1d_v.weight"};
-	for (size_t k = 0; k < ARRAY_LEN(f32_names); k++) {
-		snprintf(tname, tname_sz, "blk.%d.%s", i, f32_names[k]);
-		if (!gguf_find_tensor(g, tname)) {
-			ERROR("model: missing required tensor '%s'", tname);
+static void spec_format(const char *fmt, int i, char *out, size_t out_sz) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+	snprintf(out, out_sz, fmt, i);
+#pragma GCC diagnostic pop
+}
+
+static const gguf_tensor *spec_find_load_tensor(const gguf_ctx *g, const layer_tensor_spec *sp,
+												int i, char *name, size_t name_sz) {
+	for (int k = 0; k < 3; k++) {
+		const char *fmt = spec_fmt_at(sp, k);
+		if (!fmt)
+			continue;
+		char candidate[128];
+		spec_format(fmt, i, candidate, sizeof(candidate));
+		const gguf_tensor *t = gguf_find_tensor(g, candidate);
+		if (t) {
+			if (name)
+				snprintf(name, name_sz, "%s", candidate);
+			return t;
+		}
+	}
+	return NULL;
+}
+
+static void spec_dims(const layer_tensor_spec *sp, const model *m, int i, uint64_t *d0,
+					  uint64_t *d1) {
+	*d0 = sp->d0 ? sp->d0(m, i) : 0;
+	*d1 = (sp->ndims == 2 && sp->d1) ? sp->d1(m, i) : 0;
+}
+
+uint16_t model_layer_tensor_spec_offset(const struct layer_tensor_spec *sp) {
+	return sp->offset;
+}
+
+static bool spec_applies(const layer_tensor_spec *sp, const model *m, int i) {
+	if (sp->applies && !sp->applies(m, i))
+		return false;
+	if (m->variant && m->variant->layer_spec_applies && !m->variant->layer_spec_applies(m, sp, i))
+		return false;
+	return true;
+}
+
+static bool spec_validate_applies(const layer_tensor_spec *sp, const model *m, int i) {
+	if (sp->validate_applies)
+		return sp->validate_applies(m, i);
+	return spec_applies(sp, m, i);
+}
+
+static weight_ref *spec_ref(layer_weights *L, const layer_tensor_spec *sp) {
+	return (weight_ref *)((char *)L + sp->offset);
+}
+
+static status_code load_spec_tensor(const model *m, const gguf_ctx *g, int i, layer_weights *L,
+									const layer_tensor_spec *sp) {
+	if (!sp->fmt || !spec_applies(sp, m, i))
+		return OK;
+	char			   tname[128] = {0};
+	const gguf_tensor *t		  = spec_find_load_tensor(g, sp, i, tname, sizeof(tname));
+	weight_ref		  *ref		  = spec_ref(L, sp);
+	if (!t) {
+		if (sp->load_mode == LAYER_LOAD_OPTIONAL)
+			return OK;
+		if (sp->load_mode == LAYER_LOAD_ATTN_V) {
+			if (!model_layer_has_kv(m, i)) {
+				L->has_own_v = 0;
+				DEBUG("blk.%d.attn_v.weight not present (shared-KV layer); V reused from "
+					  "KV-store layer",
+					  i);
+				return OK;
+			}
+			if (m->arch_info->has_variable_layer_dims && L->is_global_layer) {
+				L->has_own_v = 0;
+				DEBUG("blk.%d.attn_v.weight not present (global attention layer); using K=V "
+					  "weight sharing for this layer",
+					  i);
+				return OK;
+			}
+		}
+		spec_format(sp->fmt, i, tname, sizeof(tname));
+		ERROR("model_load: missing required tensor '%s'", tname);
+		return ERR_FORMAT;
+	}
+	if ((sp->flags & LAYER_SPEC_LOAD_F32) && t->type != GGML_TYPE_F32) {
+		ERROR("model_load: '%s' must be %s but is %s", tname, ggml_type_name(GGML_TYPE_F32),
+			  ggml_type_name(t->type));
+		return ERR_FORMAT;
+	}
+	ref->host_ptr = t->data;
+	ref->type	  = t->type;
+	return OK;
+}
+
+static int validate_layer_specs(const model *m, const gguf_ctx *g, int i, char *tname,
+								size_t tname_sz) {
+	for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++) {
+		const layer_tensor_spec *sp = &layer_specs[si];
+		if (!sp->fmt || !spec_validate_applies(sp, m, i))
+			continue;
+		if (sp->validate_dims == LAYER_VD_NONE && sp->validate_f32 == LAYER_VF_NONE)
+			continue;
+		if (sp->validate_f32 == LAYER_VF_IF_PRESENT) {
+			for (int k = 0; k < 3; k++) {
+				const char *fmt = spec_fmt_at(sp, k);
+				if (!fmt)
+					continue;
+				spec_format(fmt, i, tname, tname_sz);
+				if (require_tensor_f32_if_present(g, tname))
+					return -1;
+			}
+			continue;
+		}
+		if (sp->validate_dims == LAYER_VD_NONE)
+			continue;
+		uint64_t d0, d1;
+		spec_dims(sp, m, i, &d0, &d1);
+		char matched[128] = {0};
+		bool found		  = false;
+		for (int k = 0; k < 3; k++) {
+			const char *fmt = spec_fmt_at(sp, k);
+			if (!fmt)
+				continue;
+			spec_format(fmt, i, tname, tname_sz);
+			const gguf_tensor *t = gguf_find_tensor(g, tname);
+			if (!t)
+				continue;
+			if (sp->validate_dims == LAYER_VD_PRESENT_ONLY) {
+				snprintf(matched, sizeof(matched), "%s", tname);
+				found = true;
+				break;
+			}
+			if (t->n_dims != sp->ndims || t->dims[0] != d0 || (sp->ndims == 2 && t->dims[1] != d1))
+				continue;
+			snprintf(matched, sizeof(matched), "%s", tname);
+			found = true;
+			break;
+		}
+		if (!found) {
+			spec_format(sp->fmt, i, tname, tname_sz);
+			if (sp->validate_dims == LAYER_VD_PRESENT_ONLY)
+				ERROR("model: missing required tensor '%s'", tname);
+			else
+				ERROR("model: %s has wrong shape", tname);
 			return -1;
 		}
-		if (require_tensor_f32_if_present(g, tname))
-			return -1;
+		if (sp->validate_f32 == LAYER_VF_REQUIRED || sp->validate_f32 == LAYER_VF_IF_PRESENT) {
+			if (require_tensor_f32_if_present(g, matched))
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -286,33 +1890,36 @@ static int validate_qwen4_dims(const model *m, const gguf_ctx *g) {
 		require_dims_2d(g, "per_layer_token_embd.weight", m->ngram.head_dim, m->ngram.total_rows))
 		return -1;
 	for (int i = 0; i < m->n_layers; i++) {
-		if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.hc_attn_norm.weight", i,
-								  hc_dim) ||
-			require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.hc_ffn_norm.weight", i, hc_dim))
-			return -1;
-		if (model_layer_is_recurrent(m, i)) {
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_qkv_gate.weight", i,
-									  m->dim, (uint64_t)m->hybrid.conv_dim + m->hybrid.value_dim))
-				return -1;
-		} else if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_q.weight", i, m->dim,
-										 (uint64_t)2 * m->n_heads * m->head_dim) ||
-				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_k.weight", i, m->dim,
-										 (uint64_t)m->n_kv_heads * m->head_dim) ||
-				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_v.weight", i, m->dim,
-										 (uint64_t)m->n_kv_heads * m->head_dim) ||
-				   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_output.weight", i,
-										 (uint64_t)m->n_heads * m->head_dim, m->dim))
+		if (validate_layer_specs(m, g, i, tname, sizeof(tname)))
 			return -1;
 	}
 	if (m->ngram.n_layers != 1)
 		return -1;
-	int ple = m->ngram.layers[0];
-	if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_key.weight", ple, m->dim,
-							  hc_dim) ||
-		require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_value.weight", ple, m->dim,
-							  m->dim) ||
-		require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ple_conv1d.weight", ple,
-							  m->ngram.conv_kernel, hc_dim))
+	return 0;
+}
+
+static int validate_moe_experts(const model *m, const gguf_ctx *g, int i) {
+	char tname[160];
+	snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_up_exps.weight", i);
+	if (gguf_find_tensor(g, tname)) {
+		if (check_expert_tensor_dims(g, tname, m->dim, (uint64_t)2 * m->moe.moe_intermediate,
+									 m->moe.n_experts))
+			return -1;
+	} else {
+		snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_exps.weight", i);
+		if (gguf_find_tensor(g, tname) &&
+			check_expert_tensor_dims(g, tname, m->dim, (uint64_t)m->moe.moe_intermediate,
+									 m->moe.n_experts))
+			return -1;
+		snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.weight", i);
+		if (gguf_find_tensor(g, tname) &&
+			check_expert_tensor_dims(g, tname, m->dim, (uint64_t)m->moe.moe_intermediate,
+									 m->moe.n_experts))
+			return -1;
+	}
+	snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.weight", i);
+	if (gguf_find_tensor(g, tname) &&
+		check_expert_tensor_dims(g, tname, m->moe.moe_intermediate, m->dim, m->moe.n_experts))
 		return -1;
 	return 0;
 }
@@ -365,268 +1972,51 @@ static int validate_model_dims(const model *m, const gguf_ctx *g) {
 				  HEAD_DIM_MAX);
 			return -1;
 		}
-		int q_out		 = m->n_heads * head_dim;
-		int q_weight_out = m->arch_info->has_attn_output_gate ? 2 * q_out : q_out;
-		int kv_heads	 = model_layer_kv_heads(m, i);
-		int kv_out		 = kv_heads * head_dim;
-		int intermediate = model_layer_intermediate(m, i);
-		int is_mla_layer = m->arch_info->is_mla;
-		int is_moe_layer = model_layer_is_moe(m, i);
-
-		if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.attn_norm.weight", i, m->dim) ||
-			require_tensor_f32_if_present(g, tname))
+		if (validate_layer_specs(m, g, i, tname, sizeof(tname)))
 			return -1;
-		if (m->arch_info->has_hyper_connections && validate_hc_layer(m, g, i, tname, sizeof(tname)))
-			return -1;
-		if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
-			if (validate_kda_layer(m, g, i, tname, sizeof(tname)))
-				return -1;
-		} else if (model_layer_is_recurrent(m, i)) {
+		if (pred_hybrid_gdn(m, i)) {
 			const model_hybrid_params *q = &m->hybrid;
-			if (m->arch_info->hybrid_shortconv) {
-				if (require_layer_dims_2d(g, tname, sizeof(tname),
-										  "blk.%d.shortconv.in_proj.weight", i, m->dim,
-										  q->conv_dim) ||
-					require_layer_dims_2d(g, tname, sizeof(tname),
-										  "blk.%d.shortconv.out_proj.weight", i, q->value_dim,
-										  m->dim) ||
-					require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.shortconv.conv.weight",
-										  i, q->conv_kernel, m->dim))
-					return -1;
-				snprintf(tname, sizeof(tname), "blk.%d.shortconv.conv.weight", i);
-				if (require_tensor_f32_if_present(g, tname))
-					return -1;
-			} else if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_qkv.weight", i,
-											 m->dim, q->conv_dim) ||
-					   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_gate.weight", i,
-											 m->dim, q->value_dim) ||
-					   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ssm_conv1d.weight", i,
-											 q->conv_kernel, q->conv_dim) ||
-					   require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.ssm_dt.bias", i,
-											 q->n_value_heads) ||
-					   require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.ssm_a", i,
-											 q->n_value_heads) ||
-					   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ssm_beta.weight", i,
-											 m->dim, q->n_value_heads) ||
-					   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ssm_alpha.weight", i,
-											 m->dim, q->n_value_heads) ||
-					   require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.ssm_norm.weight", i,
-											 q->value_head_dim) ||
-					   require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ssm_out.weight", i,
-											 q->value_dim, m->dim))
-				return -1;
-			snprintf(tname, sizeof(tname), "blk.%d.ssm_conv1d.weight", i);
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
-			snprintf(tname, sizeof(tname), "blk.%d.ssm_dt.bias", i);
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
 			snprintf(tname, sizeof(tname), "blk.%d.ssm_a", i);
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
-			{
-				const gguf_tensor *ta = gguf_find_tensor(g, tname);
-				if (ta && ta->data && ta->type == GGML_TYPE_F32) {
-					const float *av = (const float *)ta->data;
-					for (uint32_t h = 0; h < (uint32_t)q->n_value_heads && h < ta->dims[0]; h++) {
-						if (av[h] > 0.0f) {
-							ERROR("model: %s[%u]=%g > 0 violates the GDN convention "
-								  "ssm_a = -exp(A_log) <= 0; the file appears to store "
-								  "raw A_log values, which this engine does not accept",
-								  tname, h, (double)av[h]);
-							return -1;
-						}
+			const gguf_tensor *ta = gguf_find_tensor(g, tname);
+			if (ta && ta->data && ta->type == GGML_TYPE_F32) {
+				const float *av = (const float *)ta->data;
+				for (uint32_t h = 0; h < (uint32_t)q->n_value_heads && h < ta->dims[0]; h++) {
+					if (av[h] > 0.0f) {
+						ERROR("model: %s[%u]=%g > 0 violates the GDN convention "
+							  "ssm_a = -exp(A_log) <= 0; the file appears to store "
+							  "raw A_log values, which this engine does not accept",
+							  tname, h, (double)av[h]);
+						return -1;
 					}
 				}
 			}
-			snprintf(tname, sizeof(tname), "blk.%d.ssm_norm.weight", i);
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
-		} else if (is_mla_layer) {
-			int q_lora	  = m->mla.q_lora;
-			int kv_lora	  = m->mla.kv_lora;
-			int kv_a_rows = kv_lora + m->mla.qk_rope;
-			int q_b_rows  = m->n_heads * m->mla.qk_head;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_q_a.weight", i, m->dim,
-									  q_lora))
-				return -1;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_q_b.weight", i, q_lora,
-									  q_b_rows))
-				return -1;
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.attn_q_a_norm.weight", i,
-									  q_lora))
-				return -1;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_kv_a_mqa.weight", i,
-									  m->dim, kv_a_rows))
-				return -1;
-			snprintf(tname, sizeof(tname), "blk.%d.attn_kv_a_norm.weight", i);
-			if (check_dims_1d(g, tname, kv_lora) != 0) {
-				snprintf(tname, sizeof(tname), "blk.%d.attn_kv_a_lora_norm.weight", i);
-				if (check_dims_1d(g, tname, kv_lora) != 0) {
-					ERROR("model: missing or wrong-shape kv_a_norm tensor");
-					return -1;
-				}
-			}
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
-			{
-				char qan[128];
-				snprintf(qan, sizeof(qan), "blk.%d.attn_q_a_norm.weight", i);
-				if (require_tensor_f32_if_present(g, qan))
-					return -1;
-			}
-			int wo_in = m->n_heads * m->mla.v_head;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_output.weight", i,
-									  wo_in, m->dim))
-				return -1;
-		} else {
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_q.weight", i, m->dim,
-									  q_weight_out))
-				return -1;
-			if (model_layer_has_kv(m, i))
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_k.weight", i,
-										  m->dim, kv_out))
-					return -1;
-			if (model_layer_has_own_v(m, i) && model_layer_has_kv(m, i)) {
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_v.weight", i,
-										  m->dim, kv_out))
-					return -1;
-			}
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.attn_output.weight", i,
-									  q_out, m->dim))
-				return -1;
 		}
-		if (!m->arch_info->uses_post_attn_norm_for_ffn) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.ffn_norm.weight", i, m->dim))
-				return -1;
-			if (require_tensor_f32_if_present(g, tname))
-				return -1;
-		}
-		if (is_moe_layer) {
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_gate_inp.weight", i,
-									  m->dim, m->moe.n_experts))
-				return -1;
-			if (m->moe.n_shared_experts > 0) {
-				int sh_inter = m->moe.moe_intermediate * m->moe.n_shared_experts;
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_gate_shexp.weight",
-										  i, m->dim, sh_inter))
-					return -1;
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_up_shexp.weight", i,
-										  m->dim, sh_inter))
-					return -1;
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_down_shexp.weight",
-										  i, sh_inter, m->dim))
-					return -1;
-			}
-			{
-				char vname[160];
-				snprintf(vname, sizeof(vname), "blk.%d.ffn_gate_up_exps.weight", i);
-				if (gguf_find_tensor(g, vname)) {
-					if (check_expert_tensor_dims(g, vname, m->dim,
-												 (uint64_t)2 * m->moe.moe_intermediate,
-												 m->moe.n_experts))
-						return -1;
-				} else {
-					snprintf(vname, sizeof(vname), "blk.%d.ffn_gate_exps.weight", i);
-					if (gguf_find_tensor(g, vname) &&
-						check_expert_tensor_dims(
-							g, vname, m->dim, (uint64_t)m->moe.moe_intermediate, m->moe.n_experts))
-						return -1;
-					snprintf(vname, sizeof(vname), "blk.%d.ffn_up_exps.weight", i);
-					if (gguf_find_tensor(g, vname) &&
-						check_expert_tensor_dims(
-							g, vname, m->dim, (uint64_t)m->moe.moe_intermediate, m->moe.n_experts))
-						return -1;
-				}
-				snprintf(vname, sizeof(vname), "blk.%d.ffn_down_exps.weight", i);
-				if (gguf_find_tensor(g, vname) &&
-					check_expert_tensor_dims(g, vname, m->moe.moe_intermediate, m->dim,
-											 m->moe.n_experts))
-					return -1;
-				static const char *const f32_bias_norm_suffixes[] = {
-					"exp_probs_b.bias",		  "exp_probs_bias.bias",	"ffn_gate_inp.bias",
-					"ffn_gate_inp.scale",	  "pre_ffw_norm_2.weight",	"ffn_pre_norm_2.weight",
-					"post_ffw_norm_1.weight", "ffn_post_norm_1.weight", "post_ffw_norm_2.weight",
-					"ffn_post_norm_2.weight",
-				};
-				for (size_t fi = 0;
-					 fi < sizeof(f32_bias_norm_suffixes) / sizeof(f32_bias_norm_suffixes[0]);
-					 fi++) {
-					snprintf(vname, sizeof(vname), "blk.%d.%s", i, f32_bias_norm_suffixes[fi]);
-					if (require_tensor_f32_if_present(g, vname))
-						return -1;
-				}
-			}
-			if (m->arch_info->uses_moe_shared_dense_ffn) {
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_gate.weight", i,
-										  m->dim, intermediate))
-					return -1;
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_up.weight", i,
-										  m->dim, intermediate))
-					return -1;
-				if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_down.weight", i,
-										  intermediate, m->dim))
-					return -1;
-			}
-		} else {
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_gate.weight", i, m->dim,
-									  intermediate))
-				return -1;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_up.weight", i, m->dim,
-									  intermediate))
-				return -1;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.ffn_down.weight", i,
-									  intermediate, m->dim))
-				return -1;
-		}
-
-		if (m->arch_info->has_attn_post_norm) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.post_attention_norm.weight",
-									  i, m->dim) ||
-				require_tensor_f32_if_present(g, tname))
-				return -1;
-		}
-		if (m->arch_info->has_ffn_post_norm) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.post_ffw_norm.weight", i,
-									  m->dim) ||
-				require_tensor_f32_if_present(g, tname))
-				return -1;
-		}
-		if (m->arch_info->has_qk_norm && !model_layer_is_recurrent(m, i)) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.attn_q_norm.weight", i,
-									  head_dim) ||
-				require_tensor_f32_if_present(g, tname))
-				return -1;
-			if (model_layer_has_kv(m, i)) {
-				if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.attn_k_norm.weight", i,
-										  head_dim) ||
-					require_tensor_f32_if_present(g, tname))
-					return -1;
-			}
-		}
-		if (m->has_per_layer_embeddings && m->arch_info->has_post_norm_ple) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.post_norm.weight", i,
-									  m->dim) ||
-				require_tensor_f32_if_present(g, tname))
-				return -1;
-		}
-		if (m->has_per_layer_embeddings) {
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.inp_gate.weight", i, m->dim,
-									  m->layer_dims.n_embd_per_layer))
-				return -1;
-			if (require_layer_dims_2d(g, tname, sizeof(tname), "blk.%d.proj.weight", i,
-									  m->layer_dims.n_embd_per_layer, m->dim))
-				return -1;
-		}
-		if (m->arch_info->has_layer_output_scale) {
-			if (require_layer_dims_1d(g, tname, sizeof(tname), "blk.%d.layer_output_scale.weight",
-									  i, 1) ||
-				require_tensor_f32_if_present(g, tname))
+		if (pred_moe_layer_non_qwen4(m, i)) {
+			if (validate_moe_experts(m, g, i))
 				return -1;
 		}
 	}
 
 	return 0;
+}
+
+int model_layer_tensor_specs_for_layer(const model *m, int li, model_layer_tensor_desc *out,
+									   int max) {
+	int count = 0;
+	for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++) {
+		const layer_tensor_spec *sp = &layer_specs[si];
+		if (!sp->fmt || !spec_applies(sp, m, li))
+			continue;
+		if (out && count < max) {
+			model_layer_tensor_desc *d = &out[count];
+			d->offset				   = sp->offset;
+			d->ndims				   = sp->ndims;
+			spec_dims(sp, m, li, &d->d0, &d->d1);
+			spec_format(sp->fmt, li, d->name, sizeof(d->name));
+		}
+		count++;
+	}
+	return count;
 }
 
 static int cmp_tensor_slot(const void *a, const void *b) {
@@ -660,8 +2050,7 @@ static void tensor_release_index_ensure(model *m) {
 }
 
 static void tensor_release_index_invalidate(model *m) {
-	xfree(m->tensor_data_order);
-	m->tensor_data_order   = NULL;
+	XFREE(m->tensor_data_order);
 	m->tensor_data_order_n = 0;
 }
 
@@ -792,10 +2181,9 @@ static void release_original_weight_data(model *m, const void *host_ptr, size_t 
 	gguf_tensor *t = owned_tensor_for_ptr(m, host_ptr);
 	if (!t || weight_retains_host_copy(m, t))
 		return;
-	xfree(t->data_alloc);
-	t->data_alloc = NULL;
-	t->data		  = NULL;
-	t->loaded	  = 0;
+	XFREE(t->data_alloc);
+	t->data	  = NULL;
+	t->loaded = 0;
 }
 
 int model_should_repack(uint32_t type, const char *repack_config) {
@@ -1009,7 +2397,7 @@ static status_code dequant_weight_to_f32(const backend *dev, const void **w, uin
 	if (!dq || !dq->dequant_row)
 		return ERR_UNSUPPORTED;
 	size_t		   row_bytes = ggml_row_size(*type, row_len);
-	float		  *f32_buf	 = xmalloc(n_rows * row_len * sizeof(float));
+	float		  *f32_buf	 = xnew(float, n_rows *row_len);
 	const uint8_t *src		 = *w;
 	for (size_t r = 0; r < n_rows; r++) {
 		status_code s;
@@ -1450,14 +2838,28 @@ static status_code upload_embeddings(model *m, progress *prog) {
 	return OK;
 }
 
-static status_code upload_layer_one(model *m, backend *target, weight_ref *ref, uint32_t wtype,
-									int ndims, uint64_t d0, uint64_t d1, weight_class wc) {
-	return upload_one_to(m, NULL, ref, wtype, ndims, d0, d1, wc, target);
+static backend *pick_backend(backend *layer_be, int layer_is_host, int has_op) {
+	return layer_is_host || has_op ? layer_be : NULL;
 }
 
-static status_code upload_layer_one_repack(model *m, backend *target, weight_ref *ref, int ndims,
-										   uint64_t d0, uint64_t d1, weight_class wc) {
-	return upload_one_repack_to(m, ref, ndims, d0, d1, wc, target);
+static backend *spec_upload_backend(layer_upload_backend kind, backend *layer_be, backend *hc_be,
+									backend *kda_be, backend *mla_be, backend *ple_be) {
+	switch (kind) {
+	case LAYER_BE_HOST:
+	case LAYER_BE_QWEN4_HOST:
+		return backend_host();
+	case LAYER_BE_HC:
+		return hc_be ? hc_be : backend_host();
+	case LAYER_BE_KDA:
+		return kda_be ? kda_be : backend_host();
+	case LAYER_BE_MLA:
+		return mla_be ? mla_be : layer_be;
+	case LAYER_BE_PLE:
+		return ple_be ? ple_be : backend_host();
+	case LAYER_BE_LAYER:
+	default:
+		return layer_be;
+	}
 }
 
 static status_code upload_layer_weights(model *m, int i, progress *prog) {
@@ -1466,172 +2868,42 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	backend		  *layer_be		 = model_layer_backend(m, i);
 	int			   layer_is_host = backend_has_cap(layer_be, BCAP_IS_HOST) ||
 								   (layer_be && layer_be->mem.access == BACKEND_MEM_HOST_PTR);
-	backend *hc_be = layer_is_host || (m->arch != ARCH_QWEN4 && layer_be->hc_pre) ? layer_be : NULL;
-	backend *ple_be		= layer_is_host ? layer_be : NULL;
-	backend *kda_be		= layer_is_host || layer_be->kda ? layer_be : NULL;
-	backend *mla_abs_be = layer_is_host || layer_be->mla_absorbed ? layer_be : NULL;
-	backend *mla_be		= layer_is_host ? layer_be : NULL;
+	backend		  *hc_be  = pick_backend(layer_be, layer_is_host,
+										 m->arch != ARCH_QWEN4 && layer_be && layer_be->hc_pre);
+	backend		  *ple_be = pick_backend(layer_be, layer_is_host, 0);
+	backend		  *kda_be = pick_backend(layer_be, layer_is_host, layer_be && layer_be->kda);
+	backend *mla_abs_be = pick_backend(layer_be, layer_is_host, layer_be && layer_be->mla_absorbed);
+	backend *mla_be		= pick_backend(layer_be, layer_is_host, 0);
+	if (m->arch_info->is_kda) {
+		if (!mla_abs_be)
+			mla_abs_be = backend_host();
+		mla_be = mla_abs_be;
+	} else {
+		mla_be = layer_be;
+	}
 
 	int q_out		  = m->n_heads * model_layer_head_dim(m, i);
 	int q_weight_out  = m->arch_info->has_attn_output_gate ? 2 * q_out : q_out;
 	int kv_out		  = model_layer_kv_heads(m, i) * model_layer_head_dim(m, i);
 	int intermediate  = model_layer_intermediate(m, i);
-	int is_mla_layer  = m->arch_info->is_mla;
 	int is_moe_layer  = model_layer_is_moe(m, i);
 	L->qkv_fused	  = 0;
 	L->qkv_fused_host = NULL;
 	memset(&L->qkv_w.buf, 0, sizeof(L->qkv_w.buf));
+	L->gate_up_fused	  = 0;
+	L->gate_up_fused_host = NULL;
+	L->shexp_fused		  = 0;
+	L->shexp_fused_host	  = NULL;
+	memset(&L->gate_w.buf, 0, sizeof(L->gate_w.buf));
+	memset(&L->up_w.buf, 0, sizeof(L->up_w.buf));
+	memset(&L->down_w.buf, 0, sizeof(L->down_w.buf));
+	memset(&L->shexp_gate_w.buf, 0, sizeof(L->shexp_gate_w.buf));
+	memset(&L->shexp_up_w.buf, 0, sizeof(L->shexp_up_w.buf));
+	memset(&L->shexp_down_w.buf, 0, sizeof(L->shexp_down_w.buf));
 
-#define UPLOAD(ref, wtype, ndims, d0, d1, wc)                                                      \
-	do {                                                                                           \
-		s = upload_layer_one(m, layer_be, (ref), (wtype), (ndims), (d0), (d1), (wc));              \
-		if (s != OK)                                                                               \
-			return s;                                                                              \
-	} while (0)
-
-#define UPLOAD_ON(be, ref, wtype, ndims, d0, d1, wc)                                               \
-	do {                                                                                           \
-		s = upload_layer_one(m, (be), (ref), (wtype), (ndims), (d0), (d1), (wc));                  \
-		if (s != OK)                                                                               \
-			return s;                                                                              \
-	} while (0)
-
-#define UPLOAD_REP_ON(be, ref, ndims, d0, d1, wc)                                                  \
-	do {                                                                                           \
-		s = upload_layer_one_repack(m, (be), (ref), (ndims), (d0), (d1), (wc));                    \
-		if (s != OK)                                                                               \
-			return s;                                                                              \
-	} while (0)
-
-#define UPLOAD_REP(ref, ndims, d0, d1, wc)                                                         \
-	do {                                                                                           \
-		s = upload_layer_one_repack(m, layer_be, (ref), (ndims), (d0), (d1), (wc));                \
-		if (s != OK)                                                                               \
-			return s;                                                                              \
-	} while (0)
-
-	UPLOAD(&L->attn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-
-	if (m->arch_info->has_hyper_connections) {
-		if (!hc_be)
-			hc_be = backend_host();
-		if (m->arch == ARCH_QWEN4) {
-			const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
-			const uint64_t hc_lr  = (uint64_t)m->kda.hc_low_rank;
-			UPLOAD_ON(hc_be, &L->hc_attn_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
-			UPLOAD_ON(hc_be, &L->hc_attn_up_w, L->hc_attn_up_w.type, 2, hc_lr, hc_dim,
-					  WCLASS_MATMUL);
-			UPLOAD_ON(hc_be, &L->hc_attn_down_inject_w, L->hc_attn_down_inject_w.type, 2, hc_dim,
-					  hc_lr + (uint64_t)m->kda.hc_count, WCLASS_MATMUL);
-			UPLOAD_ON(hc_be, &L->hc_ffn_norm_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
-			UPLOAD_ON(hc_be, &L->hc_ffn_up_w, L->hc_ffn_up_w.type, 2, hc_lr, hc_dim, WCLASS_MATMUL);
-			UPLOAD_ON(hc_be, &L->hc_ffn_down_inject_w, L->hc_ffn_down_inject_w.type, 2, hc_dim,
-					  hc_lr + (uint64_t)m->kda.hc_count, WCLASS_MATMUL);
-		} else {
-			UPLOAD_REP_ON(hc_be, &L->hc_attn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
-						  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
-			UPLOAD_REP_ON(hc_be, &L->hc_ffn_fn_w, 2, (uint64_t)m->kda.hc_count * m->dim,
-						  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, WCLASS_MATMUL);
-			UPLOAD_ON(hc_be, &L->hc_attn_base_w, GGML_TYPE_F32, 1,
-					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
-			UPLOAD_ON(hc_be, &L->hc_ffn_base_w, GGML_TYPE_F32, 1,
-					  (uint64_t)(2 + m->kda.hc_count) * m->kda.hc_count, 0, WCLASS_MISC);
-			UPLOAD_ON(hc_be, &L->hc_attn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
-			UPLOAD_ON(hc_be, &L->hc_ffn_scale_w, GGML_TYPE_F32, 1, 3, 0, WCLASS_MISC);
-		}
-	}
-
-	if (m->arch == ARCH_QWEN4 && model_layer_is_recurrent(m, i)) {
-		const uint64_t conv_dim	 = (uint64_t)m->hybrid.conv_dim;
-		const uint64_t value_dim = (uint64_t)m->hybrid.value_dim;
-		const uint64_t n_beta	 = (uint64_t)m->hybrid.n_value_heads;
-		UPLOAD_REP(&L->attn_qkv_w, 2, m->dim, conv_dim + value_dim, WCLASS_MATMUL);
-		size_t qkv_row	   = ggml_row_size(L->attn_qkv_w.type, (size_t)m->dim);
-		L->attn_gate_w	   = L->attn_qkv_w;
-		L->attn_gate_w.buf = buffer_slice(&L->attn_qkv_w.buf, (size_t)conv_dim * qkv_row,
-										  (size_t)value_dim * qkv_row);
-		UPLOAD_REP(&L->ssm_beta_w, 2, m->dim, 2 * n_beta, WCLASS_MATMUL);
-		size_t ba_row  = ggml_row_size(L->ssm_beta_w.type, (size_t)m->dim);
-		L->ssm_alpha_w = L->ssm_beta_w;
-		L->ssm_alpha_w.buf =
-			buffer_slice(&L->ssm_beta_w.buf, (size_t)n_beta * ba_row, (size_t)n_beta * ba_row);
-		UPLOAD(&L->ssm_conv1d_w, GGML_TYPE_F32, 2, m->hybrid.conv_kernel, m->hybrid.conv_dim,
-			   WCLASS_GATED_DELTA_NET);
-		UPLOAD(&L->ssm_dt_b, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
-		UPLOAD(&L->ssm_a, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
-		UPLOAD(&L->ssm_norm_w, GGML_TYPE_F32, 1, m->hybrid.value_head_dim, 0, WCLASS_NORM);
-		UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
-	} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
-		if (!kda_be)
-			kda_be = backend_host();
-		const uint64_t d_inner = (uint64_t)m->hybrid.value_dim;
-		const uint64_t hd	   = (uint64_t)m->kda.head_dim;
-		const uint64_t conv_k  = (uint64_t)m->hybrid.conv_kernel;
-		UPLOAD_REP_ON(kda_be, &L->wq, 2, m->dim, d_inner, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->wk, 2, m->dim, d_inner, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->wv, 2, m->dim, d_inner, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->wo, 2, d_inner, m->dim, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->kda_f_a_w, 2, m->dim, hd, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->kda_f_b_w, 2, hd, d_inner, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->kda_g_a_w, 2, m->dim, hd, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->kda_g_b_w, 2, hd, d_inner, WCLASS_MATMUL);
-		UPLOAD_REP_ON(kda_be, &L->ssm_beta_w, 2, m->dim, m->n_heads, WCLASS_MATMUL);
-		UPLOAD_ON(kda_be, &L->ssm_a, GGML_TYPE_F32, 1, m->n_heads, 0, WCLASS_MISC);
-		UPLOAD_ON(kda_be, &L->ssm_dt_b, GGML_TYPE_F32, 1, d_inner, 0, WCLASS_MISC);
-		UPLOAD_ON(kda_be, &L->ssm_norm_w, GGML_TYPE_F32, 1, hd, 0, WCLASS_NORM);
-		UPLOAD_ON(kda_be, &L->kda_conv_q_w, GGML_TYPE_F32, 2, conv_k, d_inner, WCLASS_MISC);
-		UPLOAD_ON(kda_be, &L->kda_conv_k_w, GGML_TYPE_F32, 2, conv_k, d_inner, WCLASS_MISC);
-		UPLOAD_ON(kda_be, &L->kda_conv_v_w, GGML_TYPE_F32, 2, conv_k, d_inner, WCLASS_MISC);
-	} else if (model_layer_is_recurrent(m, i)) {
-		if (m->arch_info->hybrid_shortconv) {
-			UPLOAD_REP(&L->attn_qkv_w, 2, m->dim, m->hybrid.conv_dim, WCLASS_MATMUL);
-			UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
-			UPLOAD(&L->ssm_conv1d_w, GGML_TYPE_F32, 2, m->hybrid.conv_kernel, m->dim, WCLASS_MISC);
-		} else {
-			UPLOAD_REP(&L->attn_qkv_w, 2, m->dim, m->hybrid.conv_dim, WCLASS_MATMUL);
-			UPLOAD_REP(&L->attn_gate_w, 2, m->dim, m->hybrid.value_dim, WCLASS_MATMUL);
-			UPLOAD(&L->ssm_conv1d_w, GGML_TYPE_F32, 2, m->hybrid.conv_kernel, m->hybrid.conv_dim,
-				   WCLASS_GATED_DELTA_NET);
-			UPLOAD(&L->ssm_dt_b, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
-			UPLOAD(&L->ssm_a, GGML_TYPE_F32, 1, m->hybrid.n_value_heads, 0, WCLASS_MISC);
-			UPLOAD_REP(&L->ssm_beta_w, 2, m->dim, m->hybrid.n_value_heads, WCLASS_MATMUL);
-			UPLOAD_REP(&L->ssm_alpha_w, 2, m->dim, m->hybrid.n_value_heads, WCLASS_MATMUL);
-			UPLOAD(&L->ssm_norm_w, GGML_TYPE_F32, 1, m->hybrid.value_head_dim, 0, WCLASS_NORM);
-			UPLOAD_REP(&L->ssm_out_w, 2, m->hybrid.value_dim, m->dim, WCLASS_MATMUL);
-		}
-	} else if (is_mla_layer) {
-		if (m->arch_info->is_kda && !mla_abs_be)
-			mla_abs_be = backend_host();
-		mla_be		  = m->arch_info->is_kda ? mla_abs_be : layer_be;
-		int q_lora	  = m->mla.q_lora;
-		int kv_lora	  = m->mla.kv_lora;
-		int kv_a_rows = kv_lora + m->mla.qk_rope;
-		int q_b_rows  = m->n_heads * m->mla.qk_head;
-		UPLOAD_REP_ON(mla_be, &L->q_a_w, 2, m->dim, q_lora, WCLASS_MATMUL);
-		UPLOAD_REP_ON(mla_be, &L->q_b_w, 2, q_lora, q_b_rows, WCLASS_MATMUL);
-		UPLOAD_ON(mla_be, &L->q_a_norm_w, GGML_TYPE_F32, 1, q_lora, 0, WCLASS_NORM);
-		UPLOAD_REP_ON(mla_be, &L->kv_a_w, 2, m->dim, kv_a_rows, WCLASS_MATMUL);
-		if (!m->arch_info->is_kda) {
-			UPLOAD_REP(&L->k_b_w, 2, (uint64_t)m->mla.qk_nope * m->mla.kv_lora, m->n_heads,
-					   WCLASS_MATMUL);
-			UPLOAD_REP(&L->v_b_w, 2, (uint64_t)m->mla.kv_lora * m->mla.v_head, m->n_heads,
-					   WCLASS_MATMUL);
-		} else {
-			UPLOAD_ON(mla_abs_be, &L->k_b_w, L->k_b_w.type, 2,
-					  (uint64_t)m->mla.qk_nope * m->mla.kv_lora, m->n_heads, WCLASS_MATMUL);
-			UPLOAD_ON(mla_abs_be, &L->v_b_w, L->v_b_w.type, 2,
-					  (uint64_t)m->mla.kv_lora * m->mla.v_head, m->n_heads, WCLASS_MATMUL);
-		}
-		UPLOAD_ON(mla_be, &L->kv_a_norm_w, GGML_TYPE_F32, 1, kv_lora, 0, WCLASS_NORM);
-		int wo_in = m->n_heads * m->mla.v_head;
-		UPLOAD_REP_ON(mla_be, &L->wo, 2, wo_in, m->dim, WCLASS_MATMUL);
-		memset(&L->wq.buf, 0, sizeof(L->wq.buf));
-		memset(&L->wk.buf, 0, sizeof(L->wk.buf));
-		memset(&L->wv.buf, 0, sizeof(L->wv.buf));
-	} else {
+	if (pred_attn_dense(m, i)) {
 		int fuse_qkv = !m->mem_store && m->fuse_config && strstr(m->fuse_config, "qkv") != NULL &&
 					   !m->arch_info->has_variable_layer_dims;
-		int did_qkv_fuse = 0;
 		if (fuse_qkv && L->wq.host_ptr && L->wq.type == L->wk.type &&
 			(!L->has_own_v || L->wq.type == L->wv.type)) {
 			uint64_t fused_rows = 0;
@@ -1677,209 +2949,142 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 											 ((size_t)q_weight_out + (size_t)kv_out) * row_bytes,
 											 (size_t)kv_out * row_bytes);
 				L->qkv_fused = 1;
-				did_qkv_fuse = 1;
 				m->qkv_fused_layers++;
 			}
 		}
-		if (!did_qkv_fuse) {
-			UPLOAD_REP(&L->wq, 2, m->dim, q_weight_out, WCLASS_MATMUL);
-			if (model_layer_has_kv(m, i)) {
-				UPLOAD_REP(&L->wk, 2, m->dim, kv_out, WCLASS_MATMUL);
-			} else {
-				memset(&L->wk.buf, 0, sizeof(L->wk.buf));
-			}
-			if (L->has_own_v) {
-				UPLOAD_REP(&L->wv, 2, m->dim, kv_out, WCLASS_MATMUL);
-			} else {
-				memset(&L->wv.buf, 0, sizeof(L->wv.buf));
-			}
-		}
-		UPLOAD_REP(&L->wo, 2, q_out, m->dim, WCLASS_MATMUL);
 	}
-	if (!m->arch_info->uses_post_attn_norm_for_ffn)
-		UPLOAD(&L->ffn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-
-	if (m->arch_info->has_attn_post_norm) {
-		UPLOAD(&L->post_attn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-	}
-	if (m->arch_info->has_ffn_post_norm) {
-		UPLOAD(&L->post_ffn_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-	}
-
-	if (m->arch_info->has_qk_norm && !model_layer_is_recurrent(m, i)) {
-		UPLOAD(&L->attn_q_norm_w, GGML_TYPE_F32, 1, L->head_dim, 0, WCLASS_NORM);
-		if (model_layer_has_kv(m, i))
-			UPLOAD(&L->attn_k_norm_w, GGML_TYPE_F32, 1, L->head_dim, 0, WCLASS_NORM);
-	}
-	if (m->arch == ARCH_QWEN4 && !model_layer_is_recurrent(m, i)) {
-		UPLOAD_ON(backend_host(), &L->indexer_q_proj_w, L->indexer_q_proj_w.type, 2, m->dim,
-				  (uint64_t)m->qsa.n_heads * m->qsa.head_dim, WCLASS_MATMUL);
-		UPLOAD_ON(backend_host(), &L->indexer_k_proj_w, L->indexer_k_proj_w.type, 2, m->dim,
-				  (uint64_t)m->qsa.head_dim, WCLASS_MATMUL);
-		UPLOAD_ON(backend_host(), &L->indexer_q_norm_w, GGML_TYPE_F32, 1, m->qsa.head_dim, 0,
-				  WCLASS_NORM);
-		UPLOAD_ON(backend_host(), &L->indexer_k_norm_w, GGML_TYPE_F32, 1, m->qsa.head_dim, 0,
-				  WCLASS_NORM);
-	}
-	if (m->has_per_layer_embeddings) {
-		UPLOAD(&L->ple_post_norm_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-		UPLOAD(&L->ple_inp_gate_w, L->ple_inp_gate_w.type, 2, m->dim,
-			   m->layer_dims.n_embd_per_layer, WCLASS_MATMUL);
-		UPLOAD(&L->ple_proj_w, L->ple_proj_w.type, 2, m->layer_dims.n_embd_per_layer, m->dim,
-			   WCLASS_MATMUL);
-	}
-	if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
-		if (!ple_be)
-			ple_be = backend_host();
-		const uint64_t hc_dim = (uint64_t)m->kda.hc_count * m->dim;
-		UPLOAD_ON(ple_be, &L->ple_key_w, L->ple_key_w.type, 2, m->dim, hc_dim, WCLASS_MATMUL);
-		UPLOAD_ON(ple_be, &L->ple_value_w, L->ple_value_w.type, 2, m->dim, m->dim, WCLASS_MATMUL);
-		UPLOAD_ON(ple_be, &L->ple_norm_key_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
-		UPLOAD_ON(ple_be, &L->ple_norm_query_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
-		UPLOAD_ON(ple_be, &L->ple_norm_conv_w, GGML_TYPE_F32, 1, hc_dim, 0, WCLASS_NORM);
-		UPLOAD_ON(ple_be, &L->ple_conv1d_w, L->ple_conv1d_w.type, 2, m->ngram.conv_kernel, hc_dim,
-				  WCLASS_MISC);
-	}
-	if (m->arch_info->has_layer_output_scale) {
-		UPLOAD(&L->layer_out_scale_w, GGML_TYPE_F32, 1, 1, 0, WCLASS_MISC);
-		const float *p	   = L->layer_out_scale_w.host_ptr;
-		L->layer_out_scale = p ? p[0] : 1.0f;
-	}
-
-	L->gate_up_fused	  = 0;
-	L->gate_up_fused_host = NULL;
-	L->shexp_fused		  = 0;
-	L->shexp_fused_host	  = NULL;
-	memset(&L->gate_w.buf, 0, sizeof(L->gate_w.buf));
-	memset(&L->up_w.buf, 0, sizeof(L->up_w.buf));
-	memset(&L->down_w.buf, 0, sizeof(L->down_w.buf));
-	memset(&L->shexp_gate_w.buf, 0, sizeof(L->shexp_gate_w.buf));
-	memset(&L->shexp_up_w.buf, 0, sizeof(L->shexp_up_w.buf));
-	memset(&L->shexp_down_w.buf, 0, sizeof(L->shexp_down_w.buf));
 
 	if (is_moe_layer) {
-		UPLOAD_REP(&L->router_w, 2, m->dim, m->moe.n_experts, WCLASS_MATMUL);
-		if (L->router_bias.host_ptr) {
-			UPLOAD(&L->router_bias, GGML_TYPE_F32, 1, m->moe.n_experts, 0, WCLASS_MISC);
-		} else {
-			memset(&L->router_bias.buf, 0, sizeof(L->router_bias.buf));
-		}
-		if (m->moe.n_shared_experts > 0) {
-			int sh_inter = m->moe.moe_intermediate * m->moe.n_shared_experts;
-			if (!m->mem_store && L->shexp_gate_w.type == L->shexp_up_w.type) {
-				uint32_t fused_type = L->shexp_gate_w.type;
-				s = upload_fused_gate_up_repack(m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr,
-												L->shexp_gate_w.type, (uint64_t)m->dim,
-												(uint64_t)sh_inter, layer_be, &L->shexp_gate_w.buf,
-												&fused_type);
-				if (s == OK) {
-					L->shexp_fused_host = NULL;
-				} else {
-					if (s != ERR_FALLBACK)
-						return s;
-					void *fused = build_fused_gate_up(m, L->shexp_gate_w.host_ptr,
-													  L->shexp_up_w.host_ptr, L->shexp_gate_w.type,
-													  (uint64_t)m->dim, (uint64_t)sh_inter);
-					fused_type	= L->shexp_gate_w.type;
-					s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
-												(uint64_t)2 * sh_inter, WCLASS_MATMUL, layer_be,
-												&L->shexp_gate_w.buf);
-					if (s != OK) {
-						xfree(fused);
-						return s;
-					}
-					if (L->shexp_gate_w.buf.host_ptr != fused) {
-						xfree(fused);
-						L->shexp_fused_host = NULL;
-					} else {
-						L->shexp_fused_host = fused;
-					}
-				}
-				L->shexp_gate_w.type = fused_type;
-				L->shexp_up_w.type	 = fused_type;
-				size_t srow_bytes	 = ggml_row_size(fused_type, (size_t)m->dim);
-				L->shexp_up_w.buf =
-					buffer_slice(&L->shexp_gate_w.buf, (size_t)sh_inter * srow_bytes,
-								 (size_t)sh_inter * srow_bytes);
-				L->shexp_fused = 1;
+		if (m->moe.n_shared_experts > 0 && !m->mem_store &&
+			L->shexp_gate_w.type == L->shexp_up_w.type) {
+			int		 sh_inter	= m->moe.moe_intermediate * m->moe.n_shared_experts;
+			uint32_t fused_type = L->shexp_gate_w.type;
+			s					= upload_fused_gate_up_repack(
+				m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr, L->shexp_gate_w.type,
+				(uint64_t)m->dim, (uint64_t)sh_inter, layer_be, &L->shexp_gate_w.buf, &fused_type);
+			if (s == OK) {
+				L->shexp_fused_host = NULL;
 			} else {
-				UPLOAD_REP(&L->shexp_gate_w, 2, m->dim, sh_inter, WCLASS_MATMUL);
-				UPLOAD_REP(&L->shexp_up_w, 2, m->dim, sh_inter, WCLASS_MATMUL);
-			}
-			UPLOAD_REP(&L->shexp_down_w, 2, sh_inter, m->dim, WCLASS_MATMUL);
-		}
-		if (L->router_scale_w.host_ptr) {
-			if (m->arch == ARCH_QWEN4)
-				UPLOAD_ON(backend_host(), &L->router_scale_w, GGML_TYPE_F32, 1, m->dim, 0,
-						  WCLASS_MISC);
-			else
-				UPLOAD(&L->router_scale_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_MISC);
-		} else {
-			memset(&L->router_scale_w.buf, 0, sizeof(L->router_scale_w.buf));
-		}
-		if (L->ffn_pre_norm_2_w.host_ptr) {
-			UPLOAD(&L->ffn_pre_norm_2_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-		}
-		if (L->ffn_post_norm_1_w.host_ptr) {
-			UPLOAD(&L->ffn_post_norm_1_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-		}
-		if (L->ffn_post_norm_2_w.host_ptr) {
-			UPLOAD(&L->ffn_post_norm_2_w, GGML_TYPE_F32, 1, m->dim, 0, WCLASS_NORM);
-		}
-		if (m->arch_info->uses_moe_shared_dense_ffn) {
-			UPLOAD_REP(&L->gate_w, 2, m->dim, intermediate, WCLASS_MATMUL);
-			UPLOAD_REP(&L->up_w, 2, m->dim, intermediate, WCLASS_MATMUL);
-			UPLOAD_REP(&L->down_w, 2, intermediate, m->dim, WCLASS_MATMUL);
-		}
-	} else {
-		if (!m->mem_store && L->gate_w.type == L->up_w.type &&
-			!m->arch_info->has_variable_layer_dims) {
-			uint32_t	fused_type = L->gate_w.type;
-			status_code fs		   = upload_fused_gate_up_repack(
-				m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type, (uint64_t)m->dim,
-				(uint64_t)intermediate, layer_be, &L->gate_up_w.buf, &fused_type);
-			if (fs == ERR_FALLBACK) {
+				if (s != ERR_FALLBACK)
+					return s;
 				void *fused =
-					build_fused_gate_up(m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type,
-										(uint64_t)m->dim, (uint64_t)intermediate);
-				fused_type = L->gate_w.type;
+					build_fused_gate_up(m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr,
+										L->shexp_gate_w.type, (uint64_t)m->dim, (uint64_t)sh_inter);
+				fused_type = L->shexp_gate_w.type;
 				s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
-											(uint64_t)2 * intermediate, WCLASS_MATMUL, layer_be,
-											&L->gate_up_w.buf);
+											(uint64_t)2 * sh_inter, WCLASS_MATMUL, layer_be,
+											&L->shexp_gate_w.buf);
 				if (s != OK) {
 					xfree(fused);
 					return s;
 				}
-				if (L->gate_up_w.buf.host_ptr == fused) {
-					L->gate_up_fused_host = fused;
-				} else {
+				if (L->shexp_gate_w.buf.host_ptr != fused) {
 					xfree(fused);
-					L->gate_up_fused_host = NULL;
+					L->shexp_fused_host = NULL;
+				} else {
+					L->shexp_fused_host = fused;
 				}
-			} else if (fs != OK) {
-				return fs;
+			}
+			L->shexp_gate_w.type = fused_type;
+			L->shexp_up_w.type	 = fused_type;
+			size_t srow_bytes	 = ggml_row_size(fused_type, (size_t)m->dim);
+			L->shexp_up_w.buf	 = buffer_slice(&L->shexp_gate_w.buf, (size_t)sh_inter * srow_bytes,
+												(size_t)sh_inter * srow_bytes);
+			L->shexp_fused		 = 1;
+		}
+	} else if (!m->mem_store && L->gate_w.type == L->up_w.type &&
+			   !m->arch_info->has_variable_layer_dims) {
+		uint32_t	fused_type = L->gate_w.type;
+		status_code fs		   = upload_fused_gate_up_repack(
+			m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type, (uint64_t)m->dim,
+			(uint64_t)intermediate, layer_be, &L->gate_up_w.buf, &fused_type);
+		if (fs == ERR_FALLBACK) {
+			void *fused =
+				build_fused_gate_up(m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type,
+									(uint64_t)m->dim, (uint64_t)intermediate);
+			fused_type = L->gate_w.type;
+			s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
+										(uint64_t)2 * intermediate, WCLASS_MATMUL, layer_be,
+										&L->gate_up_w.buf);
+			if (s != OK) {
+				xfree(fused);
+				return s;
+			}
+			if (L->gate_up_w.buf.host_ptr == fused) {
+				L->gate_up_fused_host = fused;
 			} else {
+				xfree(fused);
 				L->gate_up_fused_host = NULL;
 			}
-			L->gate_up_w.type = fused_type;
-			L->gate_up_fused  = 1;
-			size_t frow_bytes = ggml_row_size(L->gate_w.type, m->dim);
-			release_original_weight_data(m, L->gate_w.host_ptr, frow_bytes * intermediate);
-			release_original_weight_data(m, L->up_w.host_ptr, frow_bytes * intermediate);
-			L->gate_w.host_ptr = NULL;
-			L->up_w.host_ptr   = NULL;
+		} else if (fs != OK) {
+			return fs;
+		} else {
+			L->gate_up_fused_host = NULL;
 		}
-		if (!L->gate_up_fused) {
-			UPLOAD_REP(&L->gate_w, 2, m->dim, intermediate, WCLASS_MATMUL);
-			UPLOAD_REP(&L->up_w, 2, m->dim, intermediate, WCLASS_MATMUL);
-		}
-		UPLOAD_REP(&L->down_w, 2, intermediate, m->dim, WCLASS_MATMUL);
+		L->gate_up_w.type = fused_type;
+		L->gate_up_fused  = 1;
+		size_t frow_bytes = ggml_row_size(L->gate_w.type, m->dim);
+		release_original_weight_data(m, L->gate_w.host_ptr, frow_bytes * intermediate);
+		release_original_weight_data(m, L->up_w.host_ptr, frow_bytes * intermediate);
+		L->gate_w.host_ptr = NULL;
+		L->up_w.host_ptr   = NULL;
 	}
 
-#undef UPLOAD
-#undef UPLOAD_REP
-#undef UPLOAD_ON
-#undef UPLOAD_REP_ON
+	for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++) {
+		const layer_tensor_spec *sp = &layer_specs[si];
+		if (!sp->fmt || !spec_applies(sp, m, i))
+			continue;
+		if ((sp->flags & LAYER_SPEC_SKIP_IF_QKV_FUSED) && L->qkv_fused)
+			continue;
+		if ((sp->flags & LAYER_SPEC_SKIP_IF_GATE_UP_FUSED) && L->gate_up_fused)
+			continue;
+		if ((sp->flags & LAYER_SPEC_SKIP_IF_SHEXP_FUSED) && L->shexp_fused)
+			continue;
+		if ((sp->flags & LAYER_SPEC_UPLOAD_OWN_V) && !L->has_own_v)
+			continue;
+		weight_ref *ref = spec_ref(L, sp);
+		if ((sp->flags & LAYER_SPEC_UPLOAD_IF_LOADED) && !ref->host_ptr)
+			continue;
+		uint64_t d0, d1;
+		spec_dims(sp, m, i, &d0, &d1);
+		backend *be = spec_upload_backend((layer_upload_backend)sp->upload_be, layer_be, hc_be,
+										  kda_be, mla_be, ple_be);
+		switch ((layer_upload_kind)sp->upload_kind) {
+		case LAYER_UPLOAD_F32:
+			s = upload_one_to(m, NULL, ref, GGML_TYPE_F32, sp->ndims, d0, d1,
+							  (weight_class)sp->wclass, be);
+			break;
+		case LAYER_UPLOAD_TYPED:
+			s = upload_one_to(m, NULL, ref, ref->type, sp->ndims, d0, d1, (weight_class)sp->wclass,
+							  be);
+			break;
+		case LAYER_UPLOAD_REPACK:
+		default:
+			s = upload_one_repack_to(m, ref, sp->ndims, d0, d1, (weight_class)sp->wclass, be);
+			break;
+		}
+		if (s != OK)
+			return s;
+	}
+
+	if (pred_qwen4_rec(m, i)) {
+		const uint64_t conv_dim	 = (uint64_t)m->hybrid.conv_dim;
+		const uint64_t value_dim = (uint64_t)m->hybrid.value_dim;
+		const uint64_t n_beta	 = (uint64_t)m->hybrid.n_value_heads;
+		size_t		   qkv_row	 = ggml_row_size(L->attn_qkv_w.type, (size_t)m->dim);
+		L->attn_gate_w			 = L->attn_qkv_w;
+		L->attn_gate_w.buf		 = buffer_slice(&L->attn_qkv_w.buf, (size_t)conv_dim * qkv_row,
+												(size_t)value_dim * qkv_row);
+		size_t ba_row			 = ggml_row_size(L->ssm_beta_w.type, (size_t)m->dim);
+		L->ssm_alpha_w			 = L->ssm_beta_w;
+		L->ssm_alpha_w.buf =
+			buffer_slice(&L->ssm_beta_w.buf, (size_t)n_beta * ba_row, (size_t)n_beta * ba_row);
+	}
+	if (pred_layer_out_scale(m, i)) {
+		const float *p	   = L->layer_out_scale_w.host_ptr;
+		L->layer_out_scale = p ? p[0] : 1.0f;
+	}
+
 	progress_update(prog, prog->current + 1);
 	return OK;
 }
@@ -2045,45 +3250,41 @@ static status_code upload_all_weights(model *m) {
 }
 
 static status_code load_gemma4_metadata(model *m, const gguf_ctx *g, const char *prefix) {
-	int32_t v32;
-	float	vf;
+	m->layer_dims.head_dim_swa	   = m->dim / m->n_heads;
+	m->layer_dims.head_dim_global  = m->dim / m->n_heads;
+	m->layer_dims.rope_dim_global  = 0;
+	m->layer_dims.rope_dim_swa	   = 0;
+	m->layer_dims.rope_theta_swa   = 10000.0f;
+	m->layer_dims.n_embd_per_layer = 0;
 
-	if (akey_i32(g, prefix, "attention.key_length_swa", &v32) == OK) {
-		m->layer_dims.head_dim_swa = v32;
-	} else {
-		m->layer_dims.head_dim_swa = m->dim / m->n_heads;
-	}
-	if (akey_i32(g, prefix, "attention.key_length", &v32) == OK) {
-		m->layer_dims.head_dim_global = v32;
-	} else {
-		m->layer_dims.head_dim_global = m->dim / m->n_heads;
-	}
-	m->head_dim = m->layer_dims.head_dim_global;
-
-	if (akey_f32(g, prefix, "rope.freq_base_swa", &vf) == OK) {
-		m->layer_dims.rope_theta_swa = vf;
-	} else {
-		m->layer_dims.rope_theta_swa = 10000.0f;
-	}
+	static const meta_field fields[] = {
+		{"attention.key_length_swa", NULL, offsetof(model, layer_dims.head_dim_swa), META_I32, 0, 0,
+		 0, INT_MIN, INT_MAX},
+		{"attention.key_length", NULL, offsetof(model, layer_dims.head_dim_global), META_I32, 0, 0,
+		 0, INT_MIN, INT_MAX},
+		{"rope.freq_base_swa", NULL, offsetof(model, layer_dims.rope_theta_swa), META_F32, 0, 1,
+		 10000.0, -INFINITY, INFINITY},
+		{"embedding_length_per_layer_input", NULL, offsetof(model, layer_dims.n_embd_per_layer),
+		 META_I32, 0, 1, 0, INT_MIN, INT_MAX},
+		{"attention.sliding_window", NULL, offsetof(model, sliding_window), META_I32, 0, 1, 0,
+		 INT_MIN, INT_MAX},
+	};
+	if (meta_apply(m, g, prefix, fields, ARRAY_LEN(fields)) != OK)
+		return ERR_FORMAT;
+	m->head_dim						= m->layer_dims.head_dim_global;
 	m->layer_dims.rope_theta_global = m->rope_theta;
+	m->has_per_layer_embeddings		= (m->layer_dims.n_embd_per_layer > 0);
+	m->layer_dims.rope_dim_global	= m->layer_dims.head_dim_global;
+	m->layer_dims.rope_dim_swa		= m->layer_dims.head_dim_swa;
 
-	if (akey_i32(g, prefix, "embedding_length_per_layer_input", &v32) == OK) {
-		m->layer_dims.n_embd_per_layer = v32;
-	} else {
-		m->layer_dims.n_embd_per_layer = 0;
-	}
-	m->has_per_layer_embeddings = (m->layer_dims.n_embd_per_layer > 0);
-
-	if (akey_i32(g, prefix, "rope.dimension_count", &v32) == OK) {
-		m->layer_dims.rope_dim_global = v32;
-	} else {
-		m->layer_dims.rope_dim_global = m->layer_dims.head_dim_global;
-	}
-	if (akey_i32(g, prefix, "rope.dimension_count_swa", &v32) == OK) {
-		m->layer_dims.rope_dim_swa = v32;
-	} else {
-		m->layer_dims.rope_dim_swa = m->layer_dims.head_dim_swa;
-	}
+	static const meta_field rope_fields[] = {
+		{"rope.dimension_count", NULL, offsetof(model, layer_dims.rope_dim_global), META_I32, 0, 0,
+		 0, INT_MIN, INT_MAX},
+		{"rope.dimension_count_swa", NULL, offsetof(model, layer_dims.rope_dim_swa), META_I32, 0, 0,
+		 0, INT_MIN, INT_MAX},
+	};
+	if (meta_apply(m, g, prefix, rope_fields, ARRAY_LEN(rope_fields)) != OK)
+		return ERR_FORMAT;
 	m->rope_dim = m->layer_dims.rope_dim_global;
 
 	{
@@ -2095,12 +3296,12 @@ static status_code load_gemma4_metadata(model *m, const gguf_ctx *g, const char 
 		size_t		   n_pattern;
 		if (gguf_get_arr_i32(g, key1, &pattern, &n_pattern) == OK ||
 			gguf_get_arr_i32(g, key2, &pattern, &n_pattern) == OK) {
-			m->layer_dims.is_global_layer = xcalloc(m->n_layers, sizeof(uint8_t));
+			m->layer_dims.is_global_layer = xnew0(uint8_t, m->n_layers);
 			for (int i = 0; i < m->n_layers && i < (int)n_pattern; i++) {
 				m->layer_dims.is_global_layer[i] = pattern[i] ? 0 : 1;
 			}
 		} else {
-			m->layer_dims.is_global_layer = xcalloc(m->n_layers, sizeof(uint8_t));
+			m->layer_dims.is_global_layer = xnew0(uint8_t, m->n_layers);
 			int period					  = m->arch_info->sliding_window_period;
 			for (int i = 0; i < m->n_layers; i++) {
 				m->layer_dims.is_global_layer[i] = ((i + 1) % period == 0) ? 1 : 0;
@@ -2124,19 +3325,15 @@ static status_code load_gemma4_metadata(model *m, const gguf_ctx *g, const char 
 	}
 
 	{
-		char ffn_key[128];
+		char	 ffn_key[128];
+		int32_t *tmp = NULL;
 		snprintf(ffn_key, sizeof(ffn_key), "%s.feed_forward_length", prefix);
-		const int32_t *ffn_lens;
-		size_t		   n_ffn;
-		m->layer_dims.ffn_lengths = xcalloc(m->n_layers, sizeof(int32_t));
-		if (gguf_get_arr_i32(g, ffn_key, &ffn_lens, &n_ffn) == OK) {
-			for (int i = 0; i < m->n_layers && i < (int)n_ffn; i++) {
-				m->layer_dims.ffn_lengths[i] = ffn_lens[i];
-			}
+		if (meta_dup_arr_i32(g, ffn_key, m->n_layers, &tmp, NULL) == OK) {
+			m->layer_dims.ffn_lengths = tmp;
 		} else {
-			for (int i = 0; i < m->n_layers; i++) {
+			m->layer_dims.ffn_lengths = xnew0(int32_t, m->n_layers);
+			for (int i = 0; i < m->n_layers; i++)
 				m->layer_dims.ffn_lengths[i] = m->intermediate;
-			}
 		}
 	}
 
@@ -2146,12 +3343,18 @@ static status_code load_gemma4_metadata(model *m, const gguf_ctx *g, const char 
 		size_t		   kv_n	  = 0;
 		int32_t		   kv_scalar;
 		snprintf(kv_key, sizeof(kv_key), "%s.attention.head_count_kv", prefix);
-		m->layer_dims.n_kv_heads_per_layer = xcalloc(m->n_layers, sizeof(int32_t));
+		m->layer_dims.n_kv_heads_per_layer = xnew0(int32_t, m->n_layers);
 		if (gguf_get_arr_i32(g, kv_key, &kv_arr, &kv_n) == OK && kv_n > 0) {
+			int32_t *kv_copy = NULL;
+			if (meta_dup_arr_i32(g, kv_key, (int)kv_n, &kv_copy, NULL) != OK) {
+				ERROR("model_load: invalid '%s'", kv_key);
+				return ERR_FORMAT;
+			}
 			for (int i = 0; i < m->n_layers; i++) {
 				m->layer_dims.n_kv_heads_per_layer[i] =
-					(i < (int)kv_n) ? kv_arr[i] : kv_arr[kv_n - 1];
+					(i < (int)kv_n) ? kv_copy[i] : kv_copy[kv_n - 1];
 			}
+			XFREE(kv_copy);
 			char  summary[128];
 			char *p	   = summary;
 			char *end  = summary + sizeof(summary);
@@ -2201,10 +3404,6 @@ static status_code load_gemma4_metadata(model *m, const gguf_ctx *g, const char 
 			m->rope_freqs		= NULL;
 			m->rope_freqs_count = 0;
 		}
-	}
-
-	if (akey_i32(g, prefix, "attention.sliding_window", &v32) == OK) {
-		m->sliding_window = v32;
 	}
 
 	{
@@ -2278,14 +3477,21 @@ status_code model_load(model *m, const char *path) {
 static status_code load_moe_metadata(model *m, const gguf_ctx *g, const char *prefix) {
 	int32_t v32;
 	if (m->arch_info->is_moe || akey_i32(g, prefix, "expert_count", &v32) == OK) {
-		if (m->arch_info->is_moe) {
-			if (req_i32(g, prefix, "expert_count", &v32) != OK) {
-				return ERR_FORMAT;
-			}
-			m->moe.n_experts = v32;
-		} else {
-			m->moe.n_experts = v32;
-		}
+		m->moe.first_dense_layer		 = m->arch_info->moe_first_dense_layers;
+		static const meta_field fields[] = {
+			{"expert_count", NULL, offsetof(model, moe.n_experts), META_I32, 1, 0, 0, 1, INT_MAX},
+			{"expert_group_count", NULL, offsetof(model, moe.n_group), META_I32, 0, 1, 1, 1,
+			 INT_MAX},
+			{"expert_group_used_count", NULL, offsetof(model, moe.topk_group), META_I32, 0, 1, 1, 1,
+			 INT_MAX},
+			{"leading_dense_block_count", "first_dense_layer_count",
+			 offsetof(model, moe.first_dense_layer), META_I32, 0, 0, 0, 0, INT_MAX},
+			{"expert_weights_scale", "routed_scaling_factor", offsetof(model, moe.routed_scale),
+			 META_F32, 0, 1, 1.0, -INFINITY, INFINITY},
+		};
+		status_code s = meta_apply(m, g, prefix, fields, ARRAY_LEN(fields));
+		if (s != OK)
+			return s;
 		if (akey_i32(g, prefix, "expert_used_count", &v32) == OK) {
 			m->moe.n_experts_used = v32;
 		} else if (akey_i32(g, prefix, "expert_shared_count", &v32) == OK) {
@@ -2309,23 +3515,6 @@ static status_code load_moe_metadata(model *m, const gguf_ctx *g, const char *pr
 		} else {
 			m->moe.moe_intermediate = m->intermediate;
 		}
-		if (akey_i32(g, prefix, "expert_group_count", &v32) == OK) {
-			m->moe.n_group = v32;
-		} else {
-			m->moe.n_group = 1;
-		}
-		if (akey_i32(g, prefix, "expert_group_used_count", &v32) == OK) {
-			m->moe.topk_group = v32;
-		} else {
-			m->moe.topk_group = 1;
-		}
-		float rsf;
-		if (akey_f32(g, prefix, "expert_weights_scale", &rsf) == OK ||
-			akey_f32(g, prefix, "routed_scaling_factor", &rsf) == OK) {
-			m->moe.routed_scale = rsf;
-		} else {
-			m->moe.routed_scale = 1.0f;
-		}
 		int	 bnorm;
 		int	 bval;
 		char norm_key[160];
@@ -2345,12 +3534,7 @@ static status_code load_moe_metadata(model *m, const gguf_ctx *g, const char *pr
 				bnorm = 1;
 			}
 		}
-		m->moe.norm_topk_prob	 = bnorm;
-		m->moe.first_dense_layer = m->arch_info->moe_first_dense_layers;
-		if (akey_i32(g, prefix, "leading_dense_block_count", &v32) == OK ||
-			akey_i32(g, prefix, "first_dense_layer_count", &v32) == OK) {
-			m->moe.first_dense_layer = v32;
-		}
+		m->moe.norm_topk_prob	= bnorm;
 		m->moe.router_dim_scale = 1.0f / sqrtf((float)m->dim);
 
 		DEBUG("MoE: %d experts, topk=%d, shared=%d, inter=%d, scale=%g", m->moe.n_experts,
@@ -2367,56 +3551,50 @@ static status_code load_moe_metadata(model *m, const gguf_ctx *g, const char *pr
 }
 
 static void load_mla_metadata(model *m, const gguf_ctx *g, const char *prefix) {
-	int32_t v32;
-	int		q_lora	= 2048;
-	int		kv_lora = 512;
-	int		qk_head = 0;
-	int		qk_rope = 0;
-	int		qk_nope = 0;
-	int		v_head	= 0;
-	if (akey_i32(g, prefix, "attention.q_lora_rank", &v32) == OK)
-		q_lora = v32;
-	if (akey_i32(g, prefix, "attention.kv_lora_rank", &v32) == OK)
-		kv_lora = v32;
-	if (akey_i32(g, prefix, "attention.key_length_mla", &v32) == OK)
-		qk_head = v32;
-	if (akey_i32(g, prefix, "attention.value_length_mla", &v32) == OK)
-		v_head = v32;
+	int32_t					v32;
+	static const meta_field fields[] = {
+		{"attention.q_lora_rank", NULL, offsetof(model, mla.q_lora), META_I32, 0, 1, 2048, INT_MIN,
+		 INT_MAX},
+		{"attention.kv_lora_rank", NULL, offsetof(model, mla.kv_lora), META_I32, 0, 1, 512, INT_MIN,
+		 INT_MAX},
+		{"attention.key_length_mla", NULL, offsetof(model, mla.qk_head), META_I32, 0, 1, 0, INT_MIN,
+		 INT_MAX},
+		{"attention.qk_nope_head_dim", NULL, offsetof(model, mla.qk_nope), META_I32, 0, 1, 0,
+		 INT_MIN, INT_MAX},
+	};
+	if (meta_apply(m, g, prefix, fields, ARRAY_LEN(fields)) != OK)
+		return;
 	bool rope_key = false;
+	int	 qk_rope  = 0;
 	if (akey_i32(g, prefix, "rope.dimension_count", &v32) == OK ||
 		akey_i32(g, prefix, "attention.qk_rope_head_dim", &v32) == OK) {
 		qk_rope	 = v32;
 		rope_key = true;
 	}
-	if (akey_i32(g, prefix, "attention.qk_nope_head_dim", &v32) == OK)
-		qk_nope = v32;
-	else if (qk_head > 0 && (qk_rope > 0 || rope_key))
-		qk_nope = qk_head - qk_rope;
-	if (qk_head == 0)
-		qk_head = qk_nope + qk_rope;
-	if (v_head == 0) {
-		if (akey_i32(g, prefix, "attention.v_head_dim", &v32) == OK)
-			v_head = v32;
-	}
-	if (q_lora <= 0)
-		q_lora = 2048;
-	if (kv_lora <= 0)
-		kv_lora = 512;
+	if (m->mla.qk_nope == 0 && m->mla.qk_head > 0 && (qk_rope > 0 || rope_key))
+		m->mla.qk_nope = m->mla.qk_head - qk_rope;
+	if (m->mla.qk_head == 0)
+		m->mla.qk_head = m->mla.qk_nope + qk_rope;
+	int v_head = 0;
+	if (akey_i32(g, prefix, "attention.value_length_mla", &v32) == OK)
+		v_head = v32;
+	if (v_head == 0 && akey_i32(g, prefix, "attention.v_head_dim", &v32) == OK)
+		v_head = v32;
+	if (m->mla.q_lora <= 0)
+		m->mla.q_lora = 2048;
+	if (m->mla.kv_lora <= 0)
+		m->mla.kv_lora = 512;
 	if (qk_rope <= 0 && !rope_key)
 		qk_rope = 64;
-	if (qk_nope <= 0 && !(rope_key && qk_head > 0))
-		qk_nope = 192;
-	if (qk_head <= 0)
-		qk_head = 256;
-	if (qk_nope <= 0 && qk_head > 0)
-		qk_nope = qk_head - qk_rope;
+	if (m->mla.qk_nope <= 0 && !(rope_key && m->mla.qk_head > 0))
+		m->mla.qk_nope = 192;
+	if (m->mla.qk_head <= 0)
+		m->mla.qk_head = 256;
+	if (m->mla.qk_nope <= 0 && m->mla.qk_head > 0)
+		m->mla.qk_nope = m->mla.qk_head - qk_rope;
 	if (v_head <= 0)
 		v_head = 256;
-	m->mla.q_lora  = q_lora;
-	m->mla.kv_lora = kv_lora;
-	m->mla.qk_nope = qk_nope;
 	m->mla.qk_rope = qk_rope;
-	m->mla.qk_head = qk_head;
 	m->mla.v_head  = v_head;
 	m->head_dim	   = m->mla.qk_head;
 	m->rope_dim	   = m->mla.qk_rope;
@@ -2434,29 +3612,22 @@ static int hybrid_count_full_attention(const model *m) {
 }
 
 static status_code load_hybrid_metadata(model *m, const gguf_ctx *g, const char *prefix) {
-	int32_t				 v32;
-	model_hybrid_params *q = &m->hybrid;
-
-	if (req_i32(g, prefix, "ssm.conv_kernel", &v32) != OK)
-		return ERR_FORMAT;
-	q->conv_kernel = v32;
-	if (req_i32(g, prefix, "ssm.inner_size", &v32) != OK)
-		return ERR_FORMAT;
-	q->inner_size = v32;
-	if (req_i32(g, prefix, "ssm.state_size", &v32) != OK)
-		return ERR_FORMAT;
-	q->state_size = v32;
-	if (req_i32(g, prefix, "ssm.time_step_rank", &v32) != OK)
-		return ERR_FORMAT;
-	q->n_value_heads = v32;
-	if (req_i32(g, prefix, "ssm.group_count", &v32) != OK)
-		return ERR_FORMAT;
-	q->n_key_heads = v32;
-
-	q->full_attention_interval = 4;
-	if (akey_i32(g, prefix, "attention.full_attention_interval", &v32) == OK ||
-		akey_i32(g, prefix, "full_attention_interval", &v32) == OK)
-		q->full_attention_interval = v32;
+	model_hybrid_params	   *q		 = &m->hybrid;
+	static const meta_field fields[] = {
+		{"ssm.conv_kernel", NULL, offsetof(model, hybrid.conv_kernel), META_I32, 1, 0, 0, 1,
+		 INT_MAX},
+		{"ssm.inner_size", NULL, offsetof(model, hybrid.inner_size), META_I32, 1, 0, 0, 1, INT_MAX},
+		{"ssm.state_size", NULL, offsetof(model, hybrid.state_size), META_I32, 1, 0, 0, 1, INT_MAX},
+		{"ssm.time_step_rank", NULL, offsetof(model, hybrid.n_value_heads), META_I32, 1, 0, 0, 1,
+		 INT_MAX},
+		{"ssm.group_count", NULL, offsetof(model, hybrid.n_key_heads), META_I32, 1, 0, 0, 1,
+		 INT_MAX},
+		{"attention.full_attention_interval", "full_attention_interval",
+		 offsetof(model, hybrid.full_attention_interval), META_I32, 0, 1, 4, 1, INT_MAX},
+	};
+	status_code s = meta_apply(m, g, prefix, fields, ARRAY_LEN(fields));
+	if (s != OK)
+		return s;
 
 	if (q->conv_kernel < 1 || q->inner_size < 1 || q->state_size < 1 || q->n_value_heads < 1 ||
 		q->n_key_heads < 1 || q->inner_size % q->n_value_heads != 0 ||
@@ -2475,36 +3646,59 @@ static status_code load_hybrid_metadata(model *m, const gguf_ctx *g, const char 
 
 	q->recurrent_layers		= xmalloc((size_t)m->n_layers);
 	const uint8_t *rec_bool = NULL;
-	const int32_t *rec_i32	= NULL;
+	int32_t		  *rec_i32	= NULL;
 	size_t		   rec_len	= 0;
 	char		   key[128];
 	snprintf(key, sizeof(key), "%s.attention.recurrent_layers", prefix);
-	if (gguf_get_arr_bool(g, key, &rec_bool, &rec_len) != OK) {
-		rec_bool = NULL;
-		if (gguf_get_arr_i32(g, key, &rec_i32, &rec_len) != OK)
-			rec_i32 = NULL;
-	}
+	bool rec_explicit =
+		gguf_get_arr_bool(g, key, &rec_bool, &rec_len) == OK ||
+		(rec_bool = NULL, meta_dup_arr_i32(g, key, m->n_layers, &rec_i32, NULL) == OK);
 	for (int i = 0; i < m->n_layers; i++) {
 		int rec;
 		if (rec_bool && (size_t)i < rec_len)
 			rec = rec_bool[i] != 0;
-		else if (rec_i32 && (size_t)i < rec_len)
+		else if (rec_i32)
 			rec = rec_i32[i] != 0;
 		else
 			rec = ((i + 1) % q->full_attention_interval) != 0;
 		q->recurrent_layers[i] = rec ? 1 : 0;
 	}
+	XFREE(rec_i32);
+	rec_i32 = NULL;
 	DEBUG("hybrid GDN: conv=%d inner=%d state=%d key_heads=%d value_heads=%d interval=%d "
 		  "recurrent=%d/%d%s",
 		  q->conv_kernel, q->inner_size, q->state_size, q->n_key_heads, q->n_value_heads,
 		  q->full_attention_interval, m->n_layers - hybrid_count_full_attention(m), m->n_layers,
-		  (rec_bool || rec_i32) ? " (explicit)" : "");
+		  rec_explicit ? " (explicit)" : "");
 	return OK;
 }
 
 static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *prefix) {
-	if (req_i32(g, prefix, "hyper_connection.count", &m->kda.hc_count) != OK ||
-		req_i32(g, prefix, "hyper_connection.low_rank", &m->kda.hc_low_rank) != OK)
+	model_ngram_params	   *p		 = &m->ngram;
+	model_qsa_params	   *qsa		 = &m->qsa;
+	static const meta_field fields[] = {
+		{"hyper_connection.count", NULL, offsetof(model, kda.hc_count), META_I32, 1, 0, 0, INT_MIN,
+		 INT_MAX},
+		{"hyper_connection.low_rank", NULL, offsetof(model, kda.hc_low_rank), META_I32, 1, 0, 0,
+		 INT_MIN, INT_MAX},
+		{"ple.ngram_size", NULL, offsetof(model, ngram.ngram_size), META_I32, 1, 0, 0, INT_MIN,
+		 INT_MAX},
+		{"ple.heads_per_ngram", NULL, offsetof(model, ngram.heads_per_ngram), META_I32, 1, 0, 0,
+		 INT_MIN, INT_MAX},
+		{"ple.conv_kernel", NULL, offsetof(model, ngram.conv_kernel), META_I32, 1, 0, 0, INT_MIN,
+		 INT_MAX},
+		{"ple.eos_token_id", NULL, offsetof(model, ngram.eos_token_id), META_I32, 1, 0, 0, INT_MIN,
+		 INT_MAX},
+		{"embedding_length_per_layer_input", NULL, offsetof(model, ngram.head_dim), META_I32, 1, 0,
+		 0, INT_MIN, INT_MAX},
+		{"attention.indexer.head_count", NULL, offsetof(model, qsa.n_heads), META_I32, 1, 0, 0,
+		 INT_MIN, INT_MAX},
+		{"attention.indexer.key_length", NULL, offsetof(model, qsa.head_dim), META_I32, 1, 0, 0,
+		 INT_MIN, INT_MAX},
+		{"attention.indexer.top_k", NULL, offsetof(model, qsa.top_k), META_I32, 1, 0, 0, INT_MIN,
+		 INT_MAX},
+	};
+	if (meta_apply(m, g, prefix, fields, ARRAY_LEN(fields)) != OK)
 		return ERR_FORMAT;
 	if (m->kda.hc_count < 2 || m->kda.hc_count > 8 || m->kda.hc_low_rank < 1) {
 		ERROR("%s: invalid hyper-connection configuration (count=%d low_rank=%d)",
@@ -2512,24 +3706,16 @@ static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *
 		return ERR_FORMAT;
 	}
 
-	model_ngram_params *p = &m->ngram;
-	const int32_t	   *layers;
-	size_t				layer_count = 0;
-	if (gguf_get_arr_i32(g, "qwen4exp.ple.layers", &layers, &layer_count) != OK ||
+	int layer_count = 0;
+	if (meta_dup_arr_i32(g, "qwen4exp.ple.layers", 1, &p->layers, &layer_count) != OK ||
 		layer_count != 1) {
 		ERROR("qwen4exp: exactly one PLE layer is required");
 		return ERR_FORMAT;
 	}
-	if (layers[0] < 0 || layers[0] >= m->n_layers) {
-		ERROR("qwen4exp: PLE layer %d is out of range", layers[0]);
+	if (p->layers[0] < 0 || p->layers[0] >= m->n_layers) {
+		ERROR("qwen4exp: PLE layer %d is out of range", p->layers[0]);
 		return ERR_FORMAT;
 	}
-	if (req_i32(g, prefix, "ple.ngram_size", &p->ngram_size) != OK ||
-		req_i32(g, prefix, "ple.heads_per_ngram", &p->heads_per_ngram) != OK ||
-		req_i32(g, prefix, "ple.conv_kernel", &p->conv_kernel) != OK ||
-		req_i32(g, prefix, "ple.eos_token_id", &p->eos_token_id) != OK ||
-		req_i32(g, prefix, "embedding_length_per_layer_input", &p->head_dim) != OK)
-		return ERR_FORMAT;
 	p->image_token_id = p->eos_token_id;
 	akey_i32(g, prefix, "ple.image_token_id", &p->image_token_id);
 	p->n_heads = (p->ngram_size > 1) ? (p->ngram_size - 1) * p->heads_per_ngram : 0;
@@ -2539,35 +3725,23 @@ static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *
 			  p->ngram_size, p->heads_per_ngram, p->conv_kernel, p->head_dim);
 		return ERR_FORMAT;
 	}
-	p->layers	 = xmalloc(sizeof(int32_t));
-	p->layers[0] = layers[0];
-	p->n_layers	 = 1;
+	p->n_layers = 1;
 
-	const uint64_t *u64 = NULL;
-	size_t			n	= 0;
-	if (gguf_get_arr_u64(g, "qwen4exp.ple.layer_multipliers", &u64, &n) != OK ||
-		n < (size_t)p->ngram_size) {
+	if (meta_dup_arr_u64(g, "qwen4exp.ple.layer_multipliers", p->ngram_size, &p->layer_multipliers,
+						 NULL) != OK) {
 		ERROR("qwen4exp: missing or short ple.layer_multipliers");
 		return ERR_FORMAT;
 	}
-	p->layer_multipliers = xmalloc((size_t)p->ngram_size * sizeof(uint64_t));
-	memcpy(p->layer_multipliers, u64, (size_t)p->ngram_size * sizeof(uint64_t));
-
-	if (gguf_get_arr_u64(g, "qwen4exp.ple.head_offsets", &u64, &n) != OK ||
-		n < (size_t)p->n_heads) {
+	if (meta_dup_arr_u64(g, "qwen4exp.ple.head_offsets", p->n_heads, &p->head_offsets, NULL) !=
+		OK) {
 		ERROR("qwen4exp: missing or short ple.head_offsets");
 		return ERR_FORMAT;
 	}
-	p->head_offsets = xmalloc((size_t)p->n_heads * sizeof(uint64_t));
-	memcpy(p->head_offsets, u64, (size_t)p->n_heads * sizeof(uint64_t));
-
-	if (gguf_get_arr_u64(g, "qwen4exp.ple.head_vocab_sizes", &u64, &n) != OK ||
-		n < (size_t)p->n_heads) {
+	if (meta_dup_arr_u64(g, "qwen4exp.ple.head_vocab_sizes", p->n_heads, &p->head_vocab_sizes,
+						 NULL) != OK) {
 		ERROR("qwen4exp: missing or short ple.head_vocab_sizes");
 		return ERR_FORMAT;
 	}
-	p->head_vocab_sizes = xmalloc((size_t)p->n_heads * sizeof(uint64_t));
-	memcpy(p->head_vocab_sizes, u64, (size_t)p->n_heads * sizeof(uint64_t));
 	for (int h = 0; h < p->n_heads; h++) {
 		if (p->head_vocab_sizes[h] == 0 ||
 			p->head_offsets[h] + p->head_vocab_sizes[h] < p->head_offsets[h]) {
@@ -2579,27 +3753,24 @@ static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *
 			p->total_rows = end;
 	}
 
-	if (req_i32(g, prefix, "attention.indexer.head_count", &m->qsa.n_heads) != OK ||
-		req_i32(g, prefix, "attention.indexer.key_length", &m->qsa.head_dim) != OK ||
-		req_i32(g, prefix, "attention.indexer.top_k", &m->qsa.top_k) != OK)
-		return ERR_FORMAT;
-	const int32_t *ratios;
-	size_t		   n_ratios = 0;
-	if (gguf_get_arr_i32(g, "qwen4exp.attention.compress_ratios", &ratios, &n_ratios) != OK ||
-		n_ratios < (size_t)m->n_layers) {
+	int32_t *ratios = NULL;
+	if (meta_dup_arr_i32(g, "qwen4exp.attention.compress_ratios", m->n_layers, &ratios, NULL) !=
+		OK) {
 		ERROR("qwen4exp: missing attention.compress_ratios");
 		return ERR_FORMAT;
 	}
 	m->qsa.kpool = 0;
-	for (size_t i = 0; i < (size_t)m->n_layers; i++) {
+	for (int i = 0; i < m->n_layers; i++) {
 		if (ratios[i] == 0)
 			continue;
 		if (m->qsa.kpool && m->qsa.kpool != ratios[i]) {
+			XFREE(ratios);
 			ERROR("qwen4exp: QSA layers disagree on compress ratio");
 			return ERR_FORMAT;
 		}
 		m->qsa.kpool = ratios[i];
 	}
+	XFREE(ratios);
 	if (m->qsa.n_heads < 1 || m->qsa.head_dim < 1 || m->qsa.top_k < 1 || m->qsa.kpool < 2 ||
 		m->qsa.top_k % m->qsa.kpool != 0) {
 		ERROR("qwen4exp: invalid QSA configuration");
@@ -2607,40 +3778,37 @@ static status_code load_qwen4_metadata(model *m, const gguf_ctx *g, const char *
 	}
 
 	p->history_cap = m->n_ctx > 0 ? m->n_ctx : 1;
-	p->history	   = xmalloc((size_t)p->history_cap * sizeof(int32_t));
+	p->history	   = xnew(int32_t, (size_t)p->history_cap);
 	for (int i = 0; i < p->history_cap; i++)
 		p->history[i] = -1;
 
 	xfree(m->layer_dims.n_kv_heads_per_layer);
-	m->layer_dims.n_kv_heads_per_layer = xcalloc((size_t)m->n_layers, sizeof(int32_t));
+	m->layer_dims.n_kv_heads_per_layer = xnew0(int32_t, (size_t)m->n_layers);
 
-	int32_t indexer = 0;
-	akey_i32(g, prefix, "attention.indexer.head_count", &indexer);
 	DEBUG("qwen4exp: HC count=%d rank=%d PLE ngram=%d heads=%d dim=%d layer=%d", m->kda.hc_count,
 		  m->kda.hc_low_rank, p->ngram_size, p->n_heads, p->head_dim, p->layers[0]);
 	return OK;
 }
 
 static status_code load_kda_metadata(model *m, const gguf_ctx *g, const char *prefix) {
-	int32_t				 v32;
-	float				 vf;
-	model_hybrid_params *q = &m->hybrid;
-	model_kda_params	*k = &m->kda;
-
-	if (req_i32(g, prefix, "ssm.conv_kernel", &v32) != OK)
-		return ERR_FORMAT;
-	q->conv_kernel = v32;
-	if (req_i32(g, prefix, "kda.head_dim", &v32) != OK)
-		return ERR_FORMAT;
-	k->head_dim = v32;
-	if (req_i32(g, prefix, "hyper_connection.count", &k->hc_count) != OK ||
-		req_i32(g, prefix, "hyper_connection.sinkhorn_iterations", &k->hc_sinkhorn_iters) != OK)
-		return ERR_FORMAT;
-	if (req_f32(g, prefix, "hyper_connection.epsilon", &vf) != OK)
-		return ERR_FORMAT;
-	k->hc_eps			= vf;
-	k->gate_lower_bound = -INFINITY;
-	akey_f32(g, prefix, "kda.gate_lower_bound", &k->gate_lower_bound);
+	model_hybrid_params	   *q		 = &m->hybrid;
+	model_kda_params	   *k		 = &m->kda;
+	static const meta_field fields[] = {
+		{"ssm.conv_kernel", NULL, offsetof(model, hybrid.conv_kernel), META_I32, 1, 0, 0, 1,
+		 INT_MAX},
+		{"kda.head_dim", NULL, offsetof(model, kda.head_dim), META_I32, 1, 0, 0, 1, HEAD_DIM_MAX},
+		{"hyper_connection.count", NULL, offsetof(model, kda.hc_count), META_I32, 1, 0, 0, 1,
+		 INT_MAX},
+		{"hyper_connection.sinkhorn_iterations", NULL, offsetof(model, kda.hc_sinkhorn_iters),
+		 META_I32, 1, 0, 0, 1, INT_MAX},
+		{"hyper_connection.epsilon", NULL, offsetof(model, kda.hc_eps), META_F32, 1, 0, 0,
+		 -INFINITY, INFINITY},
+		{"kda.gate_lower_bound", NULL, offsetof(model, kda.gate_lower_bound), META_F32, 0, 1,
+		 -INFINITY, -INFINITY, INFINITY},
+	};
+	status_code s = meta_apply(m, g, prefix, fields, ARRAY_LEN(fields));
+	if (s != OK)
+		return s;
 
 	if (q->conv_kernel < 2 || k->head_dim < 1 || k->head_dim > HEAD_DIM_MAX || k->hc_count != 4 ||
 		k->hc_sinkhorn_iters < 1) {
@@ -2651,20 +3819,16 @@ static status_code load_kda_metadata(model *m, const gguf_ctx *g, const char *pr
 		return ERR_FORMAT;
 	}
 
-	char		 key[160];
-	const float *arr = NULL;
-	size_t		 n	 = 0;
+	char key[160];
 	snprintf(key, sizeof(key), "%s.swiglu_clamp_exp", prefix);
-	if (gguf_get_arr_f32(g, key, &arr, &n) == OK && n >= (size_t)m->n_layers) {
-		k->swiglu_clamp_exp = xmalloc((size_t)m->n_layers * sizeof(float));
-		memcpy(k->swiglu_clamp_exp, arr, (size_t)m->n_layers * sizeof(float));
-	}
+	if (meta_dup_arr_f32(g, key, m->n_layers, &k->swiglu_clamp_exp) != OK)
+		k->swiglu_clamp_exp = NULL;
 	snprintf(key, sizeof(key), "%s.swiglu_clamp_shexp", prefix);
-	if (gguf_get_arr_f32(g, key, &arr, &n) == OK && n >= (size_t)m->n_layers) {
-		k->swiglu_clamp_shexp = xmalloc((size_t)m->n_layers * sizeof(float));
-		memcpy(k->swiglu_clamp_shexp, arr, (size_t)m->n_layers * sizeof(float));
-	} else if (k->swiglu_clamp_exp) {
-		k->swiglu_clamp_shexp = xmalloc((size_t)m->n_layers * sizeof(float));
+	if (meta_dup_arr_f32(g, key, m->n_layers, &k->swiglu_clamp_shexp) != OK) {
+		k->swiglu_clamp_shexp = NULL;
+	}
+	if (!k->swiglu_clamp_shexp && k->swiglu_clamp_exp) {
+		k->swiglu_clamp_shexp = xnew(float, (size_t)m->n_layers);
 		memcpy(k->swiglu_clamp_shexp, k->swiglu_clamp_exp, (size_t)m->n_layers * sizeof(float));
 	}
 
@@ -2820,12 +3984,14 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 			if (gguf_get_arr_i32(g, ffn_key, &ffn_arr, &ffn_n) == OK && ffn_n > 0) {
 				if (ffn_n < (size_t)m->n_layers)
 					return ERR_FORMAT;
-				m->intermediate = ffn_arr[0];
-				if (!m->arch_info->has_variable_layer_dims) {
-					m->layer_dims.ffn_lengths = xmalloc((size_t)m->n_layers * sizeof(int32_t));
-					memcpy(m->layer_dims.ffn_lengths, ffn_arr,
-						   (size_t)m->n_layers * sizeof(int32_t));
-				}
+				int32_t *ffn_copy = NULL;
+				if (meta_dup_arr_i32(g, ffn_key, m->n_layers, &ffn_copy, NULL) != OK)
+					return ERR_FORMAT;
+				m->intermediate = ffn_copy[0];
+				if (!m->arch_info->has_variable_layer_dims)
+					m->layer_dims.ffn_lengths = ffn_copy;
+				else
+					XFREE(ffn_copy);
 			} else if (akey_i32(g, prefix, "feed_forward_length", &v32) == OK) {
 				m->intermediate = v32;
 				DEBUG("ffn_intermediate = %d (uniform)", v32);
@@ -2868,7 +4034,7 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 		xfree(m->hybrid.recurrent_layers);
 		m->hybrid.recurrent_layers = xmalloc((size_t)m->n_layers);
 		xfree(m->layer_dims.n_kv_heads_per_layer);
-		m->layer_dims.n_kv_heads_per_layer = xcalloc((size_t)m->n_layers, sizeof(int32_t));
+		m->layer_dims.n_kv_heads_per_layer = xnew0(int32_t, (size_t)m->n_layers);
 		int n_recurrent					   = 0;
 		for (int i = 0; i < m->n_layers; i++) {
 			m->hybrid.recurrent_layers[i]		  = (kv_arr[i] == 0);
@@ -3010,20 +4176,32 @@ static status_code model_load_metadata(model *m, const gguf_ctx *g, const char *
 	return OK;
 }
 
-static status_code load_layer_tensor(const gguf_ctx *g, char *tname, size_t tname_sz, int i,
-									 weight_ref *ref, const char *fmt, int debug_first)
-	__attribute__((format(printf, 6, 0)));
+typedef struct {
+	int		head_dim;
+	int		intermediate;
+	int		rope_dim;
+	int		n_kv_heads;
+	uint8_t is_global_layer;
+} layer_geometry;
 
-static status_code load_layer_tensor(const gguf_ctx *g, char *tname, size_t tname_sz, int i,
-									 weight_ref *ref, const char *fmt, int debug_first) {
-	const gguf_tensor *t = find_tensor_fmt(g, tname, tname_sz, fmt, i);
-	if (!t)
-		return ERR_FORMAT;
-	ref->host_ptr = t->data;
-	ref->type	  = t->type;
-	if (debug_first && i == 0)
-		DEBUG("%s type=%u (%s)", tname, t->type, ggml_type_name(t->type));
-	return OK;
+static layer_geometry model_layer_geometry(const model *m, int i) {
+	layer_geometry geo = {
+		.head_dim	  = m->head_dim,
+		.intermediate = m->layer_dims.ffn_lengths ? m->layer_dims.ffn_lengths[i] : m->intermediate,
+		.rope_dim	  = m->rope_dim,
+		.n_kv_heads	  = m->n_kv_heads,
+		.is_global_layer = 0,
+	};
+	if (m->arch_info->has_variable_layer_dims) {
+		geo.is_global_layer = m->layer_dims.is_global_layer[i];
+		geo.head_dim =
+			geo.is_global_layer ? m->layer_dims.head_dim_global : m->layer_dims.head_dim_swa;
+		geo.rope_dim =
+			geo.is_global_layer ? m->layer_dims.rope_dim_global : m->layer_dims.rope_dim_swa;
+	}
+	if (m->layer_dims.n_kv_heads_per_layer && m->layer_dims.n_kv_heads_per_layer[i] > 0)
+		geo.n_kv_heads = m->layer_dims.n_kv_heads_per_layer[i];
+	return geo;
 }
 
 static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
@@ -3112,38 +4290,21 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 		m->layer_dims.per_layer_proj_norm_w.host_ptr = t->data;
 	}
 
-	m->layers = xcalloc(m->n_layers, sizeof(layer_weights));
-	char tname[128];
+	m->layers = xnew0(layer_weights, m->n_layers);
 	for (int i = 0; i < m->n_layers; i++) {
-		layer_weights	  *L = &m->layers[i];
-		const gguf_tensor *t;
+		layer_weights *L = &m->layers[i];
 
-		if (m->arch_info->has_variable_layer_dims) {
-			L->head_dim		   = m->layer_dims.is_global_layer[i] ? m->layer_dims.head_dim_global
-																  : m->layer_dims.head_dim_swa;
-			L->intermediate	   = m->layer_dims.ffn_lengths[i];
-			L->is_global_layer = m->layer_dims.is_global_layer[i];
-			L->rope_dim		   = m->layer_dims.is_global_layer[i] ? m->layer_dims.rope_dim_global
-																  : m->layer_dims.rope_dim_swa;
-			L->n_kv_heads =
-				(m->layer_dims.n_kv_heads_per_layer && m->layer_dims.n_kv_heads_per_layer[i] > 0)
-					? m->layer_dims.n_kv_heads_per_layer[i]
-					: m->n_kv_heads;
-		} else {
-			L->head_dim		   = m->head_dim;
-			L->intermediate	   = m->intermediate;
-			L->is_global_layer = 0;
-			L->rope_dim		   = m->rope_dim;
-			L->n_kv_heads	   = m->n_kv_heads;
-		}
-		L->has_own_v = 1;
+		layer_geometry geo = model_layer_geometry(m, i);
+		L->head_dim		   = geo.head_dim;
+		L->intermediate	   = geo.intermediate;
+		L->is_global_layer = geo.is_global_layer;
+		L->rope_dim		   = geo.rope_dim;
+		L->n_kv_heads	   = geo.n_kv_heads;
+		L->has_own_v	   = 1;
 		if (m->arch_info->is_hybrid_recurrent)
 			L->is_recurrent = m->hybrid.recurrent_layers[i] != 0;
+		L->is_moe_layer = m->arch_info->is_moe && i >= m->moe.first_dense_layer;
 
-		if (m->layer_dims.ffn_lengths)
-			L->intermediate = m->layer_dims.ffn_lengths[i];
-		if (m->layer_dims.n_kv_heads_per_layer && m->layer_dims.n_kv_heads_per_layer[i] > 0)
-			L->n_kv_heads = m->layer_dims.n_kv_heads_per_layer[i];
 		if (m->variant && m->variant->load_layer) {
 			status_code st = m->variant->load_layer(m, i);
 			if (st == OK)
@@ -3152,159 +4313,20 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 				return st;
 		}
 
-		if (m->arch != ARCH_QWEN4 && load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_norm_w,
-													   "blk.%d.attn_norm.weight", 0) != OK)
-			return ERR_FORMAT;
-
-		if (m->arch_info->has_hyper_connections) {
-			if (m->arch == ARCH_QWEN4) {
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_norm_w,
-									  "blk.%d.hc_attn_norm.weight", 0) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_up_w,
-									  "blk.%d.hc_attn_up.weight", 1) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_down_inject_w,
-									  "blk.%d.hc_attn_down_inject.weight", 1) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_norm_w,
-									  "blk.%d.hc_ffn_norm.weight", 0) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_up_w,
-									  "blk.%d.hc_ffn_up.weight", 1) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_down_inject_w,
-									  "blk.%d.hc_ffn_down_inject.weight", 1) != OK)
-					return ERR_FORMAT;
-			} else if (load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_fn_w,
-										 "blk.%d.hc_attn_fn.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_base_w,
-										 "blk.%d.hc_attn_base.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_attn_scale_w,
-										 "blk.%d.hc_attn_scale.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_fn_w,
-										 "blk.%d.hc_ffn_fn.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_base_w,
-										 "blk.%d.hc_ffn_base.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->hc_ffn_scale_w,
-										 "blk.%d.hc_ffn_scale.weight", 0) != OK)
+		for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++) {
+			if (load_spec_tensor(m, g, i, L, &layer_specs[si]) != OK)
 				return ERR_FORMAT;
 		}
 
-		if (m->arch == ARCH_QWEN4 && model_layer_is_recurrent(m, i)) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_qkv_w,
-								  "blk.%d.attn_qkv_gate.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_beta_w,
-								  "blk.%d.ssm_beta_alpha.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_conv1d_w,
-								  "blk.%d.ssm_conv1d.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_dt_b, "blk.%d.ssm_dt.bias",
-								  0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_a, "blk.%d.ssm_a", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_norm_w,
-								  "blk.%d.ssm_norm.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_out_w,
-								  "blk.%d.ssm_out.weight", 1) != OK)
-				return ERR_FORMAT;
+		if (pred_qwen4_rec(m, i) || pred_hybrid_shortconv(m, i) || pred_hybrid_gdn(m, i)) {
 			L->wq		 = (weight_ref){0};
 			L->wk		 = (weight_ref){0};
 			L->wv		 = (weight_ref){0};
 			L->wo		 = (weight_ref){0};
 			L->has_own_v = 0;
-		} else if (m->arch_info->is_kda && model_layer_is_recurrent(m, i)) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->wq, "blk.%d.attn_q.weight", 1) !=
-					OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->wk, "blk.%d.attn_k.weight", 1) !=
-					OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->wv, "blk.%d.attn_v.weight", 1) !=
-					OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->wo, "blk.%d.attn_output.weight",
-								  1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_f_a_w,
-								  "blk.%d.ssm_f_a.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_f_b_w,
-								  "blk.%d.ssm_f_b.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_g_a_w,
-								  "blk.%d.ssm_g_a.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_g_b_w,
-								  "blk.%d.ssm_g_b.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_beta_w,
-								  "blk.%d.ssm_beta.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_a, "blk.%d.ssm_a", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_dt_b, "blk.%d.ssm_dt.bias",
-								  0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_norm_w,
-								  "blk.%d.ssm_norm.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_conv_q_w,
-								  "blk.%d.ssm_conv1d_q.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_conv_k_w,
-								  "blk.%d.ssm_conv1d_k.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->kda_conv_v_w,
-								  "blk.%d.ssm_conv1d_v.weight", 0) != OK)
-				return ERR_FORMAT;
+		} else if (pred_kda_rec(m, i)) {
 			L->has_own_v = 0;
-		} else if (model_layer_is_recurrent(m, i)) {
-			int is_conv = m->arch_info->hybrid_shortconv;
-			if (is_conv) {
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_qkv_w,
-									  "blk.%d.shortconv.in_proj.weight", 1) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_out_w,
-									  "blk.%d.shortconv.out_proj.weight", 1) != OK ||
-					load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_conv1d_w,
-									  "blk.%d.shortconv.conv.weight", 0) != OK)
-					return ERR_FORMAT;
-			} else if (load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_qkv_w,
-										 "blk.%d.attn_qkv.weight", 1) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->attn_gate_w,
-										 "blk.%d.attn_gate.weight", 1) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_conv1d_w,
-										 "blk.%d.ssm_conv1d.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_dt_b,
-										 "blk.%d.ssm_dt.bias", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_a, "blk.%d.ssm_a",
-										 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_beta_w,
-										 "blk.%d.ssm_beta.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_alpha_w,
-										 "blk.%d.ssm_alpha.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_norm_w,
-										 "blk.%d.ssm_norm.weight", 0) != OK ||
-					   load_layer_tensor(g, tname, sizeof(tname), i, &L->ssm_out_w,
-										 "blk.%d.ssm_out.weight", 1) != OK)
-				return ERR_FORMAT;
-			L->wq		 = (weight_ref){0};
-			L->wk		 = (weight_ref){0};
-			L->wv		 = (weight_ref){0};
-			L->wo		 = (weight_ref){0};
-			L->has_own_v = 0;
-		} else if (m->arch_info && m->arch_info->is_mla) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->q_a_w, "blk.%d.attn_q_a.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->q_b_w, "blk.%d.attn_q_b.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->q_a_norm_w,
-								  "blk.%d.attn_q_a_norm.weight", 0) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->kv_a_w,
-								  "blk.%d.attn_kv_a_mqa.weight", 1) != OK)
-				return ERR_FORMAT;
-			{
-				char nname[128];
-				snprintf(nname, sizeof(nname), "blk.%d.attn_kv_a_norm.weight", i);
-				const gguf_tensor *nt = gguf_find_tensor(g, nname);
-				if (!nt) {
-					snprintf(nname, sizeof(nname), "blk.%d.attn_kv_a_lora_norm.weight", i);
-					nt = gguf_find_tensor(g, nname);
-				}
-				if (!nt) {
-					ERROR("model_load: missing required tensor 'blk.%d.attn_kv_a_norm.weight'", i);
-					return ERR_FORMAT;
-				}
-				L->kv_a_norm_w.host_ptr = nt->data;
-			}
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->k_b_w, "blk.%d.attn_k_b.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->v_b_w, "blk.%d.attn_v_b.weight",
-								  1) != OK)
-				return ERR_FORMAT;
+		} else if (pred_mla(m, i)) {
 			if (m->backend && (m->arch_info->has_hyper_connections ||
 							   backend_has_cap(m->backend, BCAP_IS_HOST))) {
 				if (L->k_b_w.type != GGML_TYPE_F32) {
@@ -3332,330 +4354,126 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 			L->wk		 = (weight_ref){0};
 			L->wv		 = (weight_ref){0};
 			L->has_own_v = 0;
-		} else {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->wq, "blk.%d.attn_q.weight", 1) !=
-				OK)
-				return ERR_FORMAT;
-			if (model_layer_has_kv(m, i)) {
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->wk, "blk.%d.attn_k.weight",
-									  1) != OK)
-					return ERR_FORMAT;
-			} else {
-				L->wk = (weight_ref){0};
-				DEBUG("blk.%d.attn_k.weight not present (shared-KV layer); K "
-					  "reused from KV-store layer",
-					  i);
+		}
+
+		if (L->is_moe_layer) {
+			if (m->moe.n_shared_experts > 0)
+				L->intermediate = m->moe.moe_intermediate * m->moe.n_shared_experts;
+			if (!m->arch_info->uses_moe_shared_dense_ffn) {
+				L->gate_w = (weight_ref){0};
+				L->up_w	  = (weight_ref){0};
+				L->down_w = (weight_ref){0};
 			}
-			{
-				char vname[128];
-				snprintf(vname, sizeof(vname), "blk.%d.attn_v.weight", i);
-				const gguf_tensor *vt = gguf_find_tensor(g, vname);
-				if (vt) {
-					L->wv.host_ptr = vt->data;
-					L->wv.type	   = vt->type;
-					L->has_own_v   = 1;
-				} else if (!model_layer_has_kv(m, i)) {
-					L->wv		 = (weight_ref){0};
-					L->has_own_v = 0;
-					DEBUG("blk.%d.attn_v.weight not present (shared-KV layer); V "
-						  "reused from KV-store layer",
-						  i);
-				} else if (m->arch_info->has_variable_layer_dims && L->is_global_layer) {
-					L->wv		 = (weight_ref){0};
-					L->has_own_v = 0;
-					DEBUG("blk.%d.attn_v.weight not present (global attention "
-						  "layer); using K=V weight sharing for this layer",
-						  i);
-				} else {
-					ERROR("model_load: missing required tensor '%s'", vname);
-					return ERR_FORMAT;
-				}
-			}
-		}
+			char ename[160];
+			snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_up_exps.weight", i);
+			const gguf_tensor *gut = gguf_find_tensor(g, ename);
+			snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.weight", i);
+			const gguf_tensor *dt = gguf_find_tensor(g, ename);
+			snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_exps.weight", i);
+			const gguf_tensor *gt = gguf_find_tensor(g, ename);
+			snprintf(ename, sizeof(ename), "blk.%d.ffn_up_exps.weight", i);
+			const gguf_tensor *ut = gguf_find_tensor(g, ename);
 
-		if (!model_layer_is_recurrent(m, i)) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->wo, "blk.%d.attn_output.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-		}
-		if (m->ngram.n_layers == 1 && m->ngram.layers[0] == i) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_key_w,
-								  "blk.%d.ple_key.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_value_w,
-								  "blk.%d.ple_value.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_key_w,
-								  "blk.%d.ple_norm_key.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_query_w,
-								  "blk.%d.ple_norm_query.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_norm_conv_w,
-								  "blk.%d.ple_norm_conv.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->ple_conv1d_w,
-								  "blk.%d.ple_conv1d.weight", 0) != OK)
-				return ERR_FORMAT;
-		}
-		if (!m->arch_info->uses_post_attn_norm_for_ffn && m->arch != ARCH_QWEN4) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->ffn_norm_w,
-								  "blk.%d.ffn_norm.weight", 0) != OK)
-				return ERR_FORMAT;
-		}
-
-		if (m->arch_info->is_moe) {
-			L->is_moe_layer = (i >= m->moe.first_dense_layer);
-			if (L->is_moe_layer) {
-				{
-					char rname[128];
-					snprintf(rname, sizeof(rname), "blk.%d.ffn_gate_inp.weight", i);
-					const gguf_tensor *rt = gguf_find_tensor(g, rname);
-					if (!rt) {
-						ERROR("model_load: missing router tensor '%s'", rname);
-						return ERR_FORMAT;
-					}
-					L->router_w.host_ptr = rt->data;
-					L->router_w.type	 = rt->type;
-					if (i == m->moe.first_dense_layer) {
-						DEBUG("%s type=%u (%s)", rname, rt->type, ggml_type_name(rt->type));
-					}
+			if (gut && dt) {
+				size_t gate_up_row =
+					ggml_row_size(gut->type, (size_t)m->moe.moe_intermediate * 2 * m->dim);
+				size_t down_row = ggml_row_size(dt->type, (size_t)m->dim * m->moe.moe_intermediate);
+				L->experts		= xcalloc(m->moe.n_experts, sizeof(*L->experts));
+				for (int e = 0; e < m->moe.n_experts; e++) {
+					fill_expert_desc(
+						&L->experts[e], (const char *)gut->data + ((size_t)e * gate_up_row), NULL,
+						(const char *)dt->data + ((size_t)e * down_row), gut->type, gut->type,
+						dt->type, 1, gut->offset + ((uint64_t)e * gate_up_row), 0,
+						dt->offset + ((uint64_t)e * down_row));
 				}
-				{
-					char bname[128];
-					snprintf(bname, sizeof(bname), "blk.%d.exp_probs_b.bias", i);
-					const gguf_tensor *bt = gguf_find_tensor(g, bname);
-					if (!bt) {
-						snprintf(bname, sizeof(bname), "blk.%d.exp_probs_bias.bias", i);
-						bt = gguf_find_tensor(g, bname);
+				snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_up_exps.scale", i);
+				const float *sc = NULL;
+				if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
+					for (int e = 0; e < m->moe.n_experts; e++) {
+						L->experts[e].gate_scale = sc[e];
+						L->experts[e].up_scale	 = sc[e];
 					}
-					if (!bt) {
-						snprintf(bname, sizeof(bname), "blk.%d.ffn_gate_inp.bias", i);
-						bt = gguf_find_tensor(g, bname);
-					}
-					L->router_bias.host_ptr = bt ? bt->data : NULL;
+					if (i == m->moe.first_dense_layer)
+						DEBUG("MoE: gate_up scales loaded");
 				}
-				if (m->arch == ARCH_QWEN4) {
-					char sname[128];
-					snprintf(sname, sizeof(sname), "blk.%d.ffn_gate_inp_shexp.weight", i);
-					const gguf_tensor *st	   = gguf_find_tensor(g, sname);
-					L->router_scale_w.host_ptr = st ? st->data : NULL;
-					if (!st) {
-						ERROR("model_load: missing shared-expert gate '%s'", sname);
-						return ERR_FORMAT;
-					}
-				} else if (m->arch_info->uses_moe_softmax_router) {
-					char sname[128];
-					snprintf(sname, sizeof(sname), "blk.%d.ffn_gate_inp.scale", i);
-					const gguf_tensor *st	   = gguf_find_tensor(g, sname);
-					L->router_scale_w.host_ptr = st ? st->data : NULL;
-					if (st && i == m->moe.first_dense_layer) {
-						DEBUG("%s type=%u (%s) dim=%llu", sname, st->type, ggml_type_name(st->type),
-							  (unsigned long long)st->dims[0]);
-					}
+				snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.scale", i);
+				sc = NULL;
+				if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
+					for (int e = 0; e < m->moe.n_experts; e++)
+						L->experts[e].down_scale = sc[e];
+					if (i == m->moe.first_dense_layer)
+						DEBUG("MoE: down scales loaded");
 				}
-				if (m->moe.n_shared_experts > 0) {
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->shexp_gate_w,
-										  "blk.%d.ffn_gate_shexp.weight", 1) != OK)
-						return ERR_FORMAT;
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->shexp_up_w,
-										  "blk.%d.ffn_up_shexp.weight", 1) != OK)
-						return ERR_FORMAT;
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->shexp_down_w,
-										  "blk.%d.ffn_down_shexp.weight", 1) != OK)
-						return ERR_FORMAT;
-					L->intermediate = m->moe.moe_intermediate * m->moe.n_shared_experts;
+				if (i == m->moe.first_dense_layer) {
+					DEBUG("MoE: %d experts, fused_gate_up, %s", m->moe.n_experts,
+						  ggml_type_name(L->experts[0].gate_type));
 				}
-				{
-					char ename[160];
-					snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_up_exps.weight", i);
-					const gguf_tensor *gut = gguf_find_tensor(g, ename);
-					snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.weight", i);
-					const gguf_tensor *dt = gguf_find_tensor(g, ename);
-					snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_exps.weight", i);
-					const gguf_tensor *gt = gguf_find_tensor(g, ename);
-					snprintf(ename, sizeof(ename), "blk.%d.ffn_up_exps.weight", i);
-					const gguf_tensor *ut = gguf_find_tensor(g, ename);
-
-					if (gut && dt) {
-						size_t gate_up_row =
-							ggml_row_size(gut->type, (size_t)m->moe.moe_intermediate * 2 * m->dim);
-						size_t down_row =
-							ggml_row_size(dt->type, (size_t)m->dim * m->moe.moe_intermediate);
-						L->experts = xcalloc(m->moe.n_experts, sizeof(*L->experts));
-						for (int e = 0; e < m->moe.n_experts; e++) {
-							fill_expert_desc(
-								&L->experts[e], (const char *)gut->data + ((size_t)e * gate_up_row),
-								NULL, (const char *)dt->data + ((size_t)e * down_row), gut->type,
-								gut->type, dt->type, 1, gut->offset + ((uint64_t)e * gate_up_row),
-								0, dt->offset + ((uint64_t)e * down_row));
-						}
-						{
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_up_exps.scale", i);
-							const float *sc = NULL;
-							if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
-								for (int e = 0; e < m->moe.n_experts; e++) {
-									L->experts[e].gate_scale = sc[e];
-									L->experts[e].up_scale	 = sc[e];
-								}
-								if (i == m->moe.first_dense_layer)
-									DEBUG("MoE: gate_up scales loaded");
-							}
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.scale", i);
-							sc = NULL;
-							if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
-								for (int e = 0; e < m->moe.n_experts; e++)
-									L->experts[e].down_scale = sc[e];
-								if (i == m->moe.first_dense_layer)
-									DEBUG("MoE: down scales loaded");
-							}
-						}
-						if (i == m->moe.first_dense_layer) {
-							DEBUG("MoE: %d experts, fused_gate_up, %s", m->moe.n_experts,
-								  ggml_type_name(L->experts[0].gate_type));
-						}
-					} else if (gt && ut && dt) {
-						size_t gate_row =
-							ggml_row_size(gt->type, (size_t)m->moe.moe_intermediate * m->dim);
-						size_t up_row =
-							ggml_row_size(ut->type, (size_t)m->moe.moe_intermediate * m->dim);
-						size_t down_row =
-							ggml_row_size(dt->type, (size_t)m->dim * m->moe.moe_intermediate);
-						L->experts = xcalloc(m->moe.n_experts, sizeof(*L->experts));
-						for (int e = 0; e < m->moe.n_experts; e++) {
-							fill_expert_desc(
-								&L->experts[e], (const char *)gt->data + ((size_t)e * gate_row),
-								(const char *)ut->data + ((size_t)e * up_row),
-								(const char *)dt->data + ((size_t)e * down_row), gt->type, ut->type,
-								dt->type, 0, gt->offset + ((uint64_t)e * gate_row),
-								ut->offset + ((uint64_t)e * up_row),
-								dt->offset + ((uint64_t)e * down_row));
-						}
-						{
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_exps.scale", i);
-							const float *sc = NULL;
-							if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
-								for (int e = 0; e < m->moe.n_experts; e++)
-									L->experts[e].gate_scale = sc[e];
-							}
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_up_exps.scale", i);
-							sc = NULL;
-							if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
-								for (int e = 0; e < m->moe.n_experts; e++)
-									L->experts[e].up_scale = sc[e];
-							}
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.scale", i);
-							sc = NULL;
-							if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
-								for (int e = 0; e < m->moe.n_experts; e++)
-									L->experts[e].down_scale = sc[e];
-							}
-						}
-						if (i == m->moe.first_dense_layer) {
-							DEBUG("MoE: %d experts, merged, %s", m->moe.n_experts,
-								  ggml_type_name(L->experts[0].gate_type));
-						}
-					} else {
-						L->experts		  = xcalloc(m->moe.n_experts, sizeof(*L->experts));
-						int per_expert_ok = 1;
-						for (int e = 0; e < m->moe.n_experts; e++) {
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_gate.%d.weight", i, e);
-							const gguf_tensor *get = gguf_find_tensor(g, ename);
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_up.%d.weight", i, e);
-							const gguf_tensor *uet = gguf_find_tensor(g, ename);
-							snprintf(ename, sizeof(ename), "blk.%d.ffn_down.%d.weight", i, e);
-							const gguf_tensor *det = gguf_find_tensor(g, ename);
-							if (!get || !uet || !det) {
-								per_expert_ok = 0;
-								break;
-							}
-							fill_expert_desc(&L->experts[e], get->data, uet->data, det->data,
-											 get->type, uet->type, det->type, 0, get->offset,
-											 uet->offset, det->offset);
-						}
-						if (!per_expert_ok) {
-							ERROR("missing expert tensors for MoE layer %d", i);
-							DEBUG("layer %d: checked fused (ffn_gate_up_exps), merged "
-								  "(ffn_*_exps.weight), and per-expert (ffn_*.{j}.weight) "
-								  "tensor names, found none",
-								  i);
-							return ERR_FORMAT;
-						}
-						if (i == m->moe.first_dense_layer) {
-							DEBUG("MoE: %d experts, per-expert tensors, %s", m->moe.n_experts,
-								  ggml_type_name(L->experts[0].gate_type));
-						}
-					}
+			} else if (gt && ut && dt) {
+				size_t gate_row = ggml_row_size(gt->type, (size_t)m->moe.moe_intermediate * m->dim);
+				size_t up_row	= ggml_row_size(ut->type, (size_t)m->moe.moe_intermediate * m->dim);
+				size_t down_row = ggml_row_size(dt->type, (size_t)m->dim * m->moe.moe_intermediate);
+				L->experts		= xcalloc(m->moe.n_experts, sizeof(*L->experts));
+				for (int e = 0; e < m->moe.n_experts; e++) {
+					fill_expert_desc(
+						&L->experts[e], (const char *)gt->data + ((size_t)e * gate_row),
+						(const char *)ut->data + ((size_t)e * up_row),
+						(const char *)dt->data + ((size_t)e * down_row), gt->type, ut->type,
+						dt->type, 0, gt->offset + ((uint64_t)e * gate_row),
+						ut->offset + ((uint64_t)e * up_row), dt->offset + ((uint64_t)e * down_row));
 				}
-				if (!m->arch_info->uses_moe_shared_dense_ffn) {
-					L->gate_w = (weight_ref){0};
-					L->up_w	  = (weight_ref){0};
-					L->down_w = (weight_ref){0};
-				} else {
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->gate_w,
-										  "blk.%d.ffn_gate.weight", 1) != OK)
-						return ERR_FORMAT;
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->up_w,
-										  "blk.%d.ffn_up.weight", 1) != OK)
-						return ERR_FORMAT;
-					if (load_layer_tensor(g, tname, sizeof(tname), i, &L->down_w,
-										  "blk.%d.ffn_down.weight", 1) != OK)
-						return ERR_FORMAT;
+				snprintf(ename, sizeof(ename), "blk.%d.ffn_gate_exps.scale", i);
+				const float *sc = NULL;
+				if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
+					for (int e = 0; e < m->moe.n_experts; e++)
+						L->experts[e].gate_scale = sc[e];
 				}
-				if (m->arch_info->uses_moe_softmax_router) {
-					{
-						char			   nname[128];
-						const gguf_tensor *nt = NULL;
-						snprintf(nname, sizeof(nname), "blk.%d.pre_ffw_norm_2.weight", i);
-						nt = gguf_find_tensor(g, nname);
-						if (!nt) {
-							snprintf(nname, sizeof(nname), "blk.%d.ffn_pre_norm_2.weight", i);
-							nt = gguf_find_tensor(g, nname);
-						}
-						L->ffn_pre_norm_2_w.host_ptr = nt ? nt->data : NULL;
-					}
-					{
-						char			   nname[128];
-						const gguf_tensor *nt = NULL;
-						snprintf(nname, sizeof(nname), "blk.%d.post_ffw_norm_1.weight", i);
-						nt = gguf_find_tensor(g, nname);
-						if (!nt) {
-							snprintf(nname, sizeof(nname), "blk.%d.ffn_post_norm_1.weight", i);
-							nt = gguf_find_tensor(g, nname);
-						}
-						L->ffn_post_norm_1_w.host_ptr = nt ? nt->data : NULL;
-					}
-					{
-						char			   nname[128];
-						const gguf_tensor *nt = NULL;
-						snprintf(nname, sizeof(nname), "blk.%d.post_ffw_norm_2.weight", i);
-						nt = gguf_find_tensor(g, nname);
-						if (!nt) {
-							snprintf(nname, sizeof(nname), "blk.%d.ffn_post_norm_2.weight", i);
-							nt = gguf_find_tensor(g, nname);
-						}
-						L->ffn_post_norm_2_w.host_ptr = nt ? nt->data : NULL;
-					}
-					if (i == m->moe.first_dense_layer) {
-						DEBUG("MoE: additional norms loaded (pre2/post1/post2)");
-					}
+				snprintf(ename, sizeof(ename), "blk.%d.ffn_up_exps.scale", i);
+				sc = NULL;
+				if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
+					for (int e = 0; e < m->moe.n_experts; e++)
+						L->experts[e].up_scale = sc[e];
+				}
+				snprintf(ename, sizeof(ename), "blk.%d.ffn_down_exps.scale", i);
+				sc = NULL;
+				if (expert_scale_f32(g, ename, m->moe.n_experts, &sc)) {
+					for (int e = 0; e < m->moe.n_experts; e++)
+						L->experts[e].down_scale = sc[e];
+				}
+				if (i == m->moe.first_dense_layer) {
+					DEBUG("MoE: %d experts, merged, %s", m->moe.n_experts,
+						  ggml_type_name(L->experts[0].gate_type));
 				}
 			} else {
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->gate_w,
-									  "blk.%d.ffn_gate.weight", 1) != OK)
+				L->experts		  = xcalloc(m->moe.n_experts, sizeof(*L->experts));
+				int per_expert_ok = 1;
+				for (int e = 0; e < m->moe.n_experts; e++) {
+					snprintf(ename, sizeof(ename), "blk.%d.ffn_gate.%d.weight", i, e);
+					const gguf_tensor *get = gguf_find_tensor(g, ename);
+					snprintf(ename, sizeof(ename), "blk.%d.ffn_up.%d.weight", i, e);
+					const gguf_tensor *uet = gguf_find_tensor(g, ename);
+					snprintf(ename, sizeof(ename), "blk.%d.ffn_down.%d.weight", i, e);
+					const gguf_tensor *det = gguf_find_tensor(g, ename);
+					if (!get || !uet || !det) {
+						per_expert_ok = 0;
+						break;
+					}
+					fill_expert_desc(&L->experts[e], get->data, uet->data, det->data, get->type,
+									 uet->type, det->type, 0, get->offset, uet->offset,
+									 det->offset);
+				}
+				if (!per_expert_ok) {
+					ERROR("missing expert tensors for MoE layer %d", i);
+					DEBUG("layer %d: checked fused (ffn_gate_up_exps), merged "
+						  "(ffn_*_exps.weight), and per-expert (ffn_*.{j}.weight) "
+						  "tensor names, found none",
+						  i);
 					return ERR_FORMAT;
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->up_w, "blk.%d.ffn_up.weight",
-									  1) != OK)
-					return ERR_FORMAT;
-				if (load_layer_tensor(g, tname, sizeof(tname), i, &L->down_w,
-									  "blk.%d.ffn_down.weight", 1) != OK)
-					return ERR_FORMAT;
+				}
+				if (i == m->moe.first_dense_layer) {
+					DEBUG("MoE: %d experts, per-expert tensors, %s", m->moe.n_experts,
+						  ggml_type_name(L->experts[0].gate_type));
+				}
 			}
-		} else {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->gate_w, "blk.%d.ffn_gate.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->up_w, "blk.%d.ffn_up.weight",
-								  1) != OK)
-				return ERR_FORMAT;
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->down_w, "blk.%d.ffn_down.weight",
-								  1) != OK)
-				return ERR_FORMAT;
 		}
 
 		if (m->arch_info->has_variable_layer_dims) {
@@ -3686,81 +4504,10 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 			}
 		}
 
-		if (m->arch_info->has_attn_post_norm) {
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.post_attention_norm.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->post_attn_norm_w.host_ptr = t->data;
+		if (pred_layer_out_scale(m, i)) {
+			const float *p	   = L->layer_out_scale_w.host_ptr;
+			L->layer_out_scale = p ? p[0] : 1.0f;
 		}
-		if (m->arch_info->has_ffn_post_norm) {
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.post_ffw_norm.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->post_ffn_norm_w.host_ptr = t->data;
-		}
-
-		if (m->arch == ARCH_QWEN4 && !model_layer_is_recurrent(m, i)) {
-			if (load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_q_proj_w,
-								  "blk.%d.indexer.q_proj.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_k_proj_w,
-								  "blk.%d.indexer.k_proj.weight", 1) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_q_norm_w,
-								  "blk.%d.indexer.q_norm.weight", 0) != OK ||
-				load_layer_tensor(g, tname, sizeof(tname), i, &L->indexer_k_norm_w,
-								  "blk.%d.indexer.k_norm.weight", 0) != OK)
-				return ERR_FORMAT;
-		}
-		if (m->arch_info->has_qk_norm && !model_layer_is_recurrent(m, i)) {
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.attn_q_norm.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->attn_q_norm_w.host_ptr = t->data;
-			if (model_layer_has_kv(m, i)) {
-				t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.attn_k_norm.weight", i);
-				if (!t) {
-					return ERR_FORMAT;
-				}
-				L->attn_k_norm_w.host_ptr = t->data;
-			} else {
-				L->attn_k_norm_w = (weight_ref){0};
-			}
-		}
-		if (m->has_per_layer_embeddings) {
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.post_norm.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->ple_post_norm_w.host_ptr = t->data;
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.inp_gate.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->ple_inp_gate_w.host_ptr = t->data;
-			L->ple_inp_gate_w.type	   = t->type;
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.proj.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			L->ple_proj_w.host_ptr = t->data;
-			L->ple_proj_w.type	   = t->type;
-		}
-		if (m->arch_info->has_layer_output_scale) {
-			t = find_tensor_fmt(g, tname, sizeof(tname), "blk.%d.layer_output_scale.weight", i);
-			if (!t) {
-				return ERR_FORMAT;
-			}
-			if (t->type != GGML_TYPE_F32) {
-				ERROR("model_load: '%s' must be %s but is %s", tname, ggml_type_name(GGML_TYPE_F32),
-					  ggml_type_name(t->type));
-				return ERR_FORMAT;
-			}
-			L->layer_out_scale_w.host_ptr = t->data;
-			L->layer_out_scale			  = ((const float *)L->layer_out_scale_w.host_ptr)[0];
-		}
-
 		if (m->arch_info->has_variable_layer_dims) {
 			L->is_sliding = !L->is_global_layer;
 		} else if (m->sliding_window > 0) {
@@ -3775,66 +4522,20 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 }
 
 status_code model_build_weight_refs(model *m) {
-	m->wrefs_by_layer = xcalloc((size_t)m->n_layers * WIDX_COUNT, sizeof(weight_ref *));
+	m->wrefs_by_layer = xnew0(weight_ref *, (size_t)m->n_layers * WIDX_COUNT);
 	for (int li = 0; li < m->n_layers; li++) {
-		layer_weights *L		  = &m->layers[li];
-		weight_ref	 **row		  = &m->wrefs_by_layer[(size_t)li * WIDX_COUNT];
-		row[WIDX_TOK_EMBD]		  = (weight_ref *)&m->tok_embd;
-		row[WIDX_OUTPUT_NORM]	  = (weight_ref *)&m->output_norm_w;
-		row[WIDX_OUTPUT_W]		  = (weight_ref *)&m->output_w;
-		row[WIDX_ATTN_NORM]		  = &L->attn_norm_w;
-		row[WIDX_WQ]			  = &L->wq;
-		row[WIDX_WK]			  = &L->wk;
-		row[WIDX_WV]			  = &L->wv;
-		row[WIDX_WO]			  = &L->wo;
-		row[WIDX_FFN_NORM]		  = &L->ffn_norm_w;
-		row[WIDX_GATE]			  = &L->gate_w;
-		row[WIDX_UP]			  = &L->up_w;
-		row[WIDX_DOWN]			  = &L->down_w;
-		row[WIDX_GATE_UP]		  = &L->gate_up_w;
-		row[WIDX_POST_ATTN_NORM]  = &L->post_attn_norm_w;
-		row[WIDX_POST_FFN_NORM]	  = &L->post_ffn_norm_w;
-		row[WIDX_ATTN_Q_NORM]	  = &L->attn_q_norm_w;
-		row[WIDX_ATTN_K_NORM]	  = &L->attn_k_norm_w;
-		row[WIDX_PLE_POST_NORM]	  = &L->ple_post_norm_w;
-		row[WIDX_PLE_INP_GATE]	  = &L->ple_inp_gate_w;
-		row[WIDX_PLE_PROJ]		  = &L->ple_proj_w;
-		row[WIDX_LAYER_OUT_SCALE] = &L->layer_out_scale_w;
-		row[WIDX_ROPE_FREQS]	  = m->rope_freqs_count > 0 ? (weight_ref *)&m->rope_freqs_w : NULL;
+		layer_weights *L	  = &m->layers[li];
+		weight_ref	 **row	  = &m->wrefs_by_layer[(size_t)li * WIDX_COUNT];
+		row[WIDX_TOK_EMBD]	  = (weight_ref *)&m->tok_embd;
+		row[WIDX_OUTPUT_NORM] = (weight_ref *)&m->output_norm_w;
+		row[WIDX_OUTPUT_W]	  = (weight_ref *)&m->output_w;
+		row[WIDX_ROPE_FREQS]  = m->rope_freqs_count > 0 ? (weight_ref *)&m->rope_freqs_w : NULL;
 		row[WIDX_PER_LAYER_TOK_EMBD]   = (weight_ref *)&m->layer_dims.per_layer_tok_embd;
 		row[WIDX_PER_LAYER_MODEL_PROJ] = (weight_ref *)&m->layer_dims.per_layer_model_proj;
 		row[WIDX_PER_LAYER_PROJ_NORM]  = (weight_ref *)&m->layer_dims.per_layer_proj_norm_w;
-		row[WIDX_FFN_GATE_INP]		   = &L->router_w;
-		row[WIDX_EXP_PROBS_BIAS]	   = &L->router_bias;
-		row[WIDX_FFN_GATE_INP_S]	   = &L->router_scale_w;
-		row[WIDX_FFN_PRE_NORM_2]	   = &L->ffn_pre_norm_2_w;
-		row[WIDX_FFN_POST_NORM_1]	   = &L->ffn_post_norm_1_w;
-		row[WIDX_FFN_POST_NORM_2]	   = &L->ffn_post_norm_2_w;
-		row[WIDX_SHEXP_GATE]		   = &L->shexp_gate_w;
-		row[WIDX_SHEXP_UP]			   = &L->shexp_up_w;
-		row[WIDX_SHEXP_DOWN]		   = &L->shexp_down_w;
-		row[WIDX_MLA_Q_A]			   = &L->q_a_w;
-		row[WIDX_MLA_Q_B]			   = &L->q_b_w;
-		row[WIDX_MLA_Q_A_NORM]		   = &L->q_a_norm_w;
-		row[WIDX_MLA_KV_A]			   = &L->kv_a_w;
-		row[WIDX_MLA_K_B]			   = &L->k_b_w;
-		row[WIDX_MLA_V_B]			   = &L->v_b_w;
-		row[WIDX_MLA_KV_A_NORM]		   = &L->kv_a_norm_w;
-		row[WIDX_ATTN_QKV]			   = &L->attn_qkv_w;
-		row[WIDX_ATTN_GATE]			   = &L->attn_gate_w;
-		row[WIDX_SSM_CONV1D]		   = &L->ssm_conv1d_w;
-		row[WIDX_SSM_DT]			   = &L->ssm_dt_b;
-		row[WIDX_SSM_A]				   = &L->ssm_a;
-		row[WIDX_SSM_BETA]			   = &L->ssm_beta_w;
-		row[WIDX_SSM_ALPHA]			   = &L->ssm_alpha_w;
-		row[WIDX_SSM_NORM]			   = &L->ssm_norm_w;
-		row[WIDX_SSM_OUT]			   = &L->ssm_out_w;
-		row[WIDX_SSM_F_A]			   = &L->kda_f_a_w;
-		row[WIDX_SSM_F_B]			   = &L->kda_f_b_w;
-		row[WIDX_SSM_G_A]			   = &L->kda_g_a_w;
-		row[WIDX_SSM_G_B]			   = &L->kda_g_b_w;
-		row[WIDX_HC_ATTN_FN]		   = &L->hc_attn_fn_w;
-		row[WIDX_HC_FFN_FN]			   = &L->hc_ffn_fn_w;
+		for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++)
+			if (layer_specs[si].widx != WIDX_NONE)
+				row[layer_specs[si].widx] = (weight_ref *)((char *)L + layer_specs[si].offset);
 	}
 
 	for (struct model_tensor_binding *b = m->bindings; b; b = b->next) {
@@ -3852,7 +4553,7 @@ status_code model_set_layer_backend_range(model *m, int begin, int end, backend 
 	if (end > m->n_layers)
 		end = m->n_layers;
 	if (!m->layer_backends) {
-		m->layer_backends	= xcalloc((size_t)m->n_layers, sizeof(backend *));
+		m->layer_backends	= xnew0(backend *, (size_t)m->n_layers);
 		m->n_layer_backends = m->n_layers;
 		for (int i = 0; i < m->n_layers; i++)
 			m->layer_backends[i] = m->backend;
@@ -4126,10 +4827,10 @@ void model_free(model *m) {
 			}
 			if (L->shexp_fused)
 				memset(&L->shexp_up_w.buf, 0, sizeof(L->shexp_up_w.buf));
+			void *seen[WIDX_COUNT + 32];
+			int	  n_seen = 0;
 			if (m->wrefs_by_layer) {
 				weight_ref **row = &m->wrefs_by_layer[(size_t)i * WIDX_COUNT];
-				void		*seen[WIDX_COUNT];
-				int			 n_seen = 0;
 				for (int w = 0; w < WIDX_COUNT; w++) {
 					if (widx_is_model_global((weight_idx)w) || !row[w])
 						continue;
@@ -4144,9 +4845,7 @@ void model_free(model *m) {
 						seen[n_seen++] = handle;
 				}
 			}
-			free_weight_buf(&L->qkv_w.buf);
-			xfree(L->qkv_fused_host);
-			L->qkv_fused_host = NULL;
+			XFREE(L->qkv_fused_host);
 			if (L->mla_kb_f32) {
 				xfree((void *)L->k_b_w.host_ptr);
 				L->k_b_w.host_ptr = NULL;
@@ -4159,22 +4858,23 @@ void model_free(model *m) {
 				xfree((void *)L->kv_a_norm_w.host_ptr);
 				L->kv_a_norm_w.host_ptr = NULL;
 			}
-			xfree(L->shexp_fused_host);
-			L->shexp_fused_host = NULL;
-			xfree(L->experts);
-			L->experts = NULL;
-			xfree(L->gate_up_fused_host);
-			L->gate_up_fused_host = NULL;
-			weight_ref *extra[]	  = {
-				&L->hc_attn_norm_w,	  &L->hc_attn_up_w,		&L->hc_attn_down_inject_w,
-				&L->hc_ffn_norm_w,	  &L->hc_ffn_up_w,		&L->hc_ffn_down_inject_w,
-				&L->ple_key_w,		  &L->ple_value_w,		&L->ple_norm_key_w,
-				&L->ple_norm_query_w, &L->ple_norm_conv_w,	&L->ple_conv1d_w,
-				&L->indexer_q_proj_w, &L->indexer_k_proj_w, &L->indexer_q_norm_w,
-				&L->indexer_k_norm_w,
-			};
-			for (size_t w = 0; w < ARRAY_LEN(extra); w++)
-				free_weight_buf(&extra[w]->buf);
+			XFREE(L->shexp_fused_host);
+			XFREE(L->experts);
+			XFREE(L->gate_up_fused_host);
+			for (size_t si = 0; si < ARRAY_LEN(layer_specs); si++) {
+				if (layer_specs[si].widx != WIDX_NONE)
+					continue;
+				weight_ref *r	   = (weight_ref *)((char *)L + layer_specs[si].offset);
+				void	   *handle = r->buf.handle;
+				int			dup	   = 0;
+				for (int k = 0; handle && k < n_seen; k++)
+					dup |= seen[k] == handle;
+				if (dup)
+					continue;
+				free_weight_buf(&r->buf);
+				if (handle && n_seen < (int)ARRAY_LEN(seen))
+					seen[n_seen++] = handle;
+			}
 		}
 		bool output_shares_embd = m->output_w.buf.handle == m->tok_embd.buf.handle;
 		free_weight_buf(&m->tok_embd.buf);
@@ -4200,8 +4900,7 @@ void model_free(model *m) {
 	xfree(m->layer_dims.is_global_layer);
 	xfree(m->layer_dims.ffn_lengths);
 	xfree(m->layer_dims.n_kv_heads_per_layer);
-	xfree(m->hybrid.recurrent_layers);
-	m->hybrid.recurrent_layers = NULL;
+	XFREE(m->hybrid.recurrent_layers);
 	xfree(m->ngram.layers);
 	xfree(m->ngram.layer_multipliers);
 	xfree(m->ngram.head_offsets);
@@ -4211,8 +4910,7 @@ void model_free(model *m) {
 	xfree(m->ngram.cache_rows);
 	memset(&m->ngram, 0, sizeof(m->ngram));
 	gguf_free(&m->gctx);
-	xfree(m->model_path);
-	m->model_path = NULL;
+	XFREE(m->model_path);
 	xfree((char *)m->repack_config);
 	m->repack_config = NULL;
 
@@ -4220,10 +4918,8 @@ void model_free(model *m) {
 		recipe_free(m->recipe);
 		m->recipe = NULL;
 	}
-	xfree(m->wrefs_by_layer);
-	m->wrefs_by_layer = NULL;
-	xfree(m->tensor_data_order);
-	m->tensor_data_order   = NULL;
+	XFREE(m->wrefs_by_layer);
+	XFREE(m->tensor_data_order);
 	m->tensor_data_order_n = 0;
 
 	if (m->layer_backends) {
@@ -4235,8 +4931,7 @@ void model_free(model *m) {
 				}
 			}
 		}
-		xfree(m->layer_backends);
-		m->layer_backends	= NULL;
+		XFREE(m->layer_backends);
 		m->n_layer_backends = 0;
 	}
 

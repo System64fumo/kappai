@@ -45,7 +45,7 @@ const float KV[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0
 
 shared float s_w[32 * BM];
 shared float s_x[32 * BN];
-float round_f16(float f) {
+float		 round_f16(float f) {
 	return unpackHalf2x16(num_f32_to_f16_bits(f)).x;
 }
 
@@ -73,12 +73,12 @@ shared float s_xz[BN];
 #endif
 void load_w(uint row, uint bi, uint qd, out uint wd, out uint wm, out uint qh, out uint w0,
 			out uint w1) {
-	uint  base = (row >> 3u) * uint(u_k_blocks) * RPWORDS + bi * RPWORDS;
-	uint  ln   = row & 7u;
-	uint  dw   = w[base][ln >> 1u];
-	wd		   = (ln & 1u) != 0u ? dw >> 16u : dw & 0xFFFFu;
-	wm		   = 0u;
-	qh		   = 0u;
+	uint base = (row >> 3u) * uint(u_k_blocks) * RPWORDS + bi * RPWORDS;
+	uint ln	  = row & 7u;
+	uint dw	  = w[base][ln >> 1u];
+	wd		  = (ln & 1u) != 0u ? dw >> 16u : dw & 0xFFFFu;
+	wm		  = 0u;
+	qh		  = 0u;
 #if MM_HAS_MIN
 	uint mw = w[base + 1u][ln >> 1u];
 	wm		= (ln & 1u) != 0u ? mw >> 16u : mw & 0xFFFFu;
@@ -240,10 +240,11 @@ void main(void) {
 				precise float pr = dd * s[i * 4 + j];
 				acc[i * 4 + j]	 = acc[i * 4 + j] + pr;
 #elif MM_HAS_MIN
-				float ac0		 = num_fma(s_mw[tr * 4u + uint(i)], s_sx[tc * 4u + uint(j)], acc[i * 4 + j]);
+				float ac0 =
+					num_fma(s_mw[tr * 4u + uint(i)], s_sx[tc * 4u + uint(j)], acc[i * 4 + j]);
 				acc[i * 4 + j] = num_fma(dd, s[i * 4 + j], ac0);
 #elif defined(Q5_0)
-				float sv		 = s[i * 4 + j] - 16.0 * s_xz[tc * 4u + uint(j)];
+				float sv	   = s[i * 4 + j] - 16.0 * s_xz[tc * 4u + uint(j)];
 				acc[i * 4 + j] = num_fma(dd, sv, acc[i * 4 + j]);
 #else
 				acc[i * 4 + j] = num_fma(dd, s[i * 4 + j], acc[i * 4 + j]);

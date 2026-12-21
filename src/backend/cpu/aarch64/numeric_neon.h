@@ -55,10 +55,10 @@ static inline double rmsnorm_sum_sq_neon(const float *x, int n) {
 		float32x4_t v1 = vld1q_f32(x + i + 4);
 		v0			   = vmulq_f32(v0, v0);
 		v1			   = vmulq_f32(v1, v1);
-		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v0)));
-		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(v0));
-		acc0 = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v1)));
-		acc1 = vaddq_f64(acc1, vcvt_high_f64_f32(v1));
+		acc0		   = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v0)));
+		acc1		   = vaddq_f64(acc1, vcvt_high_f64_f32(v0));
+		acc0		   = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v1)));
+		acc1		   = vaddq_f64(acc1, vcvt_high_f64_f32(v1));
 	}
 	double sum = vaddvq_f64(vaddq_f64(acc0, acc1));
 	for (; i < n; i++)

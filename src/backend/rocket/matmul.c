@@ -14,13 +14,6 @@ typedef struct {
 	int				   kt_hi;
 } quant_job;
 
-typedef enum {
-	QUANT_ACT_NONE = 0,
-	QUANT_ACT_Q8_0 = 1,
-	QUANT_ACT_Q8_1 = 2,
-	QUANT_ACT_Q8_K = 3,
-} quant_act_class;
-
 typedef struct {
 	int group;
 	int bits;
@@ -205,11 +198,11 @@ static int quant_alloc_cores(rkt_priv *p, rkt_weight *w, rkt_quant *q) {
 		wc->kt_hi	  = split ? kt_at : q->n_ktiles;
 		int n_ntiles  = quant_ntiles(wc);
 		wc->n_tasks	  = n_ntiles * q->n_ktiles;
-		wc->w_off	  = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
-		wc->out_off	  = xcalloc((size_t)wc->n_tasks, sizeof(size_t));
-		wc->n_ops	  = xcalloc((size_t)wc->n_tasks, sizeof(uint32_t));
+		wc->w_off	  = xnew0(size_t, (size_t)wc->n_tasks);
+		wc->out_off	  = xnew0(size_t, (size_t)wc->n_tasks);
+		wc->n_ops	  = xnew0(uint32_t, (size_t)wc->n_tasks);
 		wc->w_amounts = xcalloc((size_t)wc->n_tasks, RKT_DCOMP_LANES * sizeof(uint32_t));
-		wc->w_comp	  = xcalloc((size_t)wc->n_tasks, sizeof(uint8_t));
+		wc->w_comp	  = xnew0(uint8_t, (size_t)wc->n_tasks);
 		size_t w_acc = 0, o_acc = 0;
 		for (int nt = 0; nt < n_ntiles; nt++) {
 			int ncols = quant_ncols(wc, nt);
@@ -234,30 +227,8 @@ static int quant_alloc_cores(rkt_priv *p, rkt_weight *w, rkt_quant *q) {
 }
 
 int rkt_quant_type_bits(uint32_t type) {
-	type = repack_base_type(type);
-	switch (type) {
-	case GGML_TYPE_Q4_0:
-	case GGML_TYPE_Q4_1:
-	case GGML_TYPE_Q4_K:
-	case GGML_TYPE_Q3_K:
-	case GGML_TYPE_Q2_K:
-	case GGML_TYPE_IQ4_NL:
-	case GGML_TYPE_IQ4_XS:
-	case GGML_TYPE_IQ3_S:
-	case GGML_TYPE_IQ3_XXS:
-	case GGML_TYPE_IQ2_S:
-	case GGML_TYPE_IQ2_XXS:
-		return 4;
-	case GGML_TYPE_Q5_0:
-	case GGML_TYPE_Q5_1:
-	case GGML_TYPE_Q5_K:
-	case GGML_TYPE_Q6_K:
-	case GGML_TYPE_Q8_0:
-	case GGML_TYPE_Q8_K:
-		return 8;
-	default:
-		return 0;
-	}
+	const quant_type_info *info = quant_type_info_for(repack_base_type(type));
+	return info ? info->bits : 0;
 }
 
 static void quant_put_weight(const rkt_quant *q, uint8_t *base, int col, int kl, int kb, int j,
@@ -311,21 +282,13 @@ static float quant_best_scale_i4(const float *x, int n, float amax) {
 }
 
 static int source_block32_type(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q4_0:
-	case GGML_TYPE_Q5_0:
-	case GGML_TYPE_Q8_0:
-	case GGML_TYPE_IQ4_NL:
-	case GGML_TYPE_Q4_1:
-	case GGML_TYPE_Q5_1:
-		return 1;
-	default:
-		return 0;
-	}
+	const quant_type_info *info = quant_type_info_for(type);
+	return info && info->is_block32;
 }
 
 static int source_min_type(uint32_t type) {
-	return type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
+	const quant_type_info *info = quant_type_info_for(type);
+	return info && info->has_min;
 }
 
 static int source_min_codes(const uint8_t *blk, uint32_t type, float *d_out, float *m_out,
@@ -357,27 +320,10 @@ static int source_min_codes(const uint8_t *blk, uint32_t type, float *d_out, flo
 }
 
 static quant_act_class ref_activation_class(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q4_0:
-	case GGML_TYPE_Q5_0:
-	case GGML_TYPE_Q8_0:
-	case GGML_TYPE_IQ4_NL:
-		return QUANT_ACT_Q8_0;
-	case GGML_TYPE_Q4_1:
-	case GGML_TYPE_Q5_1:
-		return QUANT_ACT_Q8_1;
-	case GGML_TYPE_Q4_K:
-	case GGML_TYPE_Q5_K:
-	case GGML_TYPE_Q6_K:
-	case GGML_TYPE_IQ4_XS:
-	case GGML_TYPE_IQ3_S:
-	case GGML_TYPE_IQ3_XXS:
-	case GGML_TYPE_IQ2_XXS:
-	case GGML_TYPE_IQ2_S:
-		return QUANT_ACT_Q8_K;
-	default:
+	const quant_type_info *info = quant_type_info_for(type);
+	if (!info || info->base_type != type)
 		return QUANT_ACT_NONE;
-	}
+	return info->act_class;
 }
 
 static int quant_exact_block32(uint32_t type, int k) {
@@ -426,7 +372,7 @@ static status_code quant_build_rows(void *arg, int lo, int hi) {
 	int				   bits		 = q->bits;
 	int				   atom_cols = 256 / bits;
 	int				   repacked	 = repack_supported(desc->type);
-	float			  *tmp		 = xmalloc((size_t)w->k * sizeof(float));
+	float			  *tmp		 = xnew(float, (size_t)w->k);
 	status_code		   s		 = OK;
 	for (int r = lo; r < hi && s == OK; r++) {
 		const uint8_t *src = (const uint8_t *)desc->host_data + (size_t)r * w->src_row_bytes;
@@ -583,7 +529,7 @@ static int quant_compress_core(rkt_priv *p, const rkt_weight *w, rkt_quant *q, r
 	size_t	 raw_total	 = wc->wt.size;
 	size_t	 cap		 = raw_total + (size_t)wc->n_tasks * 64 + 4096;
 	uint8_t *packed		 = xmalloc(cap);
-	size_t	*raw_off	 = xmalloc((size_t)wc->n_tasks * sizeof(size_t));
+	size_t	*raw_off	 = xnew(size_t, (size_t)wc->n_tasks);
 	uint8_t *scratch	 = NULL;
 	size_t	 scratch_cap = 0;
 	size_t	 used		 = 0;
@@ -662,9 +608,9 @@ static status_code quant_build(rkt_priv *p, rkt_weight *w, const tensor_desc *de
 	q->group	 = spec->group;
 	q->n_ktiles	 = (w->k_pad + q->group - 1) / q->group;
 	q->n64		 = (w->n + 63) / 64 * 64;
-	q->s_w		 = xcalloc((size_t)q->n_ktiles * q->n64, sizeof(float));
-	q->s_bias	 = spec->has_bias ? xcalloc((size_t)q->n_ktiles * q->n64, sizeof(float)) : NULL;
-	q->corr		 = spec->bits == 4 ? xcalloc((size_t)q->n_ktiles * q->n64, sizeof(int16_t)) : NULL;
+	q->s_w		 = xnew0(float, (size_t)q->n_ktiles * q->n64);
+	q->s_bias	 = spec->has_bias ? xnew0(float, (size_t)q->n_ktiles * q->n64) : NULL;
+	q->corr		 = spec->bits == 4 ? xnew0(int16_t, (size_t)q->n_ktiles * q->n64) : NULL;
 	if (!quant_alloc_cores(p, w, q)) {
 		rkt_quant_free(p, q);
 		return ERR_OUT_OF_MEMORY;
@@ -957,7 +903,7 @@ static void quant_pack_token(const rkt_weight *w, const quant_src *x, int tk, in
 }
 
 static void quant_pack_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	const quant_pack_job *j = arg;
 	for (int tk = begin; tk < end; tk++)
 		quant_pack_token(j->w, j->x, tk, j->tokens, j->s_act, j->sums, j->bits, j->packed, j->gamma,
@@ -1142,7 +1088,7 @@ static void quant_reduce_i8_col(const rkt_quant *q, const uint8_t *tile, size_t 
 }
 
 static void quant_reduce_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	const quant_reduce_job *j = arg;
 	for (int blk = begin; blk < end;) {
 		int cb	= blk / j->tokens;
@@ -1789,7 +1735,7 @@ static void quant_dequant_row(const rkt_weight *w, int row, float *dst) {
 static status_code quant_cpu_rows(void *arg, int lo, int hi) {
 	const quant_cpu_job *j	 = arg;
 	const rkt_weight	*w	 = j->w;
-	float				*row = xmalloc((size_t)w->k * sizeof(float));
+	float				*row = xnew(float, (size_t)w->k);
 	for (int r = lo; r < hi; r++) {
 		quant_dequant_row(w, j->row0 + r, row);
 		for (int t = 0; t < j->m; t++) {
@@ -2068,7 +2014,7 @@ static status_code collect_core(const collect_drain *d, int core) {
 }
 
 static void collect_drain_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	collect_drain *d = arg;
 	for (int i = begin; i < end; i++) {
 		status_code s = collect_core(d, d->pd->active[i]);
@@ -3206,7 +3152,7 @@ static status_code residual_ew_matmul(rkt_priv *p, rkt_weight *wt, int row0, int
 	const float *r		= rkt_ptr(residual);
 	float		*rcopy	= NULL;
 	if (r == yf) {
-		rcopy = xmalloc((size_t)n * sizeof(float));
+		rcopy = xnew(float, (size_t)n);
 		memcpy(rcopy, r, (size_t)n * sizeof(float));
 		r = rcopy;
 	}
@@ -3239,7 +3185,7 @@ static status_code residual_ew_matmul(rkt_priv *p, rkt_weight *wt, int row0, int
 
 status_code rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								const buffer *residual, buffer *y, int n, int k) {
-	(void)w_type;
+	UNUSED(w_type);
 	rkt_priv   *p  = self->priv;
 	rkt_weight *wt = w->handle;
 	if (!wt || wt->magic != RKT_WEIGHT_MAGIC || wt->k != k)
@@ -3282,7 +3228,7 @@ status_code rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 		const float *rr = rkt_ptr(residual);
 		float		*rc = NULL;
 		if (rr && rr == rkt_ptr(y)) {
-			rc = xmalloc((size_t)n * sizeof(float));
+			rc = xnew(float, (size_t)n);
 			memcpy(rc, rr, (size_t)n * sizeof(float));
 			rr = rc;
 		}
@@ -3302,7 +3248,7 @@ status_code rkt_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 	const float *r		= rkt_ptr(residual);
 	float		*rcopy	= NULL;
 	if (r == yf) {
-		rcopy = xmalloc((size_t)n * sizeof(float));
+		rcopy = xnew(float, (size_t)n);
 		memcpy(rcopy, r, (size_t)n * sizeof(float));
 		r = rcopy;
 	}

@@ -111,11 +111,9 @@ static const char *device_path(void) {
 int rkt_ensure_capacity(void **buf, size_t *cap, size_t need, size_t elem) {
 	if (*cap >= need)
 		return 1;
-	void *grown = xrealloc(*buf, need * elem);
-	if (!grown)
-		return 0;
-	*buf = grown;
-	*cap = need;
+	grow_buf g = {.p = *buf, .cap = *cap * elem};
+	*buf	   = grow_buf_ensure(&g, need * elem, 0);
+	*cap	   = need;
 	return 1;
 }
 
@@ -362,25 +360,7 @@ status_code rkt_source_row_f32(backend *host, uint32_t type, const void *data, i
 }
 
 static int type_is_repacked(uint32_t type) {
-	switch (type) {
-	case GGML_TYPE_Q8_0_REPACKED:
-	case GGML_TYPE_Q4_0_REPACKED:
-	case GGML_TYPE_IQ3_S_REPACKED:
-	case GGML_TYPE_IQ4_NL_REPACKED:
-	case GGML_TYPE_Q4_K_REPACKED:
-	case GGML_TYPE_Q5_K_REPACKED:
-	case GGML_TYPE_Q6_K_REPACKED:
-	case GGML_TYPE_Q4_1_REPACKED:
-	case GGML_TYPE_Q5_0_REPACKED:
-	case GGML_TYPE_Q5_1_REPACKED:
-	case GGML_TYPE_IQ2_XXS_REPACKED:
-	case GGML_TYPE_IQ2_S_REPACKED:
-	case GGML_TYPE_IQ3_XXS_REPACKED:
-	case GGML_TYPE_IQ4_XS_REPACKED:
-		return 1;
-	default:
-		return 0;
-	}
+	return repack_supported(type);
 }
 
 static int type_is_group_repacked(uint32_t type) {
@@ -458,7 +438,7 @@ static int rkt_flush_weight_rows(rkt_priv *p, rkt_weight *w, int row_begin, int 
 }
 
 static void par_chunk(int begin, int end, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	par_job *j = arg;
 	if (__atomic_load_n(&j->status, __ATOMIC_RELAXED) != OK)
 		return;
@@ -478,7 +458,7 @@ static status_code fill_rows(void *arg, int lo, int hi) {
 	rkt_weight *w	= job->w;
 	int			esz = rkt_weight_esz(w);
 	uint8_t	   *row = xcalloc((size_t)w->k_pad, esz);
-	float	   *tmp = xmalloc((size_t)w->k * sizeof(float));
+	float	   *tmp = xnew(float, (size_t)w->k);
 	status_code s	= OK;
 	for (int r = lo; r < hi && s == OK; r++) {
 		if (r < w->n)
@@ -551,7 +531,7 @@ static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
 		status_code s = rkt_source_row_f32(q->host, q->type, q->data, row, q->k, tmp);
 		if (s != OK)
 			return s;
-		uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
+		uint16_t *hi = xnew(uint16_t, (size_t)q->k);
 		rkt_convert_to_f16(hi, tmp, (size_t)q->k);
 		rkt_convert_to_f16_residual(dst, hi, tmp, (size_t)q->k);
 		xfree(hi);
@@ -568,7 +548,7 @@ static status_code gguf_lo_source(void *ctx, int row, void *dst, float *tmp) {
 	if (s != OK)
 		return s;
 	src			 = tmp;
-	uint16_t *hi = xmalloc((size_t)q->k * sizeof(uint16_t));
+	uint16_t *hi = xnew(uint16_t, (size_t)q->k);
 	rkt_convert_to_f16(hi, src, (size_t)q->k);
 	rkt_convert_to_f16_residual(dst, hi, src, (size_t)q->k);
 	xfree(hi);
@@ -646,8 +626,7 @@ static status_code keep_on_host(rkt_weight *w, const tensor_desc *desc) {
 	w->host_source_owned = 1;
 	status_code s		 = tensor_desc_read(desc, 0, w->host_source, bytes);
 	if (s != OK) {
-		xfree(w->host_source);
-		w->host_source		 = NULL;
+		XFREE(w->host_source);
 		w->host_source_owned = 0;
 		return s;
 	}
@@ -677,8 +656,7 @@ static status_code attach_lookup_source(rkt_weight *w, const tensor_desc *desc) 
 	w->host_source	   = xcalloc(1, w->src_row_bytes * padded_rows + 64);
 	status_code s	   = tensor_desc_read(desc, 0, w->host_source, bytes);
 	if (s != OK) {
-		xfree(w->host_source);
-		w->host_source = NULL;
+		XFREE(w->host_source);
 		return s;
 	}
 	w->host_source_owned = 1;
@@ -714,8 +692,7 @@ void rkt_release_npu_state(rkt_priv *p, rkt_weight *w) {
 		}
 		w->kchunks[ci].fold_ready = 0;
 	}
-	xfree(w->kchunks);
-	w->kchunks	 = NULL;
+	XFREE(w->kchunks);
 	w->n_kchunks = 0;
 }
 
@@ -749,7 +726,7 @@ static rkt_weight *build_f16_weight_fill_ex(rkt_priv *p, int k, int rows, uint16
 	w->has_lo		  = has_lo;
 	if (!rkt_build_layout(p, w))
 		goto fail;
-	uint16_t *row = xcalloc((size_t)k_pad, sizeof(uint16_t));
+	uint16_t *row = xnew0(uint16_t, (size_t)k_pad);
 	for (int j = 0; j < k; j++)
 		row[j] = fill;
 	for (int ci = 0; ci < w->n_kchunks; ci++) {
@@ -973,7 +950,7 @@ static status_code rkt_repack_plan(backend *self, uint32_t type, uint64_t d0, ui
 }
 
 static int rkt_matmul_type_native(backend *self, uint32_t w_type) {
-	(void)self;
+	UNUSED(self);
 	if (w_type == GGML_TYPE_F32 || w_type == GGML_TYPE_F16 || w_type == GGML_TYPE_BF16)
 		return 1;
 	return rkt_quant_type_bits(w_type) > 0;
@@ -1015,7 +992,7 @@ static void rkt_synchronize(backend *self) {
 
 static status_code rkt_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_embd_type,
 								   int token, int dim, buffer *x_out) {
-	(void)self;
+	UNUSED(self);
 	if (!tok_embd || !tok_embd->handle || !x_out || dim <= 0 || token < 0)
 		return ERR_INVALID_ARG;
 	rkt_weight *w = tok_embd->handle;
@@ -1033,13 +1010,13 @@ static status_code rkt_embd_lookup(backend *self, const buffer *tok_embd, uint32
 }
 
 static status_code rkt_buffer_read_f32(backend *self, const buffer *buf, float *dst, int n) {
-	(void)self;
+	UNUSED(self);
 	memcpy(dst, rkt_ptr(buf), (size_t)n * sizeof(float));
 	return OK;
 }
 
 static status_code rkt_argmax(backend *self, const buffer *logits, int n, int32_t *out_idx) {
-	(void)self;
+	UNUSED(self);
 	if (!logits || !out_idx || n <= 0)
 		return ERR_INVALID_ARG;
 	const float *x	   = rkt_ptr(logits);
@@ -1055,7 +1032,7 @@ static status_code rkt_argmax(backend *self, const buffer *logits, int n, int32_
 }
 
 static status_code rkt_buffer_write_f32(backend *self, buffer *buf, const float *src, int n) {
-	(void)self;
+	UNUSED(self);
 	memcpy(rkt_ptr(buf), src, (size_t)n * sizeof(float));
 	return OK;
 }
@@ -1105,8 +1082,8 @@ static status_code rkt_matmul_gate_act_batch(backend *self, const buffer *w_gate
 											 uint32_t gate_type, const buffer *w_up,
 											 uint32_t up_type, const buffer *x, buffer *act_out,
 											 buffer *up_out, int n, int k, int activation, int m) {
-	(void)gate_type;
-	(void)up_type;
+	UNUSED(gate_type);
+	UNUSED(up_type);
 	rkt_priv		 *p		= self->priv;
 	rkt_lut_kind	  kind	= rkt_lut_kind_for_activation(activation);
 	const rkt_weight *gw	= NULL;
@@ -1236,7 +1213,7 @@ static status_code rkt_ffn_activate_kind(backend *self, const buffer *gate, cons
 	const float *out_end  = of + (size_t)m * n;
 	int			 u_stride = up_stride;
 	if (of < up_end && uf < out_end) {
-		ucopy = xmalloc((size_t)n * (size_t)m * sizeof(float));
+		ucopy = xnew(float, (size_t)n *(size_t)m);
 		for (int r = 0; r < m; r++)
 			memcpy(ucopy + (size_t)r * n, uf + (size_t)r * up_stride, (size_t)n * sizeof(float));
 		uf		 = ucopy;
@@ -1339,12 +1316,12 @@ static status_code rope_rotation_prepare(rkt_priv *p, int head_dim, int rope_dim
 		return ERR_OUT_OF_MEMORY;
 	}
 	uint16_t *row	 = p->x16;
-	uint16_t *row_lo = xcalloc((size_t)w->k_pad, sizeof(uint16_t));
+	uint16_t *row_lo = xnew0(uint16_t, (size_t)w->k_pad);
 	float	  cs_stack[512];
 	float	 *cs = NULL;
 	if (freq_factors) {
 		double theta_scale = pow((double)theta, -2.0 / (double)head_dim);
-		cs				   = half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : cs_stack;
+		cs				   = half > 256 ? xnew(float, (size_t)half * 2) : cs_stack;
 		rope_cs_fill(cs, half, pos, theta_scale, freq_factors);
 	}
 	for (int j = 0; j < half; j++) {
@@ -1444,7 +1421,7 @@ static status_code rkt_rope_rows(rkt_priv *p, float *base, int n_heads, int head
 		if (freq_factors)
 			theta_scale = pow((double)theta, -2.0 / (double)head_dim);
 		float  cs_stack[512];
-		float *cs = freq_factors && half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : NULL;
+		float *cs = freq_factors && half > 256 ? xnew(float, (size_t)half * 2) : NULL;
 		for (int r = 0; r < m; r++) {
 			int			 pos = pos_start + r;
 			const float *c;
@@ -2000,7 +1977,7 @@ static status_code rkt_split_qgate(backend *self, const buffer *mixed, buffer *q
 	float		*tmp = NULL;
 	if (qd == src || gd == src) {
 		size_t n = (size_t)n_rows * (size_t)n_heads * (size_t)head_dim * 2;
-		tmp		 = xmalloc(n * sizeof(float));
+		tmp		 = xnew(float, n);
 		memcpy(tmp, src, n * sizeof(float));
 		src = tmp;
 	}
@@ -2204,9 +2181,8 @@ static status_code rkt_qk_norm_rope_batch(backend *self, buffer *q, buffer *k, c
 			double	  theta_scale = 0.0;
 			if (freq_factors)
 				theta_scale = pow((double)self->rope_theta, -2.0 / (double)head_dim);
-			float  cs_stack[512];
-			float *cs =
-				freq_factors && half > 256 ? xmalloc((size_t)half * 2 * sizeof(float)) : NULL;
+			float	 cs_stack[512];
+			float	*cs = freq_factors && half > 256 ? xnew(float, (size_t)half * 2) : NULL;
 			uint16_t cpat[512], spat[512];
 			for (int t = 0; t < m && s == OK; t++) {
 				int			 pos = pos_start + t;
@@ -2474,7 +2450,7 @@ static status_code rkt_kv_alloc(backend *self, const kv_desc *desc, buffer *k_ou
 }
 
 static void rkt_kv_free(backend *self, buffer *k, buffer *v) {
-	(void)v;
+	UNUSED(v);
 	rkt_priv *p	 = self->priv;
 	rkt_kv	 *kv = k ? k->handle : NULL;
 	if (!kv || kv->magic != RKT_KV_MAGIC)
@@ -2496,8 +2472,8 @@ static status_code rkt_kv_put_batch(backend *self, buffer *k, buffer *v, int lay
 									const buffer *k_in, const buffer *v_in, int in_row_stride,
 									int n_kv_heads, int head_dim, int n_ctx, int n_kv_heads_active,
 									int m) {
-	(void)n_ctx;
-	(void)n_kv_heads;
+	UNUSED(n_ctx);
+	UNUSED(n_kv_heads);
 	rkt_priv		  *p  = self->priv;
 	const rkt_kv_slot *sl = kv_slot_of(k, layer);
 	if (!sl || head_dim < 1 || head_dim > sl->hd || !v || v->handle != k->handle) {
@@ -2674,8 +2650,8 @@ static status_code rkt_kv_range_copy(backend *self, buffer *k, buffer *v, int la
 static status_code rkt_kv_export(backend *self, const buffer *k, const buffer *v, int layer,
 								 int pos_start, int n_rows, int n_kv_heads, int head_dim, int n_ctx,
 								 int n_kv_heads_active, void *k_dst, void *v_dst) {
-	(void)n_kv_heads;
-	(void)n_ctx;
+	UNUSED(n_kv_heads);
+	UNUSED(n_ctx);
 	return rkt_kv_range_copy(self, (buffer *)k, (buffer *)v, layer, pos_start, n_rows, head_dim,
 							 n_kv_heads_active, k_dst, v_dst, NULL, NULL);
 }
@@ -2683,8 +2659,8 @@ static status_code rkt_kv_export(backend *self, const buffer *k, const buffer *v
 static status_code rkt_kv_import(backend *self, buffer *k, buffer *v, int layer, int pos_start,
 								 int n_rows, int n_kv_heads, int head_dim, int n_ctx,
 								 int n_kv_heads_active, const void *k_src, const void *v_src) {
-	(void)n_kv_heads;
-	(void)n_ctx;
+	UNUSED(n_kv_heads);
+	UNUSED(n_ctx);
 	return rkt_kv_range_copy(self, k, v, layer, pos_start, n_rows, head_dim, n_kv_heads_active,
 							 NULL, NULL, k_src, v_src);
 }
@@ -2839,7 +2815,7 @@ static void attn_probs_to_native(const float *probs, uint16_t *native, float *de
 }
 
 static void attn_softmax_rows(int lo, int hi, int tid, void *arg) {
-	(void)tid;
+	UNUSED(tid);
 	const attn_sm_job *job = arg;
 	const attn_job	  *j   = job->j;
 	for (int i = lo; i < hi; i++) {
@@ -2961,8 +2937,8 @@ static status_code rkt_attention_batch_multi(backend *self, const buffer *q, buf
 											 const attn_batch_call *calls, int n_calls, int n_heads,
 											 int n_kv_heads, int head_dim, int flash_attn,
 											 float scale, int n_kv_heads_active, int window) {
-	(void)n_kv_heads;
-	(void)flash_attn;
+	UNUSED(n_kv_heads);
+	UNUSED(flash_attn);
 	rkt_priv *p = self->priv;
 	if (!calls || n_calls < 1 || !q || !out || head_dim < 1 || n_heads < 1)
 		return ERR_INVALID_ARG;
@@ -3049,9 +3025,9 @@ static status_code rkt_attention_batch_inner(backend *self, const buffer *q, con
 											 int pos_start, int n_heads, int n_kv_heads,
 											 int head_dim, int n_ctx, int flash_attn, float scale,
 											 int n_kv_heads_active, int m, int window) {
-	(void)flash_attn;
-	(void)n_ctx;
-	(void)n_kv_heads;
+	UNUSED(flash_attn);
+	UNUSED(n_ctx);
+	UNUSED(n_kv_heads);
 	rkt_priv		  *p  = self->priv;
 	const rkt_kv_slot *sl = kv_slot_of(k_cache, layer);
 	if (!sl || head_dim < 1 || head_dim > sl->hd || !v_cache || v_cache->handle != k_cache->handle)
@@ -3216,7 +3192,7 @@ static status_code rkt_attention_batch_fn(backend *self, const buffer *q, const 
 }
 
 static size_t rkt_mem_available(backend *self) {
-	(void)self;
+	UNUSED(self);
 	FILE *f = fopen("/proc/meminfo", "r");
 	if (!f) {
 		struct sysinfo si;
@@ -3246,7 +3222,7 @@ static size_t rkt_mem_available(backend *self) {
 }
 
 static size_t rkt_mem_total(backend *self) {
-	(void)self;
+	UNUSED(self);
 	struct sysinfo si;
 	if (sysinfo(&si) == 0)
 		return (size_t)si.totalram * (size_t)si.mem_unit;
@@ -3376,7 +3352,7 @@ static void rkt_free(backend *self) {
 }
 
 static status_code rkt_init(backend *self, int device_index) {
-	(void)device_index;
+	UNUSED(device_index);
 	rkt_priv *p	   = xcalloc(1, sizeof(*p));
 	p->bf16_native = env_int("KAPPAI_ROCKET_BF16", 0, 0, 1);
 	rkt_emit_set_bf16_dpu_precision(

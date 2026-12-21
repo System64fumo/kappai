@@ -165,8 +165,8 @@ void main(void) {
 			uvec4 qv = w[base + QX_QV_OFF + ctx.lrow];
 #endif
 			for (int c = 0; c < MT; c++) {
-				uint  xi  = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-				uvec4 xs  = xq4[xi + 2u];
+				uint  xi = min(ctx.col0 + uint(c), ctx.mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+				uvec4 xs = xq4[xi + 2u];
 				float dxq = uintBitsToFloat(xs.x);
 #ifdef Q8_0
 				uvec4 xlo = xq4[xi];
@@ -178,8 +178,9 @@ void main(void) {
 				int sum = dot_word(qv.x, xq4[xi + 7u]) + dot_word(qv.y, xq4[xi + 8u]) +
 						  dot_word(qv.z, xq4[xi + 9u]) + dot_word(qv.w, xq4[xi + 10u]);
 #else
-				int sum = pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
-						  pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
+				int sum =
+					pair_field_sum(dot_pairs(qv.x, xq4[xi + 3u]) + dot_pairs(qv.y, xq4[xi + 4u])) +
+					pair_field_sum(dot_pairs(qv.z, xq4[xi + 5u]) + dot_pairs(qv.w, xq4[xi + 6u]));
 #if defined(Q4_0)
 				sum -= 8 * int(xs.z);
 #endif
@@ -193,13 +194,13 @@ void main(void) {
 				sum -= 16 * int(xs.z);
 #endif
 #endif
-				int				j	= wi * RP_SPLITS + int(ctx.split);
-				uint				i	= ctx.lrow * uint(MT) + uint(c);
+				int			  j	 = wi * RP_SPLITS + int(ctx.split);
+				uint		  i	 = ctx.lrow * uint(MT) + uint(c);
 				precise float dd = d * dxq;
 				s_pa[i][j]		 = dd;
 				s_pb[i][j]		 = float(sum);
 #if QX_HAS_MIN
-				float sxq	 = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+				float sxq  = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
 				s_pc[i][j] = packHalf2x16(vec2(m, sxq));
 #endif
 			}
@@ -341,19 +342,19 @@ void main(void) {
 				sum += 16 * hs;
 #endif
 #if QX_HAS_MIN
-				float ac0		= num_fma(m[g], sxq, acc[g * MT + c]);
-				precise float dd = d[g] * dxq;
-				acc[g * MT + c] = num_fma(dd, float(sum), ac0);
+				float		  ac0 = num_fma(m[g], sxq, acc[g * MT + c]);
+				precise float dd  = d[g] * dxq;
+				acc[g * MT + c]	  = num_fma(dd, float(sum), ac0);
 #elif defined(Q5_0)
 				precise float dd = d[g] * dxq;
-				acc[g * MT + c]	= num_fma(dd, float(sum - 16 * int(xs.z)), acc[g * MT + c]);
+				acc[g * MT + c]	 = num_fma(dd, float(sum - 16 * int(xs.z)), acc[g * MT + c]);
 #elif defined(IQ4_NL)
 				precise float dd = d[g] * dxq;
 				precise float pr = dd * float(sum);
-				acc[g * MT + c] = acc[g * MT + c] + pr;
+				acc[g * MT + c]	 = acc[g * MT + c] + pr;
 #else
 				precise float dd = d[g] * dxq;
-				acc[g * MT + c]	= num_fma(dd, float(sum), acc[g * MT + c]);
+				acc[g * MT + c]	 = num_fma(dd, float(sum), acc[g * MT + c]);
 #endif
 			}
 		}
@@ -449,8 +450,9 @@ void main(void) {
 				uint  qh, r0, r1, r2, r3;
 				load_block(rowg, bi, wd, qh, r0, r1, r2, r3);
 #else
-				uint wi = (rowg * uint(u_k_blocks) * QX_BLOCK_BYTES + uint(bi) * QX_BLOCK_BYTES) >> 2u;
-				uint w0 = w[wi];
+				uint wi =
+					(rowg * uint(u_k_blocks) * QX_BLOCK_BYTES + uint(bi) * QX_BLOCK_BYTES) >> 2u;
+				uint  w0 = w[wi];
 				float wd = h2f(w0);
 				float wm = h2f(w0 >> 16u);
 #ifdef Q4_1
@@ -467,21 +469,22 @@ void main(void) {
 #endif
 #endif
 				for (int c = 0; c < MT; c++) {
-					uint  xi   = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
-					uvec4 xs   = xq4[xi + 2u];
-					float dxq  = uintBitsToFloat(xs.x);
+					uint  xi  = min(col0 + uint(c), mb - 1u) * uint(u_x_stride) + uint(bi) * 11u;
+					uvec4 xs  = xq4[xi + 2u];
+					float dxq = uintBitsToFloat(xs.x);
 #if defined(Q8_0)
 					uvec4 xlo = xq4[xi];
 					uvec4 xhi = xq4[xi + 1u];
 					int	  sum = dot4_s8(q[0], xlo.x) + dot4_s8(q[1], xlo.y) + dot4_s8(q[2], xlo.z) +
-							  dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
-							  dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
+								dot4_s8(q[3], xlo.w) + dot4_s8(q[4], xhi.x) + dot4_s8(q[5], xhi.y) +
+								dot4_s8(q[6], xhi.z) + dot4_s8(q[7], xhi.w);
 #elif defined(IQ4_NL)
 					int sum = dot_word(r0, xq4[xi + 7u]) + dot_word(r1, xq4[xi + 8u]) +
 							  dot_word(r2, xq4[xi + 9u]) + dot_word(r3, xq4[xi + 10u]);
 #else
-					int sum = pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
-							  pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u]));
+					int sum =
+						pair_field_sum(dot_pairs(r0, xq4[xi + 3u]) + dot_pairs(r1, xq4[xi + 4u])) +
+						pair_field_sum(dot_pairs(r2, xq4[xi + 5u]) + dot_pairs(r3, xq4[xi + 6u]));
 #if defined(Q4_0)
 					sum -= 8 * int(xs.z);
 #endif
@@ -495,12 +498,12 @@ void main(void) {
 					sum -= 16 * int(xs.z);
 #endif
 #endif
-					uint i		  = uint(r * MT + c);
+					uint		  i	 = uint(r * MT + c);
 					precise float dd = wd * dxq;
 					s_pa[i][tid]	 = dd;
 					s_pb[i][tid]	 = float(sum);
 #if QX_HAS_MIN
-					float sxq	   = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
+					float sxq	 = round_f16(uintBitsToFloat(xs.y) * float(int(xs.z)));
 					s_pc[i][tid] = packHalf2x16(vec2(wm, sxq));
 #endif
 				}

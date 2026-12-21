@@ -33,8 +33,8 @@ void main(void) {
 	} else if (u_mode == 4) {
 		{
 			precise float inv = div_exact(1.0, u_scale);
-			precise float sx	= dst[row_off + i] * inv;
-			dst[row_off + i]	= u_scale * num_tanh(sx);
+			precise float sx  = dst[row_off + i] * inv;
+			dst[row_off + i]  = u_scale * num_tanh(sx);
 		}
 	} else if (u_mode == 5) {
 		uint head_dim_v = uint(u_aux);

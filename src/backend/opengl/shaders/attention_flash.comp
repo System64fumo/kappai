@@ -53,7 +53,8 @@ void main(void) {
 		s_q[i] = q[q_base + uint(i)];
 	barrier();
 
-	uint kvh_stride = u_kvh_stride > 0 ? uint(u_kvh_stride) : uint(u_n_ctx) * uint(u_stride_head_dim);
+	uint kvh_stride =
+		u_kvh_stride > 0 ? uint(u_kvh_stride) : uint(u_n_ctx) * uint(u_stride_head_dim);
 	uint kv_base	= uint(u_layer_off) + uint(kvh) * kvh_stride;
 	uint row_stride = uint(u_stride_head_dim);
 	uint ci			= tid >> 4u;
@@ -75,7 +76,7 @@ void main(void) {
 				for (int j = 0; j < 4; j++) {
 					int e = int(lane) + 16 * j;
 					if (e < n_in) {
-						int	 i = c * 64 + e;
+						int	 i	= c * 64 + e;
 						uint kw = kcache[(row >> 1u) + uint(i >> 1)];
 						acc		= num_fma(s_q[i], half_at(kw, uint(i)), acc);
 					}
@@ -85,19 +86,19 @@ void main(void) {
 		}
 		barrier();
 		if (int(tid) < nch) {
-			int			 b = int(tid) * 16;
-			precise float a0 = s_lane[b + 0] + s_lane[b + 8];
-			precise float a1 = s_lane[b + 1] + s_lane[b + 9];
-			precise float a2 = s_lane[b + 2] + s_lane[b + 10];
-			precise float a3 = s_lane[b + 3] + s_lane[b + 11];
-			precise float a4 = s_lane[b + 4] + s_lane[b + 12];
-			precise float a5 = s_lane[b + 5] + s_lane[b + 13];
-			precise float a6 = s_lane[b + 6] + s_lane[b + 14];
-			precise float a7 = s_lane[b + 7] + s_lane[b + 15];
-			precise float b0 = a0 + a4;
-			precise float b1 = a1 + a5;
-			precise float b2 = a2 + a6;
-			precise float b3 = a3 + a7;
+			int			  b	  = int(tid) * 16;
+			precise float a0  = s_lane[b + 0] + s_lane[b + 8];
+			precise float a1  = s_lane[b + 1] + s_lane[b + 9];
+			precise float a2  = s_lane[b + 2] + s_lane[b + 10];
+			precise float a3  = s_lane[b + 3] + s_lane[b + 11];
+			precise float a4  = s_lane[b + 4] + s_lane[b + 12];
+			precise float a5  = s_lane[b + 5] + s_lane[b + 13];
+			precise float a6  = s_lane[b + 6] + s_lane[b + 14];
+			precise float a7  = s_lane[b + 7] + s_lane[b + 15];
+			precise float b0  = a0 + a4;
+			precise float b1  = a1 + a5;
+			precise float b2  = a2 + a6;
+			precise float b3  = a3 + a7;
 			precise float s01 = b0 + b1;
 			precise float s23 = b2 + b3;
 			s_chunk[tid]	  = s01 + s23;
@@ -117,8 +118,8 @@ void main(void) {
 		float vs = 1.0;
 		bool  up = s > M;
 		if (up) {
-			float Mold = M;
-			M		   = s;
+			float Mold		 = M;
+			M				 = s;
 			precise float md = Mold - M;
 			ms				 = num_expf_libm(md);
 		} else {
@@ -131,8 +132,8 @@ void main(void) {
 				break;
 			if (up)
 				vkq[j] *= ms;
-			uint  vw = vcache[(row >> 1u) + uint(d >> 1)];
-			vkq[j]	 = num_fma(half_at(vw, uint(d)), vs, vkq[j]);
+			uint vw = vcache[(row >> 1u) + uint(d >> 1)];
+			vkq[j]	= num_fma(half_at(vw, uint(d)), vs, vkq[j]);
 		}
 		S = num_fma(S, ms, vs);
 		barrier();

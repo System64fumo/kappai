@@ -8,7 +8,7 @@
 #include <stdlib.h>
 
 static model_recipe *build_glm_dsa_recipe(const model *m) {
-	model_recipe *r = xcalloc(1, sizeof(model_recipe));
+	model_recipe *r = xnew0(model_recipe, 1);
 
 	const int	dim		= m->dim;
 	const int	n_heads = m->n_heads;
@@ -24,7 +24,7 @@ static model_recipe *build_glm_dsa_recipe(const model *m) {
 
 	{
 		enum { GLM_DSA_MAX_OPS = 32 };
-		recipe_op *ops = xcalloc(GLM_DSA_MAX_OPS, sizeof(recipe_op));
+		recipe_op *ops = xnew0(recipe_op, GLM_DSA_MAX_OPS);
 		op_emitter e   = op_emitter_make(ops, GLM_DSA_MAX_OPS, "glm-dsa");
 
 		OP_EMIT(&e, mk_rmsnorm(RECIPE_SLOT_X, RECIPE_SLOT_XB, WIDX_ATTN_NORM, eps, STAGE_RMSNORM));
