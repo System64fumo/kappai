@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer SubBuf {
@@ -31,7 +33,7 @@ void main() {
 	for (int dst = 0; dst < n_hc; dst++) {
 		float acc = s * coef[dst];
 		for (int src = 0; src < n_hc; src++)
-			acc += cur[src] * coef[n_hc + dst + src * n_hc];
+			acc = kfma(cur[src], coef[n_hc + dst + src * n_hc], acc);
 		hc[dst * params.dim + i] = acc;
 	}
 }

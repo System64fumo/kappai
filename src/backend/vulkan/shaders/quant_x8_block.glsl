@@ -25,10 +25,10 @@ void xq8_quant_superblock(int bi, int block_start, int tile_start) {
 
 	float iscale = div_exact(-127.0, maxv);
 	for (int w = 0; w < 64; w++) {
-		int a			  = clamp(nearest_int(iscale * x_shared[xb + w * 4 + 0]), -127, 127);
-		int b			  = clamp(nearest_int(iscale * x_shared[xb + w * 4 + 1]), -127, 127);
-		int c			  = clamp(nearest_int(iscale * x_shared[xb + w * 4 + 2]), -127, 127);
-		int d			  = clamp(nearest_int(iscale * x_shared[xb + w * 4 + 3]), -127, 127);
+		int a			  = clamp(round_q8k(iscale, x_shared[xb + w * 4 + 0]), -127, 127);
+		int b			  = clamp(round_q8k(iscale, x_shared[xb + w * 4 + 1]), -127, 127);
+		int c			  = clamp(round_q8k(iscale, x_shared[xb + w * 4 + 2]), -127, 127);
+		int d			  = clamp(round_q8k(iscale, x_shared[xb + w * 4 + 3]), -127, 127);
 		xq_packed[wp + w] = uint(pack32(i8vec4(int8_t(a), int8_t(b), int8_t(c), int8_t(d))));
 	}
 #ifdef XQ_HAVE_BSUMS

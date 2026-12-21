@@ -9,8 +9,9 @@
 
 #define CROSS_DEFAULT_PREFILL 24
 #define CROSS_DEFAULT_DECODE 8
-#define CROSS_LAYER_REL_TOL 1e-3
 #define CROSS_MAX_ARCH_FILTERS 16
+
+static int cross_verbose;
 #define CROSS_MAX_QUANT_FILTERS 32
 #define CROSS_MAX_QUANTS 32
 
@@ -147,13 +148,25 @@ typedef struct {
 	double sum_r2;
 	double max_ref;
 	size_t nonfinite;
+	size_t nonfinite_ref;
+	size_t nonfinite_got;
+	size_t bit_diff;
 } div_stats;
 
 static void div_measure(const float *ref, const float *got, size_t n, div_stats *o) {
 	memset(o, 0, sizeof(*o));
 	for (size_t i = 0; i < n; i++) {
+		uint32_t rb, gb;
+		memcpy(&rb, &ref[i], sizeof(rb));
+		memcpy(&gb, &got[i], sizeof(gb));
+		if (rb != gb)
+			o->bit_diff++;
 		if (!isfinite(ref[i]) || !isfinite(got[i])) {
 			o->nonfinite++;
+			if (!isfinite(ref[i]))
+				o->nonfinite_ref++;
+			if (!isfinite(got[i]))
+				o->nonfinite_got++;
 			continue;
 		}
 		double d = fabs((double)ref[i] - (double)got[i]);
@@ -197,6 +210,7 @@ typedef struct {
 	model			*m;
 	compute_scratch *s;
 	float		   **hid;
+	int				 hid_width;
 	int				 total_tokens;
 	int				 chunk_offset;
 	int				 chunk_tokens;
@@ -209,10 +223,11 @@ static status_code capture_after(void *ud, int layer) {
 		return OK;
 	if (be->synchronize)
 		be->synchronize(be);
-	size_t dim	 = (size_t)c->m->dim;
-	size_t n	 = (size_t)c->chunk_tokens * dim;
-	float *chunk = xnew(float, n);
-	if (be->buffer_read_f32(be, &c->s->bs->pair[RECIPE_SLOT_X].b, chunk, (int)n) != OK) {
+	size_t	dim	  = (size_t)c->hid_width;
+	size_t	n	  = (size_t)c->chunk_tokens * dim;
+	float  *chunk = xnew(float, n);
+	uint8_t slot  = c->m->arch_info->has_hyper_connections ? RECIPE_SLOT_HC : RECIPE_SLOT_X;
+	if (be->buffer_read_f32(be, &c->s->bs->pair[slot].b, chunk, (int)n) != OK) {
 		xfree(chunk);
 		return OK;
 	}
@@ -230,6 +245,7 @@ typedef struct {
 	backend		   *be;
 	float		  **hid;
 	int				n_layers;
+	int				hid_width;
 	int				loaded;
 } cross_side;
 
@@ -393,6 +409,12 @@ static void cross_trace_compare(const cross_trace *r, const cross_trace *t, int 
 		}
 		double rms = sqrt(se / a->n);
 		double rr  = rms / (sqrt(ss / a->n) + 1e-12);
+		if (getenv("DEBUG_T") && a->li == 0 && step >= 0 && a->slot < 8)
+			fprintf(stderr,
+					"DBG step=%d kind=%s slot=%d ord=%d n=%d max=%.3e ref0=%.5g got0=%.5g "
+					"ref1=%.5g got1=%.5g\n",
+					step, recipe_op_name(a->kind), a->slot, ord, a->n, max, a->data[0], b->data[0],
+					a->data[1], b->data[1]);
 		if (max > 1e-6 && rr > 1e-5) {
 			double in_max = 0, in_se = 0, in_ss = 0;
 			if (a->in_n == b->in_n && a->in_data && b->in_data) {
@@ -443,8 +465,9 @@ static status_code cross_side_init(cross_side *c, const char *path, backend *be,
 	compute_scratch_init(&c->s);
 	if (kvcache_init(&c->kv, &c->m, n_ctx, KV_QUANT_F16) != OK)
 		return ERR_OUT_OF_MEMORY;
-	c->n_layers = c->m.n_layers;
-	c->hid		= xnew0(float *, (size_t)c->n_layers);
+	c->n_layers	 = c->m.n_layers;
+	c->hid_width = c->m.dim * (c->m.arch_info->has_hyper_connections ? c->m.kda.hc_count : 1);
+	c->hid		 = xnew0(float *, (size_t)c->n_layers);
 	return compute_scratch_ensure(&c->s, &c->m, n_ctx);
 }
 
@@ -463,7 +486,8 @@ static int cross_chunk_limit(const model *m, int n_ctx) {
 static status_code cross_prefill(cross_side *c, const int32_t *toks, int n, int chunk, int flash,
 								 float *logits, cross_trace *trace) {
 	status_code st = OK;
-	capture_ctx cc = {.m = &c->m, .s = &c->s, .hid = c->hid, .total_tokens = n};
+	capture_ctx cc = {
+		.m = &c->m, .s = &c->s, .hid = c->hid, .hid_width = c->hid_width, .total_tokens = n};
 	for (int off = 0; off < n && st == OK; off += chunk) {
 		int rows = n - off < chunk ? n - off : chunk;
 		compute_scratch_reserve_rows(&c->m, &c->s, rows);
@@ -509,8 +533,8 @@ typedef struct {
 	double worst_rel_peak;
 	int	   worst_step;
 	int	   nonfinite;
-	int	   classify_fail;
-	int	   first_layer_over;
+	int	   not_exact;
+	int	   first_layer_diff;
 } cross_summary;
 
 typedef struct {
@@ -523,7 +547,7 @@ typedef struct {
 	int			argmax_match;
 	double		worst_rel_peak;
 	int			worst_step;
-	int			first_layer_over;
+	int			first_layer_diff;
 	int			nonfinite;
 } cross_row;
 
@@ -535,36 +559,44 @@ static void cross_row_fail(cross_row *row, const char *label, const char *detail
 
 static void cross_report_layers(const cross_side *r, const cross_side *t, int n_tokens, int dim,
 								cross_summary *sum) {
-	sum->first_layer_over = -1;
+	sum->first_layer_diff = -1;
 	int have			  = 0;
 	for (int l = 0; l < r->n_layers; l++)
 		if (r->hid[l] && t->hid[l])
 			have = 1;
 	if (!have) {
-		printf("  per-layer residual: not captured (backend has no readback or plan is split)\n");
+		if (cross_verbose)
+			printf(
+				"  per-layer residual: not captured (backend has no readback or plan is split)\n");
 		return;
 	}
-	printf("  per-layer residual divergence after each layer (%d tokens x %d dims):\n", n_tokens,
-		   dim);
-	printf("    %-6s %-12s %-12s %-12s %s\n", "layer", "max|d|", "rel_rms", "rel_peak",
-		   "worst (token,dim)  ref -> got");
+	if (cross_verbose) {
+		printf("  per-layer residual comparison after each layer (%d tokens x %d dims):\n",
+			   n_tokens, dim);
+		printf("    %-6s %-12s %-12s %-12s %-10s %s\n", "layer", "max|d|", "rel_rms", "rel_peak",
+			   "bit_diffs", "worst (token,dim)  ref -> got");
+	}
 	for (int l = 0; l < r->n_layers; l++) {
 		if (!r->hid[l] || !t->hid[l])
 			continue;
 		div_stats st;
 		div_measure(r->hid[l], t->hid[l], (size_t)n_tokens * (size_t)dim, &st);
-		double rel = div_rel_rms(&st);
-		int	   hot = st.nonfinite > 0 || rel > CROSS_LAYER_REL_TOL;
-		if (hot && sum->first_layer_over < 0)
-			sum->first_layer_over = l;
-		printf("    %-6d %-12.3e %-12.3e %-12.3e (%zu,%zu)  %.6g -> %.6g%s\n", l, st.max_abs, rel,
-			   div_rel_peak(&st), st.at / (size_t)dim, st.at % (size_t)dim, st.ref_at, st.got_at,
-			   st.nonfinite ? "  NON-FINITE" : (hot ? "  <--" : ""));
+		double rel	= div_rel_rms(&st);
+		int	   diff = st.bit_diff > 0 || st.nonfinite_ref > 0 || st.nonfinite_got > 0;
+		if (diff && sum->first_layer_diff < 0)
+			sum->first_layer_diff = l;
+		if (cross_verbose)
+			printf("    %-6d %-12.3e %-12.3e %-12.3e %-10zu (%zu,%zu)  %.6g -> %.6g%s\n", l,
+				   st.max_abs, rel, div_rel_peak(&st), st.bit_diff, st.at / (size_t)dim,
+				   st.at % (size_t)dim, st.ref_at, st.got_at,
+				   st.nonfinite ? "  NON-FINITE" : (diff ? "  DIFF" : ""));
 	}
-	if (sum->first_layer_over >= 0)
-		printf("  first layer over rel_rms %.0e: %d\n", CROSS_LAYER_REL_TOL, sum->first_layer_over);
-	else
-		printf("  no layer exceeds rel_rms %.0e\n", CROSS_LAYER_REL_TOL);
+	if (cross_verbose) {
+		if (sum->first_layer_diff >= 0)
+			printf("  first layer not bit-identical: %d\n", sum->first_layer_diff);
+		else
+			printf("  all layers bit-identical\n");
+	}
 }
 
 static void cross_report_step(const char *label, const float *lr, const float *lt, int vocab,
@@ -575,23 +607,24 @@ static void cross_report_step(const char *label, const float *lr, const float *l
 	int	   top_t	= 0;
 	double margin_r = top1_margin(lr, vocab, &top_r);
 	top1_margin(lt, vocab, &top_t);
-	double	rel_peak = div_rel_peak(&st);
-	char	detail[256];
-	verdict v	 = classify_output("loose", lr, lt, vocab, OK, detail, sizeof(detail));
-	int		same = top_r == top_t;
+	double rel_peak = div_rel_peak(&st);
+	int	   same		= top_r == top_t;
+	int	   exact	= st.bit_diff == 0 && st.nonfinite_ref == 0 && st.nonfinite_got == 0;
 
 	sum->n_steps++;
 	sum->argmax_match += same;
-	sum->nonfinite += st.nonfinite > 0;
-	sum->classify_fail += v == V_FAIL;
+	sum->nonfinite += st.nonfinite_got > 0;
+	sum->not_exact += !exact;
 	if (rel_peak > sum->worst_rel_peak) {
 		sum->worst_rel_peak = rel_peak;
 		sum->worst_step		= step;
 	}
-	printf("    %-9s max|d|=%-10.3e rel_peak=%-10.3e rel_rms=%-10.3e worst_idx=%-6zu top1 %d/%d "
-		   "margin=%.3e %s%s\n",
-		   label, st.max_abs, rel_peak, div_rel_rms(&st), st.at, top_r, top_t, margin_r,
-		   same ? "match" : "MISMATCH", st.nonfinite ? " NON-FINITE" : "");
+	if (cross_verbose)
+		printf("    %-9s max|d|=%-10.3e rel_peak=%-10.3e rel_rms=%-10.3e worst_idx=%-6zu "
+			   "bit_diffs=%-6zu top1 %d/%d margin=%.3e %s%s%s%s\n",
+			   label, st.max_abs, rel_peak, div_rel_rms(&st), st.at, st.bit_diff, top_r, top_t,
+			   margin_r, exact ? "bit-identical" : "DIFF", same ? "" : " MISMATCH",
+			   st.nonfinite ? " NON-FINITE" : "", st.nonfinite_ref ? " REF-NON-FINITE" : "");
 }
 
 static void cross_quant_summary(const char *path, const cross_quant *q, char *out, size_t sz) {
@@ -627,7 +660,7 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	row->quant			  = q->name;
 	row->v				  = V_FAIL;
 	row->worst_step		  = -1;
-	row->first_layer_over = -1;
+	row->first_layer_diff = -1;
 	snprintf(row->target, sizeof(row->target), "%s", tgt_spec);
 
 	char label[160];
@@ -636,10 +669,12 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	char		built_path[512];
 	const char *path = cross_fixture(e, q, built_path, sizeof(built_path));
 
-	printf("\n=== %s[%s]: %s vs %s ===\n", e->name, q->name, tgt_spec, ref_spec);
-	char quant_info[96];
-	cross_quant_summary(path, q, quant_info, sizeof(quant_info));
-	printf("  weights: %s\n", quant_info);
+	if (cross_verbose) {
+		printf("\n=== %s[%s]: %s vs %s ===\n", e->name, q->name, tgt_spec, ref_spec);
+		char quant_info[96];
+		cross_quant_summary(path, q, quant_info, sizeof(quant_info));
+		printf("  weights: %s\n", quant_info);
+	}
 
 	int		   n_ctx = n_prefill + n_decode + 16;
 	cross_side r;
@@ -672,7 +707,7 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	float *lr = xnew(float, (size_t)vocab);
 	float *lt = xnew(float, (size_t)vocab);
 
-	cross_summary sum	  = {.first_layer_over = -1};
+	cross_summary sum	  = {.first_layer_diff = -1};
 	int			  chunk	  = cross_chunk_limit(&r.m, n_ctx);
 	int			  chunk_t = cross_chunk_limit(&t.m, n_ctx);
 	if (chunk_t < chunk)
@@ -692,10 +727,13 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 		goto done;
 	}
 
-	printf("  prefill %d tokens in chunks of %d, then %d teacher-forced decode steps (flash=%d)\n",
-		   n_prefill, chunk, n_decode, flash);
-	cross_report_layers(&r, &t, n_prefill, dim, &sum);
-	printf("  logits per step:\n");
+	if (cross_verbose)
+		printf("  prefill %d tokens in chunks of %d, then %d teacher-forced decode steps "
+			   "(flash=%d)\n",
+			   n_prefill, chunk, n_decode, flash);
+	cross_report_layers(&r, &t, n_prefill, r.hid_width, &sum);
+	if (cross_verbose)
+		printf("  logits per step:\n");
 	cross_report_step("prefill", lr, lt, vocab, &sum, -1);
 
 	int32_t next = sampler_argmax(lr, vocab);
@@ -727,31 +765,35 @@ static void cross_run_arch(const cross_arch *e, backend *ref, const char *ref_sp
 	}
 
 	{
-		int	 ok = sum.argmax_match == sum.n_steps && sum.nonfinite == 0 && sum.classify_fail == 0;
+		int	 ok = sum.argmax_match == sum.n_steps && sum.nonfinite == 0 && sum.not_exact == 0 &&
+				  sum.first_layer_diff < 0;
 		char where[32];
 		if (sum.worst_step < 0)
 			snprintf(where, sizeof(where), "prefill");
 		else
 			snprintf(where, sizeof(where), "decode+%d", sum.worst_step);
 		char layer[48];
-		if (sum.first_layer_over < 0)
+		if (sum.first_layer_diff < 0)
 			snprintf(layer, sizeof(layer), "none");
 		else
-			snprintf(layer, sizeof(layer), "layer %d", sum.first_layer_over);
+			snprintf(layer, sizeof(layer), "layer %d", sum.first_layer_diff);
 		char detail[256];
 		snprintf(detail, sizeof(detail),
-				 "argmax %d/%d, worst logit rel_peak %.2e @ %s, first layer over tol: %s",
+				 "argmax %d/%d, worst logit rel_peak %.2e @ %s, first layer bit-diff: %s",
 				 sum.argmax_match, sum.n_steps, sum.worst_rel_peak, where, layer);
-		printf("  => %s\n", detail);
+		if (cross_verbose)
+			printf("  => %s\n", detail);
 		row->v				  = ok ? V_PASS : V_FAIL;
 		row->n_steps		  = sum.n_steps;
 		row->argmax_match	  = sum.argmax_match;
 		row->worst_rel_peak	  = sum.worst_rel_peak;
 		row->worst_step		  = sum.worst_step;
-		row->first_layer_over = sum.first_layer_over;
+		row->first_layer_diff = sum.first_layer_diff;
 		row->nonfinite		  = sum.nonfinite;
 		snprintf(row->detail, sizeof(row->detail), "%s", detail);
 		record_result(OPFAM_ARCH_PIPELINE, label, row->v, detail);
+		printf("  %-8s %-10s %-8s argmax %d/%d worst_rel %.2e\n", verdict_str(row->v), e->name,
+			   q->name, row->argmax_match, row->n_steps, row->worst_rel_peak);
 	}
 
 done:
@@ -767,6 +809,7 @@ typedef struct {
 	int			n_decode;
 	int			flash;
 	int			trace;
+	int			verbose;
 	const char *quant_filters[CROSS_MAX_QUANT_FILTERS];
 	int			n_quant_filters;
 	const char *filters[CROSS_MAX_ARCH_FILTERS];
@@ -784,6 +827,7 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 	o->n_decode		   = CROSS_DEFAULT_DECODE;
 	o->flash		   = 1;
 	o->trace		   = 0;
+	o->verbose		   = 0;
 	o->n_quant_filters = 0;
 	o->n_filters	   = 0;
 	for (int ai = 1; ai < argc; ai++) {
@@ -794,7 +838,10 @@ static int cross_parse_options(int argc, char **argv, cross_options *o) {
 		} else if (strcmp(argv[ai], "--no-flash") == 0) {
 			o->flash = 0;
 		} else if (strcmp(argv[ai], "--trace") == 0) {
-			o->trace = 1;
+			o->trace   = 1;
+			o->verbose = 1;
+		} else if (strcmp(argv[ai], "--verbose") == 0) {
+			o->verbose = 1;
 		} else if (strcmp(argv[ai], "--quant") == 0 && ai + 1 < argc) {
 			if (o->n_quant_filters >= CROSS_MAX_QUANT_FILTERS) {
 				fprintf(stderr, "error: too many --quant filters\n");
@@ -862,7 +909,7 @@ static void cross_table_add(cross_table *t, const cross_row *row) {
 static void cross_print_table(const cross_table *t) {
 	printf("\n=== arch/quant sweep ===\n");
 	printf("  %-12s %-10s %-8s %-6s %-7s %-12s %-11s %-11s %s\n", "target", "model", "quant",
-		   "result", "argmax", "worst_rel", "worst_step", "first_layer", "detail");
+		   "result", "argmax", "worst_rel", "worst_step", "first_diff", "detail");
 	for (size_t i = 0; i < t->n; i++) {
 		const cross_row *r			= &t->items[i];
 		char			 argmax[24] = "-";
@@ -876,10 +923,10 @@ static void cross_print_table(const cross_table *t) {
 				snprintf(step, sizeof(step), "prefill");
 			else
 				snprintf(step, sizeof(step), "decode+%d", r->worst_step);
-			if (r->first_layer_over < 0)
+			if (r->first_layer_diff < 0)
 				snprintf(layer, sizeof(layer), "none");
 			else
-				snprintf(layer, sizeof(layer), "layer %d", r->first_layer_over);
+				snprintf(layer, sizeof(layer), "layer %d", r->first_layer_diff);
 		}
 		printf("  %-12s %-10s %-8s %s%-6s%s %-7s %-12s %-11s %-11s %s\n", r->target, r->arch,
 			   r->quant, verdict_color(r->v), verdict_str(r->v), color_reset(), argmax, worst, step,
@@ -893,6 +940,7 @@ int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
 	cross_options opt;
 	if (cross_parse_options(argc, argv, &opt) != 0)
 		return 1;
+	cross_verbose = opt.verbose;
 
 	device_selection sel;
 	if (test_parse_device_selection(argc, argv, devs, n_devs, &sel) != 0) {
@@ -925,25 +973,25 @@ int run_arch_cross_mode(int argc, char **argv, test_device *devs, int n_devs) {
 			want = strcmp(sel.targets[t], devs[di].spec) == 0;
 		if (!want || strcmp(devs[di].spec, TEST_REFERENCE_DEVICE) == 0)
 			continue;
+		backend *tgt = NULL;
+		if (test_device_create(&devs[di], &tgt) != OK) {
+			any_run = 1;
+			printf("\n=== %s: SKIPPED (failed to init) ===\n", devs[di].spec);
+			continue;
+		}
+		any_run = 1;
 		for (size_t ai = 0; ai < ARRAY_LEN(CROSS_ARCHS); ai++) {
 			if (!cross_wanted(opt.filters, opt.n_filters, CROSS_ARCHS[ai].name))
 				continue;
 			for (int qi = 0; qi < n_quants; qi++) {
-				backend *tgt = NULL;
-				if (test_device_create(&devs[di], &tgt) != OK) {
-					any_run = 1;
-					printf("\n=== %s: SKIPPED (failed to init) ===\n", devs[di].spec);
-					continue;
-				}
-				any_run = 1;
 				cross_row row;
 				cross_run_arch(&CROSS_ARCHS[ai], ref, TEST_REFERENCE_DEVICE, tgt, devs[di].spec,
 							   &quants[qi], opt.n_prefill, opt.n_decode, opt.flash, opt.trace,
 							   &row);
 				cross_table_add(&table, &row);
-				backend_destroy(tgt);
 			}
 		}
+		backend_destroy(tgt);
 	}
 	if (!any_run)
 		fprintf(stderr, "No matching/available devices were tested.\n");

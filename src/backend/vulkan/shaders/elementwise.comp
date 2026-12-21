@@ -55,9 +55,11 @@ void main() {
 	case MODE_PLE_COMBINE:
 		dst[row_off + i] = (dst[row_off + i] + src1[row_off + i]) * params.scale;
 		break;
-	case MODE_SOFTCAP:
-		dst[row_off + i] = params.scale * num_tanh(dst[row_off + i] / params.scale);
+	case MODE_SOFTCAP: {
+		precise float arg = dst[row_off + i] * intBitsToFloat(params._pad);
+		dst[row_off + i]  = params.scale * num_tanh(arg);
 		break;
+	}
 	case MODE_SPLIT_QGATE: {
 		uint head_dim_v	  = uint(params._pad);
 		uint within_head  = i % head_dim_v;

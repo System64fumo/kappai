@@ -1334,28 +1334,44 @@ static void vk_invalidate_desc_cache_for_buf(vk_priv *p, VkBuffer freed) {
 	if (p->total_desc_allocs == 0)
 		return;
 
-	if (p->dead_buf_count < VK_DEAD_BUF_CAP) {
-		for (int i = 0; i < p->dead_buf_count; i++) {
-			if (p->dead_bufs[i] == freed)
-				return;
-		}
-		p->dead_bufs[p->dead_buf_count++] = freed;
-	} else {
-
-		for (int i = 0; i < VK_NN_COUNT; i++)
-			vk_desc_cache_drop_buf(p, &p->p_nn[i], freed);
-		for (size_t i = 0; i < ARRAY_LEN(vk_simple_pipeline_offsets); i++)
-			vk_desc_cache_drop_buf(
-				p, (vk_pipeline_set *)((char *)p + vk_simple_pipeline_offsets[i]), freed);
-		for (int i = 0; i < VK_QCORE_PIPES; i++)
-			vk_desc_cache_drop_buf(p, vk_qcore_pipe(p, i), freed);
-		for (int ci = 0; ci < VK_ATTN_KIND_MAX; ci++) {
-			vk_attn_cache *c = &p->attn_cache[ci];
-			for (int i = 0; i < c->count; i++)
-				vk_desc_cache_drop_buf(p, &c->set[i], freed);
+	for (int i = 0; i < p->dead_buf_count; i++)
+		if (p->dead_bufs[i] == freed)
+			return;
+	if (p->dead_buf_count == VK_DEAD_BUF_CAP) {
+		for (int d = 0; d < p->dead_buf_count; d++) {
+			VkBuffer dead = p->dead_bufs[d];
+			for (int i = 0; i < VK_NN_COUNT; i++)
+				vk_desc_cache_drop_buf(p, &p->p_nn[i], dead);
+			for (size_t i = 0; i < ARRAY_LEN(vk_simple_pipeline_offsets); i++)
+				vk_desc_cache_drop_buf(
+					p, (vk_pipeline_set *)((char *)p + vk_simple_pipeline_offsets[i]), dead);
+			for (int i = 0; i < VK_QCORE_PIPES; i++)
+				vk_desc_cache_drop_buf(p, vk_qcore_pipe(p, i), dead);
+			for (int i = 0; i < VK_RP_TYPES; i++) {
+				vk_desc_cache_drop_buf(p, &p->p_rp[i], dead);
+				vk_desc_cache_drop_buf(p, &p->p_rp_tile[i], dead);
+				vk_desc_cache_drop_buf(p, &p->p_rp_mv[i], dead);
+				vk_desc_cache_drop_buf(p, &p->p_rp_m1[i], dead);
+			}
+			for (int i = 0; i < VQ_COUNT; i++) {
+				vk_desc_cache_drop_buf(p, &p->p_qmv_rp[i][0], dead);
+				vk_desc_cache_drop_buf(p, &p->p_qmv_rp[i][1], dead);
+			}
+			for (int i = 0; i < VQ_MM_COUNT; i++) {
+				vk_desc_cache_drop_buf(p, &p->p_qmm_rp[i], dead);
+				vk_desc_cache_drop_buf(p, &p->p_qcore_rows[i], dead);
+			}
+			vk_desc_cache_drop_buf(p, &p->p_qmm_iq4_m16, dead);
+			vk_desc_cache_drop_buf(p, &p->p_iq2s_tile, dead);
+			for (int ci = 0; ci < VK_ATTN_KIND_MAX; ci++) {
+				vk_attn_cache *c = &p->attn_cache[ci];
+				for (int i = 0; i < c->count; i++)
+					vk_desc_cache_drop_buf(p, &c->set[i], dead);
+			}
 		}
 		p->dead_buf_count = 0;
 	}
+	p->dead_bufs[p->dead_buf_count++] = freed;
 }
 
 static int vk_buf_is_dead(vk_priv *p, VkBuffer buf) {
@@ -3204,7 +3220,7 @@ static status_code vk_init(backend *self, int device_index) {
 
 	VK_PIPE_OPT(ffn_activate_batch, shader_ffn_activate_batch, 3, 20);
 
-	VK_PIPE_OPT(ffn_activate_fused_batch, shader_ffn_activate_fused_batch, 2, 20);
+	VK_PIPE_OPT(ffn_activate_fused_batch, shader_ffn_activate_fused_batch, 2, 28);
 
 	VK_PIPE_OPT(elementwise_batch, shader_elementwise_batch, 3, 20);
 
@@ -3273,6 +3289,8 @@ static void vk_free(backend *self) {
 			vk_destroy_pipeline(p, &p->p_qmm_rp[i]);
 			vk_destroy_pipeline(p, &p->p_qcore_rows[i]);
 		}
+		vk_destroy_pipeline(p, &p->p_qmm_iq4_m16);
+		vk_destroy_pipeline(p, &p->p_iq2s_tile);
 		for (int i = 0; i < VK_QCORE_PIPES; i++)
 			vk_destroy_pipeline(p, vk_qcore_pipe(p, i));
 		for (int i = 0; i < 2; i++) {
@@ -3539,7 +3557,7 @@ static status_code vk_weight_stage_submit(vk_priv *p) {
 	status_code s = vk_run_cmd(p);
 	if (s != OK)
 		return s;
-	p->weight_staging_pending[i] = p->ring[i].signal_value;
+	p->weight_staging_pending[i] = p->last_signal_value;
 	p->weight_staging_off		 = 0;
 	p->weight_staging_count		 = 0;
 	p->weight_staging_cur		 = (i + 1) & 1;
@@ -4213,6 +4231,21 @@ static status_code vk_buffer_upload(backend *self, buffer *buf, const void *host
 
 	memcpy(p->staging_buf.mapped, host_src, size);
 	p->stats.uploads++;
+
+	VkBufferMemoryBarrier ub = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+		.srcAccessMask =
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask		 = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.buffer				 = vb->buf,
+		.offset				 = off,
+		.size				 = size,
+	};
+	vkCmdPipelineBarrier(p->cmd,
+						 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+						 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &ub, 0, NULL);
 
 	VkBufferCopy copy = {.dstOffset = off, .size = size};
 	vkCmdCopyBuffer(p->cmd, p->staging_buf.buf, vb->buf, 1, &copy);
@@ -6350,9 +6383,9 @@ static status_code vk_softcap(backend *self, buffer *x, float cap, int n) {
 	struct {
 		int32_t n, mode;
 		float	scale;
-		int32_t _pad;
+		float	inv_scale;
 		int32_t m;
-	} push				 = {n, ELEM_MODE_SOFTCAP, cap, 0, 1};
+	} push				 = {n, ELEM_MODE_SOFTCAP, cap, 1.0f / cap, 1};
 	vk_buf		*dummy	 = vk_dummy_buf(p);
 	vk_buf		*bufs[3] = {as_vkbuf(x), dummy, dummy};
 	VkDeviceSize offs[3] = {x->offset, 0, 0};
@@ -7769,13 +7802,23 @@ static status_code vk_ffn_activate_fused_batch_scales(backend *self, const buffe
 	vk_priv *p = self->priv;
 	if (!p->p_ffn_activate_fused_batch.pipeline)
 		return ERR_UNSUPPORTED;
+	VkDeviceSize align	  = p->caps.storage_buffer_offset_alignment;
+	VkDeviceSize in_skew  = align ? fused->offset % align : 0;
+	VkDeviceSize out_skew = align ? out->offset % align : 0;
 	struct {
 		int32_t n, activation;
 		int32_t m;
 		float	gs, us;
-	} push				  = {n, activation, m, gs, us};
+		int32_t in_base, out_base;
+	} push				  = {n,
+							 activation,
+							 m,
+							 gs,
+							 us,
+							 (int32_t)(in_skew / sizeof(float)),
+							 (int32_t)(out_skew / sizeof(float))};
 	vk_buf		*bufs[2]  = {as_vkbuf(fused), as_vkbuf(out)};
-	VkDeviceSize offs[2]  = {fused->offset, out->offset};
+	VkDeviceSize offs[2]  = {fused->offset - in_skew, out->offset - out_skew};
 	uint32_t	 groups_x = (uint32_t)((n + 63) / 64);
 	return vk_dispatch_2d_ex(p, &p->p_ffn_activate_fused_batch, bufs, offs, NULL, 2, &push,
 							 sizeof(push), groups_x, (uint32_t)m, 1u << 1);
@@ -7864,11 +7907,11 @@ static status_code vk_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 
 static status_code vk_rope_tables_get(backend *self, int head_dim, const float *rope_cos_base,
 									  const float *rope_sin_base, const float *freq_factors,
-									  vk_rope_tables *out) {
+									  vk_rope_tables *out, int min_rows) {
 	vk_priv *p	  = self->priv;
 	int		 half = head_dim / 2;
 	if (freq_factors) {
-		int n_ctx = p->n_ctx_stored;
+		int n_ctx = p->n_ctx_stored > min_rows ? p->n_ctx_stored : min_rows;
 		if (n_ctx <= 0 || half <= 0)
 			return ERR_INVALID_ARG;
 		size_t table_floats = (size_t)n_ctx * (size_t)half;
@@ -7924,8 +7967,8 @@ static status_code vk_rope_ext_batch(backend *self, buffer *vec, int n_heads, in
 	if (freq_factors && !p->p_rope_ext_batch.pipeline)
 		return ERR_UNSUPPORTED;
 	vk_rope_tables t;
-	status_code	   s =
-		vk_rope_tables_get(self, head_dim, rope_cos_base, rope_sin_base, freq_factors, &t);
+	status_code s = vk_rope_tables_get(self, head_dim, rope_cos_base, rope_sin_base, freq_factors,
+									   &t, pos_start + m);
 	if (s != OK)
 		return s;
 	struct {
@@ -7948,8 +7991,8 @@ static status_code vk_qk_norm_rope(backend *self, buffer *q, buffer *k, const bu
 	if (freq_factors && !p->p_rope_ext_batch.pipeline)
 		return ERR_UNSUPPORTED;
 	vk_rope_tables t;
-	status_code	   s =
-		vk_rope_tables_get(self, head_dim, rope_cos_base, rope_sin_base, freq_factors, &t);
+	status_code s = vk_rope_tables_get(self, head_dim, rope_cos_base, rope_sin_base, freq_factors,
+									   &t, pos_start + m);
 	if (s != OK)
 		return s;
 	struct {

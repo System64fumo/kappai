@@ -31,20 +31,8 @@ layout(push_constant) uniform Params {
 }
 params;
 
-shared float s_red[64];
-
-float reduce_sum(int tid, float v_in) {
-	s_red[tid] = v_in;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_red[tid] += s_red[tid + s];
-		barrier();
-	}
-	float r = s_red[0];
-	barrier();
-	return r;
-}
+shared float s_lane[16];
+shared float s_sc[1];
 
 void main() {
 	int tid = int(gl_LocalInvocationID.x);
@@ -54,22 +42,49 @@ void main() {
 	int row = (h * S + r) * S;
 	int hv	= h * S;
 
-	float dot_k = 0.0;
-	for (int i = tid; i < S; i += 64) {
-		float cur = params.reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
-		dot_k += cur * k[hv + i];
+	if (tid < 16) {
+		float lv = 0.0;
+		for (int i = tid; i < S; i += 16) {
+			float cur	   = params.reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
+			state[row + i] = cur;
+			lv			   = kfma(cur, k[hv + i], lv);
+		}
+		s_lane[tid] = lv;
 	}
-	float dot	= reduce_sum(tid, dot_k);
-	float delta = (v[hv + r] - dot) * beta[h];
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_lane[l];
+		for (int s = 8; s >= 4; s >>= 1)
+			for (int l = 0; l < s; l++)
+				L[l] += L[l + s];
+		float		  dot	= (L[0] + L[1]) + (L[2] + L[3]);
+		precise float delta = (v[hv + r] - dot) * beta[h];
+		s_sc[0]				= delta;
+	}
+	barrier();
+	float delta = s_sc[0];
 
-	float dot_q = 0.0;
-	for (int i = tid; i < S; i += 64) {
-		float cur = params.reset != 0 ? 0.0 : state[row + i] * num_exp(g[hv + i]);
-		cur += delta * k[hv + i];
-		state[row + i] = cur;
-		dot_q += cur * q[hv + i];
+	if (tid < 16) {
+		float lq = 0.0;
+		for (int i = tid; i < S; i += 16) {
+			float cur	   = kfma(delta, k[hv + i], state[row + i]);
+			state[row + i] = cur;
+			lq			   = kfma(cur, q[hv + i], lq);
+		}
+		s_lane[tid] = lq;
 	}
-	float out_dot = reduce_sum(tid, dot_q);
-	if (tid == 0)
-		o[hv + r] = out_dot * inversesqrt(float(S));
+	barrier();
+	if (tid == 0) {
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = s_lane[l];
+		for (int s = 8; s >= 4; s >>= 1)
+			for (int l = 0; l < s; l++)
+				L[l] += L[l + s];
+		float dot	= (L[0] + L[1]) + (L[2] + L[3]);
+		float scale = div_exact(1.0, num_sqrt(float(S)));
+		o[hv + r]	= dot * scale;
+	}
 }

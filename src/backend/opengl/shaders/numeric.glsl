@@ -1,7 +1,7 @@
 #ifndef NUMERIC_GLSL
 #define NUMERIC_GLSL
 
-#ifdef GL_EXT_gpu_shader5
+#if defined(GL_EXT_gpu_shader5) || defined(VULKAN)
 #define num_fma(a, b, c) fma(a, b, c)
 #else
 #define num_fma(a, b, c) ((a) * (b) + (c))
@@ -277,6 +277,13 @@ float num_gelu_tanh(float x) {
 		return x;
 #ifdef GELU_TABLE
 	return gelu_table[num_f32_to_f16_bits(x)];
+#elif defined(VULKAN)
+	precise float xh	= unpackHalf2x16(num_f32_to_f16_bits(x)).x;
+	precise float inner = num_fma(0.044715 * xh, xh, 1.0);
+	precise float arg	= uintBitsToFloat(0x3F4C422Au) * xh * inner;
+	precise float th	= 1.0 + num_tanh(arg);
+	precise float y		= (0.5 * xh) * th;
+	return unpackHalf2x16(num_f32_to_f16_bits(y)).x;
 #else
 	precise float x2 = x * x;
 	precise float inner =
@@ -577,12 +584,14 @@ float num_log1p(float x) {
 	return kh - e4;
 }
 
+void dd_div(float ah, float al, float bh, float bl, out float qh, out float ql);
+
 float num_rms_scale_dd(float hi, float lo, int n, float eps) {
-	float		  fn   = float(n);
-	float		  q	   = div_exact(hi, fn);
-	precise float rem  = num_fma(-q, fn, hi) + lo;
-	precise float mean = q + rem / fn;
-	precise float v	   = mean + eps;
+	float nf = float(n);
+	float qh, ql;
+	dd_div(hi, lo, nf, 0.0, qh, ql);
+	precise float mean = qh + ql;
+	float		  v	   = mean + eps;
 	return v > 0.0 ? div_exact(1.0, num_sqrt(v)) : 0.0;
 }
 
@@ -776,6 +785,14 @@ float num_tanh_cr(float x) {
 
 float num_tanh(float x) {
 	return num_tanh_cr(x);
+}
+
+float num_softplus(float x) {
+	if (x > 20.0)
+		return x;
+	if (x < -20.0)
+		return num_exp(x);
+	return num_log1p(num_exp(x));
 }
 
 float num_log1p_cr(float x) {

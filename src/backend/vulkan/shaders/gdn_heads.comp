@@ -47,24 +47,13 @@ layout(push_constant) uniform Params {
 params;
 
 const int MAX_PER_THREAD = 8;
+const int MAX_VD		 = 512;
 const int MAX_SHARED_KD	 = 256;
 
-shared float s_red[64];
 shared float s_q[MAX_SHARED_KD];
 shared float s_k[MAX_SHARED_KD];
-
-float reduce_sum(int tid, float v_in) {
-	s_red[tid] = v_in;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_red[tid] += s_red[tid + s];
-		barrier();
-	}
-	float r = s_red[0];
-	barrier();
-	return r;
-}
+shared float s_y[MAX_VD];
+shared float s_sc[4];
 
 void main() {
 	int	 tid   = int(gl_LocalInvocationID.x);
@@ -78,37 +67,46 @@ void main() {
 		return;
 
 	for (int t = 0; t < params.n_tokens; t++) {
-		const bool rz	   = params.reset != 0 && t == 0;
-		uint	   cbase   = uint(t) * uint(params.conv_dim);
-		uint	   qbase   = cbase + uint(kh) * uint(kd);
-		uint	   kbase   = cbase + uint(params.key_dim) + uint(kh) * uint(kd);
-		uint	   vbase   = cbase + uint(2 * params.key_dim) + uint(vh) * uint(vd);
-		uint	   zbase   = uint(t) * uint(params.value_dim) + uint(vh) * uint(vd);
-		uint	   obase   = zbase;
-		float	   alpha_t = alpha[uint(t) * uint(params.n_value_heads) + uint(vh)];
-		float	   beta_t  = beta[uint(t) * uint(params.n_value_heads) + uint(vh)];
-		float	   sp_arg  = alpha_t + dt[vh];
-		float	   sp	   = sp_arg > 20.0 ? sp_arg : log(1.0 + num_exp(sp_arg));
-		float	   decay   = num_exp(a_vec[vh] * sp);
-		float	   bg	   = num_sigmoid(beta_t);
+		const bool	  rz	  = params.reset != 0 && t == 0;
+		uint		  cbase	  = uint(t) * uint(params.conv_dim);
+		uint		  qbase	  = cbase + uint(kh) * uint(kd);
+		uint		  kbase	  = cbase + uint(params.key_dim) + uint(kh) * uint(kd);
+		uint		  vbase	  = cbase + uint(2 * params.key_dim) + uint(vh) * uint(vd);
+		uint		  zbase	  = uint(t) * uint(params.value_dim) + uint(vh) * uint(vd);
+		uint		  obase	  = zbase;
+		float		  alpha_t = alpha[uint(t) * uint(params.n_value_heads) + uint(vh)];
+		float		  beta_t  = beta[uint(t) * uint(params.n_value_heads) + uint(vh)];
+		float		  sp_arg  = alpha_t + dt[vh];
+		float		  sp	  = num_softplus(sp_arg);
+		precise float a_arg	  = a_vec[vh] * sp;
+		float		  decay	  = num_exp(a_arg);
+		float		  bg	  = num_sigmoid(beta_t);
 
-		float qss = 0.0;
-		float kss = 0.0;
-		for (int d = tid; d < kd; d += 64) {
-			float qv  = conv_out[qbase + uint(d)];
-			float kv_ = conv_out[kbase + uint(d)];
-			qss += qv * qv;
-			kss += kv_ * kv_;
+		if (tid == 0) {
+			float qss = 0.0;
+			float kss = 0.0;
+			for (int d = 0; d < kd; d++) {
+				float qv = conv_out[qbase + uint(d)];
+				float kv = conv_out[kbase + uint(d)];
+				qss += qv * qv;
+				kss += kv * kv;
+			}
+			float q_scale = div_exact(1.0, num_sqrt(float(kd)));
+			float qn	  = div_exact(q_scale, num_sqrt(qss + params.eps));
+			float kn	  = div_exact(1.0, num_sqrt(kss + params.eps));
+			s_sc[2]		  = qn;
+			s_sc[3]		  = kn;
 		}
-		qss					= reduce_sum(tid, qss);
-		kss					= reduce_sum(tid, kss);
-		float qn			= inversesqrt(float(kd)) / sqrt(params.eps + qss);
-		float kn			= 1.0 / sqrt(params.eps + kss);
+		barrier();
+		float qn			= s_sc[2];
+		float kn			= s_sc[3];
 		bool  use_shared_qk = kd <= MAX_SHARED_KD;
 		if (use_shared_qk) {
 			for (int d = tid; d < kd; d += 64) {
-				s_q[d] = conv_out[qbase + uint(d)] * qn;
-				s_k[d] = conv_out[kbase + uint(d)] * kn;
+				precise float qv = conv_out[qbase + uint(d)] * qn;
+				precise float kv = conv_out[kbase + uint(d)] * kn;
+				s_q[d]			 = qv;
+				s_k[d]			 = kv;
 			}
 			barrier();
 		}
@@ -123,51 +121,51 @@ void main() {
 			uint  scol = sbase + uint(j);
 			float mem  = 0.0;
 			if (!rz) {
-				if (use_shared_qk) {
-					for (int d = 0; d < kd; d++)
-						mem += (state[scol + uint(d) * uint(vd)] * decay) * s_k[d];
-				} else {
-					for (int d = 0; d < kd; d++)
-						mem += (state[scol + uint(d) * uint(vd)] * decay) *
-							   (conv_out[kbase + uint(d)] * kn);
+				for (int d = 0; d < kd; d++) {
+					uint		  idx = scol + uint(d) * uint(vd);
+					precise float row = state[idx] * decay;
+					state[idx]		  = row;
+					float ks		  = use_shared_qk ? s_k[d] : (conv_out[kbase + uint(d)] * kn);
+					mem				  = kfma(row, ks, mem);
 				}
 			}
-			float delta = (conv_out[vbase + uint(j)] - mem) * bg;
-			float yacc	= 0.0;
-			if (use_shared_qk) {
-				for (int d = 0; d < kd; d++) {
-					uint  idx  = scol + uint(d) * uint(vd);
-					float row  = (rz ? 0.0 : state[idx] * decay) + s_k[d] * delta;
-					state[idx] = row;
-					yacc += row * s_q[d];
-				}
-			} else {
-				for (int d = 0; d < kd; d++) {
-					uint  idx = scol + uint(d) * uint(vd);
-					float row =
-						(rz ? 0.0 : state[idx] * decay) + (conv_out[kbase + uint(d)] * kn) * delta;
-					state[idx] = row;
-					yacc += row * (conv_out[qbase + uint(d)] * qn);
-				}
+			precise float delta = (conv_out[vbase + uint(j)] - mem) * bg;
+			float		  yacc	= 0.0;
+			for (int d = 0; d < kd; d++) {
+				uint  idx  = scol + uint(d) * uint(vd);
+				float ks   = use_shared_qk ? s_k[d] : (conv_out[kbase + uint(d)] * kn);
+				float qs   = use_shared_qk ? s_q[d] : (conv_out[qbase + uint(d)] * qn);
+				float row  = kfma(ks, delta, state[idx]);
+				state[idx] = row;
+				yacc	   = kfma(row, qs, yacc);
 			}
-			y[jj] = yacc;
+			y[jj]  = yacc;
+			s_y[j] = yacc;
 		}
+		barrier();
 
-		float yss = 0.0;
-		for (int jj = 0; jj < per; jj++) {
-			int j = tid + 64 * jj;
-			if (j < vd)
-				yss += y[jj] * y[jj];
+		if (tid == 0) {
+			float ss = 0.0;
+			for (int j = 0; j < vd; j++) {
+				float v = s_y[j];
+				ss += v * v;
+			}
+			float mean = div_exact(ss, float(vd));
+			float v	   = mean + params.eps;
+			s_sc[0]	   = v > 0.0 ? div_exact(1.0, num_sqrt(v)) : 0.0;
 		}
-		yss			  = reduce_sum(tid, yss);
-		float inv_rms = 1.0 / sqrt(params.eps + yss / float(vd));
+		barrier();
+		float inv_rms = s_sc[0];
 		for (int jj = 0; jj < per; jj++) {
 			int j = tid + 64 * jj;
 			if (j >= vd)
 				continue;
-			float zv			  = z[zbase + uint(j)];
-			float zg			  = params.sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
-			out_[obase + uint(j)] = y[jj] * inv_rms * norm_w[j] * zg;
+			float		  zv	  = z[zbase + uint(j)];
+			float		  zg	  = params.sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
+			precise float yv	  = y[jj] * inv_rms;
+			precise float nw	  = yv * norm_w[j];
+			out_[obase + uint(j)] = nw * zg;
 		}
+		barrier();
 	}
 }

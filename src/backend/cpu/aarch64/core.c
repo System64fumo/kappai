@@ -2220,8 +2220,14 @@ static void mla_attn_heads_neon(int begin, int end, int tid, void *arg) {
 	mla_attn_job_neon *j	= arg;
 	float			  *sc	= j->scratch + (size_t)(tid < 0 ? 0 : tid) * j->scratch_stride;
 	float			  *lat	= sc + j->n_pos;
-	cpu_mla_abs_args   args = {j->q_abs, j->cache,	 j->v_b,	j->out,
-							   j->n_pos, j->kv_lora, j->v_head, j->scale};
+	cpu_mla_abs_args   args = {.q_abs	= j->q_abs,
+							   .cache	= j->cache,
+							   .v_b		= j->v_b,
+							   .out		= j->out,
+							   .kv_lora = (uint16_t)j->kv_lora,
+							   .v_head	= (uint16_t)j->v_head,
+							   .n_pos	= (uint32_t)j->n_pos,
+							   .scale	= j->scale};
 	for (int h = begin; h < end; h++)
 		cpu_mla_abs_head(&args, h, sc, lat);
 }
