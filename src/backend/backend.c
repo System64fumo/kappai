@@ -377,8 +377,7 @@ static void log_op_homes(backend *b) {
 			int	   is_native = b->matmul_type_native((backend *)b, types[i].t);
 			char  *dst		 = is_native ? native : nonnative;
 			size_t len		 = strlen(dst);
-			snprintf(dst + len, is_native ? sizeof(native) : sizeof(nonnative), "%s%s",
-					 len ? ", " : "", types[i].n);
+			snprintf(dst + len, sizeof(native) - len, "%s%s", len ? ", " : "", types[i].n);
 		}
 		DEBUG("backend '%s': matmul native types: %s", b->name, native[0] ? native : "(none)");
 		if (nonnative[0])
@@ -783,11 +782,28 @@ status_code buffer_ensure_scratch(backend *a, buffer *b, size_t bytes) {
 
 status_code buffer_alloc_f32(backend *a, size_t floats, buffer *out) {
 	memset(out, 0, sizeof(*out));
-	return a->buffer_alloc_scratch(a, floats * sizeof(float), out);
+	status_code s = a->buffer_alloc_scratch(a, floats * sizeof(float), out);
+	if (s != OK || floats == 0 || !a->buffer_write_f32)
+		return s;
+	if (floats > (size_t)INT_MAX) {
+		buffer_release(out);
+		return ERR_INVALID_ARG;
+	}
+	float *zeros = xcalloc(floats, sizeof(float));
+	if (!zeros) {
+		buffer_release(out);
+		return ERR_OUT_OF_MEMORY;
+	}
+	s = a->buffer_write_f32(a, out, zeros, (int)floats);
+	xfree(zeros);
+	if (s != OK)
+		buffer_release(out);
+	return s;
 }
 
 status_code buffer_upload_f32(backend *a, const float *host, size_t floats, buffer *out) {
-	status_code s = buffer_alloc_f32(a, floats, out);
+	memset(out, 0, sizeof(*out));
+	status_code s = a->buffer_alloc_scratch(a, floats * sizeof(float), out);
 	if (s == OK)
 		s = a->buffer_write_f32(a, out, host, (int)floats);
 	if (s != OK)

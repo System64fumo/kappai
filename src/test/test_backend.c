@@ -75,7 +75,7 @@ enum { KDA_W = 9, KDA_P = 6 };
 
 enum {
 	GDN_NKH		  = 2,
-	GDN_SS		  = 8,
+	GDN_SS		  = 16,
 	GDN_NVH		  = 4,
 	GDN_VD		  = 16,
 	GDN_KEY_DIM	  = GDN_NKH * GDN_SS,
@@ -176,7 +176,7 @@ static void test_op_matmul(backend *ref, backend *tgt, op_family fam, const qtyp
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul N=%d K=%d", qt->name, n, k);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(fam, label, v, detail);
@@ -261,7 +261,7 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 		char label[128];
 		char detail[256];
 		snprintf(label, sizeof(label), "%s embd_lookup dim=%d tok=%d", qt->name, dim, token);
-		verdict v = classify_output("loose", y_ref, y_got, dim, s_tgt, detail, sizeof(detail));
+		verdict v = classify_output("exact", y_ref, y_got, dim, s_tgt, detail, sizeof(detail));
 		if (v != V_PASS && v != V_SKIP)
 			compute_debug(y_ref, y_got, dim);
 		record_result(OPFAM_EMBD_LOOKUP, label, v, detail);
@@ -384,7 +384,7 @@ static void test_op_rmsnorm(backend *ref, backend *tgt, int n) {
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM, label, v, detail);
@@ -453,7 +453,7 @@ static void test_op_rmsnorm_per_head(backend *ref, backend *tgt, int n_heads, in
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_per_head h=%d d=%d", n_heads, head_dim);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_RMSNORM_PER_HEAD, label, v, detail);
@@ -510,7 +510,7 @@ static void test_op_rmsnorm_noweight(backend *ref, backend *tgt, int n) {
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_noweight N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM_NOWEIGHT, label, v, detail);
@@ -589,7 +589,7 @@ static void test_op_rope(backend *ref, backend *tgt, int n_heads, int head_dim, 
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "rope h=%d d=%d pos=%d", n_heads, head_dim, pos);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE, label, v, detail);
@@ -681,7 +681,7 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 	char detail[256];
 	snprintf(label, sizeof(label), "rope_ext h=%d d=%d pos=%d ff=%d", n_heads, head_dim, pos,
 			 use_freq_factors);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE_EXT, label, v, detail);
@@ -763,7 +763,7 @@ static verdict rope_ext_cache_probe(backend *be, char *detail, size_t detail_sz)
 		snprintf(detail, detail_sz, "rope_ext output is all-zero after cache growth");
 		goto out;
 	}
-	v = classify_output("loose", y_first, y_reuse, n, OK, detail, detail_sz);
+	v = classify_output("exact", y_first, y_reuse, n, OK, detail, detail_sz);
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_first, y_reuse, n);
 out:
@@ -974,7 +974,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_add N=%d", n);
-	verdict v = classify_output("loose", r_ref, r_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(r_ref, r_got, n);
 	record_result(OPFAM_RMSNORM_ADD, label, v, detail);
@@ -1047,7 +1047,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 			snprintf(blabel, sizeof(blabel), "rmsnorm_add_batch N=%d M=%d os=%.1f", n, m,
 					 out_scale);
 			verdict bv =
-				classify_output("loose", r_bref, r_bgot, m * n, s_bt, bdetail, sizeof(bdetail));
+				classify_output("exact", r_bref, r_bgot, m * n, s_bt, bdetail, sizeof(bdetail));
 			if (bv != V_PASS && bv != V_SKIP)
 				compute_debug(r_bref, r_bgot, m * n);
 			record_result(OPFAM_RMSNORM_ADD, blabel, bv, bdetail);
@@ -1130,7 +1130,7 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "matmul_ffn_down_batch N=%d K=%d M=%d", n, k, m);
-	verdict v = classify_output("loose", r_ref, r_got, m * n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, m * n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(r_ref, r_got, m * n);
 	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
@@ -1204,7 +1204,7 @@ static void test_op_matmul_ffn_down_batch_quant(backend *ref, backend *tgt, cons
 	rs_read(ref, &y_r, r_ref, m * n);
 	rs_read(tgt, &y_t, r_got, m * n);
 	char	detail[256];
-	verdict v = classify_output("loose", r_ref, r_got, m * n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, m * n, st, detail, sizeof(detail));
 	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
 
 	buffer *all_r[] = {&w_ref, &g_r, &u_r, &y_r};
@@ -1279,14 +1279,14 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul_batch N=%d K=%d M=%d", qt->name, n, k, m);
-	verdict v = classify_output("loose", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
+	verdict v = classify_output("exact", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
 								sizeof(detail));
 	if (v != V_PASS && v != V_SKIP) {
 		float *y_float = test_float_activation_reference(ref, &w_ref, qt, &x_ref, n, k, m);
 		if (y_float) {
 			char	fdetail[256];
 			verdict fv =
-				classify_output("loose", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
+				classify_output("exact", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
 			if (fv == V_PASS || fv == V_SKIP) {
 				v = fv;
 				snprintf(detail, sizeof(detail), "matches float-activation reference");
@@ -1350,7 +1350,7 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_per_head_batch h=%d d=%d m=%d", n_heads, head_dim, m);
-	verdict v = classify_output("loose", y_ref, y_got, n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, st, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_BATCH_PARITY, label, v, detail);
@@ -1364,7 +1364,7 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 	tgt->buffer_read_f32(tgt, &xt, y_got, n);
 	snprintf(label, sizeof(label), "rmsnorm_per_head_batch in-place h=%d d=%d m=%d", n_heads,
 			 head_dim, m);
-	verdict vip = classify_output("loose", y_ref, y_got, n, st_ip, detail, sizeof(detail));
+	verdict vip = classify_output("exact", y_ref, y_got, n, st_ip, detail, sizeof(detail));
 	if (vip != V_PASS && vip != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_BATCH_PARITY, label, vip, detail);
@@ -1428,7 +1428,7 @@ static void test_op_ffn_activate(backend *ref, backend *tgt, int n) {
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate(SwiGLU) N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE, label, v, detail);
@@ -1495,7 +1495,7 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate_ex(%s) N=%d", activation == 1 ? "GELU" : "SiLU",
 			 n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
@@ -1603,7 +1603,7 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	char detail[256];
 	snprintf(label, sizeof(label), "attention h=%d/%d d=%d pos=%d flash=%d", n_heads, n_kv_heads,
 			 head_dim, pos, flash);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION, label, v, detail);
 
 	for (int t = 0; t < n_t; t++) {
@@ -1724,7 +1724,7 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 	char detail[256];
 	snprintf(label, sizeof(label), "attention_swa h=%d/%d d=%d pos=%d win=%d flash=%d", n_heads,
 			 n_kv_heads, head_dim, pos, sliding_window, flash);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION_SWA, label, v, detail);
 
 	xfree(q);
@@ -2133,7 +2133,7 @@ static void test_op_attention_mla(backend *ref, backend *tgt, int n_heads, int q
 	char detail[256];
 	snprintf(label, sizeof(label), "attention_mla h=%d qk=%d/%d/%d v=%d lora=%d pos=%d", n_heads,
 			 qk_head, qk_nope, qk_rope, v_head, kv_lora, pos);
-	verdict v = classify_output("loose", y_ref, y_got, n_out, OK, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n_out, OK, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION_MLA, label, v, detail);
 
 	for (int t = 0; t < n_t; t++)
@@ -2380,7 +2380,7 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	char detail[256];
 	snprintf(label, sizeof(label), "kv_put+attn h=%d d=%d pos=%d (indirect)", n_kv_heads, head_dim,
 			 pos);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	int dl = (int)strlen(detail);
@@ -3175,7 +3175,7 @@ static void test_op_matmul_residual(backend *ref, backend *tgt, const qtype_info
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul_residual N=%d K=%d", qt->name, n, k);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_MATMUL_RESIDUAL, label, v, detail);
@@ -3277,14 +3277,14 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 	char detail[256];
 	snprintf(label, sizeof(label), "rope_qk Q h=%d/%d d=%d pos=%d", n_heads, n_kv_heads, head_dim,
 			 pos);
-	verdict vq = classify_output("loose", q_ref, q_got, nq, s_tgt, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, nq, s_tgt, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, nq);
 	record_result(OPFAM_ROPE_QK, label, vq, detail);
 
 	snprintf(label, sizeof(label), "rope_qk K h=%d/%d d=%d pos=%d", n_heads, n_kv_heads, head_dim,
 			 pos);
-	verdict vk = classify_output("loose", k_ref, k_got, nk, s_tgt, detail, sizeof(detail));
+	verdict vk = classify_output("exact", k_ref, k_got, nk, s_tgt, detail, sizeof(detail));
 	if (vk != V_PASS && vk != V_SKIP)
 		compute_debug(k_ref, k_got, nk);
 	record_result(OPFAM_ROPE_QK, label, vk, detail);
@@ -3375,14 +3375,14 @@ static void test_op_partial_rope_qk(backend *ref, backend *tgt, int n_heads, int
 	char detail[256];
 	snprintf(label, sizeof(label), "partial_rope_qk Q h=%d/%d d=%d rd=%d pos=%d m=%d", n_heads,
 			 n_kv_heads, head_dim, rope_dim, pos_start, n_rows);
-	verdict vq = classify_output("loose", q_ref, q_got, nq * n_rows, s_tgt, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, nq * n_rows, s_tgt, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, nq * n_rows);
 	record_result(OPFAM_ROPE_QK, label, vq, detail);
 
 	snprintf(label, sizeof(label), "partial_rope_qk K h=%d/%d d=%d rd=%d pos=%d m=%d", n_heads,
 			 n_kv_heads, head_dim, rope_dim, pos_start, n_rows);
-	verdict vk = classify_output("loose", k_ref, k_got, nk * n_rows, s_tgt, detail, sizeof(detail));
+	verdict vk = classify_output("exact", k_ref, k_got, nk * n_rows, s_tgt, detail, sizeof(detail));
 	if (vk != V_PASS && vk != V_SKIP)
 		compute_debug(k_ref, k_got, nk * n_rows);
 	record_result(OPFAM_ROPE_QK, label, vk, detail);
@@ -3443,12 +3443,12 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 
 	char detail[256];
 	snprintf(label, sizeof(label), "split_qgate Q h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict vq = classify_output("loose", q_ref, q_got, n * n_rows, st, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, n * n_rows, st, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, vq, detail);
 	snprintf(label, sizeof(label), "split_qgate G h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict vg = classify_output("loose", g_ref, g_got, n * n_rows, st, detail, sizeof(detail));
+	verdict vg = classify_output("exact", g_ref, g_got, n * n_rows, st, detail, sizeof(detail));
 	if (vg != V_PASS && vg != V_SKIP)
 		compute_debug(g_ref, g_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, vg, detail);
@@ -3474,14 +3474,14 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 		snprintf(label, sizeof(label), "split_qgate alias=%s Q h=%d d=%d m=%d",
 				 mode == 0 ? "mixed=q" : "mixed=gate", n_heads, head_dim, n_rows);
 		verdict va =
-			classify_output("loose", q_ref, q_got, n * n_rows, stt, detail, sizeof(detail));
+			classify_output("exact", q_ref, q_got, n * n_rows, stt, detail, sizeof(detail));
 		if (va != V_PASS && va != V_SKIP)
 			compute_debug(q_ref, q_got, n * n_rows);
 		record_result(OPFAM_ATTENTION, label, va, detail);
 		snprintf(label, sizeof(label), "split_qgate alias=%s G h=%d d=%d m=%d",
 				 mode == 0 ? "mixed=q" : "mixed=gate", n_heads, head_dim, n_rows);
 		verdict vg2 =
-			classify_output("loose", g_ref, g_got, n * n_rows, stt, detail, sizeof(detail));
+			classify_output("exact", g_ref, g_got, n * n_rows, stt, detail, sizeof(detail));
 		if (vg2 != V_PASS && vg2 != V_SKIP)
 			compute_debug(g_ref, g_got, n * n_rows);
 		record_result(OPFAM_ATTENTION, label, vg2, detail);
@@ -3544,7 +3544,7 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 
 	char detail[256];
 	snprintf(label, sizeof(label), "attn_output_gate h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict v = classify_output("loose", o_ref, o_got, n * n_rows, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", o_ref, o_got, n * n_rows, st, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(o_ref, o_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, v, detail);
@@ -3608,7 +3608,7 @@ static void test_batch_cross_compare(backend *ref, const buffer *w_ref, const bu
 									 int m, status_code s_tgt) {
 	char detail[256];
 	if (s_tgt != OK ||
-		classify_output("loose", y_quant_act, y_tgt, n * m, OK, detail, sizeof(detail)) == V_PASS) {
+		classify_output("exact", y_quant_act, y_tgt, n * m, OK, detail, sizeof(detail)) == V_PASS) {
 		test_parity_compare_status(OPFAM_BATCH_PARITY, label, y_quant_act, y_tgt, n * m, s_tgt);
 		return;
 	}
@@ -4133,7 +4133,7 @@ static void test_edge_ffn_activate_extremes(backend *ref, backend *tgt) {
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate saturated inputs (SwiGLU overflow)");
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_EDGE_CASE, label, v, detail);
@@ -4374,7 +4374,7 @@ static void test_op_matmul_batch_repack(backend *ref, backend *tgt, const qtype_
 	rs_read(tgt, &yt, yt_h, m * n);
 	char	detail[256];
 	verdict v =
-		classify_output("loose", yr_h, yt_h, m * n, st != OK ? st : sr, detail, sizeof(detail));
+		classify_output("exact", yr_h, yt_h, m * n, st != OK ? st : sr, detail, sizeof(detail));
 	record_result(OPFAM_MATMUL, label, v, detail);
 
 	buffer *all_r[] = {&w_ref, &xr, &yr};
@@ -4443,11 +4443,12 @@ static void test_multi_batch_shared_input(backend *ref, backend *tgt, uint32_t m
 	xfree(got);
 }
 
-static void test_ffn_activate_fused_batch(backend *tgt, int n, int m, int activation) {
+static void test_ffn_activate_fused_batch(backend *ref, backend *tgt, int n, int m,
+										  int activation) {
 	char label[128];
 	snprintf(label, sizeof(label), "ffn_activate_fused_batch %s N=%d M=%d",
 			 activation == 1 ? "GELU" : "SiLU", n, m);
-	if (!tgt->ffn_activate_fused_batch || !tgt->ffn_activate_ex) {
+	if (!tgt->ffn_activate_fused_batch || !ref->ffn_activate_ex) {
 		record_result(OPFAM_FFN_ACTIVATE_EX, label, V_SKIP, "backend lacks fused activation");
 		return;
 	}
@@ -4459,34 +4460,37 @@ static void test_ffn_activate_fused_batch(backend *tgt, int n, int m, int activa
 	fill_random_f32(x, 2 * total + 3, 4.0f);
 	for (int i = 0; i < total + 4; i++)
 		expected[i] = 1234.5f;
-	buffer		input	  = rs_scratch(tgt, x, 2 * total + 3);
-	buffer		reference = rs_scratch(tgt, expected, total + 4);
-	buffer		output	  = rs_scratch(tgt, expected, total + 4);
+	buffer		input_ref = rs_scratch(ref, x, 2 * total + 3);
+	buffer		ref_out	  = rs_scratch(ref, expected, total + 4);
 	status_code st		  = OK;
 	for (int row = 0; row < m && st == OK; row++) {
-		buffer g = buffer_slice(&input, (size_t)(3 + 2 * row * n) * sizeof(float),
+		buffer g = buffer_slice(&input_ref, (size_t)(3 + 2 * row * n) * sizeof(float),
 								(size_t)n * sizeof(float));
 		buffer u = buffer_slice(&g, (size_t)n * sizeof(float), (size_t)n * sizeof(float));
-		buffer o = buffer_slice(&reference, (size_t)(2 + row * n) * sizeof(float),
+		buffer o = buffer_slice(&ref_out, (size_t)(2 + row * n) * sizeof(float),
 								(size_t)n * sizeof(float));
-		st		 = tgt->ffn_activate_ex(tgt, &g, &u, &o, n, activation);
+		st		 = ref->ffn_activate_ex(ref, &g, &u, &o, n, activation);
 	}
-	rs_read(tgt, &reference, expected, total + 4);
-	buffer fused = buffer_slice(&input, 3 * sizeof(float), (size_t)2 * total * sizeof(float));
-	buffer out	 = buffer_slice(&output, 2 * sizeof(float), (size_t)total * sizeof(float));
+	rs_read(ref, &ref_out, expected, total + 4);
+	buffer input  = rs_scratch(tgt, x, 2 * total + 3);
+	buffer output = rs_scratch(tgt, expected, total + 4);
+	buffer fused  = buffer_slice(&input, 3 * sizeof(float), (size_t)2 * total * sizeof(float));
+	buffer out	  = buffer_slice(&output, 2 * sizeof(float), (size_t)total * sizeof(float));
 	if (st == OK)
 		st = tgt->ffn_activate_fused_batch(tgt, &fused, &out, n, activation, m);
 	rs_read(tgt, &output, got, total + 4);
 	char	detail[256];
-	verdict v = classify_output("loose", expected + 2, got + 2, total, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", expected + 2, got + 2, total, st, detail, sizeof(detail));
 	if (memcmp(expected, got, 2 * sizeof(float)) ||
 		memcmp(expected + total + 2, got + total + 2, 2 * sizeof(float))) {
 		v = V_FAIL;
 		snprintf(detail, sizeof(detail), "output guards overwritten");
 	}
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
-	buffer *all[] = {&input, &reference, &output};
-	rs_free(tgt, all, 3);
+	buffer *rall[] = {&input_ref, &ref_out};
+	buffer *tall[] = {&input, &output};
+	rs_free(ref, rall, 2);
+	rs_free(tgt, tall, 2);
 	xfree(x);
 	xfree(expected);
 	xfree(got);
@@ -4998,7 +5002,7 @@ static int nop_gate(op_family fam, const char *op, const char *shape, const back
 static void nop_compare(op_family fam, const char *label, const float *y_ref, const float *y_tgt,
 						int n, status_code st) {
 	char	detail[256];
-	verdict v = classify_output("loose", y_ref, y_tgt, n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_tgt, n, st, detail, sizeof(detail));
 	record_result(fam, label, v, detail);
 }
 
@@ -5370,6 +5374,89 @@ static void test_op_gdn(backend *ref, backend *tgt) {
 	status_code st = nop_gdn_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_GDN, label, y_ref, y_tgt, 3 * GDN_VALUE_DIM, st);
 	xfree(dt);
+	{
+		enum { T = 24 };
+		float *mixed = xmalloc((size_t)T * GDN_CONV_DIM * sizeof(float));
+		float *z	 = xmalloc((size_t)T * GDN_VALUE_DIM * sizeof(float));
+		float *alpha = xmalloc((size_t)T * GDN_NVH * sizeof(float));
+		float *beta	 = xmalloc((size_t)T * GDN_NVH * sizeof(float));
+		float *cw	 = xmalloc((size_t)GDN_CONV_DIM * GDN_KERNEL * sizeof(float));
+		float *dtv	 = xmalloc((size_t)GDN_NVH * sizeof(float));
+		float *av	 = xmalloc((size_t)GDN_NVH * sizeof(float));
+		float *nw	 = xmalloc((size_t)GDN_VD * sizeof(float));
+		size_t n1	 = (size_t)T * GDN_CONV_DIM;
+		size_t n2	 = (size_t)T * GDN_VALUE_DIM;
+		seed_test_rng(0x9911);
+		fill_random_f32(mixed, (int)n1, 1.0f);
+		fill_random_f32(z, (int)n2, 1.0f);
+		fill_random_f32(alpha, T * GDN_NVH, 0.5f);
+		fill_random_f32(beta, T * GDN_NVH, 0.5f);
+		fill_random_f32(cw, GDN_CONV_DIM * GDN_KERNEL, 0.5f);
+		fill_random_f32(dtv, GDN_NVH, 0.5f);
+		fill_random_f32(av, GDN_NVH, 0.5f);
+		fill_random_f32(nw, GDN_VD, 1.0f);
+		float	*yr		 = xmalloc(n2 * sizeof(float));
+		float	*yt		 = xmalloc(n2 * sizeof(float));
+		backend *bs[2]	 = {ref, tgt};
+		float	*outs[2] = {yr, yt};
+		for (int bi = 0; bi < 2; bi++) {
+			backend	   *b	  = bs[bi];
+			buffer		pb[8] = {nop_scratch(b, mixed, (int)n1),
+								 nop_scratch(b, z, (int)n2),
+								 nop_scratch(b, alpha, T * GDN_NVH),
+								 nop_scratch(b, beta, T * GDN_NVH),
+								 nop_scratch(b, cw, GDN_CONV_DIM * GDN_KERNEL),
+								 nop_scratch(b, dtv, GDN_NVH),
+								 nop_scratch(b, av, GDN_NVH),
+								 nop_scratch(b, nw, GDN_VD)};
+			buffer		cs	  = nop_zeros(b, GDN_CONV_DIM * GDN_HIST);
+			buffer		stb	  = nop_zeros(b, GDN_NVH * GDN_SS * GDN_VD);
+			buffer		yb	  = nop_zeros(b, (int)n2);
+			gdn_desc	dd	  = {.n_value_heads	 = GDN_NVH,
+								 .n_key_heads	 = GDN_NKH,
+								 .conv_dim		 = GDN_CONV_DIM,
+								 .conv_kernel	 = GDN_KERNEL,
+								 .key_dim		 = GDN_KEY_DIM,
+								 .state_size	 = GDN_SS,
+								 .value_head_dim = GDN_VD,
+								 .value_dim		 = GDN_VALUE_DIM,
+								 .eps			 = 1e-6f,
+								 .mixed			 = &pb[0],
+								 .z				 = &pb[1],
+								 .alpha			 = &pb[2],
+								 .beta			 = &pb[3],
+								 .conv_w		 = &pb[4],
+								 .dt			 = &pb[5],
+								 .a_vec			 = &pb[6],
+								 .norm_w		 = &pb[7],
+								 .conv_state	 = &cs,
+								 .state			 = &stb,
+								 .out			 = &yb,
+								 .n_tokens		 = T,
+								 .reset			 = 1};
+			status_code ss	  = b->gated_delta_net(b, &dd);
+			nop_read(b, &yb, outs[bi], (int)n2);
+			if (ss != OK)
+				st = ss;
+			nop_free(b, pb, 8);
+			b->buffer_free(b, &cs);
+			b->buffer_free(b, &stb);
+			b->buffer_free(b, &yb);
+		}
+		char lab2[128];
+		snprintf(lab2, sizeof(lab2), "gdn 24 tokens state=%d", GDN_SS);
+		nop_compare(OPFAM_GDN, lab2, yr, yt, (int)n2, st);
+		xfree(mixed);
+		xfree(z);
+		xfree(alpha);
+		xfree(beta);
+		xfree(cw);
+		xfree(dtv);
+		xfree(av);
+		xfree(nw);
+		xfree(yr);
+		xfree(yt);
+	}
 }
 
 static void test_op_mla_absorbed(backend *ref, backend *tgt) {
@@ -5451,8 +5538,8 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 1536, 8);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 128);
 	static const int batch_shapes[][2] = {
-		{32, 32},	{64, 64},	{96, 64},	{64, 96},	  {128, 256},
-		{256, 512}, {512, 256}, {256, 256}, {2048, 2048},
+		{32, 32},  {64, 64},  {96, 64},	 {64, 96},	 {128, 256}, {128, 64},	 {32, 64},
+		{64, 128}, {512, 64}, {64, 512}, {256, 512}, {512, 256}, {256, 256}, {2048, 2048},
 	};
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		for (int sh = 0; sh < (int)(sizeof(batch_shapes) / sizeof(batch_shapes[0])); sh++)
@@ -5465,9 +5552,10 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 								 24);
 	flush_family(OPFAM_MATMUL);
 	static const uint32_t repack_base[] = {
-		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
-		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
-		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
+		GGML_TYPE_F32,	  GGML_TYPE_F16,	 GGML_TYPE_BF16,  GGML_TYPE_Q4_0,	 GGML_TYPE_Q8_0,
+		GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,  GGML_TYPE_Q4_K,	 GGML_TYPE_Q5_K,
+		GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+		GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
 	};
 	for (size_t i = 0; i < sizeof(repack_base) / sizeof(repack_base[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_base[i]);
@@ -5517,6 +5605,7 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_embd_lookup_f32(ref, tgt);
 	flush_family(OPFAM_EMBD_LOOKUP);
 
+	test_op_rmsnorm(ref, tgt, 64);
 	test_op_rmsnorm(ref, tgt, 256);
 	test_op_rmsnorm(ref, tgt, 1536);
 	test_op_rmsnorm(ref, tgt, 2048);
@@ -5610,11 +5699,13 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_ffn_activate_ex(ref, tgt, 6144, 1);
 	test_op_ffn_activate_ex(ref, tgt, 12288, 1);
 	for (int act = 0; act < 2; act++) {
-		test_ffn_activate_fused_batch(tgt, 31, 1, act);
-		test_ffn_activate_fused_batch(tgt, 12289, 1, act);
-		test_ffn_activate_fused_batch(tgt, 67, 5, act);
-		test_ffn_activate_fused_batch(tgt, 4608, 128, act);
-		test_ffn_activate_fused_batch(tgt, 12289, 3, act);
+		test_ffn_activate_fused_batch(ref, tgt, 31, 1, act);
+		test_ffn_activate_fused_batch(ref, tgt, 12289, 1, act);
+		test_ffn_activate_fused_batch(ref, tgt, 67, 5, act);
+		test_ffn_activate_fused_batch(ref, tgt, 4608, 128, act);
+		test_ffn_activate_fused_batch(ref, tgt, 12289, 3, act);
+		test_ffn_activate_fused_batch(ref, tgt, 96, 24, act);
+		test_ffn_activate_fused_batch(ref, tgt, 512, 24, act);
 	}
 	flush_family(OPFAM_FFN_ACTIVATE_EX);
 

@@ -35,7 +35,7 @@ void main() {
 	float sum = cur * w[wbase + hist];
 	for (int k = 0; k < hist; k++) {
 		old[k] = params.reset != 0 ? 0.0 : state[sbase + k];
-		sum += old[k] * w[wbase + k];
+		sum	   = kfma(old[k], w[wbase + k], sum);
 	}
 	for (int k = 0; k + 1 < hist; k++)
 		state[sbase + k] = old[k + 1];

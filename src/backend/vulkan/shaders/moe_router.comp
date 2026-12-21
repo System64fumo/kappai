@@ -187,7 +187,7 @@ void main() {
 		for (int k = 0; k < K; k++)
 			sum += weight[k];
 		if (sum > 1e-20)
-			inv = params.routed_scale / sum;
+			inv = div_exact(params.routed_scale, sum);
 	}
 	for (int k = 0; k < params.top_k; k++) {
 		bool valid					  = k < K;

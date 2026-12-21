@@ -37,7 +37,7 @@ void main() {
 		if (params.use_lower_bound != 0) {
 			g[i] = params.lower_bound * sigmoidf(-(t * ssm_a[h]));
 		} else {
-			float sp = t > 20.0 ? t : log(1.0 + num_exp(t));
+			float sp = num_softplus(t);
 			g[i]	 = sp * ssm_a[h];
 		}
 		return;

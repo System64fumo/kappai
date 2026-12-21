@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "common.glsl"
 
 #define WG 64
 #define MAX_HEAD_DIM 1024
@@ -62,8 +64,11 @@ void main() {
 		barrier();
 	}
 	float inv = 1.0 / sqrt(s_ss[0] / float(head_dim) + pc.eps);
-	for (int i = int(tid); i < head_dim; i += WG)
-		s_v[i] = s_v[i] * inv * (is_q ? qw[i] : kw[i]);
+	for (int i = int(tid); i < head_dim; i += WG) {
+		precise float xs = kfma(s_v[i], inv, 0.0);
+		precise float nw = kfma(xs, is_q ? qw[i] : kw[i], 0.0);
+		s_v[i]			 = nw;
+	}
 	barrier();
 
 	for (int j = int(tid); j < half_dim; j += WG) {
@@ -74,8 +79,8 @@ void main() {
 		int	  i1 = pc.neox != 0 ? j + half_dim : 2 * j + 1;
 		float a	 = s_v[i0];
 		float b	 = s_v[i1];
-		float oa = a * c - b * s;
-		float ob = a * s + b * c;
+		float oa = rope_lo(a, b, c, s);
+		float ob = rope_hi(a, b, c, s);
 		if (is_q) {
 			q[base + uint(i0)] = oa;
 			q[base + uint(i1)] = ob;

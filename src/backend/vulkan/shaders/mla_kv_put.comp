@@ -21,32 +21,38 @@ layout(push_constant) uniform Params {
 }
 params;
 
-shared float s_ss[64];
+shared float s_hi[64];
+shared float s_lo[64];
 
 void main() {
 	int tid = int(gl_LocalInvocationID.x);
 	int kl	= params.kv_lora;
 
-	float lane[4] = float[4](0.0, 0.0, 0.0, 0.0);
+	float hi = 0.0;
+	float lo = 0.0;
 	for (int i = tid; i < kl; i += 64) {
-		int q	= (i >> 6) & 3;
-		lane[q] = fma(kv_a[i], kv_a[i], lane[q]);
+		precise float p = kv_a[i] * kv_a[i];
+		dd_add_f(hi, lo, p);
 	}
-	lane[0] += lane[2];
-	lane[1] += lane[3];
-	lane[0] += lane[1];
-	s_ss[tid] = lane[0];
+	s_hi[tid] = hi;
+	s_lo[tid] = lo;
 	barrier();
 	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_ss[tid] += s_ss[tid + s];
+		if (tid < s) {
+			float h = s_hi[tid];
+			float l = s_lo[tid];
+			dd_add_dd(h, l, s_hi[tid + s], s_lo[tid + s]);
+			s_hi[tid] = h;
+			s_lo[tid] = l;
+		}
 		barrier();
 	}
-
-	float rstd = num_rms_scale(s_ss[0], kl, params.eps);
+	float rstd = num_rms_scale_dd(s_hi[0], s_lo[0], kl, params.eps);
 	uint  base = params.layer_off + uint(params.pos * (kl + params.qk_rope));
-	for (int i = tid; i < kl; i += 64)
-		cache[base + uint(i)] = kv_a[i] * rstd * norm_w[i];
+	for (int i = tid; i < kl; i += 64) {
+		precise float nv	  = kfma(kv_a[i], rstd, 0.0);
+		cache[base + uint(i)] = kfma(nv, norm_w[i], 0.0);
+	}
 	for (int j = tid; j < params.qk_rope; j += 64)
 		cache[base + uint(kl + j)] = kv_a[kl + j];
 }

@@ -14,6 +14,8 @@ layout(push_constant) uniform Params {
 	int	  m;
 	float gs;
 	float us;
+	int	  in_base;
+	int	  out_base;
 }
 params;
 
@@ -26,10 +28,10 @@ void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (int(i) >= params.n)
 		return;
-	uint  n			  = uint(params.n);
-	uint  row_off	  = row * n * 2u;
-	float g			  = fused[row_off + i] * params.gs;
-	float u			  = fused[row_off + n + i] * params.us;
-	float activated	  = params.activation == 1 ? gelu_tanh(g) : silu(g);
-	out_[row * n + i] = activated * u;
+	uint  n									  = uint(params.n);
+	uint  row_off							  = uint(params.in_base) + row * n * 2u;
+	float g									  = fused[row_off + i] * params.gs;
+	float u									  = fused[row_off + n + i] * params.us;
+	float activated							  = params.activation == 1 ? gelu_tanh(g) : silu(g);
+	out_[uint(params.out_base) + row * n + i] = activated * u;
 }

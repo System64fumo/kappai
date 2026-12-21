@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "kfma.glsl"
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) buffer QBuf {
@@ -50,13 +52,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0					  = q[base + uint(j)];
 			float v1					  = q[base + uint(j) + uint(rd2)];
-			q[base + uint(j)]			  = v0 * c - v1 * s;
-			q[base + uint(j) + uint(rd2)] = v0 * s + v1 * c;
+			q[base + uint(j)]			  = rope_lo(v0, v1, c, s);
+			q[base + uint(j) + uint(rd2)] = rope_hi(v0, v1, c, s);
 		} else {
 			float v0				  = q[base + uint(j * 2)];
 			float v1				  = q[base + uint(j * 2 + 1)];
-			q[base + uint(j * 2)]	  = v0 * c - v1 * s;
-			q[base + uint(j * 2 + 1)] = v0 * s + v1 * c;
+			q[base + uint(j * 2)]	  = rope_lo(v0, v1, c, s);
+			q[base + uint(j * 2 + 1)] = rope_hi(v0, v1, c, s);
 		}
 		return;
 	}
@@ -73,13 +75,13 @@ void main() {
 		if (params.neox != 0) {
 			float v0					  = k[base + uint(j)];
 			float v1					  = k[base + uint(j) + uint(rd2)];
-			k[base + uint(j)]			  = v0 * c - v1 * s;
-			k[base + uint(j) + uint(rd2)] = v0 * s + v1 * c;
+			k[base + uint(j)]			  = rope_lo(v0, v1, c, s);
+			k[base + uint(j) + uint(rd2)] = rope_hi(v0, v1, c, s);
 		} else {
 			float v0				  = k[base + uint(j * 2)];
 			float v1				  = k[base + uint(j * 2 + 1)];
-			k[base + uint(j * 2)]	  = v0 * c - v1 * s;
-			k[base + uint(j * 2 + 1)] = v0 * s + v1 * c;
+			k[base + uint(j * 2)]	  = rope_lo(v0, v1, c, s);
+			k[base + uint(j * 2 + 1)] = rope_hi(v0, v1, c, s);
 		}
 	}
 }

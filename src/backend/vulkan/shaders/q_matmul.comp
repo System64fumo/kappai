@@ -122,7 +122,12 @@ void main() {
 #ifdef HAS_MIN
 					a = fma(mwi, s_sx[tc * 4u + j], a);
 #endif
+#ifdef IQ4_NL
+					precise float pr = (dwi * s_dx[tc * 4u + j]) * float(sumi[i * 4u + j]);
+					acc[i * 4u + j]	 = a + pr;
+#else
 					acc[i * 4u + j] = fma(dwi * s_dx[tc * 4u + j], float(sumi[i * 4u + j]), a);
+#endif
 				}
 			}
 		}
