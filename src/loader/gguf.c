@@ -891,6 +891,7 @@ status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *ma
 		goto bad;
 	if (version != 2u && version != GGUF_VERSION)
 		goto bad;
+	ctx->version = version;
 	if (version != GGUF_VERSION)
 		DEBUG("gguf: accepting v%u header (layout identical to v%u)", version, GGUF_VERSION);
 	uint64_t n_tensors, n_kv;

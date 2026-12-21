@@ -4,6 +4,7 @@
 #define CPU_THREADPOOL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef void (*tpool_chunk_fn)(int begin, int end, int tid, void *ctx);
 typedef void (*tpool_worker_cleanup_fn)(void);
@@ -34,6 +35,8 @@ void tpool_parallel_for(tpool *pool, int n_items, int min_items_per_thread, tpoo
 						void *ctx);
 
 int tpool_n_threads(const tpool *pool);
+
+void tpool_busy_by_cluster(const tpool *pool, uint64_t *busy_ns, uint64_t *calls, int max_clusters);
 
 void tpool_set_worker_cleanup(tpool *pool, tpool_worker_cleanup_fn fn);
 

@@ -24,7 +24,7 @@ typedef struct {
 	int cache;
 } prefill_report;
 
-typedef struct {
+typedef struct context {
 	backend			 *backend;
 	mem_store		 *mem_store;
 	struct coop		 *coop;
@@ -57,6 +57,32 @@ typedef struct {
 	} fed_ids;
 	monitor_layer_tracker layer_tracker;
 	backend				 *extra_backends[CONFIG_MAX_LAYER_DEVICES];
+	uint32_t			  monitor_token_lat_us[512];
+	int					  monitor_token_lat_n;
+	uint64_t			  monitor_last_token_us;
+	uint64_t			  monitor_turn_start_us;
+	uint64_t			  monitor_decode_start_us;
+	uint64_t			  monitor_first_token_us;
+	uint64_t			  monitor_prefill_start_us;
+	uint64_t			  monitor_last_live_metrics_us;
+	uint64_t			  monitor_last_device_stats_us;
+	int					  monitor_live_tokens;
+	int					  monitor_prefill_tokens;
+	uint64_t			  cache_reused_tokens;
+	uint64_t			  cache_hits;
+	uint64_t			  cache_misses;
+	uint64_t			  cache_evicted_tokens;
+	uint64_t			  cache_rewinds;
+	uint64_t			  cache_shifts;
+	uint64_t			  cache_shift_chunks;
+	uint64_t			  cache_shift_tokens;
+	uint64_t			  monitor_session;
+	uint64_t			  monitor_request;
+	uint64_t			  monitor_session_key;
+	int					  monitor_slot;
+	bool				  monitor_request_auto;
+	char				  monitor_kind[16];
+	char				  monitor_label[80];
 	sampler				  samp;
 	chat_template_state	  chat;
 	monitor				 *monitor;
@@ -127,6 +153,7 @@ void		context_reset(context *c);
 status_code context_slot_init(context *s, const context *e);
 void		context_slot_free(context *s);
 
+void context_monitor_note_token(context *c);
 void context_monitor_send_start(context *c);
 
 status_code context_prefill_branches(context *c, const int32_t *const *seqs, const int *lens,

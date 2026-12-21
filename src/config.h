@@ -7,8 +7,29 @@
 
 #define CONFIG_MAX_LAYER_DEVICES 8
 #define CONFIG_MAX_CPU_CLUSTERS 8
+#define CONFIG_MAX_HCS_DEVICES 16
+#define CONFIG_HCS_NAME_MAX 64
 #define CONFIG_PIN_LIST_MAX 256
 #define CONFIG_PRIORITY_UNSET (-1)
+
+#define CONFIG_TASK_PREFILL (1u << 0)
+#define CONFIG_TASK_DECODE (1u << 1)
+#define CONFIG_TASK_MTP (1u << 2)
+#define CONFIG_TASKS_ALL (CONFIG_TASK_PREFILL | CONFIG_TASK_DECODE)
+
+typedef struct {
+	char	 name[CONFIG_HCS_NAME_MAX];
+	unsigned tasks;
+	int		 layers;
+	int		 layers_held;
+	int		 experts;
+	int		 experts_held;
+	bool	 has_priority;
+	int		 priority;
+	bool	 has_pins;
+	char	 pins[CONFIG_PIN_LIST_MAX];
+	int		 pool;
+} config_hcs_device;
 
 #define CONFIG_DEFAULT_TEMPERATURE 0.80f
 #define CONFIG_DEFAULT_TOP_K 40
@@ -57,18 +78,23 @@ typedef struct config {
 	int			n_prefill_devices;
 	char		prefill_devices[CONFIG_MAX_LAYER_DEVICES][64];
 
-	bool debug;
-	bool use_mmap;
-	bool flash_attn;
-	bool debug_forward;
-	bool moe_stream;
-	bool moe_preload;
-	bool profile_time;
-	bool reasoning;
-	bool disable_failsafes;
-	bool shared_weights;
-	bool mtp;
-	bool raw;
+	bool			  debug;
+	bool			  use_mmap;
+	bool			  hcs_enabled;
+	int				  n_hcs_devices;
+	int				  n_hcs_pools;
+	bool			  hcs_pool_is_host[CONFIG_MAX_HCS_DEVICES];
+	config_hcs_device hcs_devices[CONFIG_MAX_HCS_DEVICES];
+	bool			  flash_attn;
+	bool			  debug_forward;
+	bool			  moe_stream;
+	bool			  moe_preload;
+	bool			  profile_time;
+	bool			  reasoning;
+	bool			  disable_failsafes;
+	bool			  shared_weights;
+	bool			  mtp;
+	bool			  raw;
 } config;
 
 config config_defaults(void);

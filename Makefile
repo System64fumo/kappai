@@ -512,9 +512,9 @@ $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
 
 kappai-monitor: $(OUT_DIR)/kappai-monitor
-$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(CONFIG_FILE) | $(ENGINE)
+$(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(SRC_DIR)/tui/ui.c $(SRC_DIR)/tui/ui.h $(CONFIG_FILE) | $(ENGINE)
 	@echo "  CC      $<"
-	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< -o $@ \
+	@$(CC) $(BASE_FLAGS) -O2 -g -Wall -Wextra -MF $@.d -I$(SRC_DIR) $< $(SRC_DIR)/tui/ui.c -o $@ \
 		$(ENGINE_LDFLAGS) $(PKG_LIBS)
 
 $(ENGINE): $(LIB_OBJS)

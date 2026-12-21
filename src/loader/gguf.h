@@ -150,6 +150,7 @@ typedef struct gguf_ctx {
 	const void		  *data_start;
 	size_t			   data_size;
 	uint64_t		   data_file_offset;
+	uint32_t		   version;
 	gguf_strtab_entry *tensor_hash;
 	size_t			   tensor_hash_cap;
 	gguf_strtab_entry *kv_hash;
