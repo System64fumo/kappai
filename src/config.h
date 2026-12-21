@@ -91,6 +91,7 @@ typedef struct config {
 	bool			  moe_preload;
 	bool			  profile_time;
 	bool			  reasoning;
+	const char		 *reasoning_effort;
 	bool			  disable_failsafes;
 	bool			  shared_weights;
 	bool			  mtp;

@@ -11,6 +11,16 @@
 
 jinja_value *json_to_jinja(const json_object *jo);
 
+#define CHAT_EFFORT_LEN 24
+#define CHAT_CHOICES_MAX 12
+
+typedef struct {
+	int	 n;
+	char names[CHAT_CHOICES_MAX][CHAT_EFFORT_LEN];
+} reasoning_choices;
+
+reasoning_choices chat_template_reasoning_choices(const char *src);
+
 typedef struct {
 	char		*role;
 	char		*content;
@@ -33,6 +43,7 @@ typedef struct {
 	size_t		  cap_messages;
 
 	bool enable_thinking;
+	char reasoning_effort[CHAT_EFFORT_LEN];
 
 	int32_t		think_start_id;
 	int32_t		think_end_id;
@@ -55,7 +66,6 @@ typedef struct {
 
 	char  *static_prefix_system;
 	size_t static_prefix_bytes;
-	bool   static_prefix_thinking;
 } chat_template_state;
 
 void chat_template_set_invalidate_cb(chat_template_state *cts, void (*cb)(void *), void *ud);
@@ -66,6 +76,9 @@ void		chat_template_free(chat_template_state *cts);
 void		chat_template_clear_messages(chat_template_state *cts);
 
 void chat_template_set_tools(chat_template_state *cts, json_object *tools, const char *tool_choice);
+
+void chat_template_set_reasoning(chat_template_state *cts, bool enable_thinking,
+								 const char *effort);
 
 void chat_template_add_message(chat_template_state *cts, const char *role, const char *content);
 void chat_template_add_message_ex(chat_template_state *cts, const chat_message *msg);

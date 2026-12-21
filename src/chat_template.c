@@ -3,6 +3,7 @@
 #include "json.h"
 #include "log.h"
 
+#include <ctype.h>
 #include <json-c/json.h>
 #include <string.h>
 
@@ -123,6 +124,84 @@ static jinja_value *tool_calls_to_jinja(const json_object *tool_calls) {
 	return out;
 }
 
+static const char *after_token(const char *p, const char *token) {
+	while (isspace((unsigned char)*p))
+		p++;
+	size_t n = strlen(token);
+	return strncmp(p, token, n) ? NULL : p + n;
+}
+
+static bool has_choice(const reasoning_choices *c, const char *name) {
+	for (int i = 0; i < c->n; i++)
+		if (strcmp(c->names[i], name) == 0)
+			return true;
+	return false;
+}
+
+static void add_choice(reasoning_choices *c, const char *name, size_t len) {
+	if (len == 0 || len >= CHAT_EFFORT_LEN || c->n >= CHAT_CHOICES_MAX)
+		return;
+	for (size_t i = 0; i < len; i++)
+		if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '-')
+			return;
+	char copy[CHAT_EFFORT_LEN];
+	snprintf(copy, sizeof(copy), "%.*s", (int)len, name);
+	if (!has_choice(c, copy))
+		strcpy(c->names[c->n++], copy);
+}
+
+static const char *add_literal(reasoning_choices *c, const char *p) {
+	while (isspace((unsigned char)*p))
+		p++;
+	if (*p != '\'' && *p != '"')
+		return NULL;
+	const char *end = strchr(p + 1, *p);
+	if (!end)
+		return NULL;
+	add_choice(c, p + 1, (size_t)(end - p - 1));
+	return end + 1;
+}
+
+static void collect_compared(reasoning_choices *c, const char *p) {
+	const char *next;
+	if ((next = after_token(p, "==")) || (next = after_token(p, "!=")) ||
+		(next = after_token(p, "="))) {
+		add_literal(c, next);
+		return;
+	}
+	if ((next = after_token(p, "not")))
+		p = next;
+	if (!(p = after_token(p, "in")))
+		return;
+	if (!(next = after_token(p, "[")) && !(next = after_token(p, "(")))
+		return;
+	while ((next = add_literal(c, next)) && (next = after_token(next, ",")))
+		;
+}
+
+reasoning_choices chat_template_reasoning_choices(const char *src) {
+	static const char *const order[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+	static const char		 variable[] = "reasoning_effort";
+
+	reasoning_choices found = {0}, choices = {0};
+	const char		 *hit	 = strstr(src, variable);
+	bool			  effort = hit != NULL, toggle = strstr(src, "enable_thinking") != NULL;
+	for (; hit; hit = strstr(hit + 1, variable))
+		collect_compared(&found, hit + strlen(variable));
+
+	if (!effort && !toggle)
+		return choices;
+	if (toggle)
+		add_choice(&choices, "off", 3);
+	add_choice(&choices, "default", 7);
+	for (size_t i = 0; i < ARRAY_LEN(order); i++)
+		if (has_choice(&found, order[i]))
+			add_choice(&choices, order[i], strlen(order[i]));
+	for (int i = 0; i < found.n; i++)
+		add_choice(&choices, found.names[i], strlen(found.names[i]));
+	return choices;
+}
+
 status_code chat_template_init(chat_template_state *cts, const gguf_ctx *g, const tokenizer *tok) {
 	memset(cts, 0, sizeof(*cts));
 	cts->think_start_id = -1;
@@ -233,6 +312,17 @@ void chat_template_set_tools(chat_template_state *cts, json_object *tools,
 		cts->tools		 = json_object_get(tools);
 		cts->tool_choice = xstrdup(new_choice);
 	}
+	notify_render_replaced(cts);
+}
+
+void chat_template_set_reasoning(chat_template_state *cts, bool enable_thinking,
+								 const char *effort) {
+	const char *new_effort = effort ? effort : "";
+	if (cts->enable_thinking == enable_thinking && strcmp(cts->reasoning_effort, new_effort) == 0)
+		return;
+	cts->enable_thinking = enable_thinking;
+	snprintf(cts->reasoning_effort, sizeof(cts->reasoning_effort), "%s", new_effort);
+	XFREE(cts->static_prefix_system);
 	notify_render_replaced(cts);
 }
 
@@ -449,6 +539,8 @@ static jinja_value *build_globals(chat_template_state *cts, const chat_message *
 	jinja_dict_set(g, "messages", msgs);
 	jinja_dict_set(g, "add_generation_prompt", jinja_bool(add_generation_prompt));
 	jinja_dict_set(g, "enable_thinking", jinja_bool(cts->enable_thinking));
+	if (cts->reasoning_effort[0])
+		jinja_dict_set(g, "reasoning_effort", jinja_string(cts->reasoning_effort));
 	jinja_dict_set(g, "bos_token", jinja_string(cts->bos_token));
 	jinja_dict_set(g, "eos_token", jinja_string(cts->eos_token));
 	jinja_dict_set(g, "strftime_now", jinja_bool(1));
@@ -482,8 +574,7 @@ size_t chat_template_detect_static_prefix(chat_template_state *cts, const char *
 		return 0;
 
 	const char *sys = (system && *system) ? system : "";
-	if (cts->static_prefix_system && cts->static_prefix_thinking == cts->enable_thinking &&
-		strcmp(cts->static_prefix_system, sys) == 0)
+	if (cts->static_prefix_system && strcmp(cts->static_prefix_system, sys) == 0)
 		return cts->static_prefix_bytes;
 	chat_message sys_msg = {.role = (char *)"system", .content = (char *)sys};
 
@@ -503,9 +594,8 @@ size_t chat_template_detect_static_prefix(chat_template_state *cts, const char *
 	prefix_len = str_lcp_len(r1, r2);
 	DEBUG("static prefix: %zu bytes", prefix_len);
 	xfree(cts->static_prefix_system);
-	cts->static_prefix_system	= xstrdup(sys);
-	cts->static_prefix_bytes	= prefix_len;
-	cts->static_prefix_thinking = cts->enable_thinking;
+	cts->static_prefix_system = xstrdup(sys);
+	cts->static_prefix_bytes  = prefix_len;
 
 out:
 	jinja_set_time_shift(0);

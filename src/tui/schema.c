@@ -140,7 +140,13 @@ static const field_desc TTS_FIELDS[] = {
 };
 
 static const field_desc ENGINE_FIELDS[] = {
-	S_BOOL("reasoning", "Reasoning", "allow model thinking", reasoning),
+	{.key	  = "reasoning",
+	 .label	  = "Reasoning",
+	 .hint	  = "thinking effort",
+	 .type	  = FLD_STR,
+	 .offset  = offsetof(saved_config, reasoning),
+	 .max_len = SC_TEXT_MAX,
+	 .uik	  = UIK_SELECT},
 	S_BOOL("flash_attn", "Flash attention", "flash attention kernels", flash_attn),
 	S_INT("ctx_size", "Context size", "0 = max trained limit", ctx_size, 0, INT_MAX),
 	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto",
@@ -382,7 +388,7 @@ void sc_defaults(saved_config *sc) {
 
 	sc->use_mmap   = c.use_mmap;
 	sc->flash_attn = c.flash_attn;
-	sc->reasoning  = c.reasoning;
+	snprintf(sc->reasoning, sizeof(sc->reasoning), "%s", c.reasoning ? "default" : "off");
 	sc->moe_stream = c.moe_stream;
 
 	sc->temperature	   = a.temperature;
@@ -1041,15 +1047,18 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->seed		  = sc->seed;
 	cfg->ctx_size	  = sc->ctx_size;
 	hcs_materialize(&sc->hcs, sc->model, cfg);
-	cfg->use_mmap		= sc->use_mmap;
-	cfg->flash_attn		= sc->flash_attn;
-	cfg->moe_stream		= sc->moe_stream;
-	cfg->moe_preload	= sc->moe_preload;
-	cfg->ngram_cache_mb = sc->ngram_cache_mb;
-	cfg->reasoning		= sc->reasoning;
-	cfg->mtp			= sc->mtp;
-	cfg->mtp_draft		= sc->mtp_draft;
-	cfg->mtp_min_prob	= sc->mtp_min_prob;
+	cfg->use_mmap		 = sc->use_mmap;
+	cfg->flash_attn		 = sc->flash_attn;
+	cfg->moe_stream		 = sc->moe_stream;
+	cfg->moe_preload	 = sc->moe_preload;
+	cfg->ngram_cache_mb	 = sc->ngram_cache_mb;
+	int reasoning_toggle = parse_bool_token(sc->reasoning);
+	cfg->reasoning = reasoning_toggle < 0 ? strcmp(sc->reasoning, "none") != 0 : reasoning_toggle;
+	cfg->reasoning_effort =
+		reasoning_toggle < 0 && strcmp(sc->reasoning, "default") != 0 ? sc->reasoning : NULL;
+	cfg->mtp		  = sc->mtp;
+	cfg->mtp_draft	  = sc->mtp_draft;
+	cfg->mtp_min_prob = sc->mtp_min_prob;
 	if (!cfg->mtp_device)
 		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
 	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;

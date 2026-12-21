@@ -46,7 +46,8 @@ typedef struct {
 	size_t		*stop_lens;
 	size_t		 stop_max;
 
-	int enable_thinking;
+	int			enable_thinking;
+	const char *reasoning_effort;
 
 	chat_message *messages;
 	size_t		  n_messages;
@@ -190,7 +191,8 @@ struct openai_state {
 	char *model_id;
 	char *api_key;
 
-	bool default_thinking;
+	bool		default_thinking;
+	const char *default_effort;
 
 	long		  created_at;
 	atomic_ullong req_counter;
@@ -358,7 +360,13 @@ static const char *parse_stop(json_object *root, oa_req_params *p) {
 	return "'stop' must be a string or an array of strings";
 }
 
-static int parse_enable_thinking(json_object *root) {
+static const char *parse_reasoning_effort(json_object *root) {
+	json_object *kw		= json_get_obj(root, "chat_template_kwargs");
+	const char	*effort = kw ? json_get_str(kw, "reasoning_effort", NULL) : NULL;
+	return effort ? effort : json_get_str(root, "reasoning_effort", NULL);
+}
+
+static int parse_enable_thinking(json_object *root, const char *effort) {
 	json_object *kw = json_get_obj(root, "chat_template_kwargs");
 	if (kw) {
 		int v = json_get_bool(kw, "enable_thinking", -1);
@@ -368,7 +376,6 @@ static int parse_enable_thinking(json_object *root) {
 	int v = json_get_bool(root, "enable_thinking", -1);
 	if (v >= 0)
 		return v;
-	const char *effort = json_get_str(root, "reasoning_effort", NULL);
 	if (effort)
 		return strcmp(effort, "none") != 0 && strcmp(effort, "off") != 0;
 	json_object *thinking = json_get_obj(root, "thinking");
@@ -381,11 +388,12 @@ static int parse_enable_thinking(json_object *root) {
 }
 
 static void parse_sampling_params(json_object *root, oa_req_params *p) {
-	p->enable_thinking = parse_enable_thinking(root);
-	p->stream		   = json_get_bool(root, "stream", false);
-	p->include_usage   = false;
-	p->return_progress = json_get_bool(root, "return_progress", false);
-	json_object *so	   = json_get_obj(root, "stream_options");
+	p->reasoning_effort = parse_reasoning_effort(root);
+	p->enable_thinking	= parse_enable_thinking(root, p->reasoning_effort);
+	p->stream			= json_get_bool(root, "stream", false);
+	p->include_usage	= false;
+	p->return_progress	= json_get_bool(root, "return_progress", false);
+	json_object *so		= json_get_obj(root, "stream_options");
 	if (so)
 		p->include_usage = json_get_bool(so, "include_usage", false);
 
@@ -441,6 +449,9 @@ static uint64_t *session_prefix_hash_chain(const oa_req_params *p, size_t *out_l
 	h		 = fnv1a_update_str(h, "\x1f");
 	h		 = fnv1a_update_str(h, p->tool_choice ? p->tool_choice : "");
 	h		 = fnv1a_update_str(h, p->forced_function ? p->forced_function : "");
+	h		 = fnv1a_update_str(h, "\x1f");
+	h		 = fnv1a_update_str(h, p->reasoning_effort ? p->reasoning_effort : "");
+	h		 = fnv1a_update_str(h, p->enable_thinking == 0 ? "off" : "");
 	h		 = fnv1a_update_str(h, "\x1e");
 	chain[0] = h;
 	for (size_t i = 0; i < len; i++)
@@ -1172,9 +1183,13 @@ static void run_generation(req_ctx *rc, oa_slot *slot) {
 		}
 
 		if (chat_api) {
-			c->chat.enable_thinking = rc->params.enable_thinking >= 0
-										  ? rc->params.enable_thinking != 0
-										  : rc->st->default_thinking;
+			chat_template_set_reasoning(
+				&c->chat,
+				rc->params.enable_thinking >= 0 ? rc->params.enable_thinking != 0
+												: rc->st->default_thinking,
+				rc->params.reasoning_effort || rc->params.enable_thinking == 0
+					? rc->params.reasoning_effort
+					: rc->st->default_effort);
 			chat_template_set_tools(&c->chat, rc->params.tools, rc->params.tool_choice);
 			if (rc->params.forced_function)
 				INFO("tool_choice: function '%s' requested; running in best-effort "
@@ -2129,6 +2144,9 @@ static enum MHD_Result route_props(openai_state *st, struct MHD_Connection *conn
 	json_object_object_add(root, "default_generation_settings", dgs);
 	json_set_str(root, "model_alias", st->model_id);
 	json_set_str(root, "build_info", "kappai");
+	const char *chat_template = NULL;
+	if (gguf_get_str(&st->ctx->m.gctx, "tokenizer.chat_template", &chat_template) == OK)
+		json_set_str(root, "chat_template", chat_template);
 	return respond_json(conn, MHD_HTTP_OK, root);
 }
 
@@ -2207,6 +2225,7 @@ openai_state *openai_init(context *ctx, const cli_args *args) {
 	st->model_id		 = derive_model_id(config_get()->model ? config_get()->model : "unknown");
 	st->api_key			 = args->server_api_key ? xstrdup(args->server_api_key) : NULL;
 	st->default_thinking = ctx->chat.enable_thinking;
+	st->default_effort	 = config_get()->reasoning_effort;
 	st->created_at		 = (long)time(NULL);
 	atomic_store_explicit(&st->req_counter, 0, memory_order_relaxed);
 	atomic_store_explicit(&st->monitor_req_counter, 0, memory_order_relaxed);

@@ -383,7 +383,7 @@ static int engine_load(context *ctx, cli_args *a) {
 		INFO("moe: streaming enabled cache_cap=%d pin=%d", ec->moe_cache_cap, ec->moe_pin);
 	}
 
-	ctx->chat.enable_thinking = ec->reasoning;
+	chat_template_set_reasoning(&ctx->chat, ec->reasoning, ec->reasoning_effort);
 	DEBUG("reasoning=%s", ec->reasoning ? "on" : "off");
 
 	if (ec->debug_forward) {

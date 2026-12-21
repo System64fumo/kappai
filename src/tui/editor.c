@@ -2,6 +2,7 @@
 
 #include "arch.h"
 #include "backend/backend.h"
+#include "chat_template.h"
 #include "common.h"
 #include "dialog.h"
 #include "diffusion/diffusion.h"
@@ -29,39 +30,40 @@
 #define EDITOR_MULTI_MAX 32
 
 typedef struct {
-	saved_config sc;
-	char		 orig_name[SC_NAME_MAX];
-	int			 tab;
-	int			 row;
-	int			 scroll;
-	bool		 dirty;
-	bool		 saved;
-	char		 probe_path[SC_PATH_MAX];
-	bool		 probed;
-	bool		 probe_ok;
-	bool		 probe_diffusion;
-	bool		 probe_tts;
-	bool		 probe_mtp;
-	bool		 probe_ngram;
-	int			 n_layers;
-	int			 n_experts;
-	int			 n_kv_layers;
-	int			 n_kv_heads;
-	int			 head_dim;
-	int			 max_ctx;
-	size_t		 dense_bytes;
-	size_t		 expert_bytes;
-	size_t		 mtp_bytes;
-	int			 pool_of[HCS_MAX_DEVICES];
-	bool		 pool_is_host[HCS_MAX_DEVICES];
-	int			 pool_n[HCS_MAX_DEVICES];
-	int			 pool_devices[HCS_MAX_DEVICES][HCS_MAX_DEVICES];
-	int			 n_pools;
-	char		 device_ident[HCS_MAX_DEVICES][64];
-	char		 device_ident_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
-	bool		 ident_got[HCS_MAX_DEVICES];
-	char		 status[160];
-	int			 status_kind;
+	saved_config	  sc;
+	char			  orig_name[SC_NAME_MAX];
+	int				  tab;
+	int				  row;
+	int				  scroll;
+	bool			  dirty;
+	bool			  saved;
+	char			  probe_path[SC_PATH_MAX];
+	bool			  probed;
+	bool			  probe_ok;
+	bool			  probe_diffusion;
+	bool			  probe_tts;
+	bool			  probe_mtp;
+	bool			  probe_ngram;
+	reasoning_choices reasoning;
+	int				  n_layers;
+	int				  n_experts;
+	int				  n_kv_layers;
+	int				  n_kv_heads;
+	int				  head_dim;
+	int				  max_ctx;
+	size_t			  dense_bytes;
+	size_t			  expert_bytes;
+	size_t			  mtp_bytes;
+	int				  pool_of[HCS_MAX_DEVICES];
+	bool			  pool_is_host[HCS_MAX_DEVICES];
+	int				  pool_n[HCS_MAX_DEVICES];
+	int				  pool_devices[HCS_MAX_DEVICES][HCS_MAX_DEVICES];
+	int				  n_pools;
+	char			  device_ident[HCS_MAX_DEVICES][64];
+	char			  device_ident_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
+	bool			  ident_got[HCS_MAX_DEVICES];
+	char			  status[160];
+	int				  status_kind;
 } editor_state;
 
 typedef enum {
@@ -233,6 +235,8 @@ static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 		if (strcmp(f->key, "ngram_cache_mb") == 0)
 			return !st->sc.hcs.enabled && st->probe_ok && st->probe_ngram && !st->probe_diffusion &&
 				   !st->probe_tts;
+		if (strcmp(f->key, "reasoning") == 0 && st->reasoning.n == 0)
+			return false;
 		return !st->probe_diffusion && !st->probe_tts;
 	}
 	if (strcmp(name, "main") == 0) {
@@ -733,24 +737,25 @@ static int editor_rows(const editor_state *st, int tab) {
 }
 
 typedef struct {
-	bool   valid;
-	bool   probe_ok;
-	bool   diffusion;
-	bool   tts;
-	bool   mtp;
-	bool   ngram;
-	int	   n_layers;
-	int	   n_experts;
-	int	   n_kv_layers;
-	int	   n_kv_heads;
-	int	   head_dim;
-	int	   max_ctx;
-	size_t dense_bytes;
-	size_t expert_bytes;
-	size_t mtp_bytes;
-	char   path[SC_PATH_MAX];
-	off_t  size;
-	time_t mtime;
+	bool			  valid;
+	bool			  probe_ok;
+	bool			  diffusion;
+	bool			  tts;
+	bool			  mtp;
+	bool			  ngram;
+	reasoning_choices reasoning;
+	int				  n_layers;
+	int				  n_experts;
+	int				  n_kv_layers;
+	int				  n_kv_heads;
+	int				  head_dim;
+	int				  max_ctx;
+	size_t			  dense_bytes;
+	size_t			  expert_bytes;
+	size_t			  mtp_bytes;
+	char			  path[SC_PATH_MAX];
+	off_t			  size;
+	time_t			  mtime;
 } editor_probe_cache;
 
 static editor_probe_cache g_probe_cache;
@@ -830,6 +835,20 @@ static void editor_mtp_state_sync(editor_state *st) {
 		st->dirty = true;
 }
 
+static int editor_reasoning_index(const editor_state *st) {
+	for (int i = 0; i < st->reasoning.n; i++)
+		if (strcmp(st->reasoning.names[i], st->sc.reasoning) == 0)
+			return i;
+	return -1;
+}
+
+static void editor_reasoning_sync(editor_state *st) {
+	if (st->reasoning.n == 0 || editor_reasoning_index(st) >= 0)
+		return;
+	snprintf(st->sc.reasoning, sizeof(st->sc.reasoning), "default");
+	st->dirty = true;
+}
+
 static void editor_probe_metadata(editor_state *st, const char *model) {
 	gguf_ctx g;
 	log_mute_push();
@@ -845,7 +864,11 @@ static void editor_probe_metadata(editor_state *st, const char *model) {
 	st->n_kv_heads		= 0;
 	st->head_dim		= 0;
 	st->max_ctx			= 0;
+	st->reasoning.n		= 0;
 	if (s == OK) {
+		const char *chat_template = NULL;
+		if (gguf_get_str(&g, "tokenizer.chat_template", &chat_template) == OK && chat_template)
+			st->reasoning = chat_template_reasoning_choices(chat_template);
 		st->probe_ok =
 			model_probe_shape_gguf(&g, &st->n_layers, &st->n_experts, &st->n_kv_layers) == OK;
 		st->probe_diffusion = diffusion_probe_gguf(&g);
@@ -905,6 +928,7 @@ static void editor_refresh_probe(editor_state *st) {
 		st->probe_tts		= g_probe_cache.tts;
 		st->probe_mtp		= g_probe_cache.mtp;
 		st->probe_ngram		= g_probe_cache.ngram;
+		st->reasoning		= g_probe_cache.reasoning;
 		st->n_layers		= g_probe_cache.n_layers;
 		st->n_experts		= g_probe_cache.n_experts;
 		st->n_kv_layers		= g_probe_cache.n_kv_layers;
@@ -923,6 +947,7 @@ static void editor_refresh_probe(editor_state *st) {
 												 .tts		   = st->probe_tts,
 												 .mtp		   = st->probe_mtp,
 												 .ngram		   = st->probe_ngram,
+												 .reasoning	   = st->reasoning,
 												 .n_layers	   = st->n_layers,
 												 .n_experts	   = st->n_experts,
 												 .n_kv_layers  = st->n_kv_layers,
@@ -937,6 +962,7 @@ static void editor_refresh_probe(editor_state *st) {
 			snprintf(g_probe_cache.path, sizeof(g_probe_cache.path), "%s", model);
 		}
 	}
+	editor_reasoning_sync(st);
 	editor_pools_build(st);
 	if (!editor_model_is_dense(st))
 		return;
@@ -1526,6 +1552,18 @@ static void editor_edit_select(editor_state *st, const field_desc *f) {
 	st->status[0] = '\0';
 }
 
+static void editor_edit_reasoning(editor_state *st, const field_desc *f) {
+	const char *choices[CHAT_CHOICES_MAX];
+	for (int i = 0; i < st->reasoning.n; i++)
+		choices[i] = st->reasoning.names[i];
+	int idx = ui_select(f->label, choices, st->reasoning.n, MAX(editor_reasoning_index(st), 0));
+	st->status[0] = '\0';
+	if (idx < 0 || strcmp(st->sc.reasoning, choices[idx]) == 0)
+		return;
+	snprintf(st->sc.reasoning, sizeof(st->sc.reasoning), "%s", choices[idx]);
+	st->dirty = true;
+}
+
 static void editor_edit_device(editor_state *st, const char *title, char *cur, size_t cap) {
 	char		specs[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX];
 	char		labels[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX + 80];
@@ -1601,7 +1639,10 @@ static int editor_read_value(const field_desc *f, const char *initial, char *buf
 static void editor_edit_field(editor_state *st, const field_desc *f) {
 	switch (f->uik) {
 	case UIK_SELECT:
-		editor_edit_select(st, f);
+		if (f->type == FLD_STR)
+			editor_edit_reasoning(st, f);
+		else
+			editor_edit_select(st, f);
 		return;
 	case UIK_MULTI:
 		editor_edit_multi(st, f);
