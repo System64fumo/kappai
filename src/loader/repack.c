@@ -1,5 +1,5 @@
 #include "loader/repack.h"
-#include "backend/cpu/quants.h"
+#include "backend/cpu/common.h"
 #include "threadpool.h"
 
 #include <math.h>

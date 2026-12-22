@@ -1,12 +1,14 @@
-#ifndef CPU_X86_64_COMMON_H
-#define CPU_X86_64_COMMON_H
+#ifndef CPU_X86_64_CORE_H
+#define CPU_X86_64_CORE_H
 
-#include "backend/cpu/scalar/numeric.h"
-
+#include "backend/cpu/common.h"
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+
+
+
 
 typedef enum {
 	CPU_VARIANT_AVX2 = 0,
@@ -208,5 +210,6 @@ static inline __m256 vld8_s8_to_ps(const int8_t *p) {
 	__m128i v = _mm_loadl_epi64((const __m128i *)(p));
 	return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
 }
+
 
 #endif

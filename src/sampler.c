@@ -1,5 +1,5 @@
 #include "sampler.h"
-#include "backend/cpu/scalar/numeric.h"
+#include "backend/cpu/common.h"
 
 #include <math.h>
 #include <stdlib.h>

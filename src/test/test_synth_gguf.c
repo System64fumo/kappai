@@ -1,6 +1,6 @@
 #include "test_synth_gguf.h"
 
-#include "backend/cpu/scalar/numeric.h"
+#include "backend/cpu/common.h"
 #include "loader/gguf.h"
 #include "model.h"
 

@@ -1,4 +1,4 @@
-#include "backend/cpu/scalar/numeric.h"
+#include "backend/cpu/common.h"
 #include "rocket.h"
 
 #define RKT_LUT_HQ_SEL 7
