@@ -9,6 +9,7 @@
 #include "hcs.h"
 #include "loader/loader.h"
 #include "log.h"
+#include "memory.h"
 #include "model.h"
 #include "model_picker.h"
 #include "mtp.h"
@@ -1164,31 +1165,6 @@ static void editor_draw_hcs_compact(const editor_state *st) {
 		editor_draw_hcs_compact_line(st, 3, HCS_FIELD_EXPERTS, st->n_experts);
 }
 
-static const char *editor_format_size(size_t bytes, char *buf, size_t cap) {
-	if (bytes < 1024) {
-		snprintf(buf, cap, "%zu B", bytes);
-		return buf;
-	}
-	double		value;
-	const char *unit;
-	if (bytes < 1024u * 1024u) {
-		value = (double)bytes / 1024.0;
-		unit  = "KB";
-	} else if (bytes < 1024u * 1024u * 1024u) {
-		value = (double)bytes / (1024.0 * 1024.0);
-		unit  = "MB";
-	} else {
-		value = (double)bytes / (1024.0 * 1024.0 * 1024.0);
-		unit  = "GB";
-	}
-	snprintf(buf, cap,
-			 value < 10.0	 ? "%.2f %s"
-			 : value < 100.0 ? "%.1f %s"
-							 : "%.0f %s",
-			 value, unit);
-	return buf;
-}
-
 static void editor_format_ctx(int value, char *buf, size_t cap) {
 	if (value >= 1024 * 1024)
 		snprintf(buf, cap, "%.1fM", (double)value / (1024.0 * 1024.0));
@@ -1280,13 +1256,12 @@ static void editor_draw_component_panel(const editor_state *st, int px, int pw, 
 	char sz[32];
 	int	 y = 2;
 	ui_putn(y++, px, title, pw, A_BOLD);
-	snprintf(line, sizeof(line), "%s",
-			 base_known ? editor_format_size(avail, sz, sizeof(sz)) : "n/a");
+	snprintf(line, sizeof(line), "%s", base_known ? format_size(avail, sz, sizeof(sz)) : "n/a");
 	editor_draw_hcs_metric(y++, px, pw, "Available", line, over ? line : NULL,
 						   over ? ui_attr(UI_ERR) : 0, NULL, 0);
 	y++;
 	for (int i = 0; i < n_components && y <= last; i++) {
-		snprintf(line, sizeof(line), "%s", editor_format_size(components[i].bytes, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s", format_size(components[i].bytes, sz, sizeof(sz)));
 		editor_draw_hcs_metric(y++, px, pw, components[i].label, line,
 							   components[i].bytes == 0 ? line : NULL,
 							   components[i].bytes == 0 ? ui_attr(UI_ERR) : 0, NULL, 0);
@@ -1404,20 +1379,19 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		snprintf(title, sizeof(title), "Pool %d  %s", p + 1, devices);
 		ui_putn(y++, px, title, pw, A_BOLD);
 
-		snprintf(line, sizeof(line), "%s",
-				 base_known ? editor_format_size(avail, sz, sizeof(sz)) : "n/a");
+		snprintf(line, sizeof(line), "%s", base_known ? format_size(avail, sz, sizeof(sz)) : "n/a");
 		editor_draw_hcs_metric(y++, px, pw, "Available", line, over ? line : NULL,
 							   over ? ui_attr(UI_ERR) : 0, NULL, 0);
 		if (st->sc.mtp && p == mtp_pool) {
 			snprintf(line, sizeof(line), "%s",
-					 mtp_error ? "0 B" : editor_format_size(mtp_size, sz, sizeof(sz)));
+					 mtp_error ? "0 B" : format_size(mtp_size, sz, sizeof(sz)));
 			editor_draw_hcs_metric(y++, px, pw, "MTP Head", line, mtp_error ? line : NULL,
 								   mtp_error ? ui_attr(UI_ERR) : 0, NULL, 0);
 		}
 		y++;
 
 		snprintf(frac, sizeof(frac), "%d/%d", layers, st->n_layers);
-		snprintf(line, sizeof(line), "%s | %s", frac, editor_format_size(dense, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s | %s", frac, format_size(dense, sz, sizeof(sz)));
 		bool layers_bad = layers < st->n_layers || (base_known && dense > base);
 		editor_draw_hcs_metric(y++, px, pw, "Layers", line, frac, layers_bad ? ui_attr(UI_ERR) : 0,
 							   base_known && dense > base ? sz : NULL, ui_attr(UI_ERR));
@@ -1437,7 +1411,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 				exp_fit = (float)avail_exp / (float)expert_cache;
 			snprintf(frac, sizeof(frac), "%d/%d", experts, st->n_experts);
 			snprintf(line, sizeof(line), "%s | %s", frac,
-					 editor_format_size(expert_cache, sz, sizeof(sz)));
+					 format_size(expert_cache, sz, sizeof(sz)));
 			chtype exp_attr = over_exp ? ui_attr(UI_ERR)
 							  : experts < st->n_experts
 								  ? (st->sc.moe_stream ? ui_attr(UI_WARN) : ui_attr(UI_ERR))
@@ -1455,7 +1429,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		if (over_kv && kv_pool > 0)
 			kv_fit = (float)avail_kv / (float)kv_pool;
 		snprintf(frac, sizeof(frac), "%s/%s", ctx_s, max_ctx_s);
-		snprintf(line, sizeof(line), "%s | %s", frac, editor_format_size(kv_pool, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s | %s", frac, format_size(kv_pool, sz, sizeof(sz)));
 		bool ctx_bad = max_ctx > 0 && ctx > max_ctx;
 		editor_draw_hcs_metric(y++, px, pw, "KV Cache", line, frac, ctx_bad ? ui_attr(UI_ERR) : 0,
 							   over_kv ? sz : NULL, ui_attr(UI_ERR));

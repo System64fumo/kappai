@@ -5660,8 +5660,7 @@ void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 #if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
 static status_code q8_prepare_x4(tpool *pool, const void *xq, size_t stride, int k, int m,
 								 uint32_t w_type, void **out, size_t *capacity) {
-	if (w_type == GGML_TYPE_Q4_K_REPACKED || w_type == GGML_TYPE_Q5_K_REPACKED ||
-		w_type == GGML_TYPE_Q6_K_REPACKED || w_type == GGML_TYPE_Q3_K_REPACKED) {
+	if (cpu_is_qk_repacked(w_type)) {
 		if (m < 4 || k < 256 || k % 256)
 			return ERR_UNSUPPORTED;
 		int	   blocks = k / 256;
@@ -5691,8 +5690,7 @@ static status_code q8_prepare_x4(tpool *pool, const void *xq, size_t stride, int
 
 static status_code q8_prepare_x4_f32(tpool *pool, const float *x, int k, int m, uint32_t w_type,
 									 void **out, size_t *capacity) {
-	if (!(w_type == GGML_TYPE_Q4_K_REPACKED || w_type == GGML_TYPE_Q5_K_REPACKED ||
-		  w_type == GGML_TYPE_Q6_K_REPACKED || w_type == GGML_TYPE_Q3_K_REPACKED))
+	if (!cpu_is_qk_repacked(w_type))
 		return ERR_UNSUPPORTED;
 	if (m < 4 || k < 256 || k % 256)
 		return ERR_UNSUPPORTED;
@@ -5738,14 +5736,14 @@ static void q8_matmul_x4(const void *w, const void *packed, float *y, int y_row_
 		input->panels + (size_t)(col_begin / 4) * bpr);
 }
 
+static const uint32_t q8_x4_w_types[] = {
+	GGML_TYPE_Q8_0_REPACKED, GGML_TYPE_Q4_0_REPACKED, GGML_TYPE_Q4_K_REPACKED,
+	GGML_TYPE_Q5_K_REPACKED, GGML_TYPE_Q6_K_REPACKED, GGML_TYPE_Q3_K_REPACKED,
+};
+
 const cpu_matmul_packing cpu_q8_x4_packing = {
-	.w_type		 = GGML_TYPE_Q8_0_REPACKED,
-	.w_type2	 = GGML_TYPE_Q4_0_REPACKED,
-	.w_type3	 = GGML_TYPE_Q4_K_REPACKED,
-	.w_type4	 = GGML_TYPE_Q5_K_REPACKED,
-	.w_type5	 = GGML_TYPE_Q6_K_REPACKED,
-	.w_type6	 = GGML_TYPE_Q3_K_REPACKED,
-	.w_type7	 = 0xFFFFFFFFu,
+	.w_types	 = q8_x4_w_types,
+	.n_w_types	 = (int)(sizeof(q8_x4_w_types) / sizeof(q8_x4_w_types[0])),
 	.prepare	 = q8_prepare_x4,
 	.prepare_f32 = q8_prepare_x4_f32,
 	.matmul		 = q8_matmul_x4,

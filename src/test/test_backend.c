@@ -1512,6 +1512,47 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 	tgt->buffer_free(tgt, &o_tgt);
 }
 
+static float *run_kv_attention(backend *b, const kv_desc *kvd, float **k_all, float **v_all,
+							   int n_t, const float *q, int n, int pos, int n_heads, int n_kv_heads,
+							   int head_dim, int n_ctx, int flash, float scale, bool sync_puts,
+							   status_code *status) {
+	int	   n_kv = n_kv_heads * head_dim;
+	buffer kc	= {0};
+	buffer vc	= {0};
+	buffer ki	= {0};
+	buffer vi	= {0};
+	buffer qb	= {0};
+	buffer out	= {0};
+	b->kv_alloc(b, kvd, &kc, &vc);
+	b->buffer_alloc_scratch(b, (size_t)n_kv * sizeof(float), &ki);
+	b->buffer_alloc_scratch(b, (size_t)n_kv * sizeof(float), &vi);
+	for (int t = 0; t < n_t; t++) {
+		b->buffer_write_f32(b, &ki, k_all[t], n_kv);
+		b->buffer_write_f32(b, &vi, v_all[t], n_kv);
+		b->kv_put(b, &kc, &vc, 0, t, &ki, &vi, n_kv_heads, head_dim, n_ctx, n_kv_heads);
+		if (sync_puts && b->synchronize)
+			b->synchronize(b);
+	}
+	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &qb);
+	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &out);
+	b->buffer_write_f32(b, &qb, q, n);
+	status_code st = b->attention(b, &qb, &kc, &vc, &out, 0, pos, n_heads, n_kv_heads, head_dim,
+								  n_ctx, flash, scale, n_kv_heads);
+	if (status)
+		*status = st;
+	if (b->synchronize)
+		b->synchronize(b);
+	float *y = xnew(float, (size_t)n);
+	b->buffer_read_f32(b, &out, y, n);
+	b->buffer_free(b, &ki);
+	b->buffer_free(b, &vi);
+	b->buffer_free(b, &qb);
+	b->buffer_free(b, &out);
+	b->buffer_free(b, &kc);
+	b->buffer_free(b, &vc);
+	return y;
+}
+
 static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_heads, int head_dim,
 							  int n_ctx, int pos, int flash) {
 	if (!tgt->attention) {
@@ -1546,58 +1587,11 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 				   .n_layers	= 1,
 				   .n_kv_layers = 1};
 
-	buffer kc_ref  = {0};
-	buffer vc_ref  = {0};
-	buffer ki_ref  = {0};
-	buffer vi_ref  = {0};
-	buffer q_ref   = {0};
-	buffer out_ref = {0};
-	ref->kv_alloc(ref, &kvd, &kc_ref, &vc_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &ki_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &vi_ref);
-	for (int t = 0; t < n_t; t++) {
-		ref->buffer_write_f32(ref, &ki_ref, k_all[t], n_kv);
-		ref->buffer_write_f32(ref, &vi_ref, v_all[t], n_kv);
-		ref->kv_put(ref, &kc_ref, &vc_ref, 0, t, &ki_ref, &vi_ref, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &q_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &out_ref);
-	ref->buffer_write_f32(ref, &q_ref, q, n);
-	ref->attention(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads, head_dim,
-				   n_ctx, flash, scale, n_kv_heads);
-	if (ref && ref->synchronize)
-		ref->synchronize(ref);
-	float *y_ref = xnew(float, (size_t)n);
-	ref->buffer_read_f32(ref, &out_ref, y_ref, n);
-
-	buffer kc_tgt  = {0};
-	buffer vc_tgt  = {0};
-	buffer ki_tgt  = {0};
-	buffer vi_tgt  = {0};
-	buffer q_tgt   = {0};
-	buffer out_tgt = {0};
-	tgt->kv_alloc(tgt, &kvd, &kc_tgt, &vc_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &ki_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &vi_tgt);
-	for (int t = 0; t < n_t; t++) {
-		tgt->buffer_write_f32(tgt, &ki_tgt, k_all[t], n_kv);
-		tgt->buffer_write_f32(tgt, &vi_tgt, v_all[t], n_kv);
-		tgt->kv_put(tgt, &kc_tgt, &vc_tgt, 0, t, &ki_tgt, &vi_tgt, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &q_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &out_tgt);
-	tgt->buffer_write_f32(tgt, &q_tgt, q, n);
+	float *y_ref = run_kv_attention(ref, &kvd, k_all, v_all, n_t, q, n, pos, n_heads, n_kv_heads,
+									head_dim, n_ctx, flash, scale, false, NULL);
 	status_code s_tgt;
-	{
-		s_tgt = tgt->attention(tgt, &q_tgt, &kc_tgt, &vc_tgt, &out_tgt, 0, pos, n_heads, n_kv_heads,
-							   head_dim, n_ctx, flash, scale, n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	float *y_got = xnew(float, (size_t)n);
-	tgt->buffer_read_f32(tgt, &out_tgt, y_got, n);
+	float *y_got = run_kv_attention(tgt, &kvd, k_all, v_all, n_t, q, n, pos, n_heads, n_kv_heads,
+									head_dim, n_ctx, flash, scale, false, &s_tgt);
 
 	char label[128];
 	char detail[256];
@@ -1615,18 +1609,6 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	xfree(q);
 	xfree(y_ref);
 	xfree(y_got);
-	ref->buffer_free(ref, &ki_ref);
-	ref->buffer_free(ref, &vi_ref);
-	ref->buffer_free(ref, &q_ref);
-	ref->buffer_free(ref, &out_ref);
-	ref->buffer_free(ref, &kc_ref);
-	ref->buffer_free(ref, &vc_ref);
-	tgt->buffer_free(tgt, &ki_tgt);
-	tgt->buffer_free(tgt, &vi_tgt);
-	tgt->buffer_free(tgt, &q_tgt);
-	tgt->buffer_free(tgt, &out_tgt);
-	tgt->buffer_free(tgt, &kc_tgt);
-	tgt->buffer_free(tgt, &vc_tgt);
 }
 
 static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n_kv_heads,
@@ -2321,60 +2303,11 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 		fill_random_f32(v_all[t], n_kv, 1.0f);
 	}
 
-	buffer kc_ref  = {0};
-	buffer vc_ref  = {0};
-	buffer ki_ref  = {0};
-	buffer vi_ref  = {0};
-	buffer q_ref   = {0};
-	buffer out_ref = {0};
-	ref->kv_alloc(ref, &kvd, &kc_ref, &vc_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &ki_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &vi_ref);
-	for (int t = 0; t < n_t; t++) {
-		ref->buffer_write_f32(ref, &ki_ref, k_all[t], n_kv);
-		ref->buffer_write_f32(ref, &vi_ref, v_all[t], n_kv);
-		ref->kv_put(ref, &kc_ref, &vc_ref, 0, t, &ki_ref, &vi_ref, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &q_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &out_ref);
-	ref->buffer_write_f32(ref, &q_ref, q, n);
-	ref->attention(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_kv_heads, n_kv_heads,
-				   head_dim, n_ctx, 0, scale, n_kv_heads);
-	if (ref && ref->synchronize)
-		ref->synchronize(ref);
-	float *y_ref = xnew(float, (size_t)n);
-	ref->buffer_read_f32(ref, &out_ref, y_ref, n);
-
-	buffer kc_tgt  = {0};
-	buffer vc_tgt  = {0};
-	buffer ki_tgt  = {0};
-	buffer vi_tgt  = {0};
-	buffer q_tgt   = {0};
-	buffer out_tgt = {0};
-	tgt->kv_alloc(tgt, &kvd, &kc_tgt, &vc_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &ki_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &vi_tgt);
-	for (int t = 0; t < n_t; t++) {
-		tgt->buffer_write_f32(tgt, &ki_tgt, k_all[t], n_kv);
-		tgt->buffer_write_f32(tgt, &vi_tgt, v_all[t], n_kv);
-		tgt->kv_put(tgt, &kc_tgt, &vc_tgt, 0, t, &ki_tgt, &vi_tgt, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &q_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &out_tgt);
-	tgt->buffer_write_f32(tgt, &q_tgt, q, n);
+	float *y_ref = run_kv_attention(ref, &kvd, k_all, v_all, n_t, q, n, pos, n_kv_heads, n_kv_heads,
+									head_dim, n_ctx, 0, scale, false, NULL);
 	status_code s_tgt;
-	{
-		s_tgt = tgt->attention(tgt, &q_tgt, &kc_tgt, &vc_tgt, &out_tgt, 0, pos, n_kv_heads,
-							   n_kv_heads, head_dim, n_ctx, 0, scale, n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	float *y_got = xnew(float, (size_t)n);
-	tgt->buffer_read_f32(tgt, &out_tgt, y_got, n);
+	float *y_got = run_kv_attention(tgt, &kvd, k_all, v_all, n_t, q, n, pos, n_kv_heads, n_kv_heads,
+									head_dim, n_ctx, 0, scale, true, &s_tgt);
 
 	char label[112];
 	char detail[256];
@@ -2397,18 +2330,6 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	xfree(q);
 	xfree(y_ref);
 	xfree(y_got);
-	ref->buffer_free(ref, &ki_ref);
-	ref->buffer_free(ref, &vi_ref);
-	ref->buffer_free(ref, &q_ref);
-	ref->buffer_free(ref, &out_ref);
-	ref->buffer_free(ref, &kc_ref);
-	ref->buffer_free(ref, &vc_ref);
-	tgt->buffer_free(tgt, &ki_tgt);
-	tgt->buffer_free(tgt, &vi_tgt);
-	tgt->buffer_free(tgt, &q_tgt);
-	tgt->buffer_free(tgt, &out_tgt);
-	tgt->buffer_free(tgt, &kc_tgt);
-	tgt->buffer_free(tgt, &vc_tgt);
 }
 
 static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int head_dim,

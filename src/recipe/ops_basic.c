@@ -327,17 +327,13 @@ static status_code rope_ext_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_rope_ext_batched(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rope_ext_batched(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rope_ext_batched(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rope_ext(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rope_ext_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rope_ext_dynamic(ctx));
 }
 
 static status_code qk_norm_rope_unfused(exec_ctx *ctx, const op_layer_geom *lc) {
@@ -473,11 +469,10 @@ status_code op_matmul_plain(exec_ctx *ctx) {
 }
 
 status_code op_copy_k_to_v(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = batch_copy_k_to_v(ctx->m, ctx->bs, ctx->rows.n_rows, ctx->op->in[0],
-										 ctx->op->out, ctx->op->geom.kv_row_stride);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps,
+							batch_copy_k_to_v(ctx->m, ctx->bs, ctx->rows.n_rows, ctx->op->in[0],
+											  ctx->op->out, ctx->op->geom.kv_row_stride));
 }
 
 status_code op_matmul_residual(exec_ctx *ctx) {
@@ -568,17 +563,13 @@ status_code op_matmul_ffn_down(exec_ctx *ctx) {
 }
 
 status_code op_matmul_ffn_down_fused(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = ffn_down_fused(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, ffn_down_fused(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_matmul_ffn_down_composed(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = ffn_down_composed(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, ffn_down_composed(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rope(exec_ctx *ctx) {
@@ -773,25 +764,20 @@ static status_code attention_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_attention_global(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = attention_run(ctx, exec_layer_backend(ctx), 0);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, attention_run(ctx, exec_layer_backend(ctx), 0));
 }
 
 status_code op_attention_swa(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st =
-		attention_run(ctx, exec_layer_backend(ctx), model_layer_is_sliding(ctx->m, ctx->li));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(
+		ctx, ps,
+		attention_run(ctx, exec_layer_backend(ctx), model_layer_is_sliding(ctx->m, ctx->li)));
 }
 
 status_code op_attention(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = attention_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, attention_dynamic(ctx));
 }
 
 status_code op_add(exec_ctx *ctx) {
@@ -858,24 +844,18 @@ static status_code ffn_fused_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_ffn_activate_fused_device(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = ffn_fused_device(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, ffn_fused_device(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_ffn_activate_fused_host(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = ffn_fused_host(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, ffn_fused_host(ctx));
 }
 
 status_code op_ffn_activate_fused(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = ffn_fused_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, ffn_fused_dynamic(ctx));
 }
 
 static status_code softcap_run(exec_ctx *ctx, backend *t) {
@@ -887,17 +867,14 @@ static status_code softcap_run(exec_ctx *ctx, backend *t) {
 }
 
 status_code op_softcap_native(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = softcap_run(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, softcap_run(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_softcap(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = softcap_run(ctx, OP_BACKEND(exec_layer_backend(ctx), softcap));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps,
+							softcap_run(ctx, OP_BACKEND(exec_layer_backend(ctx), softcap)));
 }
 
 status_code op_logits_readback(exec_ctx *ctx) {
@@ -974,17 +951,13 @@ static status_code rmsnorm_per_head_rows(exec_ctx *ctx, backend *t) {
 }
 
 status_code op_rmsnorm_per_head_batch(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_per_head_batched(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_per_head_batched(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rmsnorm_per_head_rows(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_per_head_rows(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_per_head_rows(ctx, exec_layer_backend(ctx)));
 }
 
 static status_code rmsnorm_per_head_dynamic(exec_ctx *ctx) {
@@ -994,10 +967,8 @@ static status_code rmsnorm_per_head_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_rmsnorm_per_head(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_per_head_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_per_head_dynamic(ctx));
 }
 
 static status_code rmsnorm_noweight_ph_batched(exec_ctx *ctx, backend *t) {
@@ -1033,31 +1004,23 @@ static status_code rmsnorm_noweight_rows(exec_ctx *ctx, backend *t) {
 }
 
 status_code op_rmsnorm_noweight_ph_batch(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_noweight_ph_batched(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_noweight_ph_batched(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rmsnorm_noweight_batch(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_noweight_batched(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_noweight_batched(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rmsnorm_noweight_ph_rows(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_noweight_ph_rows(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_noweight_ph_rows(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rmsnorm_noweight_rows(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_noweight_rows(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_noweight_rows(ctx, exec_layer_backend(ctx)));
 }
 
 static status_code rmsnorm_noweight_dynamic(exec_ctx *ctx) {
@@ -1073,10 +1036,8 @@ static status_code rmsnorm_noweight_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_rmsnorm_noweight(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_noweight_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_noweight_dynamic(ctx));
 }
 
 static status_code rmsnorm_add_fused(exec_ctx *ctx, backend *a) {
@@ -1118,17 +1079,13 @@ static status_code rmsnorm_add_composed(exec_ctx *ctx, backend *a) {
 }
 
 status_code op_rmsnorm_add_fused(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_add_fused(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_add_fused(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_rmsnorm_add_composed(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_add_composed(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_add_composed(ctx, exec_layer_backend(ctx)));
 }
 
 static status_code rmsnorm_add_dynamic(exec_ctx *ctx) {
@@ -1141,10 +1098,8 @@ static status_code rmsnorm_add_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_rmsnorm_add(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = rmsnorm_add_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, rmsnorm_add_dynamic(ctx));
 }
 
 int exec_rmsnorm_add_norm(exec_ctx *ctx, const recipe_op *add, const recipe_op *norm) {
@@ -1382,24 +1337,18 @@ static status_code matmul_multi_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_matmul_multi_fused(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = matmul_multi_run(ctx, exec_layer_backend(ctx), 1);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, matmul_multi_run(ctx, exec_layer_backend(ctx), 1));
 }
 
 status_code op_matmul_multi_split(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = matmul_multi_run(ctx, exec_layer_backend(ctx), 0);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, matmul_multi_run(ctx, exec_layer_backend(ctx), 0));
 }
 
 status_code matmul_multi_batch_body(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = matmul_multi_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, matmul_multi_dynamic(ctx));
 }
 
 static status_code batch_copy_k_to_v(model *m, batch_scratch *bs, int n_tokens, uint8_t k_slot,

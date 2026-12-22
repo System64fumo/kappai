@@ -9,10 +9,14 @@
 
 static int kvcache_layer_kv_heads(const model *m, int layer);
 
+static inline bool kvcache_backend_is_primary_or_host(const model *m, const backend *be) {
+	return be == m->backend || backend_has_cap((backend *)be, BCAP_IS_HOST);
+}
+
 static inline int kvcache_kv_heads_stride(const kvcache *c, const model *m, int layer,
 										  const backend *be) {
 	if (be && (m->arch_info->has_variable_layer_dims || m->arch_info->is_hybrid_recurrent) &&
-		(backend_has_cap((backend *)be, BCAP_IS_HOST) || be == m->backend))
+		kvcache_backend_is_primary_or_host(m, be))
 		return kvcache_layer_kv_heads(m, layer);
 	return c->n_kv_heads_max;
 }
@@ -308,7 +312,7 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 	int *layer_head_dim	  = NULL;
 	int *layer_n_kv_heads = NULL;
 	if ((m->arch_info->has_variable_layer_dims || is_hybrid) &&
-		(backend_has_cap(kv_backend, BCAP_IS_HOST) || kv_backend == m->backend)) {
+		kvcache_backend_is_primary_or_host(m, kv_backend)) {
 		layer_head_dim	 = xnew0(int, m->n_layers);
 		layer_n_kv_heads = xnew0(int, m->n_layers);
 		for (int i = 0; i < m->n_layers; i++) {
@@ -531,7 +535,7 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 
 	bool per_layer_dims =
 		(m->arch_info->has_variable_layer_dims || m->arch_info->is_hybrid_recurrent) &&
-		(backend_has_cap(be, BCAP_IS_HOST) || be == m->backend);
+		kvcache_backend_is_primary_or_host(m, be);
 	int *slot_list		= xnew0(int, (size_t)n_slots);
 	int *layer_head_dim = per_layer_dims ? xnew0(int, (size_t)n_slots) : NULL;
 	int *layer_n_kv		= per_layer_dims ? xnew0(int, (size_t)n_slots) : NULL;

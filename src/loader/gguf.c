@@ -876,6 +876,14 @@ void gguf_ctx_build_index(gguf_ctx *ctx) {
 				 ctx->kv_keys, "metadata key");
 }
 
+static void flatten_mla_b_dims(gguf_tensor *t) {
+	if (t->n_dims != 3 || (!strstr(t->name, "attn_k_b") && !strstr(t->name, "attn_v_b")))
+		return;
+	t->dims[0] *= t->dims[1];
+	t->dims[1] = t->dims[2];
+	t->n_dims  = 2;
+}
+
 status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *map_ptr,
 					   int header_only) {
 	gguf_reader r = {(const uint8_t *)data, (const uint8_t *)data + fsize};
@@ -954,6 +962,7 @@ status_code gguf_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, void *ma
 			goto bad_kv_ts;
 		if (gguf_reader_u64(&r, &ts[i].offset))
 			goto bad_kv_ts;
+		flatten_mla_b_dims(&ts[i]);
 		if (gguf_tensor_byte_size(&ts[i], &ts[i].byte_size) != 0)
 			ts[i].byte_size = 0;
 	}

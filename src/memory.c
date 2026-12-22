@@ -30,6 +30,31 @@ struct mem_store {
 	mem_store_summary summary;
 };
 
+const char *format_size(size_t bytes, char *buf, size_t cap) {
+	if (bytes < 1024) {
+		snprintf(buf, cap, "%zu B", bytes);
+		return buf;
+	}
+	double		value;
+	const char *unit;
+	if (bytes < 1024u * 1024u) {
+		value = (double)bytes / 1024.0;
+		unit  = "KB";
+	} else if (bytes < 1024u * 1024u * 1024u) {
+		value = (double)bytes / (1024.0 * 1024.0);
+		unit  = "MB";
+	} else {
+		value = (double)bytes / (1024.0 * 1024.0 * 1024.0);
+		unit  = "GB";
+	}
+	snprintf(buf, cap,
+			 value < 10.0	 ? "%.2f %s"
+			 : value < 100.0 ? "%.1f %s"
+							 : "%.0f %s",
+			 value, unit);
+	return buf;
+}
+
 static bool shares_host_memory(const backend *b) {
 	return backend_has_cap(b, BCAP_IS_HOST) || backend_has_cap(b, BCAP_UNIFIED_MEMORY);
 }
@@ -374,31 +399,6 @@ size_t model_kv_cache_bytes_quant(const model *m, int n_ctx, kv_quant_type kv_qu
 	for (int i = 0; i < n_kv_layers; i++)
 		kv_cache += model_kv_slot_bytes(m, n_ctx, kv_quant, compacted, i);
 	return kv_cache;
-}
-
-static const char *format_size(size_t bytes, char *buf, size_t cap) {
-	if (bytes < 1024) {
-		snprintf(buf, cap, "%zu B", bytes);
-		return buf;
-	}
-	double		value;
-	const char *unit;
-	if (bytes < 1024u * 1024u) {
-		value = (double)bytes / 1024.0;
-		unit  = "KB";
-	} else if (bytes < 1024u * 1024u * 1024u) {
-		value = (double)bytes / (1024.0 * 1024.0);
-		unit  = "MB";
-	} else {
-		value = (double)bytes / (1024.0 * 1024.0 * 1024.0);
-		unit  = "GB";
-	}
-	snprintf(buf, cap,
-			 value < 10.0	 ? "%.2f %s"
-			 : value < 100.0 ? "%.1f %s"
-							 : "%.0f %s",
-			 value, unit);
-	return buf;
 }
 
 static int moe_layer_count(const model *m) {

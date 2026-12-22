@@ -2449,109 +2449,7 @@ static status_code cpu_arch_init(backend *self, int device_index) {
 	return OK;
 }
 
-void cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx) {
-	UNUSED(tid);
-	cpu_mla_krot_job *j = ctx;
-	for (int t = begin; t < end; t++)
-		cpu_mla_krot_one(j, t);
-}
-
-static void cpu_mla_precompute_k_pe_rot(cpu_priv *p, const float *layer_c, float *k_pe_rot_all,
-										const float *rope_cos_base, const float *rope_sin_base,
-										int total_dim, int kv_lora, int qk_rope, int half_rope,
-										int n_pos, int layer) {
-	cpu_mla_krot_job job = {.layer_c	   = layer_c,
-							.k_pe_rot_all  = k_pe_rot_all,
-							.rope_cos_base = rope_cos_base,
-							.rope_sin_base = rope_sin_base,
-							.total_dim	   = total_dim,
-							.kv_lora	   = kv_lora,
-							.qk_rope	   = qk_rope,
-							.half_rope	   = half_rope};
-
-	int cached_n_pos = p->mla_krot.n_pos_cached;
-	int can_incr =
-		(cached_n_pos == n_pos - 1) && (p->mla_krot.layer_cached == layer) &&
-		(p->mla_krot.layer_c_cached == layer_c) && (p->mla_krot.total_dim_cached == total_dim) &&
-		(p->mla_krot.kv_lora_cached == kv_lora) && (p->mla_krot.qk_rope_cached == qk_rope) &&
-		(p->mla_krot.half_rope_cached == half_rope);
-	if (can_incr && n_pos >= 1) {
-		cpu_mla_krot_one(&job, n_pos - 1);
-		p->mla_krot.n_pos_cached = n_pos;
-		return;
-	}
-
-	if (p->pool && n_pos >= MLA_KROT_PARALLEL_MIN_POS) {
-		tpool_parallel_for(p->pool, n_pos, 1, cpu_mla_krot_chunk, &job);
-	} else {
-		cpu_mla_krot_chunk(0, n_pos, 0, &job);
-	}
-	p->mla_krot.layer_c_cached	 = layer_c;
-	p->mla_krot.layer_cached	 = layer;
-	p->mla_krot.total_dim_cached = total_dim;
-	p->mla_krot.kv_lora_cached	 = kv_lora;
-	p->mla_krot.qk_rope_cached	 = qk_rope;
-	p->mla_krot.half_rope_cached = half_rope;
-	p->mla_krot.n_pos_cached	 = n_pos;
-}
-
-status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_cache,
-							  const buffer *k_b_w, const buffer *v_b_w, buffer *out, int layer,
-							  int pos, int n_heads, int qk_head, int qk_rope, int qk_nope,
-							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
-							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
-							  float scale) {
-	UNUSED(k_b_type);
-	UNUSED(v_b_type);
-	cpu_priv	*p			  = self->priv;
-	int			 total_dim	  = kv_lora + qk_rope;
-	const float *qf			  = cpu_cf32(q);
-	float		*outf		  = cpu_f32(out);
-	const float *cache		  = cpu_cf32(kv_cache);
-	const float *k_b		  = cpu_cf32(k_b_w);
-	const float *v_b		  = cpu_cf32(v_b_w);
-	size_t		 layer_stride = (size_t)total_dim * (size_t)n_ctx;
-	const float *layer_c	  = cache + ((size_t)layer * layer_stride);
-
-	int n_pos	  = pos + 1;
-	int half_rope = qk_rope / 2;
-
-	size_t krot_need = (size_t)n_pos * qk_rope * sizeof(float);
-	grow_buf_ensure(&p->mla_krot.buf, krot_need, 1);
-	float *k_pe_rot_all = p->mla_krot.buf.p;
-	cpu_mla_precompute_k_pe_rot(p, layer_c, k_pe_rot_all, rope_cos_base, rope_sin_base, total_dim,
-								kv_lora, qk_rope, half_rope, n_pos, layer);
-
-	for (int i = 0; i < n_heads * v_head; i++)
-		outf[i] = 0.0f;
-
-	cpu_mla_job job = {.qf			  = qf,
-					   .outf		  = outf,
-					   .layer_c		  = layer_c,
-					   .k_b			  = k_b,
-					   .v_b			  = v_b,
-					   .k_pe_rot_all  = k_pe_rot_all,
-					   .rope_cos_base = rope_cos_base,
-					   .rope_sin_base = rope_sin_base,
-					   .qk_head		  = qk_head,
-					   .qk_rope		  = qk_rope,
-					   .qk_nope		  = qk_nope,
-					   .v_head		  = v_head,
-					   .kv_lora		  = kv_lora,
-					   .n_pos		  = n_pos,
-					   .half_rope	  = half_rope,
-					   .pos			  = pos,
-					   .scale		  = scale};
-
-	if (p->pool && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= ATTN_POOL_MIN_WORK) {
-		tpool_parallel_for(p->pool, n_heads, 1, cpu_attention_mla_head, &job);
-	} else {
-		cpu_attention_mla_head(0, n_heads, 0, &job);
-	}
-
-	return OK;
-}
+#include "backend/cpu/mla_attention.h"
 
 CPU_BACKEND_REGISTER("cpu", cpu_arch_ctor, 10, NULL, cpu_arch_init)
 
@@ -3307,20 +3205,15 @@ void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_sl
 		out_h[d0] = acc * sinv;
 	}
 }
+#include "backend/cpu/attention_decode.h"
+
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
 							  float scale) {
 	int pairs		 = head_dim / 2;
-	int split_groups = pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
-	int chunk		 = (256 + n_heads - 1) / n_heads;
-	if (chunk > 64)
-		chunk = 64;
-	int n_splits = (n_pos + 16 - 1) / 16;
-	if (n_splits > chunk)
-		n_splits = chunk;
-	if (n_splits < 1)
-		n_splits = 1;
-	int chunk_r = (n_pos + n_splits - 1) / n_splits;
+	int split_groups = attn_dec_split_groups(pairs);
+	int n_splits	 = attn_dec_n_splits(n_pos, n_heads);
+	int chunk_r		 = (n_pos + n_splits - 1) / n_splits;
 
 	attn_dec_scratch *ws   = &attn_dec_ws;
 	float			 *o_s  = ws->o_s;
@@ -3457,59 +3350,12 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			}
 		}
 
-		for (int p = 0; p < pairs; p++) {
-			float o0 = o_g[p * 2];
-			float o1 = o_g[p * 2 + 1];
-			for (int g = 1; g < split_groups; g++) {
-				o0 += o_g[((size_t)g * pairs + p) * 2];
-				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-			}
-			o_s[((size_t)split * pairs + p) * 2]	 = o0;
-			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
-		}
-		m_s[split]	 = m_run;
-		float lsplit = l_g[0];
-		for (int g = 1; g < split_groups; g++)
-			lsplit += l_g[(size_t)g * pairs];
-		l_s[split] = lsplit;
+		attn_dec_collapse_groups(o_g, l_g, pairs, split_groups, o_s + (size_t)split * pairs * 2,
+								 l_s + split);
+		m_s[split] = m_run;
 	}
 
-	if (n_splits == 1) {
-		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			out_h[2 * p]	 = o_s[p * 2] * inv;
-			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
-		}
-	} else {
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? m_s[i] : -INFINITY;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] = fmaxf(red[i], red[i + r]);
-		float m_max = red[0];
-		float w[64];
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
-					   ? num_expf(m_s[i] - m_max)
-					   : 0.0f;
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] += red[i + r];
-		float l		= red[0];
-		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			float o0 = 0.0f;
-			float o1 = 0.0f;
-			for (int s = 0; s < n_splits; s++) {
-				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
-				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
-			}
-			out_h[2 * p]	 = o0 * inv_l;
-			out_h[2 * p + 1] = o1 * inv_l;
-		}
-	}
+	attn_dec_merge_splits(o_s, l_s, m_s, red, n_splits, pairs, out_h);
 }
 
 static inline __attribute__((always_inline)) void

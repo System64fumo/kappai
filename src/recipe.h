@@ -552,6 +552,8 @@ recipe_op mk_split_qkv(uint8_t in, int dim);
 recipe_op mk_activate(uint8_t io, int n, int activation);
 recipe_op mk_logits_readback(void);
 void	  recipe_emit_lfm_layer(op_emitter *e, const model *m, int li);
+void	  recipe_emit_lfm_conv(op_emitter *e, const model *m);
+void	  recipe_emit_lfm_attention(op_emitter *e, const model *m, int li);
 
 recipe_op mk_rmsnorm(uint8_t in, uint8_t out, uint8_t widx, float eps, stage stage);
 recipe_op mk_rmsnorm_add(uint8_t in, uint8_t residual, uint8_t out, uint8_t widx, float eps,

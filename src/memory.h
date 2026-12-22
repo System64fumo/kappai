@@ -84,6 +84,8 @@ typedef struct {
 	mem_store_summary store;
 } memory_usage;
 
+const char *format_size(size_t bytes, char *buf, size_t cap);
+
 void report_memory(const model *m, const mem_topology *t, backend *kv_backend, int n_ctx,
 				   kv_quant_type kv_quant, const memory_usage *usage);
 
