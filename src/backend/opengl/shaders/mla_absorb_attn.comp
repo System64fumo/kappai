@@ -26,6 +26,41 @@ const int MAX_PER_THREAD = MAX_LORA / 64;
 shared float s_qa[MAX_LORA];
 shared float s_lat[MAX_LORA];
 shared float s_sc[64];
+shared float s_red;
+
+float lane_tree16(float L[16]) {
+	precise float a0  = L[0] + L[8];
+	precise float a1  = L[1] + L[9];
+	precise float a2  = L[2] + L[10];
+	precise float a3  = L[3] + L[11];
+	precise float a4  = L[4] + L[12];
+	precise float a5  = L[5] + L[13];
+	precise float a6  = L[6] + L[14];
+	precise float a7  = L[7] + L[15];
+	precise float b0  = a0 + a4;
+	precise float b1  = a1 + a5;
+	precise float b2  = a2 + a6;
+	precise float b3  = a3 + a7;
+	precise float s01 = b0 + b1;
+	precise float s23 = b2 + b3;
+	return s01 + s23;
+}
+
+float score_at(int t, int R) {
+	float L[16];
+	for (int l = 0; l < 16; l++)
+		L[l] = 0.0;
+	for (int r0 = 0; r0 < R; r0 += 16) {
+		for (int l = 0; l < 16; l++) {
+			int r = r0 + l;
+			if (r < R)
+				L[l] = num_fma(s_qa[r], cache[t * R + r], L[l]);
+		}
+	}
+	precise float d	 = lane_tree16(L);
+	precise float sc = d * u_scale;
+	return sc;
+}
 
 void main(void) {
 	int tid = int(gl_LocalInvocationID.x);
@@ -37,59 +72,70 @@ void main(void) {
 		s_qa[r] = q_abs[h * R + r];
 	barrier();
 
+	float mx = uintBitsToFloat(0xFF800000u);
+	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
+		int t	  = t0 + tid;
+		s_sc[tid] = t < u_n_pos ? score_at(t, R) : uintBitsToFloat(0xFF800000u);
+		barrier();
+		int tile = min(64, u_n_pos - t0);
+		for (int k = 0; k < tile; k++)
+			mx = max(mx, s_sc[k]);
+		barrier();
+	}
+	float sum = 0.0;
+	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
+		int t	  = t0 + tid;
+		s_sc[tid] = t < u_n_pos ? score_at(t, R) : 0.0;
+		barrier();
+		int tile = min(64, u_n_pos - t0);
+		for (int k = 0; k < tile; k++) {
+			precise float sd = s_sc[k] - mx;
+			float		  e	 = num_exp(sd);
+			sum				 = sum + e;
+		}
+		barrier();
+	}
 	float acc[MAX_PER_THREAD];
 	for (int j = 0; j < MAX_PER_THREAD; j++)
 		acc[j] = 0.0;
-	float m = -1e30;
-	float l = 0.0;
-
 	for (int t0 = 0; t0 < u_n_pos; t0 += 64) {
-		int	  t = t0 + tid;
-		float s = -1e30;
-		if (t < u_n_pos) {
-			float d = 0.0;
-			for (int r = 0; r < R; r++)
-				d += s_qa[r] * cache[t * R + r];
-			s = d * u_scale;
-		}
-		s_sc[tid] = s;
+		int t	  = t0 + tid;
+		s_sc[tid] = t < u_n_pos ? score_at(t, R) : 0.0;
 		barrier();
-
-		int	  tile = min(64, u_n_pos - t0);
-		float tmax = -1e30;
-		for (int k = 0; k < tile; k++)
-			tmax = max(tmax, s_sc[k]);
-		float mnew = max(m, tmax);
-		float corr = num_exp(m - mnew);
-		l *= corr;
-		for (int j = 0; j < nr; j++)
-			acc[j] *= corr;
+		int tile = min(64, u_n_pos - t0);
 		for (int k = 0; k < tile; k++) {
-			float p = num_exp(s_sc[k] - mnew);
-			l += p;
-			int base = (t0 + k) * R;
+			precise float sd   = s_sc[k] - mx;
+			float		  e	   = num_exp(sd);
+			float		  p	   = div_exact(e, sum);
+			int			  base = (t0 + k) * R;
 			for (int j = 0; j < nr; j++) {
 				int r = tid + 64 * j;
 				if (r < R)
-					acc[j] += p * cache[base + r];
+					acc[j] = num_fma(cache[base + r], p, acc[j]);
 			}
 		}
-		m = mnew;
 		barrier();
 	}
 
 	for (int j = 0; j < nr; j++) {
 		int r = tid + 64 * j;
 		if (r < R)
-			s_lat[r] = acc[j] / l;
+			s_lat[r] = acc[j];
 	}
 	barrier();
 
 	for (int d = tid; d < u_v_head; d += 64) {
 		int	  row = (h * u_v_head + d) * R;
-		float s	  = 0.0;
-		for (int r = 0; r < R; r++)
-			s += v_b[row + r] * s_lat[r];
-		ho[h * u_v_head + d] = s;
+		float L[16];
+		for (int l = 0; l < 16; l++)
+			L[l] = 0.0;
+		for (int r0 = 0; r0 < R; r0 += 16) {
+			for (int l = 0; l < 16; l++) {
+				int r = r0 + l;
+				if (r < R)
+					L[l] = num_fma(v_b[row + r], s_lat[r], L[l]);
+			}
+		}
+		ho[h * u_v_head + d] = lane_tree16(L);
 	}
 }

@@ -1,46 +1,38 @@
 #version 310 es
 #extension GL_EXT_gpu_shader5 : enable
-#ifdef F32
 #include "numeric.glsl"
-#endif
 precision highp float;
 precision highp int;
 
 #ifndef MT
 #define MT 1
 #endif
-
-#ifdef F32
-#if MT == 1
-#define KB 2
-#define WG 64
+#ifndef CG
+#define CG 1
+#endif
+#define ROWS 16
+#define LC ((MT + 3) / 4)
+#define LANES 16
+#if CG == 4
+layout(local_size_x = 256) in;
+#elif CG == 2
+layout(local_size_x = 128) in;
 #else
-#define KB 1
-#define WG 32
+layout(local_size_x = 64) in;
 #endif
-#else
-#ifndef WG
-#define WG 32
-#endif
-#endif
-
-layout(local_size_x = WG) in;
 
 #ifdef F32
 layout(std430, binding = 0) readonly buffer WBuf {
-	vec4 w[];
-};
-layout(std430, binding = 1) readonly buffer XBuf {
-	vec4 x[];
+	vec4 w4[];
 };
 #else
 layout(std430, binding = 0) readonly buffer WBuf {
-	uint w[];
-};
-layout(std430, binding = 1) readonly buffer XBuf {
-	float x[];
+	uvec2 w2[];
 };
 #endif
+layout(std430, binding = 1) readonly buffer XBuf {
+	vec4 x4[];
+};
 layout(std430, binding = 2) buffer YBuf {
 	float y[];
 };
@@ -55,123 +47,222 @@ layout(location = 9) uniform int u_m;
 layout(location = 10) uniform int u_x_stride;
 layout(location = 11) uniform int u_wg_base;
 
-#ifdef F32
+float xs(uint e) {
+	return x4[e >> 2u][e & 3u];
+}
+
 #ifdef FUSED_ACT
 layout(std430, binding = 4) readonly buffer UpBuf {
-	vec4 up[];
+	float up[];
 };
 layout(location = 12) uniform int u_act;
 
-float act1(float g) {
-	return u_act == 1 ? gelu_tanh(g) : silu(g);
+float xin(uint i) {
+	float		  g = xs(i);
+	precise float a = u_act == 1 ? gelu_tanh(g) : silu(g);
+	return a * up[i];
 }
 
-vec4 xin(uint i) {
-	vec4 g = x[i];
-	return vec4(act1(g.x), act1(g.y), act1(g.z), act1(g.w)) * up[i];
+vec4 xin4(uint e) {
+	return vec4(xin(e), xin(e + 1u), xin(e + 2u), xin(e + 3u));
 }
 #else
-vec4 xin(uint i) {
-	return x[i];
+float xin(uint i) {
+	return xs(i);
+}
+
+vec4 xin4(uint e) {
+	return x4[e >> 2u];
 }
 #endif
+
+shared float s_hi[CG * ROWS * LANES];
+#ifdef BF16
+shared float s_lo[CG * ROWS * LANES];
 #endif
 
-#define ROWS 4
+vec4 weight4(uint e) {
+#ifdef F32
+	return w4[e >> 2u];
+#else
+	uvec2 v = w2[e >> 2u];
+#ifdef BF16
+	return vec4(uintBitsToFloat(v.x << 16u), uintBitsToFloat(v.x & 0xFFFF0000u),
+				uintBitsToFloat(v.y << 16u), uintBitsToFloat(v.y & 0xFFFF0000u));
+#else
+	vec2 a = unpackHalf2x16(v.x);
+	vec2 b = unpackHalf2x16(v.y);
+	return vec4(a.x, a.y, b.x, b.y);
+#endif
+#endif
+}
 
-#include "matmul_reduce.glsl"
-#include "matmul_store.glsl"
+#ifdef BF16
+float bf16_round(float f) {
+	uint u = floatBitsToUint(f);
+	uint b;
+	if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+		b = (u >> 16u) | 64u;
+	} else {
+		u += 0x7FFFu + ((u >> 16u) & 1u);
+		b = u >> 16u;
+	}
+	return uintBitsToFloat(b << 16u);
+}
 
-#ifndef F32
-#include "matmul_micro.glsl"
+vec4 bf16_round4(vec4 v) {
+	return vec4(bf16_round(v.x), bf16_round(v.y), bf16_round(v.z), bf16_round(v.w));
+}
 #endif
 
 void main(void) {
 	uint wgid  = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	   = uint(max(u_m, 1));
-	uint mt	   = (mb + uint(MT) - 1u) / uint(MT);
-	uint col0  = (wgid % mt) * uint(MT);
-	uint ncols = min(uint(MT), mb - col0);
+	uint tcols = uint(MT * CG);
+	uint mt	   = (mb + tcols - 1u) / tcols;
+	uint col0  = (wgid % mt) * tcols;
 	uint row0  = (wgid / mt) * uint(ROWS);
 	uint tid   = gl_LocalInvocationID.x;
+	uint r	   = (tid >> 2u) & 15u;
+	uint q	   = tid & 3u;
+	uint cg	   = tid >> 6u;
 	uint last  = uint(max(u_n - 1, 0));
+	uint wrow  = min(row0 + r, last) * uint(u_k);
+	uint kk	   = uint(u_k);
+	uint cbase = col0 + cg * uint(MT);
 
+	bool lane4 = false;
 #ifdef F32
-	uint k4 = uint(u_k >> 2);
-
-	uint wrow[ROWS];
-	uint xrow[MT];
-	vec4 acc[ROWS * MT];
-	for (int r = 0; r < ROWS; r++)
-		wrow[r] = min(row0 + uint(r), last) * k4;
-	for (int c = 0; c < MT; c++)
-		xrow[c] = min(col0 + uint(c), mb - 1u) * k4;
-	for (int i = 0; i < ROWS * MT; i++)
-		acc[i] = vec4(0.0);
-
-	for (uint k0 = tid; k0 < k4; k0 += uint(WG * KB)) {
-		vec4 xv[KB * MT];
-		vec4 wv[KB * ROWS];
-		for (int b = 0; b < KB; b++) {
-			uint k	 = k0 + uint(b * WG);
-			bool act = k < k4;
-			for (int c = 0; c < MT; c++)
-				xv[b * MT + c] = act ? xin(xrow[c] + k) : vec4(0.0);
-			for (int r = 0; r < ROWS; r++)
-				wv[b * ROWS + r] = act ? w[wrow[r] + k] : vec4(0.0);
-		}
-		for (int b = 0; b < KB; b++)
-			for (int r = 0; r < ROWS; r++)
-				for (int c = 0; c < MT; c++)
-					acc[r * MT + c] += wv[b * ROWS + r] * xv[b * MT + c];
-	}
-	float facc[ROWS * MT];
-	for (int i = 0; i < ROWS * MT; i++)
-		facc[i] = acc[i].x + acc[i].y + acc[i].z + acc[i].w;
-	matmul_store(facc, row0, col0, ncols);
-#else
-	uint  rows[ROWS];
-	uint  xrow[MT];
-	float acc[ROWS * MT];
-	for (int r = 0; r < ROWS; r++)
-		rows[r] = min(row0 + uint(r), last) * uint(u_k);
-	for (int c = 0; c < MT; c++)
-		xrow[c] = min(col0 + uint(c), mb - 1u) * uint(u_k);
-	for (int i = 0; i < ROWS * MT; i++)
-		acc[i] = 0.0;
-
-	if ((u_k & 1) == 0) {
-		for (uint kp = tid; kp < uint(u_k >> 1); kp += uint(WG)) {
-			vec2 xv[MT];
-			for (int c = 0; c < MT; c++)
-				xv[c] = vec2(x[xrow[c] + 2u * kp], x[xrow[c] + 2u * kp + 1u]);
-			for (int r = 0; r < ROWS; r++) {
-				uint wd = w[(rows[r] >> 1u) + kp];
-#ifdef BF16
-				vec2 hv = vec2(uintBitsToFloat(wd << 16u), uintBitsToFloat(wd & 0xFFFF0000u));
-#else
-				vec2 hv = unpackHalf2x16(wd);
+	lane4 = u_m >= 2 && (u_k & 3) == 0;
 #endif
-				for (int c = 0; c < MT; c++)
-					acc[r * MT + c] += hv.x * xv[c].x + hv.y * xv[c].y;
+
+	float acc_hi[MT * 4];
+	float acc_lo[MT];
+	for (int i = 0; i < MT * 4; i++)
+		acc_hi[i] = 0.0;
+	for (int c = 0; c < MT; c++)
+		acc_lo[c] = 0.0;
+
+	float l4[LC * 4];
+	for (int i = 0; i < LC * 4; i++)
+		l4[i] = 0.0;
+	if (lane4) {
+		for (uint d = 0u; d < kk; d += 4u) {
+			vec4 wv = weight4(wrow + d);
+			for (int jj = 0; jj < LC; jj++) {
+				uint xr = min(cbase + uint(jj * 4) + q, mb - 1u) * kk;
+				vec4 xv = xin4(xr + d);
+				for (int i = 0; i < 4; i++)
+					l4[jj * 4 + i] = num_fma(wv[i], xv[i], l4[jj * 4 + i]);
 			}
 		}
 	} else {
-		for (int ki = int(tid); ki < u_k; ki += WG) {
-			for (int r = 0; r < ROWS; r++) {
-				uint e	= rows[r] + uint(ki);
-				uint wd = w[e >> 1u];
-				uint h	= (e & 1u) == 0u ? (wd & 0xFFFFu) : (wd >> 16u);
+		for (uint d0 = 4u * q; d0 < kk; d0 += 32u) {
+			vec4 wa	   = weight4(wrow + d0);
+			uint d1	   = d0 + 16u;
+			bool has_b = d1 < kk;
+			vec4 wb	   = has_b ? weight4(wrow + d1) : vec4(0.0);
+			for (int j = 0; j < MT; j++) {
+				uint xr = min(cbase + uint(j), mb - 1u) * kk;
+				vec4 xa = xin4(xr + d0);
 #ifdef BF16
-				float wf = uintBitsToFloat(h << 16u);
+				xa = bf16_round4(xa);
+				for (int i = 0; i < 4; i++) {
+					precise float p = xa[i] * wa[i];
+					dd_add(acc_hi[j * 4], acc_lo[j], p, 0.0);
+				}
+				if (has_b) {
+					vec4 xb = bf16_round4(xin4(xr + d1));
+					for (int i = 0; i < 4; i++) {
+						precise float p = xb[i] * wb[i];
+						dd_add(acc_hi[j * 4], acc_lo[j], p, 0.0);
+					}
+				}
 #else
-				float wf = h2f(h);
+				for (int i = 0; i < 4; i++)
+					acc_hi[j * 4 + i] = num_fma(wa[i], xa[i], acc_hi[j * 4 + i]);
+				if (has_b) {
+					vec4 xb = xin4(xr + d1);
+					for (int i = 0; i < 4; i++)
+						acc_hi[j * 4 + i] = num_fma(wb[i], xb[i], acc_hi[j * 4 + i]);
+				}
 #endif
-				for (int c = 0; c < MT; c++)
-					acc[r * MT + c] += wf * x[xrow[c] + uint(ki)];
 			}
 		}
 	}
-	matmul_store(acc, row0, col0, ncols);
+
+	uint nl = 16u;
+#ifdef F32
+	if (lane4)
+		nl = 4u;
 #endif
+	uint rtid = tid & 63u;
+	for (int j = 0; j < MT; j++) {
+		uint sbase = (cg * uint(ROWS) + r) * uint(LANES);
+#ifdef BF16
+		for (int i = 0; i < 4; i++) {
+			s_hi[sbase + 4u * q + uint(i)] = i == 0 ? acc_hi[j * 4] : 0.0;
+			s_lo[sbase + 4u * q + uint(i)] = i == 0 ? acc_lo[j] : 0.0;
+		}
+#else
+		if (lane4) {
+			if (int(q) == (j & 3))
+				for (int i = 0; i < 4; i++)
+					s_hi[sbase + uint(i)] = l4[(j >> 2) * 4 + i];
+		} else {
+			for (int i = 0; i < 4; i++)
+				s_hi[sbase + 4u * q + uint(i)] = acc_hi[j * 4 + i];
+		}
+#endif
+		barrier();
+		if (tid < uint(CG * ROWS)) {
+			uint cg2  = tid >> 4u;
+			uint rr	  = tid & 15u;
+			uint row  = row0 + rr;
+			uint col  = col0 + cg2 * uint(MT) + uint(j);
+			uint base = (cg2 * uint(ROWS) + rr) * uint(LANES);
+			if (int(row) < u_n && col < mb) {
+				float v;
+#ifdef BF16
+				float hi = s_hi[base];
+				float lo = s_lo[base];
+				for (uint i = 1u; i < uint(LANES); i++)
+					dd_add(hi, lo, s_hi[base + i], s_lo[base + i]);
+				v = hi;
+#else
+				precise float L0, L1, L2, L3;
+				if (nl == 4u) {
+					L0 = s_hi[base];
+					L1 = s_hi[base + 1u];
+					L2 = s_hi[base + 2u];
+					L3 = s_hi[base + 3u];
+				} else {
+					precise float a0 = s_hi[base + 0u] + s_hi[base + 8u];
+					precise float a1 = s_hi[base + 1u] + s_hi[base + 9u];
+					precise float a2 = s_hi[base + 2u] + s_hi[base + 10u];
+					precise float a3 = s_hi[base + 3u] + s_hi[base + 11u];
+					precise float a4 = s_hi[base + 4u] + s_hi[base + 12u];
+					precise float a5 = s_hi[base + 5u] + s_hi[base + 13u];
+					precise float a6 = s_hi[base + 6u] + s_hi[base + 14u];
+					precise float a7 = s_hi[base + 7u] + s_hi[base + 15u];
+					L0				 = a0 + a4;
+					L1				 = a1 + a5;
+					L2				 = a2 + a6;
+					L3				 = a3 + a7;
+				}
+				precise float s01 = L0 + L1;
+				precise float s23 = L2 + L3;
+				v				  = s01 + s23;
+#endif
+				uint yi = col * uint(u_n) + row;
+				if (u_add_residual == 1)
+					y[yi] = v + res[row];
+				else if (u_add_residual == 2)
+					y[yi] += v;
+				else
+					y[yi] = v;
+			}
+		}
+		barrier();
+	}
 }

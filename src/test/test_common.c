@@ -47,6 +47,28 @@ const char *color_bold(void) {
 	return g_use_color ? "\033[1m" : "";
 }
 
+const char *color_gray(void) {
+	return g_use_color ? "\033[90m" : "";
+}
+
+const char *color_white(void) {
+	return g_use_color ? "\033[97m" : "";
+}
+
+const char *color_efficiency(double eff) {
+	if (!g_use_color)
+		return "";
+	if (eff < 15.0)
+		return "\033[90m";
+	if (eff < 25.0)
+		return "\033[31m";
+	if (eff < 80.0)
+		return "\033[38;5;208m";
+	if (eff < 105.0)
+		return "\033[32m";
+	return "\033[94m";
+}
+
 const char *op_family_name(op_family f) {
 	static const char *names[] = {
 		[OPFAM_MATMUL]			 = "matmul",
@@ -181,7 +203,7 @@ void compute_debug(const float *y_ref, const float *y_got, int n) {
 	float g_mean = g_valid ? (float)(g_sum / n) : 0.0f;
 
 	int	   n_valid_diff = 0;
-	float *diffs		= xmalloc((size_t)n * sizeof(float));
+	float *diffs		= xnew(float, (size_t)n);
 	for (int i = 0; i < n; i++) {
 		if (!isfinite(y_ref[i]) || !isfinite(y_got[i]))
 			continue;
@@ -541,6 +563,35 @@ verdict classify_output(const char *tol_kind, const float *y_ref, const float *y
 	return V_FAIL;
 }
 
+verdict classify_batch_numeric(const float *a, const float *b, int n, char *detail,
+							   size_t detail_sz) {
+	int nf = count_nonfinite(b, n);
+	if (nf > 0) {
+		char where[192];
+		describe_nonfinite(b, n, 0, where, sizeof(where));
+		snprintf(detail, detail_sz, "%d/%d non-finite values;%s", nf, n, where);
+		return V_FAIL;
+	}
+	if (max_abs_val(b, n) < NULL_MAGNITUDE && max_abs_val(a, n) > REF_MAGNITUDE_MIN) {
+		snprintf(detail, detail_sz, "output is all-zeros/null");
+		return V_FAIL;
+	}
+	int	  at	= -1;
+	float diff	= max_abs_diff_at(a, b, n, &at);
+	float ratio = max_combined_ratio_at(a, b, n, ATOL_BATCH, RTOL_BATCH, &at);
+	if (ratio <= 1.0f) {
+		snprintf(
+			detail, detail_sz,
+			"batch-independent within tolerance max_abs=%.3e@%d ref=%+.6f got=%+.6f tol_ratio=%.3f",
+			diff, at, at >= 0 ? a[at] : 0.0f, at >= 0 ? b[at] : 0.0f, ratio);
+		return V_PASS;
+	}
+	snprintf(detail, detail_sz,
+			 "differs beyond batch tolerance max_abs=%.3e@%d ref=%+.6f got=%+.6f tol_ratio=%.3f",
+			 diff, at, at >= 0 ? a[at] : 0.0f, at >= 0 ? b[at] : 0.0f, ratio);
+	return V_FAIL;
+}
+
 static uint64_t g_seed;
 uint32_t		next_u32(void) {
 	g_seed ^= g_seed << 13;
@@ -826,6 +877,15 @@ void test_parity_compare(op_family fam, const char *label, const float *y_ref, c
 	record_result(fam, label, v, detail);
 }
 
+void test_batch_consistency_compare(op_family fam, const char *label, const float *a,
+									const float *b, int n) {
+	char	detail[256];
+	verdict v = classify_batch_numeric(a, b, n, detail, sizeof(detail));
+	if (v != V_PASS && v != V_SKIP)
+		compute_debug(a, b, n);
+	record_result(fam, label, v, detail);
+}
+
 void test_parity_compare_status(op_family fam, const char *label, const float *y_ref,
 								const float *y_got, int n, status_code s_tgt) {
 	char detail[256];
@@ -838,7 +898,7 @@ void test_parity_compare_status(op_family fam, const char *label, const float *y
 		record_result(fam, label, v, detail);
 		return;
 	}
-	test_parity_compare(fam, label, y_ref, y_got, n, "loose");
+	test_parity_compare(fam, label, y_ref, y_got, n, "exact");
 }
 
 void print_summary_table(void) {
@@ -851,8 +911,8 @@ void print_summary_table(void) {
 		total_skip += g_stats[i].cnt[V_SKIP];
 	}
 
-	printf("\n  %-20s  %4s %4s %4s  %6s\n", "op", "pass", "fail", "skip", "rate");
-	printf("  %-20s  %4s %4s %4s  %6s\n", "----", "----", "----", "----", "----");
+	printf("\n  %-20s  %4s %4s %4s  %5s \n", "op", "pass", "fail", "skip", "rate");
+	printf("  %-20s  %4s %4s %4s  %5s \n", "----", "----", "----", "----", "----");
 	for (int i = 0; i < OPFAM_COUNT; i++) {
 		if (g_stats[i].calls == 0)
 			continue;
@@ -961,9 +1021,13 @@ void usage(const char *prog) {
 		"  --all              run against every available device except cpu_scalar0\n"
 		"  --n-prefill N      override prefill token count (archs mode, e2e bench)\n"
 		"  --n-decode  N      override decode token count (archs mode, e2e bench)\n"
+		"  --perf-out-dir DIR write per-quant/M hardware-counter reports (matmul bench)\n"
 		"  --arch NAME        restrict --archs to one architecture (repeatable)\n"
 		"  --quant TYPE       restrict --archs to one quant (repeatable; default: all)\n"
 		"                     choose from: %s\n"
+		"  --no-flash         disable flash attention in --archs mode\n"
+		"  --trace            print first diverging op trace in --archs mode\n"
+		"  --verbose          print per-layer and per-step details in --archs mode\n"
 		"  -h, --help         this message\n"
 		"\n"
 		"Available devices: ",

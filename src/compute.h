@@ -109,6 +109,9 @@ typedef struct compute_scratch {
 	float  *logits_view;
 	profile prof;
 
+	uint64_t monitor_session;
+	uint64_t monitor_request;
+
 	layer_progress_cb			layer_cb;
 	void					   *layer_cb_ud;
 	const _Atomic sig_atomic_t *interrupt;

@@ -150,15 +150,7 @@ typedef struct {
 #define CPU_DISPATCH_JOIN(a, b) CPU_DISPATCH_JOIN2(a, b)
 #define CPU_DISPATCH_SYMBOL(name) CPU_DISPATCH_JOIN(name, CPU_VARIANT_SUFFIX)
 
-#define CPU_EXTERN_VOID(name, params, args) extern void CPU_DISPATCH_SYMBOL(name) params;
-#define CPU_EXTERN_FLOAT(name, params, args) extern float CPU_DISPATCH_SYMBOL(name) params;
-#define CPU_IMPL_ENTRY(name, params, args) .name = CPU_DISPATCH_SYMBOL(name),
-#define CPU_DECLARE_VARIANT()                                                                      \
-	CPU_QUANT_VOID_FUNCS(CPU_EXTERN_VOID)                                                          \
-	CPU_QUANT_FLOAT_FUNCS(CPU_EXTERN_FLOAT)
-#define CPU_DEFINE_VARIANT(name)                                                                   \
-	static const cpu_quants_impl name = {CPU_QUANT_VOID_FUNCS(CPU_IMPL_ENTRY)                      \
-											 CPU_QUANT_FLOAT_FUNCS(CPU_IMPL_ENTRY)};
+#include "backend/cpu/dispatch_macros.h"
 
 #define CPU_VARIANT_SUFFIX __base
 CPU_DECLARE_VARIANT()
@@ -180,12 +172,6 @@ CPU_DECLARE_VARIANT()
 CPU_DEFINE_VARIANT(impl_i8mm)
 #undef CPU_VARIANT_SUFFIX
 
-#undef CPU_EXTERN_VOID
-#undef CPU_EXTERN_FLOAT
-#undef CPU_IMPL_ENTRY
-#undef CPU_DECLARE_VARIANT
-#undef CPU_DEFINE_VARIANT
-
 extern const cpu_matmul_packing cpu_q8_x4_packing__dotprod;
 
 static const cpu_quants_impl *g_impl;
@@ -204,52 +190,11 @@ static const cpu_quants_impl *impl_for(cpu_variant variant) {
 	}
 }
 
-static bool variant_parse(const char *text, cpu_variant *out) {
-	for (int v = 0; v < CPU_VARIANT_COUNT; v++) {
-		if (strcmp(text, cpu_variant_name((cpu_variant)v)) == 0) {
-			*out = (cpu_variant)v;
-			return true;
-		}
-	}
-	return false;
-}
-
-static cpu_variant select_variant(void) {
-	const char *requested = getenv("KAPPAI_CPU_VARIANT");
-	if (requested && *requested && strcmp(requested, "auto") != 0) {
-		cpu_variant variant;
-		if (!variant_parse(requested, &variant)) {
-			WARN("cpu: unknown KAPPAI_CPU_VARIANT '%s'; using automatic selection", requested);
-		} else if (!cpu_variant_available(variant)) {
-			WARN("cpu: KAPPAI_CPU_VARIANT '%s' is not supported by this CPU; using automatic "
-				 "selection",
-				 requested);
-		} else {
-			INFO("cpu: using forced quant variant '%s'", requested);
-			return variant;
-		}
-	}
-	return cpu_variant_select();
-}
-
-static void __attribute__((constructor)) cpu_quants_dispatch_init(void) {
-	g_variant = select_variant();
-	g_impl	  = impl_for(g_variant);
-}
+#include "backend/cpu/variant_select.h"
 
 const cpu_matmul_packing *cpu_q8_x4_packing_get(void) {
 	return g_variant == CPU_VARIANT_DOTPROD ? &cpu_q8_x4_packing__dotprod : NULL;
 }
 
-#define CPU_WRAP_VOID(name, params, args)                                                          \
-	void name params {                                                                             \
-		g_impl->name args;                                                                         \
-	}
-#define CPU_WRAP_FLOAT(name, params, args)                                                         \
-	float name params {                                                                            \
-		return g_impl->name args;                                                                  \
-	}
 CPU_QUANT_VOID_FUNCS(CPU_WRAP_VOID)
 CPU_QUANT_FLOAT_FUNCS(CPU_WRAP_FLOAT)
-#undef CPU_WRAP_VOID
-#undef CPU_WRAP_FLOAT

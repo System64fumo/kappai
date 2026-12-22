@@ -83,7 +83,39 @@ layout(push_constant) uniform Params {
 params;
 #endif
 
+#if !defined(ADD_RESIDUAL) && !defined(QUANT_OUT)
+#define EXACT_SUM
+#endif
+
 shared float partial[256];
+#ifdef EXACT_SUM
+shared float partial_lo[256];
+
+float rms_scale(uint x_off, int n) {
+	uint  tid = gl_LocalInvocationID.x;
+	float hi  = 0.0;
+	float lo  = 0.0;
+	for (int i = int(tid); i < n; i += 256) {
+		float		  v = x[x_off + uint(i)];
+		precise float p = v * v;
+		dd_add_f(hi, lo, p);
+	}
+	partial[tid]	= hi;
+	partial_lo[tid] = lo;
+	barrier();
+	for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+		if (tid < stride) {
+			float h = partial[tid];
+			float l = partial_lo[tid];
+			dd_add_dd(h, l, partial[tid + stride], partial_lo[tid + stride]);
+			partial[tid]	= h;
+			partial_lo[tid] = l;
+		}
+		barrier();
+	}
+	return num_rms_scale_dd(partial[0], partial_lo[0], n, params.eps);
+}
+#else
 
 float block_sum(float sum) {
 	uint tid = gl_LocalInvocationID.x;
@@ -114,6 +146,16 @@ float block_sum(float sum) {
 #endif
 }
 
+float rms_scale(uint x_off, int n) {
+	float sum = 0.0;
+	for (int i = int(gl_LocalInvocationID.x); i < n; i += 256) {
+		float v = x[x_off + uint(i)];
+		sum		= fma(v, v, sum);
+	}
+	return num_rms_scale(block_sum(sum), n, params.eps);
+}
+#endif
+
 void main() {
 	uint tid = gl_LocalInvocationID.x;
 
@@ -140,33 +182,24 @@ void main() {
 	uint y_off = row * uint(params.n);
 #endif
 
-	float sum = 0.0;
-	for (int i = int(tid); i < n; i += 256) {
-		float v = x[x_off + uint(i)];
-		sum		= fma(v, v, sum);
-	}
-
-	sum = block_sum(sum);
-
-	float scale = num_rms_scale(sum, n, params.eps);
+	float scale = rms_scale(x_off, n);
 
 #ifdef NORM2
 	float sum2 = 0.0;
 #endif
 	for (int i = int(tid); i < n; i += 256) {
-		float xv = x[x_off + uint(i)];
-		float result;
+		float		  xv = x[x_off + uint(i)];
+		precise float result;
+		precise float xs = kfma(xv, scale, 0.0);
 #ifdef HAS_WEIGHT
-		result = xv * scale * w[i];
+		precise float nw = kfma(xs, w[i], 0.0);
+		result			 = nw;
 #else
-		result = xv * scale;
+		result = xs;
 #endif
 #ifdef ADD_RESIDUAL
-#ifdef HAS_WEIGHT
-		result = fma(xv * scale, w[i], residual[x_off + uint(i)]) * params.os;
-#else
-		result = (xv * scale + residual[x_off + uint(i)]) * params.os;
-#endif
+		precise float shifted = residual[x_off + uint(i)] + result;
+		result				  = shifted * params.os;
 #endif
 		y[y_off + uint(i)] = result;
 #ifdef QUANT_OUT
@@ -181,7 +214,8 @@ void main() {
 	sum2		 = block_sum(sum2);
 	float scale2 = num_rms_scale(sum2, n, params.eps);
 	for (int i = int(tid); i < n; i += 256) {
-		float r2			= s_y[i] * scale2 * w2[i];
+		precise float r2a	= kfma(s_y[i], scale2, 0.0);
+		precise float r2	= kfma(r2a, w2[i], 0.0);
 		y2[y_off + uint(i)] = r2;
 		s_y[i]				= r2;
 	}
@@ -201,7 +235,7 @@ void main() {
 		for (uint wd = 0u; wd < 8u; wd++) {
 			uint packed = 0u;
 			for (uint j = 0u; j < 4u; j++) {
-				int q = clamp(round_away(s_y[b * 32u + wd * 4u + j] * inv), -127, 127);
+				int q = clamp(round_even(s_y[b * 32u + wd * 4u + j] * inv), -127, 127);
 				sum += q;
 				packed |= (uint(q) & 0xFFu) << (8u * j);
 			}

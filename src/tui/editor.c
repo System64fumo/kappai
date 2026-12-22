@@ -2,12 +2,14 @@
 
 #include "arch.h"
 #include "backend/backend.h"
+#include "chat_template.h"
 #include "common.h"
 #include "dialog.h"
 #include "diffusion/diffusion.h"
 #include "hcs.h"
 #include "loader/loader.h"
 #include "log.h"
+#include "memory.h"
 #include "model.h"
 #include "model_picker.h"
 #include "mtp.h"
@@ -29,39 +31,40 @@
 #define EDITOR_MULTI_MAX 32
 
 typedef struct {
-	saved_config sc;
-	char		 orig_name[SC_NAME_MAX];
-	int			 tab;
-	int			 row;
-	int			 scroll;
-	bool		 dirty;
-	bool		 saved;
-	char		 probe_path[SC_PATH_MAX];
-	bool		 probed;
-	bool		 probe_ok;
-	bool		 probe_diffusion;
-	bool		 probe_tts;
-	bool		 probe_mtp;
-	bool		 probe_ngram;
-	int			 n_layers;
-	int			 n_experts;
-	int			 n_kv_layers;
-	int			 n_kv_heads;
-	int			 head_dim;
-	int			 max_ctx;
-	size_t		 dense_bytes;
-	size_t		 expert_bytes;
-	size_t		 mtp_bytes;
-	int			 pool_of[HCS_MAX_DEVICES];
-	bool		 pool_is_host[HCS_MAX_DEVICES];
-	int			 pool_n[HCS_MAX_DEVICES];
-	int			 pool_devices[HCS_MAX_DEVICES][HCS_MAX_DEVICES];
-	int			 n_pools;
-	char		 device_ident[HCS_MAX_DEVICES][64];
-	char		 device_ident_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
-	bool		 ident_got[HCS_MAX_DEVICES];
-	char		 status[160];
-	int			 status_kind;
+	saved_config	  sc;
+	char			  orig_name[SC_NAME_MAX];
+	int				  tab;
+	int				  row;
+	int				  scroll;
+	bool			  dirty;
+	bool			  saved;
+	char			  probe_path[SC_PATH_MAX];
+	bool			  probed;
+	bool			  probe_ok;
+	bool			  probe_diffusion;
+	bool			  probe_tts;
+	bool			  probe_mtp;
+	bool			  probe_ngram;
+	reasoning_choices reasoning;
+	int				  n_layers;
+	int				  n_experts;
+	int				  n_kv_layers;
+	int				  n_kv_heads;
+	int				  head_dim;
+	int				  max_ctx;
+	size_t			  dense_bytes;
+	size_t			  expert_bytes;
+	size_t			  mtp_bytes;
+	int				  pool_of[HCS_MAX_DEVICES];
+	bool			  pool_is_host[HCS_MAX_DEVICES];
+	int				  pool_n[HCS_MAX_DEVICES];
+	int				  pool_devices[HCS_MAX_DEVICES][HCS_MAX_DEVICES];
+	int				  n_pools;
+	char			  device_ident[HCS_MAX_DEVICES][64];
+	char			  device_ident_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
+	bool			  ident_got[HCS_MAX_DEVICES];
+	char			  status[160];
+	int				  status_kind;
 } editor_state;
 
 typedef enum {
@@ -233,10 +236,12 @@ static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
 		if (strcmp(f->key, "ngram_cache_mb") == 0)
 			return !st->sc.hcs.enabled && st->probe_ok && st->probe_ngram && !st->probe_diffusion &&
 				   !st->probe_tts;
+		if (strcmp(f->key, "reasoning") == 0 && st->reasoning.n == 0)
+			return false;
 		return !st->probe_diffusion && !st->probe_tts;
 	}
 	if (strcmp(name, "main") == 0) {
-		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitor") == 0)
+		if (strcmp(f->key, "model") == 0 || strcmp(f->key, "monitoring") == 0)
 			return true;
 		if (strcmp(f->key, "vocoder") == 0)
 			return st->probe_tts;
@@ -733,24 +738,25 @@ static int editor_rows(const editor_state *st, int tab) {
 }
 
 typedef struct {
-	bool   valid;
-	bool   probe_ok;
-	bool   diffusion;
-	bool   tts;
-	bool   mtp;
-	bool   ngram;
-	int	   n_layers;
-	int	   n_experts;
-	int	   n_kv_layers;
-	int	   n_kv_heads;
-	int	   head_dim;
-	int	   max_ctx;
-	size_t dense_bytes;
-	size_t expert_bytes;
-	size_t mtp_bytes;
-	char   path[SC_PATH_MAX];
-	off_t  size;
-	time_t mtime;
+	bool			  valid;
+	bool			  probe_ok;
+	bool			  diffusion;
+	bool			  tts;
+	bool			  mtp;
+	bool			  ngram;
+	reasoning_choices reasoning;
+	int				  n_layers;
+	int				  n_experts;
+	int				  n_kv_layers;
+	int				  n_kv_heads;
+	int				  head_dim;
+	int				  max_ctx;
+	size_t			  dense_bytes;
+	size_t			  expert_bytes;
+	size_t			  mtp_bytes;
+	char			  path[SC_PATH_MAX];
+	off_t			  size;
+	time_t			  mtime;
 } editor_probe_cache;
 
 static editor_probe_cache g_probe_cache;
@@ -830,6 +836,20 @@ static void editor_mtp_state_sync(editor_state *st) {
 		st->dirty = true;
 }
 
+static int editor_reasoning_index(const editor_state *st) {
+	for (int i = 0; i < st->reasoning.n; i++)
+		if (strcmp(st->reasoning.names[i], st->sc.reasoning) == 0)
+			return i;
+	return -1;
+}
+
+static void editor_reasoning_sync(editor_state *st) {
+	if (st->reasoning.n == 0 || editor_reasoning_index(st) >= 0)
+		return;
+	snprintf(st->sc.reasoning, sizeof(st->sc.reasoning), "default");
+	st->dirty = true;
+}
+
 static void editor_probe_metadata(editor_state *st, const char *model) {
 	gguf_ctx g;
 	log_mute_push();
@@ -845,7 +865,11 @@ static void editor_probe_metadata(editor_state *st, const char *model) {
 	st->n_kv_heads		= 0;
 	st->head_dim		= 0;
 	st->max_ctx			= 0;
+	st->reasoning.n		= 0;
 	if (s == OK) {
+		const char *chat_template = NULL;
+		if (gguf_get_str(&g, "tokenizer.chat_template", &chat_template) == OK && chat_template)
+			st->reasoning = chat_template_reasoning_choices(chat_template);
 		st->probe_ok =
 			model_probe_shape_gguf(&g, &st->n_layers, &st->n_experts, &st->n_kv_layers) == OK;
 		st->probe_diffusion = diffusion_probe_gguf(&g);
@@ -905,6 +929,7 @@ static void editor_refresh_probe(editor_state *st) {
 		st->probe_tts		= g_probe_cache.tts;
 		st->probe_mtp		= g_probe_cache.mtp;
 		st->probe_ngram		= g_probe_cache.ngram;
+		st->reasoning		= g_probe_cache.reasoning;
 		st->n_layers		= g_probe_cache.n_layers;
 		st->n_experts		= g_probe_cache.n_experts;
 		st->n_kv_layers		= g_probe_cache.n_kv_layers;
@@ -923,6 +948,7 @@ static void editor_refresh_probe(editor_state *st) {
 												 .tts		   = st->probe_tts,
 												 .mtp		   = st->probe_mtp,
 												 .ngram		   = st->probe_ngram,
+												 .reasoning	   = st->reasoning,
 												 .n_layers	   = st->n_layers,
 												 .n_experts	   = st->n_experts,
 												 .n_kv_layers  = st->n_kv_layers,
@@ -937,6 +963,7 @@ static void editor_refresh_probe(editor_state *st) {
 			snprintf(g_probe_cache.path, sizeof(g_probe_cache.path), "%s", model);
 		}
 	}
+	editor_reasoning_sync(st);
 	editor_pools_build(st);
 	if (!editor_model_is_dense(st))
 		return;
@@ -1138,31 +1165,6 @@ static void editor_draw_hcs_compact(const editor_state *st) {
 		editor_draw_hcs_compact_line(st, 3, HCS_FIELD_EXPERTS, st->n_experts);
 }
 
-static const char *editor_format_size(size_t bytes, char *buf, size_t cap) {
-	if (bytes < 1024) {
-		snprintf(buf, cap, "%zu B", bytes);
-		return buf;
-	}
-	double		value;
-	const char *unit;
-	if (bytes < 1024u * 1024u) {
-		value = (double)bytes / 1024.0;
-		unit  = "KB";
-	} else if (bytes < 1024u * 1024u * 1024u) {
-		value = (double)bytes / (1024.0 * 1024.0);
-		unit  = "MB";
-	} else {
-		value = (double)bytes / (1024.0 * 1024.0 * 1024.0);
-		unit  = "GB";
-	}
-	snprintf(buf, cap,
-			 value < 10.0	 ? "%.2f %s"
-			 : value < 100.0 ? "%.1f %s"
-							 : "%.0f %s",
-			 value, unit);
-	return buf;
-}
-
 static void editor_format_ctx(int value, char *buf, size_t cap) {
 	if (value >= 1024 * 1024)
 		snprintf(buf, cap, "%.1fM", (double)value / (1024.0 * 1024.0));
@@ -1254,13 +1256,12 @@ static void editor_draw_component_panel(const editor_state *st, int px, int pw, 
 	char sz[32];
 	int	 y = 2;
 	ui_putn(y++, px, title, pw, A_BOLD);
-	snprintf(line, sizeof(line), "%s",
-			 base_known ? editor_format_size(avail, sz, sizeof(sz)) : "n/a");
+	snprintf(line, sizeof(line), "%s", base_known ? format_size(avail, sz, sizeof(sz)) : "n/a");
 	editor_draw_hcs_metric(y++, px, pw, "Available", line, over ? line : NULL,
 						   over ? ui_attr(UI_ERR) : 0, NULL, 0);
 	y++;
 	for (int i = 0; i < n_components && y <= last; i++) {
-		snprintf(line, sizeof(line), "%s", editor_format_size(components[i].bytes, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s", format_size(components[i].bytes, sz, sizeof(sz)));
 		editor_draw_hcs_metric(y++, px, pw, components[i].label, line,
 							   components[i].bytes == 0 ? line : NULL,
 							   components[i].bytes == 0 ? ui_attr(UI_ERR) : 0, NULL, 0);
@@ -1378,20 +1379,19 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		snprintf(title, sizeof(title), "Pool %d  %s", p + 1, devices);
 		ui_putn(y++, px, title, pw, A_BOLD);
 
-		snprintf(line, sizeof(line), "%s",
-				 base_known ? editor_format_size(avail, sz, sizeof(sz)) : "n/a");
+		snprintf(line, sizeof(line), "%s", base_known ? format_size(avail, sz, sizeof(sz)) : "n/a");
 		editor_draw_hcs_metric(y++, px, pw, "Available", line, over ? line : NULL,
 							   over ? ui_attr(UI_ERR) : 0, NULL, 0);
 		if (st->sc.mtp && p == mtp_pool) {
 			snprintf(line, sizeof(line), "%s",
-					 mtp_error ? "0 B" : editor_format_size(mtp_size, sz, sizeof(sz)));
+					 mtp_error ? "0 B" : format_size(mtp_size, sz, sizeof(sz)));
 			editor_draw_hcs_metric(y++, px, pw, "MTP Head", line, mtp_error ? line : NULL,
 								   mtp_error ? ui_attr(UI_ERR) : 0, NULL, 0);
 		}
 		y++;
 
 		snprintf(frac, sizeof(frac), "%d/%d", layers, st->n_layers);
-		snprintf(line, sizeof(line), "%s | %s", frac, editor_format_size(dense, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s | %s", frac, format_size(dense, sz, sizeof(sz)));
 		bool layers_bad = layers < st->n_layers || (base_known && dense > base);
 		editor_draw_hcs_metric(y++, px, pw, "Layers", line, frac, layers_bad ? ui_attr(UI_ERR) : 0,
 							   base_known && dense > base ? sz : NULL, ui_attr(UI_ERR));
@@ -1411,7 +1411,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 				exp_fit = (float)avail_exp / (float)expert_cache;
 			snprintf(frac, sizeof(frac), "%d/%d", experts, st->n_experts);
 			snprintf(line, sizeof(line), "%s | %s", frac,
-					 editor_format_size(expert_cache, sz, sizeof(sz)));
+					 format_size(expert_cache, sz, sizeof(sz)));
 			chtype exp_attr = over_exp ? ui_attr(UI_ERR)
 							  : experts < st->n_experts
 								  ? (st->sc.moe_stream ? ui_attr(UI_WARN) : ui_attr(UI_ERR))
@@ -1429,7 +1429,7 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		if (over_kv && kv_pool > 0)
 			kv_fit = (float)avail_kv / (float)kv_pool;
 		snprintf(frac, sizeof(frac), "%s/%s", ctx_s, max_ctx_s);
-		snprintf(line, sizeof(line), "%s | %s", frac, editor_format_size(kv_pool, sz, sizeof(sz)));
+		snprintf(line, sizeof(line), "%s | %s", frac, format_size(kv_pool, sz, sizeof(sz)));
 		bool ctx_bad = max_ctx > 0 && ctx > max_ctx;
 		editor_draw_hcs_metric(y++, px, pw, "KV Cache", line, frac, ctx_bad ? ui_attr(UI_ERR) : 0,
 							   over_kv ? sz : NULL, ui_attr(UI_ERR));
@@ -1526,6 +1526,18 @@ static void editor_edit_select(editor_state *st, const field_desc *f) {
 	st->status[0] = '\0';
 }
 
+static void editor_edit_reasoning(editor_state *st, const field_desc *f) {
+	const char *choices[CHAT_CHOICES_MAX];
+	for (int i = 0; i < st->reasoning.n; i++)
+		choices[i] = st->reasoning.names[i];
+	int idx = ui_select(f->label, choices, st->reasoning.n, MAX(editor_reasoning_index(st), 0));
+	st->status[0] = '\0';
+	if (idx < 0 || strcmp(st->sc.reasoning, choices[idx]) == 0)
+		return;
+	snprintf(st->sc.reasoning, sizeof(st->sc.reasoning), "%s", choices[idx]);
+	st->dirty = true;
+}
+
 static void editor_edit_device(editor_state *st, const char *title, char *cur, size_t cap) {
 	char		specs[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX];
 	char		labels[EDITOR_DEV_MAX][BACKEND_DEVICE_NAME_MAX + 80];
@@ -1601,7 +1613,10 @@ static int editor_read_value(const field_desc *f, const char *initial, char *buf
 static void editor_edit_field(editor_state *st, const field_desc *f) {
 	switch (f->uik) {
 	case UIK_SELECT:
-		editor_edit_select(st, f);
+		if (f->type == FLD_STR)
+			editor_edit_reasoning(st, f);
+		else
+			editor_edit_select(st, f);
 		return;
 	case UIK_MULTI:
 		editor_edit_multi(st, f);
@@ -1702,7 +1717,7 @@ static void editor_edit_count(editor_state *st, const char *title, int device, s
 static void editor_edit_pins(editor_state *st, hcs_device *d);
 
 static int editor_validate_priority(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	int parsed;
 	if (!value[0] || hcs_parse_priority(value, &parsed) == 0)
 		return 0;

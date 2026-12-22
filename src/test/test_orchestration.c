@@ -263,7 +263,7 @@ static void ref_load(ref_eng *r, const char *path, int n_ctx) {
 	if (model_load_backend_ex_repack(&r->m, path, r->be, 0, NULL) != OK)
 		abort();
 	r->vocab  = r->m.vocab_size;
-	r->logits = xmalloc((size_t)r->vocab * sizeof(float));
+	r->logits = xnew(float, (size_t)r->vocab);
 	if (kvcache_init(&r->kv, &r->m, n_ctx, KV_QUANT_F16) != OK)
 		abort();
 	compute_scratch_init(&r->s);
@@ -320,7 +320,7 @@ static void t_chunked_vs_unchunked(void) {
 		context_free(&c);
 		return;
 	}
-	int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+	int32_t *ids = xnew(int32_t, (strlen(render) + 16));
 	int n = tokenizer_encode_with_specials(&c.tok, render, 0, ids, (int)strlen(render) + 8, NULL);
 
 	int ck	  = orch_chunk_size(&c);
@@ -328,7 +328,7 @@ static void t_chunked_vs_unchunked(void) {
 	xfree(render);
 
 	prefill_result pf	   = context_prefill_tokens(&c, ids, n, "prefill", true);
-	float		  *lg_orch = xmalloc((size_t)c.m.vocab_size * sizeof(float));
+	float		  *lg_orch = xnew(float, (size_t)c.m.vocab_size);
 	memcpy(lg_orch, compute_logits_host_view(&c.scratch), (size_t)c.m.vocab_size * sizeof(float));
 
 	ref_eng r;
@@ -441,7 +441,7 @@ static void t_batch_boundary_lengths(void) {
 			int32_t *ids = NULL;
 			int		 n	 = 0;
 			if (ok) {
-				ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+				ids = xnew(int32_t, (strlen(render) + 16));
 				n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
 				prefill_result pf = context_prefill_tokens(&t, ids, n, "prefill", true);
@@ -494,7 +494,7 @@ static void t_batch_boundary_lengths(void) {
 				all_ok = 0;
 				continue;
 			}
-			int32_t *ids = xmalloc((strlen(render) + 16) * sizeof(int32_t));
+			int32_t *ids = xnew(int32_t, (strlen(render) + 16));
 			int n = tokenizer_encode_with_specials(&t.tok, render, 0, ids, (int)strlen(render) + 8,
 												   NULL);
 			xfree(render);
@@ -601,7 +601,7 @@ static void t_prefix_reuse_accounting(void) {
 				  (na == (int)c.kv.n_pos + 1 && full[strlen(full) - 1] == '\n'))) {
 				cont_ok = 0;
 			} else {
-				float *lg	  = xmalloc((size_t)r.vocab * sizeof(float));
+				float *lg	  = xnew(float, (size_t)r.vocab);
 				int	   cached = (int)c.kv.n_pos;
 				for (int i = 0; i < cached; i++) {
 					status_code st = compute_forward(&r.m, &r.kv, &r.s, all[i], i, 0,
@@ -674,6 +674,66 @@ static void t_prefix_reuse_accounting(void) {
 
 	record_result(OPFAM_ORCHESTRATION, "prefix_reuse_prefill_equals_lcp_delta", final_verdict,
 				  detail);
+	context_free(&c);
+}
+
+typedef struct {
+	prefill_report reports[64];
+	int			   n;
+} progress_capture;
+
+static void progress_capture_cb(void *ud, const prefill_report *report) {
+	progress_capture *pc = (progress_capture *)ud;
+	if (pc->n < (int)(sizeof(pc->reports) / sizeof(pc->reports[0])))
+		pc->reports[pc->n++] = *report;
+}
+
+static bool progress_reports_consistent(const progress_capture *pc, int total, int cache) {
+	if (pc->n < 2 || pc->reports[0].processed != cache)
+		return false;
+	for (int i = 0; i < pc->n; i++) {
+		const prefill_report *r = &pc->reports[i];
+		if (r->total != total || r->cache != cache)
+			return false;
+		if (i > 0 && r->processed < pc->reports[i - 1].processed)
+			return false;
+	}
+	return pc->reports[pc->n - 1].processed == total;
+}
+
+static void t_prefill_progress_reporting(void) {
+	context c;
+	if (!ctx_init_for(&c, 1200)) {
+		record_result(OPFAM_ORCHESTRATION, "progress.setup", V_FAIL, "context_init failed");
+		return;
+	}
+	sampler_params sp;
+	greedy_params(&sp);
+	char prompt[400];
+	make_prompt(prompt, 399);
+	progress_capture pc = {0};
+	c.prefill_cb		= progress_capture_cb;
+	c.prefill_ud		= &pc;
+
+	context_chat_turn(&c, "user", prompt, true, 4, &sp, NULL, NULL, "");
+	int total1 = c.last_prompt_tokens;
+	int first_ok =
+		total1 > 0 && c.last_prompt_cached == 0 && progress_reports_consistent(&pc, total1, 0);
+
+	memset(&pc, 0, sizeof(pc));
+	context_chat_turn(&c, "user", "and then some more words to continue", true, 4, &sp, NULL, NULL,
+					  "");
+	int total2 = c.last_prompt_tokens;
+	int cache2 = c.last_prompt_cached;
+	int second_ok =
+		total2 > total1 && cache2 > 0 && progress_reports_consistent(&pc, total2, cache2);
+
+	char detail[256];
+	snprintf(detail, sizeof(detail),
+			 "turn1 total=%d cache=0 ok=%d; turn2 total=%d cache=%d reports=%d ok=%d", total1,
+			 first_ok, total2, cache2, pc.n, second_ok);
+	record_result(OPFAM_ORCHESTRATION, "prefill_progress_reports_prompt_and_cache",
+				  first_ok && second_ok ? V_PASS : V_FAIL, detail);
 	context_free(&c);
 }
 
@@ -766,7 +826,7 @@ static void t_interrupt_mid_decode_continues(void) {
 	}
 
 	int32_t ids2[512];
-	(void)ids2;
+	UNUSED(ids2);
 	int32_t full2  = -1;
 	int32_t delta2 = orch_expected_delta_full(&c, "user", "next question", 1, &full2);
 	memset(&cap, 0, sizeof(cap));
@@ -1139,7 +1199,7 @@ static void t_shared_memory_roundtrip(void) {
 			 summary.covered == 2 && mem_store_role_of(store, host) == MEM_ROLE_SHARED &&
 			 mem_store_role_of(store, dev) == MEM_ROLE_SHARED;
 
-		float *x = xmalloc((size_t)k * sizeof(float));
+		float *x = xnew(float, (size_t)k);
 		for (int i = 0; i < k; i++)
 			x[i] = (float)((i * 13) % 29 - 14) * 0.01f;
 		buffer_alloc_f32(host, k, &x_host);
@@ -1149,8 +1209,8 @@ static void t_shared_memory_roundtrip(void) {
 		host->buffer_write_f32(host, &x_host, x, k);
 		dev->buffer_write_f32(dev, &x_dev, x, k);
 
-		float *yh = xmalloc((size_t)n * sizeof(float));
-		float *yd = xmalloc((size_t)n * sizeof(float));
+		float *yh = xnew(float, (size_t)n);
+		float *yd = xnew(float, (size_t)n);
 		ok = ok && host->matmul(host, &w_host, GGML_TYPE_F32, &x_host, &y_host, n, k) == OK &&
 			 dev->matmul(dev, &w_dev, GGML_TYPE_F32, &x_dev, &y_dev, n, k) == OK &&
 			 host->buffer_read_f32(host, &y_host, yh, n) == OK &&
@@ -1232,12 +1292,72 @@ static void t_shared_store_cpu_prefill(void) {
 	context_free(&two);
 }
 
+typedef struct {
+	context *c;
+	int32_t	 ids[16];
+	int		 n;
+} host_step_capture;
+
+static status_code host_logits_step(void *ud, int32_t token, int pos, float *logits_out) {
+	UNUSED(token);
+	host_step_capture *cap = ud;
+	context			  *c   = cap->c;
+	float			  *dst = logits_out ? logits_out : c->scratch.logits_host;
+	memset(dst, 0, (size_t)c->m.vocab_size * sizeof(float));
+	dst[40 + (pos % 20)] = 50.0f;
+	return OK;
+}
+
+static void host_step_token(int32_t id, const char *piece, int pn, void *ud) {
+	UNUSED(piece);
+	UNUSED(pn);
+	host_step_capture *cap = ud;
+	if (cap->n < (int)ARRAY_LEN(cap->ids))
+		cap->ids[cap->n++] = id;
+}
+
+static void t_decode_step_host_logits(void) {
+	char	detail[256];
+	context c;
+	if (!ctx_init_for(&c, 300)) {
+		record_result(OPFAM_ORCHESTRATION, "decode_step_host_logits", V_FAIL,
+					  "context_init failed");
+		return;
+	}
+	int32_t	  ids[4] = {10, 11, 12, 13};
+	const int n		 = 4;
+	const int want	 = 4;
+
+	host_step_capture cap;
+	memset(&cap, 0, sizeof(cap));
+	cap.c			 = &c;
+	c.logits_on_host = true;
+	c.decode_step	 = host_logits_step;
+	c.decode_step_ud = &cap;
+
+	sampler_params sp;
+	greedy_params(&sp);
+	int rc = context_completion_ids(&c, ids, n, want, &sp, host_step_token, &cap);
+
+	int ok = rc == want && cap.n == want;
+	for (int i = 1; i < cap.n && i < want; i++)
+		if (cap.ids[i] != 40 + ((n + i - 1) % 20))
+			ok = 0;
+	snprintf(detail, sizeof(detail),
+			 "rc=%d generated=%d ids=[%d,%d,%d,%d] expected_tail=[%d,%d,%d]", rc, cap.n, cap.ids[0],
+			 cap.ids[1], cap.ids[2], cap.ids[3], 40 + ((n + 0) % 20), 40 + ((n + 1) % 20),
+			 40 + ((n + 2) % 20));
+	record_result(OPFAM_ORCHESTRATION, "decode_step_host_logits", ok ? V_PASS : V_FAIL, detail);
+	context_free(&c);
+}
+
 void run_orchestration_tests(void) {
 	synth_suite_common_init();
 	t_full_turn_greedy_matches_reference();
 	t_chunked_vs_unchunked();
 	t_batch_boundary_lengths();
 	t_prefix_reuse_accounting();
+	t_prefill_progress_reporting();
 	t_interrupt_prefill_poisons();
 	t_interrupt_mid_decode_continues();
 	t_context_full_unit();
@@ -1247,4 +1367,5 @@ void run_orchestration_tests(void) {
 	t_mmap_off_two_turn_matches_mmap_on();
 	t_shared_memory_roundtrip();
 	t_shared_store_cpu_prefill();
+	t_decode_step_host_logits();
 }

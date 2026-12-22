@@ -1,6 +1,8 @@
 #ifndef TUI_SETTINGS_H
 #define TUI_SETTINGS_H
 
+#include "monitor/address.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -10,6 +12,7 @@
 
 typedef struct {
 	char models_dir[TUI_PATH_MAX];
+	char monitor_address[MONITOR_ADDRESS_MAX];
 	bool default_server;
 	bool confirm_delete;
 	bool setup_done;

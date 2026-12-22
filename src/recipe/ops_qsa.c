@@ -103,8 +103,8 @@ status_code op_qsa_attention(exec_ctx *ctx) {
 	if (!wq || !wk || !wnq || !wnk)
 		return ERR_INVALID_ARG;
 
-	float *idx_q = xmalloc((size_t)n * nheads * idxdim * sizeof(float));
-	float *idx_k = xmalloc((size_t)n * idxdim * sizeof(float));
+	float *idx_q = xnew(float, (size_t)n * nheads * idxdim);
+	float *idx_k = xnew(float, (size_t)n *idxdim);
 	if (!idx_q || !idx_k) {
 		xfree(idx_q);
 		xfree(idx_k);

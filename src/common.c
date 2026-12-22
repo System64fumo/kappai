@@ -150,7 +150,7 @@ static bool mem_is_small(void *p) {
 		return false;
 	return malloc_usable_size(p) < MEM_TRACK_MIN_BYTES;
 #else
-	(void)p;
+	UNUSED(p);
 	return false;
 #endif
 }
@@ -304,6 +304,12 @@ size_t mem_account_bytes(mem_alloc_class cls) {
 	if (cls < MEM_ALLOC_OTHER || cls > MEM_ALLOC_KV)
 		return 0;
 	return atomic_load_explicit(&g_mem_class_bytes[cls].bytes, memory_order_relaxed);
+}
+
+void *xmalloc_array(size_t n, size_t elem) {
+	if (elem && n > SIZE_MAX / elem)
+		oom_abort(SIZE_MAX);
+	return xmalloc(n * elem);
 }
 
 void *xmalloc(size_t n) {
@@ -473,7 +479,7 @@ void file_advise(int fd, off_t offset, off_t length, file_advice advice) {
 	}
 	posix_fadvise(fd, offset, length, native_advice);
 #else
-	(void)advice;
+	UNUSED(advice);
 #endif
 }
 
@@ -566,32 +572,40 @@ size_t marker_tail_len(const char *s, size_t len, const char *marker) {
 	return 0;
 }
 
-float *float_buf_ensure(float_buf *b, size_t need) {
-	if (need > b->cap) {
-		size_t bytes = need * sizeof(float);
-		size_t align = bytes >= (2u << 20) ? 4096 : 64;
-		float *np	 = xmalloc_aligned(bytes, align);
+void *grow_buf_ensure(grow_buf *b, size_t bytes, size_t align) {
+	if (b->cap >= bytes)
+		return b->p;
+	if (align > 1 && bytes >= (2u << 20))
+		align = align < 4096 ? 4096 : align;
+	void *np;
+	if (align > 1) {
+		np = xmalloc_aligned(bytes, align);
 		if (bytes >= (2u << 20))
 			madvise_hugepage(np, bytes);
-		if (b->p && b->cap > 0)
-			memcpy(np, b->p, b->cap * sizeof(float));
+		if (b->p && b->cap)
+			memcpy(np, b->p, b->cap < bytes ? b->cap : bytes);
 		xfree(b->p);
-		b->p   = np;
-		b->cap = need;
+	} else {
+		np = xrealloc(b->p, bytes);
 	}
+	b->p   = np;
+	b->cap = bytes;
+	return np;
+}
+
+float *float_buf_ensure(float_buf *b, size_t need) {
+	grow_buf g = {.p = b->p, .cap = b->cap * sizeof(float)};
+	grow_buf_ensure(&g, need * sizeof(float), 64);
+	b->p   = g.p;
+	b->cap = g.cap / sizeof(float);
 	return b->p;
 }
 
 float *float_buf_ensure_nocopy(float_buf *b, size_t need, size_t align) {
 	if (need > b->cap) {
-		size_t bytes = need * sizeof(float);
-		if (bytes >= (2u << 20))
-			align = align < 4096 ? 4096 : align;
-		xfree(b->p);
-		b->p = xmalloc_aligned(bytes, align);
-		if (bytes >= (2u << 20))
-			madvise_hugepage(b->p, bytes);
-		b->cap = need;
+		grow_buf g = {.p = b->p};
+		b->p	   = grow_buf_ensure(&g, need * sizeof(float), align);
+		b->cap	   = need;
 	}
 	return b->p;
 }
@@ -761,24 +775,18 @@ double rope_freq_factor(const float *freq_factors, int j) {
 
 void rope_cs_row(float *cos_out, float *sin_out, int stride, int half, double pos,
 				 double theta_scale, const float *freq_factors) {
-	double base_freq = 1.0;
-	for (int j = 0; j < half; j++, base_freq *= theta_scale) {
-		double ff = rope_freq_factor(freq_factors, j);
-		if (ff <= 0.0) {
+	const float theta_step = (float)theta_scale;
+	float		theta	   = (float)pos;
+	for (int j = 0; j < half; j++, theta *= theta_step) {
+		float ff = freq_factors ? freq_factors[j] : 1.0f;
+		if (ff == 0.0f || ff >= 1e10f) {
 			cos_out[(size_t)j * stride] = 1.0f;
 			sin_out[(size_t)j * stride] = 0.0f;
 			continue;
 		}
-		double angle = base_freq * ff * pos;
-#if defined(__GLIBC__)
-		double c, s;
-		sincos(angle, &s, &c);
-#else
-		double c = cos(angle);
-		double s = sin(angle);
-#endif
-		cos_out[(size_t)j * stride] = (float)c;
-		sin_out[(size_t)j * stride] = (float)s;
+		float angle					= theta / ff;
+		cos_out[(size_t)j * stride] = cosf(angle);
+		sin_out[(size_t)j * stride] = sinf(angle);
 	}
 }
 

@@ -46,6 +46,26 @@ static inline float32x4_t vsigmoidq_f32(float32x4_t x) {
 	return vld1q_f32(v);
 }
 
+static inline double rmsnorm_sum_sq_neon(const float *x, int n) {
+	float64x2_t acc0 = vdupq_n_f64(0.0);
+	float64x2_t acc1 = vdupq_n_f64(0.0);
+	int			i	 = 0;
+	for (; i + 8 <= n; i += 8) {
+		float32x4_t v0 = vld1q_f32(x + i);
+		float32x4_t v1 = vld1q_f32(x + i + 4);
+		v0			   = vmulq_f32(v0, v0);
+		v1			   = vmulq_f32(v1, v1);
+		acc0		   = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v0)));
+		acc1		   = vaddq_f64(acc1, vcvt_high_f64_f32(v0));
+		acc0		   = vaddq_f64(acc0, vcvt_f64_f32(vget_low_f32(v1)));
+		acc1		   = vaddq_f64(acc1, vcvt_high_f64_f32(v1));
+	}
+	double sum = vaddvq_f64(vaddq_f64(acc0, acc1));
+	for (; i < n; i++)
+		sum += (double)(x[i] * x[i]);
+	return sum;
+}
+
 static inline float32x4_t vsiluq_f32(float32x4_t x) {
 	float32x4_t e = vexpq_f32(vnegq_f32(x));
 	return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0f), e));

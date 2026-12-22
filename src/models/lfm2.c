@@ -19,7 +19,7 @@ static void lfm_append_ffn(op_emitter *e, const model *m, int li) {
 	}
 }
 
-static void lfm_append_conv_block(op_emitter *e, const model *m, int li) {
+void recipe_emit_lfm_conv(op_emitter *e, const model *m) {
 	int						   dim = m->dim;
 	const model_hybrid_params *p   = &m->hybrid;
 
@@ -32,10 +32,9 @@ static void lfm_append_conv_block(op_emitter *e, const model *m, int li) {
 	OP_EMIT(e, conv);
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB2, RECIPE_SLOT_ATTN_OUT, WIDX_SSM_OUT, dim, p->value_dim,
 						 STAGE_MATMUL));
-	lfm_append_ffn(e, m, li);
 }
 
-static void lfm_append_attention_block(op_emitter *e, const model *m, int li) {
+void recipe_emit_lfm_attention(op_emitter *e, const model *m, int li) {
 	int dim		   = m->dim;
 	int q_out	   = m->n_heads * m->head_dim;
 	int n_kv_heads = model_layer_kv_heads(m, li);
@@ -64,14 +63,14 @@ static void lfm_append_attention_block(op_emitter *e, const model *m, int li) {
 	}
 	OP_EMIT(e, attn);
 	OP_EMIT(e, mk_matmul(RECIPE_SLOT_XB2, RECIPE_SLOT_ATTN_OUT, WIDX_WO, dim, q_out, STAGE_MATMUL));
-	lfm_append_ffn(e, m, li);
 }
 
 void recipe_emit_lfm_layer(op_emitter *e, const model *m, int li) {
 	if (model_layer_is_recurrent(m, li))
-		lfm_append_conv_block(e, m, li);
+		recipe_emit_lfm_conv(e, m);
 	else
-		lfm_append_attention_block(e, m, li);
+		recipe_emit_lfm_attention(e, m, li);
+	lfm_append_ffn(e, m, li);
 }
 
 static model_recipe *build_lfm2_recipe(const model *m) {

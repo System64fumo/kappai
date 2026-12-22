@@ -37,7 +37,7 @@ static const graph_pass OPTIMIZE_PASSES[] = {
 enum { N_PASSES = ARRAY_LEN(OPTIMIZE_PASSES) };
 
 static void graph_compact(cg_graph *g) {
-	int *remap = xmalloc((size_t)g->n_nodes * sizeof(int));
+	int *remap = xnew(int, (size_t)g->n_nodes);
 	int	 kept  = 0;
 	int	 begin[CG_SECTION_COUNT + 1];
 	for (int s = 0; s < CG_SECTION_COUNT; s++) {
@@ -67,7 +67,7 @@ static void graph_compact(cg_graph *g) {
 
 static int graph_remove_dead_nodes(cg_graph *g) {
 	uint8_t *live  = xcalloc((size_t)g->n_nodes, 1);
-	int		*stack = xmalloc((size_t)g->n_nodes * sizeof(int));
+	int		*stack = xnew(int, (size_t)g->n_nodes);
 	int		 top   = 0;
 
 	for (int v = 0; v < g->n_values; v++)
@@ -215,12 +215,17 @@ static int value_is_carry_out(const cg_graph *g, int value) {
 	return 0;
 }
 
+static bool value_single_use_private(const cg_graph *g, int value) {
+	const cg_value *v = &g->values[value];
+	return v->n_uses == 1 && !v->loop_carried && !value_is_carry_out(g, value);
+}
+
 static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesced, int want_writes,
 							 int want_touch) {
 	memset(pi, 0, sizeof(*pi));
 	pi->g = g;
 	if (want_coalesced) {
-		pi->coalesced = xcalloc((size_t)g->n_nodes + 1, sizeof(uint8_t));
+		pi->coalesced = xnew0(uint8_t, (size_t)g->n_nodes + 1);
 		for (int i = 0; i < g->n_nodes; i++) {
 			const cg_node *head = &g->nodes[i];
 			if (head->kind != OP_MATMUL || head->coalesce_run_len <= 1)
@@ -234,7 +239,7 @@ static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesc
 	}
 	if (want_writes) {
 		size_t count	 = ((size_t)g->n_nodes + 1) * RECIPE_SLOT_MAX;
-		pi->write_prefix = xcalloc(count, sizeof(int));
+		pi->write_prefix = xnew0(int, count);
 		for (int i = 0; i < g->n_nodes; i++) {
 			int *cur  = &pi->write_prefix[(size_t)(i + 1) * RECIPE_SLOT_MAX];
 			int *prev = &pi->write_prefix[(size_t)i * RECIPE_SLOT_MAX];
@@ -245,7 +250,7 @@ static void pass_index_build(pass_index *pi, const cg_graph *g, int want_coalesc
 	}
 	if (want_touch) {
 		size_t count   = (size_t)g->n_nodes * RECIPE_SLOT_MAX;
-		pi->prev_touch = xmalloc(count * sizeof(int));
+		pi->prev_touch = xnew(int, count);
 		int last[RECIPE_SLOT_MAX];
 		for (int slot = 0; slot < RECIPE_SLOT_MAX; slot++)
 			last[slot] = -1;
@@ -290,7 +295,7 @@ static int try_fuse_matmul_residual(cg_graph *g, const pass_index *pi, int add_i
 	int		  y		   = add->in[CG_ADD_ADDEND];
 	cg_value *yv	   = &g->values[y];
 	int		  mm_index = yv->producer;
-	if (mm_index == CG_NONE || yv->n_uses != 1 || yv->loop_carried || value_is_carry_out(g, y))
+	if (mm_index == CG_NONE || !value_single_use_private(g, y))
 		return 0;
 	cg_node *mm = &g->nodes[mm_index];
 	if (mm->kind != OP_MATMUL || mm->section != add->section || mm->n_in != 1 || mm->n_out != 1)
@@ -325,7 +330,7 @@ int graph_fuse_matmul_residual(cg_graph *g, const cg_pass_ctx *ctx) {
 }
 
 int graph_refine_matmul_stages(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i < g->n_nodes; i++) {
 		cg_node *n = &g->nodes[i];
@@ -411,7 +416,7 @@ int graph_fuse_output_scale(cg_graph *g, const cg_pass_ctx *ctx) {
 }
 
 int graph_eliminate_redundant(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	pass_index pi;
 	pass_index_build(&pi, g, 0, 1, 0);
 	int changed = 0;
@@ -498,8 +503,7 @@ static int try_fuse_rmsnorm_matmul(cg_graph *g, const pass_index *pi, const cg_p
 		return 0;
 	int		  norm_out = norm->out[0];
 	cg_value *outv	   = &g->values[norm_out];
-	if (outv->n_uses != 1 || outv->loop_carried || outv->view_of != CG_NONE ||
-		value_is_carry_out(g, norm_out))
+	if (!value_single_use_private(g, norm_out) || outv->view_of != CG_NONE)
 		return 0;
 	const int *consumers;
 	if (graph_consumers(g, norm_out, &consumers) != 1)
@@ -532,16 +536,23 @@ static int try_fuse_rmsnorm_matmul(cg_graph *g, const pass_index *pi, const cg_p
 	return 1;
 }
 
+static cg_node *add_followed_by(cg_graph *g, int index, op_kind next_kind) {
+	cg_node *add  = &g->nodes[index];
+	cg_node *next = &g->nodes[index + 1];
+	if (add->kind != OP_ADD || add->fuse_next || add->section != CG_SECTION_LAYER ||
+		add->n_in != 2 || add->n_out != 1 || next->kind != next_kind ||
+		next->section != add->section || next->recipe_index != add->recipe_index + 1 ||
+		next->in[0] != add->out[0])
+		return NULL;
+	return add;
+}
+
 int graph_fuse_add_scale(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i + 1 < g->n_nodes; i++) {
-		cg_node *add   = &g->nodes[i];
-		cg_node *scale = &g->nodes[i + 1];
-		if (add->kind != OP_ADD || add->fuse_next || add->section != CG_SECTION_LAYER ||
-			add->n_in != 2 || add->n_out != 1 || scale->kind != OP_SCALE ||
-			scale->section != add->section || scale->recipe_index != add->recipe_index + 1 ||
-			scale->in[0] != add->out[0])
+		cg_node *add = add_followed_by(g, i, OP_SCALE);
+		if (!add)
 			continue;
 		add->fuse_next = 1;
 		changed++;
@@ -554,13 +565,9 @@ int graph_fuse_add_norm(cg_graph *g, const cg_pass_ctx *ctx) {
 		return 0;
 	int changed = 0;
 	for (int i = 0; i + 1 < g->n_nodes; i++) {
-		cg_node *add  = &g->nodes[i];
-		cg_node *norm = &g->nodes[i + 1];
-		if (add->kind != OP_ADD || add->fuse_next || add->section != CG_SECTION_LAYER ||
-			add->n_in != 2 || add->n_out != 1 || norm->kind != OP_RMSNORM ||
-			norm->section != add->section || norm->recipe_index != add->recipe_index + 1 ||
-			norm->in[0] != add->out[0] || norm->w_idx == RECIPE_NO_WEIGHT ||
-			g->values[add->out[0]].n_uses != 1 || value_is_carry_out(g, add->out[0]))
+		cg_node *add = add_followed_by(g, i, OP_RMSNORM);
+		if (!add || g->nodes[i + 1].w_idx == RECIPE_NO_WEIGHT ||
+			!value_single_use_private(g, add->out[0]))
 			continue;
 		add->fuse_next = 1;
 		changed++;
@@ -593,7 +600,7 @@ static int try_fuse_attn_gate_matmul(cg_graph *g, const pass_index *pi, int gate
 		return 0;
 	int		  gate_out = gate->out[0];
 	cg_value *gv	   = &g->values[gate_out];
-	if (gv->n_uses != 1 || gv->loop_carried || value_is_carry_out(g, gate_out))
+	if (!value_single_use_private(g, gate_out))
 		return 0;
 	int input = gate->in[0];
 	if (g->values[input].n_uses != 1)
@@ -687,7 +694,7 @@ static int try_fuse_ffn_down(cg_graph *g, const pass_index *pi, int act_index, i
 		return 0;
 	int		  act_out = act->out[0];
 	cg_value *av	  = &g->values[act_out];
-	if (av->n_uses != 1 || av->loop_carried || value_is_carry_out(g, act_out))
+	if (!value_single_use_private(g, act_out))
 		return 0;
 	const int *consumers;
 	if (graph_consumers(g, act_out, &consumers) != 1)
@@ -755,7 +762,7 @@ static uint8_t node_in_slot(const cg_graph *g, const cg_node *n, int index) {
 }
 
 int graph_fuse_matmul_residual_norm(cg_graph *g, const cg_pass_ctx *ctx) {
-	(void)ctx;
+	UNUSED(ctx);
 	int changed = 0;
 	for (int i = 0; i + 1 < g->n_nodes; i++) {
 		cg_node *mm	  = &g->nodes[i];

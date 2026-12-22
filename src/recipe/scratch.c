@@ -119,22 +119,22 @@ void batch_scratch_free(batch_scratch *bs) {
 	if (bs->arena.owner)
 		buffer_release(&bs->arena);
 	xfree(bs->arena_host.p);
-	xfree(bs->moe_pack);
+	xfree(bs->moe_pack.p);
 	xfree(bs->copy_tmp.p);
 	xfree(bs->op_scratch.p);
-	xfree(bs->moe_router_ids);
-	xfree(bs->moe_router_w);
-	xfree(bs->moe_union_ids);
-	xfree(bs->moe_union_rows);
-	xfree(bs->moe_union_kidx);
-	xfree(bs->moe_union_offsets);
-	xfree(bs->moe_union_cursor);
-	xfree(bs->moe_union_count);
-	xfree(bs->moe_expert_union_idx);
-	xfree(bs->moe_expert_seen_gen);
-	xfree(bs->moe_union_order);
-	xfree(bs->moe_union_sorted_ids);
-	xfree(bs->moe_order_pairs);
+	xfree(bs->moe_router_ids.p);
+	xfree(bs->moe_router_w.p);
+	xfree(bs->moe_union_ids.p);
+	xfree(bs->moe_union_rows.p);
+	xfree(bs->moe_union_kidx.p);
+	xfree(bs->moe_union_offsets.p);
+	xfree(bs->moe_union_cursor.p);
+	xfree(bs->moe_union_count.p);
+	xfree(bs->moe_expert_union_idx.p);
+	xfree(bs->moe_expert_seen_gen.p);
+	xfree(bs->moe_union_order.p);
+	xfree(bs->moe_union_sorted_ids.p);
+	xfree(bs->moe_order_pairs.p);
 	xfree(bs->moe_expert_out.p);
 	xfree(bs->moe_out.p);
 	xfree(bs->moe_router_logits.p);
@@ -153,8 +153,8 @@ void batch_scratch_free(batch_scratch *bs) {
 	xfree(bs->moe_fused_host.p);
 	xfree(bs->moe_fact_out.p);
 	xfree(bs->moe_zeros.p);
-	xfree(bs->moe_per_token_slots);
-	xfree(bs->moe_union_slots);
+	xfree(bs->moe_per_token_slots.p);
+	xfree(bs->moe_union_slots.p);
 	xfree(bs->ple_buf[0].p);
 	xfree(bs->ple_buf[1].p);
 	buffer_release(&bs->ple_all);
@@ -183,7 +183,7 @@ buffer batch_row_view(const buffer *whole, int row, int row_elems) {
 }
 
 static void embd_fill_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	embd_fill_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		buffer		xrow = batch_row_view(j->xs, row, j->dim);
@@ -274,11 +274,11 @@ batch_scratch *batch_scratch_prepare(model *m, compute_scratch *s, int n_rows) {
 	for (int d = 0; d < s->n_mirrors; d++) {
 		batch_scratch **slot = &s->mirror[d].bs;
 		if (!*slot)
-			*slot = xcalloc(1, sizeof(batch_scratch));
+			*slot = xnew0(batch_scratch, 1);
 		batch_scratch_bind(m, *slot, s->mirror[d].be, n_rows);
 	}
 	if (!s->bs)
-		s->bs = xcalloc(1, sizeof(batch_scratch));
+		s->bs = xnew0(batch_scratch, 1);
 	batch_scratch_bind(m, s->bs, m->backend, n_rows);
 	return s->bs;
 }

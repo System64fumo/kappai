@@ -75,7 +75,7 @@ enum { KDA_W = 9, KDA_P = 6 };
 
 enum {
 	GDN_NKH		  = 2,
-	GDN_SS		  = 8,
+	GDN_SS		  = 16,
 	GDN_NVH		  = 4,
 	GDN_VD		  = 16,
 	GDN_KEY_DIM	  = GDN_NKH * GDN_SS,
@@ -134,7 +134,7 @@ static void test_op_matmul(backend *ref, backend *tgt, op_family fam, const qtyp
 		return;
 	}
 
-	float *x = xmalloc((size_t)k * sizeof(float));
+	float *x = xnew(float, (size_t)k);
 	fill_random_f32(x, k, 1.0f);
 
 	tensor_desc wd = {
@@ -154,7 +154,7 @@ static void test_op_matmul(backend *ref, backend *tgt, op_family fam, const qtyp
 	ref->matmul(ref, &w_ref, qt->type, &x_ref, &y_ref_b, n, k);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, n);
 
 	buffer w_tgt = {0};
@@ -171,12 +171,12 @@ static void test_op_matmul(backend *ref, backend *tgt, op_family fam, const qtyp
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, n);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul N=%d K=%d", qt->name, n, k);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(fam, label, v, detail);
@@ -233,8 +233,8 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 	buffer out_tgt = {0};
 	tgt->buffer_alloc_weight(tgt, &wd, &w_tgt);
 	tgt->buffer_alloc_scratch(tgt, (size_t)dim * sizeof(float), &out_tgt);
-	float *y_ref = xmalloc((size_t)dim * sizeof(float));
-	float *y_got = xmalloc((size_t)dim * sizeof(float));
+	float *y_ref = xnew(float, (size_t)dim);
+	float *y_got = xnew(float, (size_t)dim);
 	if (n_tok > 0 &&
 		tgt->embd_lookup(tgt, &w_tgt, qt->type, tokens[0], dim, &out_tgt) == ERR_UNSUPPORTED) {
 		char label[128];
@@ -261,7 +261,7 @@ static void test_op_embd_lookup(backend *ref, backend *tgt, const qtype_info *qt
 		char label[128];
 		char detail[256];
 		snprintf(label, sizeof(label), "%s embd_lookup dim=%d tok=%d", qt->name, dim, token);
-		verdict v = classify_output("loose", y_ref, y_got, dim, s_tgt, detail, sizeof(detail));
+		verdict v = classify_output("exact", y_ref, y_got, dim, s_tgt, detail, sizeof(detail));
 		if (v != V_PASS && v != V_SKIP)
 			compute_debug(y_ref, y_got, dim);
 		record_result(OPFAM_EMBD_LOOKUP, label, v, detail);
@@ -283,7 +283,7 @@ static void test_op_embd_lookup_f32(backend *ref, backend *tgt) {
 	}
 	int	   dim	 = 64;
 	int	   vocab = 16;
-	float *tab	 = xmalloc((size_t)dim * vocab * sizeof(float));
+	float *tab	 = xnew(float, (size_t)dim *vocab);
 	seed_test_rng(0xF32E);
 	fill_random_f32(tab, dim * vocab, 1.0f);
 	int token = 5;
@@ -302,7 +302,7 @@ static void test_op_embd_lookup_f32(backend *ref, backend *tgt) {
 	ref->embd_lookup(ref, &w_ref, GGML_TYPE_F32, token, dim, &out_ref);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)dim * sizeof(float));
+	float *y_ref = xnew(float, (size_t)dim);
 	ref->buffer_read_f32(ref, &out_ref, y_ref, dim);
 
 	buffer w_tgt   = {0};
@@ -315,7 +315,7 @@ static void test_op_embd_lookup_f32(backend *ref, backend *tgt) {
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)dim * sizeof(float));
+	float *y_got = xnew(float, (size_t)dim);
 	tgt->buffer_read_f32(tgt, &out_tgt, y_got, dim);
 
 	char label[96];
@@ -342,8 +342,8 @@ static void test_op_rmsnorm(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_RMSNORM, label, V_SKIP, "backend has no native rmsnorm");
 		return;
 	}
-	float *x = xmalloc((size_t)n * sizeof(float));
-	float *w = xmalloc((size_t)n * sizeof(float));
+	float *x = xnew(float, (size_t)n);
+	float *w = xnew(float, (size_t)n);
 	seed_test_rng(0x1234ULL + (uint64_t)n);
 	fill_random_f32(x, n, 2.0f);
 	fill_random_f32(w, n, 1.5f);
@@ -361,7 +361,7 @@ static void test_op_rmsnorm(backend *ref, backend *tgt, int n) {
 	ref->rmsnorm(ref, &x_ref, &w_ref, &y_ref_b, n, 1e-5f);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, n);
 
 	buffer x_tgt = {0};
@@ -378,13 +378,13 @@ static void test_op_rmsnorm(backend *ref, backend *tgt, int n) {
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM, label, v, detail);
@@ -411,8 +411,8 @@ static void test_op_rmsnorm_per_head(backend *ref, backend *tgt, int n_heads, in
 		return;
 	}
 	int	   N = n_heads * head_dim;
-	float *x = xmalloc((size_t)N * sizeof(float));
-	float *w = xmalloc((size_t)head_dim * sizeof(float));
+	float *x = xnew(float, (size_t)N);
+	float *w = xnew(float, (size_t)head_dim);
 	seed_test_rng(0x9EADULL + ((uint64_t)n_heads * 91) + ((uint64_t)head_dim * 13));
 	fill_random_f32(x, N, 2.0f);
 	fill_random_f32(w, head_dim, 1.0f);
@@ -430,7 +430,7 @@ static void test_op_rmsnorm_per_head(backend *ref, backend *tgt, int n_heads, in
 	ref->rmsnorm_per_head(ref, &x_ref, &w_ref, &y_ref_b, n_heads, head_dim, 1e-5f);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)N * sizeof(float));
+	float *y_ref = xnew(float, (size_t)N);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, N);
 
 	buffer x_tgt = {0};
@@ -447,13 +447,13 @@ static void test_op_rmsnorm_per_head(backend *ref, backend *tgt, int n_heads, in
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)N * sizeof(float));
+	float *y_got = xnew(float, (size_t)N);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, N);
 
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_per_head h=%d d=%d", n_heads, head_dim);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_RMSNORM_PER_HEAD, label, v, detail);
@@ -478,7 +478,7 @@ static void test_op_rmsnorm_noweight(backend *ref, backend *tgt, int n) {
 					  "backend has no native rmsnorm_noweight");
 		return;
 	}
-	float *x = xmalloc((size_t)n * sizeof(float));
+	float *x = xnew(float, (size_t)n);
 	seed_test_rng(0x50A9ULL + (uint64_t)n);
 	fill_random_f32(x, n, 2.0f);
 
@@ -490,7 +490,7 @@ static void test_op_rmsnorm_noweight(backend *ref, backend *tgt, int n) {
 	ref->rmsnorm_noweight(ref, &x_ref, &y_ref_b, n, 1e-5f);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, n);
 
 	buffer x_tgt = {0};
@@ -504,13 +504,13 @@ static void test_op_rmsnorm_noweight(backend *ref, backend *tgt, int n) {
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_noweight N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_RMSNORM_NOWEIGHT, label, v, detail);
@@ -536,9 +536,9 @@ static void test_op_rope(backend *ref, backend *tgt, int n_heads, int head_dim, 
 	int half  = head_dim / 2;
 	int n_ctx = pos + 1;
 
-	float *vec	 = xmalloc((size_t)N * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float *vec	 = xnew(float, (size_t)N);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
 	seed_test_rng(0x5EEDULL + ((uint64_t)n_heads * 131) + ((uint64_t)head_dim * 17) +
 				  (uint64_t)pos);
 	fill_random_f32(vec, N, 1.0f);
@@ -568,7 +568,7 @@ static void test_op_rope(backend *ref, backend *tgt, int n_heads, int head_dim, 
 	ref->rope(ref, &v_ref, n_heads, head_dim, pos, cos_v, sin_v);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)N * sizeof(float));
+	float *y_ref = xnew(float, (size_t)N);
 	ref->buffer_read_f32(ref, &v_ref, y_ref, N);
 
 	buffer kc_tgt = {0};
@@ -583,13 +583,13 @@ static void test_op_rope(backend *ref, backend *tgt, int n_heads, int head_dim, 
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)N * sizeof(float));
+	float *y_got = xnew(float, (size_t)N);
 	tgt->buffer_read_f32(tgt, &v_tgt, y_got, N);
 
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "rope h=%d d=%d pos=%d", n_heads, head_dim, pos);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE, label, v, detail);
@@ -620,10 +620,10 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 	int half  = head_dim / 2;
 	int n_ctx = pos + 1;
 
-	float *vec	 = xmalloc((size_t)N * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *ff	 = use_freq_factors ? xmalloc((size_t)half * sizeof(float)) : NULL;
+	float *vec	 = xnew(float, (size_t)N);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
+	float *ff	 = use_freq_factors ? xnew(float, (size_t)half) : NULL;
 	seed_test_rng(0xF00DULL + ((uint64_t)n_heads * 131) + ((uint64_t)head_dim * 17) +
 				  (uint64_t)pos + ((uint64_t)use_freq_factors * 977));
 	fill_random_f32(vec, N, 1.0f);
@@ -659,7 +659,7 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 	ref->rope_ext(ref, &v_ref, n_heads, head_dim, pos, cos_v, sin_v, ff);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)N * sizeof(float));
+	float *y_ref = xnew(float, (size_t)N);
 	ref->buffer_read_f32(ref, &v_ref, y_ref, N);
 
 	buffer kc_tgt = {0};
@@ -674,14 +674,14 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)N * sizeof(float));
+	float *y_got = xnew(float, (size_t)N);
 	tgt->buffer_read_f32(tgt, &v_tgt, y_got, N);
 
 	char label[128];
 	char detail[256];
 	snprintf(label, sizeof(label), "rope_ext h=%d d=%d pos=%d ff=%d", n_heads, head_dim, pos,
 			 use_freq_factors);
-	verdict v = classify_output("loose", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, N, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, N);
 	record_result(OPFAM_ROPE_EXT, label, v, detail);
@@ -700,6 +700,119 @@ static void test_op_rope_ext(backend *ref, backend *tgt, int n_heads, int head_d
 	tgt->buffer_free(tgt, &vc_tgt);
 }
 
+static status_code rope_ext_cache_apply(backend *be, buffer *vb, const float *x, float *y,
+										int n_heads, int head_dim, int pos, const float *cos_v,
+										const float *sin_v, const float *ff, int n) {
+	status_code st = be->buffer_write_f32(be, vb, x, n);
+	if (st == OK)
+		st = be->rope_ext(be, vb, n_heads, head_dim, pos, cos_v, sin_v, ff);
+	if (st == OK && be->synchronize)
+		be->synchronize(be);
+	if (st == OK)
+		st = be->buffer_read_f32(be, vb, y, n);
+	return st;
+}
+
+static verdict rope_ext_cache_probe(backend *be, char *detail, size_t detail_sz) {
+	if (!be->rope_ext) {
+		snprintf(detail, detail_sz, "backend has no native rope_ext");
+		return V_SKIP;
+	}
+	const int n_heads = 8, head_dim = 512, half = head_dim / 2;
+	const int pos_low = 7, pos_high = 64, n = n_heads * head_dim;
+	const int n_ctx	  = pos_high + 1;
+	float	 *x		  = xnew(float, (size_t)n);
+	float	 *y_first = xnew(float, (size_t)n);
+	float	 *y_grown = xnew(float, (size_t)n);
+	float	 *y_reuse = xnew(float, (size_t)n);
+	float	 *ff	  = xnew(float, (size_t)half);
+	float	 *cos_v	  = xnew(float, (size_t)n_ctx *half);
+	float	 *sin_v	  = xnew(float, (size_t)n_ctx *half);
+	seed_test_rng(0x5A17C0DEULL + (uint64_t)head_dim * 131 + (uint64_t)pos_high);
+	fill_random_f32(x, n, 1.0f);
+	for (int j = 0; j < half; j++) {
+		ff[j]	= 1.0f + (0.013f * (float)j);
+		float c = cosf(((float)j * 0.0511f) + 0.2f);
+		float s = sinf(((float)j * 0.0511f) + 0.2f);
+		for (int p = 0; p < n_ctx; p++) {
+			cos_v[(p * half) + j] = c;
+			sin_v[(p * half) + j] = s;
+		}
+	}
+	be->rope_theta = 10000.0f;
+	be->rope_neox  = 0;
+	buffer		vb = {0};
+	status_code st = be->buffer_alloc_scratch(be, (size_t)n * sizeof(float), &vb);
+	verdict		v  = V_FAIL;
+	if (st != OK) {
+		snprintf(detail, detail_sz, "buffer alloc failed: %s", status_str(st));
+		goto out;
+	}
+	st = rope_ext_cache_apply(be, &vb, x, y_first, n_heads, head_dim, pos_low, cos_v, sin_v, ff, n);
+	if (st == OK)
+		st = rope_ext_cache_apply(be, &vb, x, y_grown, n_heads, head_dim, pos_high, cos_v, sin_v,
+								  ff, n);
+	if (st == OK)
+		st = rope_ext_cache_apply(be, &vb, x, y_reuse, n_heads, head_dim, pos_low, cos_v, sin_v, ff,
+								  n);
+	if (st != OK) {
+		snprintf(detail, detail_sz, "rope_ext failed: %s", status_str(st));
+		goto out;
+	}
+	if (max_abs_val(y_grown, n) < 1e-6f) {
+		snprintf(detail, detail_sz, "rope_ext output is all-zero after cache growth");
+		goto out;
+	}
+	v = classify_output("exact", y_first, y_reuse, n, OK, detail, detail_sz);
+	if (v != V_PASS && v != V_SKIP)
+		compute_debug(y_first, y_reuse, n);
+out:
+	if (vb.handle)
+		be->buffer_free(be, &vb);
+	xfree(x);
+	xfree(y_first);
+	xfree(y_grown);
+	xfree(y_reuse);
+	xfree(ff);
+	xfree(cos_v);
+	xfree(sin_v);
+	return v;
+}
+
+static void test_rope_ext_cache_reuse(backend *ref, backend *tgt) {
+	backend *fresh_ref = NULL;
+	backend *fresh_tgt = NULL;
+	char	 detail[320];
+	char	 ref_detail[256];
+	char	 tgt_detail[256];
+	verdict	 ref_v = V_SKIP;
+	verdict	 tgt_v = V_SKIP;
+	if (backend_create(ref->name, ref->device_index, &fresh_ref) == OK)
+		ref_v = rope_ext_cache_probe(fresh_ref, ref_detail, sizeof(ref_detail));
+	if (backend_create(tgt->name, tgt->device_index, &fresh_tgt) == OK)
+		tgt_v = rope_ext_cache_probe(fresh_tgt, tgt_detail, sizeof(tgt_detail));
+	verdict v = V_PASS;
+	if (ref_v == V_FAIL || tgt_v == V_FAIL) {
+		v = V_FAIL;
+		if (ref_v == V_FAIL && tgt_v == V_FAIL)
+			snprintf(detail, sizeof(detail), "reference: %s; target: %s", ref_detail, tgt_detail);
+		else if (ref_v == V_FAIL)
+			snprintf(detail, sizeof(detail), "reference: %s", ref_detail);
+		else
+			snprintf(detail, sizeof(detail), "target: %s", tgt_detail);
+	} else if (ref_v == V_SKIP || tgt_v == V_SKIP) {
+		v = V_SKIP;
+		snprintf(detail, sizeof(detail), "%s", ref_v == V_SKIP ? ref_detail : tgt_detail);
+	} else {
+		snprintf(detail, sizeof(detail), "cached rows survive cache growth on both backends");
+	}
+	record_result(OPFAM_ROPE_EXT, "rope_ext cached-row reuse after cache growth", v, detail);
+	if (fresh_ref)
+		backend_destroy(fresh_ref);
+	if (fresh_tgt)
+		backend_destroy(fresh_tgt);
+}
+
 static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 	if (!tgt->add_inplace) {
 		char label[96];
@@ -707,8 +820,8 @@ static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_ADD_INPLACE, label, V_SKIP, "backend has no native add_inplace");
 		return;
 	}
-	float *x = xmalloc((size_t)n * sizeof(float));
-	float *y = xmalloc((size_t)n * sizeof(float));
+	float *x = xnew(float, (size_t)n);
+	float *y = xnew(float, (size_t)n);
 	seed_test_rng(0xADD1ULL + (uint64_t)n);
 	fill_random_f32(x, n, 1.0f);
 	fill_random_f32(y, n, 1.0f);
@@ -722,7 +835,7 @@ static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 	ref->add_inplace(ref, &x_ref, &y_ref, n);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *r_ref = xmalloc((size_t)n * sizeof(float));
+	float *r_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &x_ref, r_ref, n);
 
 	buffer x_tgt = {0};
@@ -737,7 +850,7 @@ static void test_op_add_inplace(backend *ref, backend *tgt, int n) {
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *r_got = xmalloc((size_t)n * sizeof(float));
+	float *r_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &x_tgt, r_got, n);
 
 	char label[96];
@@ -765,8 +878,8 @@ static void test_op_ple_combine(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_PLE_COMBINE, label, V_SKIP, "backend has no native ple_combine");
 		return;
 	}
-	float *ple	= xmalloc((size_t)n * sizeof(float));
-	float *proj = xmalloc((size_t)n * sizeof(float));
+	float *ple	= xnew(float, (size_t)n);
+	float *proj = xnew(float, (size_t)n);
 	seed_test_rng(0xFE1E0ULL + (uint64_t)n);
 	fill_random_f32(ple, n, 1.0f);
 	fill_random_f32(proj, n, 1.0f);
@@ -781,7 +894,7 @@ static void test_op_ple_combine(backend *ref, backend *tgt, int n) {
 	ref->ple_combine(ref, &ple_ref, &proj_ref, n, combine_scale);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *r_ref = xmalloc((size_t)n * sizeof(float));
+	float *r_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &ple_ref, r_ref, n);
 
 	buffer ple_tgt	= {0};
@@ -793,7 +906,7 @@ static void test_op_ple_combine(backend *ref, backend *tgt, int n) {
 	status_code s_tgt = tgt->ple_combine(tgt, &ple_tgt, &proj_tgt, n, combine_scale);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *r_got = xmalloc((size_t)n * sizeof(float));
+	float *r_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &ple_tgt, r_got, n);
 
 	char label[96];
@@ -821,9 +934,9 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_RMSNORM_ADD, label, V_SKIP, "backend has no native rmsnorm_add");
 		return;
 	}
-	float *x		= xmalloc((size_t)n * sizeof(float));
-	float *w		= xmalloc((size_t)n * sizeof(float));
-	float *residual = xmalloc((size_t)n * sizeof(float));
+	float *x		= xnew(float, (size_t)n);
+	float *w		= xnew(float, (size_t)n);
+	float *residual = xnew(float, (size_t)n);
 	seed_test_rng(0xADD2ULL + (uint64_t)n);
 	fill_random_f32(x, n, 1.0f);
 	fill_random_f32(w, n, 1.0f);
@@ -841,7 +954,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 	ref->rmsnorm_add(ref, &x_ref, &w_ref, &r_ref_b, &y_ref_b, n, eps, 1.0f);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *r_ref = xmalloc((size_t)n * sizeof(float));
+	float *r_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, r_ref, n);
 
 	buffer x_tgt = {0}, w_tgt = {0}, r_tgt = {0}, y_tgt = {0};
@@ -855,13 +968,13 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 	status_code s_tgt = tgt->rmsnorm_add(tgt, &x_tgt, &w_tgt, &r_tgt, &y_tgt, n, eps, 1.0f);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *r_got = xmalloc((size_t)n * sizeof(float));
+	float *r_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, r_got, n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_add N=%d", n);
-	verdict v = classify_output("loose", r_ref, r_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(r_ref, r_got, n);
 	record_result(OPFAM_RMSNORM_ADD, label, v, detail);
@@ -884,8 +997,8 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 		const float scales[2] = {1.0f, 0.5f};
 		for (int si = 0; si < 2; si++) {
 			float  out_scale = scales[si];
-			float *xb		 = xmalloc((size_t)m * (size_t)n * sizeof(float));
-			float *rb		 = xmalloc((size_t)m * (size_t)n * sizeof(float));
+			float *xb		 = xnew(float, (size_t)m *(size_t)n);
+			float *rb		 = xnew(float, (size_t)m *(size_t)n);
 			seed_test_rng(0xADD3ULL + (uint64_t)n + (uint64_t)si);
 			fill_random_f32(xb, m * n, 1.0f);
 			fill_random_f32(rb, m * n, 1.0f);
@@ -911,7 +1024,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 			}
 			if (ref->synchronize)
 				ref->synchronize(ref);
-			float *r_bref = xmalloc((size_t)m * (size_t)n * sizeof(float));
+			float *r_bref = xnew(float, (size_t)m *(size_t)n);
 			ref->buffer_read_f32(ref, &y_br, r_bref, m * n);
 
 			buffer x_bt = {0}, w_bt = {0}, r_bt = {0}, y_bt = {0};
@@ -926,7 +1039,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 				tgt->rmsnorm_add_batch(tgt, &x_bt, &w_bt, &r_bt, &y_bt, n, eps, out_scale, m);
 			if (tgt->synchronize)
 				tgt->synchronize(tgt);
-			float *r_bgot = xmalloc((size_t)m * (size_t)n * sizeof(float));
+			float *r_bgot = xnew(float, (size_t)m *(size_t)n);
 			tgt->buffer_read_f32(tgt, &y_bt, r_bgot, m * n);
 
 			char blabel[96];
@@ -934,7 +1047,7 @@ static void test_op_rmsnorm_add(backend *ref, backend *tgt, int n) {
 			snprintf(blabel, sizeof(blabel), "rmsnorm_add_batch N=%d M=%d os=%.1f", n, m,
 					 out_scale);
 			verdict bv =
-				classify_output("loose", r_bref, r_bgot, m * n, s_bt, bdetail, sizeof(bdetail));
+				classify_output("exact", r_bref, r_bgot, m * n, s_bt, bdetail, sizeof(bdetail));
 			if (bv != V_PASS && bv != V_SKIP)
 				compute_debug(r_bref, r_bgot, m * n);
 			record_result(OPFAM_RMSNORM_ADD, blabel, bv, bdetail);
@@ -966,9 +1079,9 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 	}
 	const int m			 = 3;
 	const int activation = 1;
-	float	 *w			 = xmalloc((size_t)n * (size_t)k * sizeof(float));
-	float	 *g			 = xmalloc((size_t)m * (size_t)k * sizeof(float));
-	float	 *u			 = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	float	 *w			 = xnew(float, (size_t)n *(size_t)k);
+	float	 *g			 = xnew(float, (size_t)m *(size_t)k);
+	float	 *u			 = xnew(float, (size_t)m *(size_t)k);
 	seed_test_rng(0xD090ULL + (uint64_t)n * 131 + (uint64_t)k);
 	fill_random_f32(w, n * k, 1.0f);
 	fill_random_f32(g, m * k, 2.0f);
@@ -982,16 +1095,21 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 	ref->buffer_write_f32(ref, &w_ref, w, n * k);
 	ref->buffer_write_f32(ref, &g_ref, g, m * k);
 	ref->buffer_write_f32(ref, &u_ref, u, m * k);
-	for (int row = 0; row < m; row++) {
-		buffer gr = g_ref, ur = u_ref, yr = y_ref;
-		gr.offset += (size_t)row * (size_t)k * sizeof(float);
-		ur.offset += (size_t)row * (size_t)k * sizeof(float);
-		yr.offset += (size_t)row * (size_t)n * sizeof(float);
-		ref->matmul_ffn_down(ref, &w_ref, GGML_TYPE_F32, &gr, &ur, &yr, n, k, activation);
+	if (ref->matmul_ffn_down_batch) {
+		ref->matmul_ffn_down_batch(ref, &w_ref, GGML_TYPE_F32, &g_ref, &u_ref, &y_ref, n, k,
+								   activation, m);
+	} else {
+		for (int row = 0; row < m; row++) {
+			buffer gr = g_ref, ur = u_ref, yr = y_ref;
+			gr.offset += (size_t)row * (size_t)k * sizeof(float);
+			ur.offset += (size_t)row * (size_t)k * sizeof(float);
+			yr.offset += (size_t)row * (size_t)n * sizeof(float);
+			ref->matmul_ffn_down(ref, &w_ref, GGML_TYPE_F32, &gr, &ur, &yr, n, k, activation);
+		}
 	}
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *r_ref = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float *r_ref = xnew(float, (size_t)m *(size_t)n);
 	ref->buffer_read_f32(ref, &y_ref, r_ref, m * n);
 
 	buffer w_tgt = {0}, g_tgt = {0}, u_tgt = {0}, y_tgt = {0};
@@ -1006,13 +1124,13 @@ static void test_op_matmul_ffn_down_batch(backend *ref, backend *tgt, int n, int
 												   &y_tgt, n, k, activation, m);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *r_got = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float *r_got = xnew(float, (size_t)m *(size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, r_got, m * n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "matmul_ffn_down_batch N=%d K=%d M=%d", n, k, m);
-	verdict v = classify_output("loose", r_ref, r_got, m * n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, m * n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(r_ref, r_got, m * n);
 	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
@@ -1066,8 +1184,8 @@ static void test_op_matmul_ffn_down_batch_quant(backend *ref, backend *tgt, cons
 
 	seed_test_rng(0xD090ULL + (uint64_t)base->type * 131 + (uint64_t)n * 17 + (uint64_t)k +
 				  (uint64_t)m);
-	float *g = xmalloc((size_t)m * (size_t)k * sizeof(float));
-	float *u = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	float *g = xnew(float, (size_t)m *(size_t)k);
+	float *u = xnew(float, (size_t)m *(size_t)k);
 	fill_random_f32(g, m * k, 2.0f);
 	fill_random_f32(u, m * k, 2.0f);
 	buffer g_r = rs_scratch(ref, g, m * k), u_r = rs_scratch(ref, u, m * k);
@@ -1081,12 +1199,12 @@ static void test_op_matmul_ffn_down_batch_quant(backend *ref, backend *tgt, cons
 		ref->matmul_ffn_down(ref, &w_ref, base->type, &gr, &ur, &yr, n, k, 1);
 	}
 	status_code st	  = tgt->matmul_ffn_down_batch(tgt, &w_tgt, rt, &g_t, &u_t, &y_t, n, k, 1, m);
-	float	   *r_ref = xmalloc((size_t)m * (size_t)n * sizeof(float));
-	float	   *r_got = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float	   *r_ref = xnew(float, (size_t)m *(size_t)n);
+	float	   *r_got = xnew(float, (size_t)m *(size_t)n);
 	rs_read(ref, &y_r, r_ref, m * n);
 	rs_read(tgt, &y_t, r_got, m * n);
 	char	detail[256];
-	verdict v = classify_output("loose", r_ref, r_got, m * n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", r_ref, r_got, m * n, st, detail, sizeof(detail));
 	record_result(OPFAM_MATMUL_FFN_DOWN, label, v, detail);
 
 	buffer *all_r[] = {&w_ref, &g_r, &u_r, &y_r};
@@ -1127,7 +1245,7 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 		return;
 	}
 
-	float *x = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	float *x = xnew(float, (size_t)m *(size_t)k);
 	fill_random_f32(x, m * k, 1.0f);
 
 	tensor_desc wd = {
@@ -1145,7 +1263,7 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 	status_code s_ref = ref->matmul_batch(ref, &w_ref, qt->type, &x_ref, &y_ref_b, n, k, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)m *(size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, m * n);
 
 	buffer w_tgt = {0}, x_tgt = {0}, y_tgt = {0};
@@ -1156,19 +1274,19 @@ static void test_op_matmul_batch(backend *ref, backend *tgt, const qtype_info *q
 	status_code s_tgt = tgt->matmul_batch(tgt, &w_tgt, qt->type, &x_tgt, &y_tgt, n, k, m);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *y_got = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)m *(size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, m * n);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul_batch N=%d K=%d M=%d", qt->name, n, k, m);
-	verdict v = classify_output("loose", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
+	verdict v = classify_output("exact", y_ref, y_got, m * n, s_tgt != OK ? s_tgt : s_ref, detail,
 								sizeof(detail));
 	if (v != V_PASS && v != V_SKIP) {
 		float *y_float = test_float_activation_reference(ref, &w_ref, qt, &x_ref, n, k, m);
 		if (y_float) {
 			char	fdetail[256];
 			verdict fv =
-				classify_output("loose", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
+				classify_output("exact", y_float, y_got, m * n, s_tgt, fdetail, sizeof(fdetail));
 			if (fv == V_PASS || fv == V_SKIP) {
 				v = fv;
 				snprintf(detail, sizeof(detail), "matches float-activation reference");
@@ -1205,8 +1323,8 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 		return;
 	}
 	int	   n = n_heads * head_dim * m;
-	float *x = xmalloc((size_t)n * sizeof(float));
-	float *w = xmalloc((size_t)head_dim * sizeof(float));
+	float *x = xnew(float, (size_t)n);
+	float *w = xnew(float, (size_t)head_dim);
 	seed_test_rng(0x5A55ULL + ((uint64_t)n_heads * 31) + ((uint64_t)head_dim * 7) + (uint64_t)m);
 	fill_random_f32(x, n, 1.0f);
 	fill_random_f32(w, head_dim, 1.0f);
@@ -1218,7 +1336,7 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 	ref->buffer_write_f32(ref, &xr, x, n);
 	ref->buffer_write_f32(ref, &wr, w, head_dim);
 	ref->rmsnorm_per_head_batch(ref, &xr, &wr, &yr, n_heads, head_dim, 1e-5f, m);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &yr, y_ref, n);
 
 	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &xt);
@@ -1227,12 +1345,12 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 	tgt->buffer_write_f32(tgt, &xt, x, n);
 	tgt->buffer_write_f32(tgt, &wt, w, head_dim);
 	status_code st = tgt->rmsnorm_per_head_batch(tgt, &xt, &wt, &yt, n_heads, head_dim, 1e-5f, m);
-	float	   *y_got = xmalloc((size_t)n * sizeof(float));
+	float	   *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &yt, y_got, n);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "rmsnorm_per_head_batch h=%d d=%d m=%d", n_heads, head_dim, m);
-	verdict v = classify_output("loose", y_ref, y_got, n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, st, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_BATCH_PARITY, label, v, detail);
@@ -1246,7 +1364,7 @@ static void test_op_rmsnorm_per_head_batch(backend *ref, backend *tgt, int n_hea
 	tgt->buffer_read_f32(tgt, &xt, y_got, n);
 	snprintf(label, sizeof(label), "rmsnorm_per_head_batch in-place h=%d d=%d m=%d", n_heads,
 			 head_dim, m);
-	verdict vip = classify_output("loose", y_ref, y_got, n, st_ip, detail, sizeof(detail));
+	verdict vip = classify_output("exact", y_ref, y_got, n, st_ip, detail, sizeof(detail));
 	if (vip != V_PASS && vip != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_BATCH_PARITY, label, vip, detail);
@@ -1270,8 +1388,8 @@ static void test_op_ffn_activate(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_FFN_ACTIVATE, label, V_SKIP, "backend has no native ffn_activate");
 		return;
 	}
-	float *g = xmalloc((size_t)n * sizeof(float));
-	float *u = xmalloc((size_t)n * sizeof(float));
+	float *g = xnew(float, (size_t)n);
+	float *u = xnew(float, (size_t)n);
 	seed_test_rng(0xFFA0ULL + (uint64_t)n);
 	fill_random_f32(g, n, 3.0f);
 	fill_random_f32(u, n, 3.0f);
@@ -1287,7 +1405,7 @@ static void test_op_ffn_activate(backend *ref, backend *tgt, int n) {
 	ref->ffn_activate(ref, &g_ref, &u_ref, &o_ref, n);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &o_ref, y_ref, n);
 
 	buffer g_tgt = {0};
@@ -1304,13 +1422,13 @@ static void test_op_ffn_activate(backend *ref, backend *tgt, int n) {
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &o_tgt, y_got, n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate(SwiGLU) N=%d", n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE, label, v, detail);
@@ -1336,8 +1454,8 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 					  "backend has no native ffn_activate_ex");
 		return;
 	}
-	float *g = xmalloc((size_t)n * sizeof(float));
-	float *u = xmalloc((size_t)n * sizeof(float));
+	float *g = xnew(float, (size_t)n);
+	float *u = xnew(float, (size_t)n);
 	seed_test_rng(0x6E10ULL + ((uint64_t)n * 7) + ((uint64_t)activation * 131));
 	fill_random_f32(g, n, 4.0f);
 	fill_random_f32(u, n, 4.0f);
@@ -1353,7 +1471,7 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 	ref->ffn_activate_ex(ref, &g_ref, &u_ref, &o_ref, n, activation);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &o_ref, y_ref, n);
 
 	buffer g_tgt = {0};
@@ -1370,14 +1488,14 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &o_tgt, y_got, n);
 
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate_ex(%s) N=%d", activation == 1 ? "GELU" : "SiLU",
 			 n);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
@@ -1392,6 +1510,47 @@ static void test_op_ffn_activate_ex(backend *ref, backend *tgt, int n, int activ
 	tgt->buffer_free(tgt, &g_tgt);
 	tgt->buffer_free(tgt, &u_tgt);
 	tgt->buffer_free(tgt, &o_tgt);
+}
+
+static float *run_kv_attention(backend *b, const kv_desc *kvd, float **k_all, float **v_all,
+							   int n_t, const float *q, int n, int pos, int n_heads, int n_kv_heads,
+							   int head_dim, int n_ctx, int flash, float scale, bool sync_puts,
+							   status_code *status) {
+	int	   n_kv = n_kv_heads * head_dim;
+	buffer kc	= {0};
+	buffer vc	= {0};
+	buffer ki	= {0};
+	buffer vi	= {0};
+	buffer qb	= {0};
+	buffer out	= {0};
+	b->kv_alloc(b, kvd, &kc, &vc);
+	b->buffer_alloc_scratch(b, (size_t)n_kv * sizeof(float), &ki);
+	b->buffer_alloc_scratch(b, (size_t)n_kv * sizeof(float), &vi);
+	for (int t = 0; t < n_t; t++) {
+		b->buffer_write_f32(b, &ki, k_all[t], n_kv);
+		b->buffer_write_f32(b, &vi, v_all[t], n_kv);
+		b->kv_put(b, &kc, &vc, 0, t, &ki, &vi, n_kv_heads, head_dim, n_ctx, n_kv_heads);
+		if (sync_puts && b->synchronize)
+			b->synchronize(b);
+	}
+	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &qb);
+	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &out);
+	b->buffer_write_f32(b, &qb, q, n);
+	status_code st = b->attention(b, &qb, &kc, &vc, &out, 0, pos, n_heads, n_kv_heads, head_dim,
+								  n_ctx, flash, scale, n_kv_heads);
+	if (status)
+		*status = st;
+	if (b->synchronize)
+		b->synchronize(b);
+	float *y = xnew(float, (size_t)n);
+	b->buffer_read_f32(b, &out, y, n);
+	b->buffer_free(b, &ki);
+	b->buffer_free(b, &vi);
+	b->buffer_free(b, &qb);
+	b->buffer_free(b, &out);
+	b->buffer_free(b, &kc);
+	b->buffer_free(b, &vc);
+	return y;
 }
 
 static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_heads, int head_dim,
@@ -1411,13 +1570,13 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	seed_test_rng(0x47E47104ULL + ((uint64_t)n_heads * 97) + ((uint64_t)n_kv_heads * 13) +
 				  ((uint64_t)head_dim * 7) + (uint64_t)pos + ((uint64_t)flash * 7));
 
-	float *q = xmalloc((size_t)n * sizeof(float));
+	float *q = xnew(float, (size_t)n);
 	fill_random_f32(q, n, 1.0f);
-	float **k_all = xmalloc((size_t)n_t * sizeof(float *));
-	float **v_all = xmalloc((size_t)n_t * sizeof(float *));
+	float **k_all = xnew(float *, (size_t)n_t);
+	float **v_all = xnew(float *, (size_t)n_t);
 	for (int t = 0; t < n_t; t++) {
-		k_all[t] = xmalloc((size_t)n_kv * sizeof(float));
-		v_all[t] = xmalloc((size_t)n_kv * sizeof(float));
+		k_all[t] = xnew(float, (size_t)n_kv);
+		v_all[t] = xnew(float, (size_t)n_kv);
 		fill_random_f32(k_all[t], n_kv, 1.0f);
 		fill_random_f32(v_all[t], n_kv, 1.0f);
 	}
@@ -1428,64 +1587,17 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 				   .n_layers	= 1,
 				   .n_kv_layers = 1};
 
-	buffer kc_ref  = {0};
-	buffer vc_ref  = {0};
-	buffer ki_ref  = {0};
-	buffer vi_ref  = {0};
-	buffer q_ref   = {0};
-	buffer out_ref = {0};
-	ref->kv_alloc(ref, &kvd, &kc_ref, &vc_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &ki_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &vi_ref);
-	for (int t = 0; t < n_t; t++) {
-		ref->buffer_write_f32(ref, &ki_ref, k_all[t], n_kv);
-		ref->buffer_write_f32(ref, &vi_ref, v_all[t], n_kv);
-		ref->kv_put(ref, &kc_ref, &vc_ref, 0, t, &ki_ref, &vi_ref, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &q_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &out_ref);
-	ref->buffer_write_f32(ref, &q_ref, q, n);
-	ref->attention(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads, head_dim,
-				   n_ctx, 0, scale, n_kv_heads);
-	if (ref && ref->synchronize)
-		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
-	ref->buffer_read_f32(ref, &out_ref, y_ref, n);
-
-	buffer kc_tgt  = {0};
-	buffer vc_tgt  = {0};
-	buffer ki_tgt  = {0};
-	buffer vi_tgt  = {0};
-	buffer q_tgt   = {0};
-	buffer out_tgt = {0};
-	tgt->kv_alloc(tgt, &kvd, &kc_tgt, &vc_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &ki_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &vi_tgt);
-	for (int t = 0; t < n_t; t++) {
-		tgt->buffer_write_f32(tgt, &ki_tgt, k_all[t], n_kv);
-		tgt->buffer_write_f32(tgt, &vi_tgt, v_all[t], n_kv);
-		tgt->kv_put(tgt, &kc_tgt, &vc_tgt, 0, t, &ki_tgt, &vi_tgt, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &q_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &out_tgt);
-	tgt->buffer_write_f32(tgt, &q_tgt, q, n);
+	float *y_ref = run_kv_attention(ref, &kvd, k_all, v_all, n_t, q, n, pos, n_heads, n_kv_heads,
+									head_dim, n_ctx, flash, scale, false, NULL);
 	status_code s_tgt;
-	{
-		s_tgt = tgt->attention(tgt, &q_tgt, &kc_tgt, &vc_tgt, &out_tgt, 0, pos, n_heads, n_kv_heads,
-							   head_dim, n_ctx, flash, scale, n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
-	tgt->buffer_read_f32(tgt, &out_tgt, y_got, n);
+	float *y_got = run_kv_attention(tgt, &kvd, k_all, v_all, n_t, q, n, pos, n_heads, n_kv_heads,
+									head_dim, n_ctx, flash, scale, false, &s_tgt);
 
 	char label[128];
 	char detail[256];
 	snprintf(label, sizeof(label), "attention h=%d/%d d=%d pos=%d flash=%d", n_heads, n_kv_heads,
 			 head_dim, pos, flash);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION, label, v, detail);
 
 	for (int t = 0; t < n_t; t++) {
@@ -1497,18 +1609,6 @@ static void test_op_attention(backend *ref, backend *tgt, int n_heads, int n_kv_
 	xfree(q);
 	xfree(y_ref);
 	xfree(y_got);
-	ref->buffer_free(ref, &ki_ref);
-	ref->buffer_free(ref, &vi_ref);
-	ref->buffer_free(ref, &q_ref);
-	ref->buffer_free(ref, &out_ref);
-	ref->buffer_free(ref, &kc_ref);
-	ref->buffer_free(ref, &vc_ref);
-	tgt->buffer_free(tgt, &ki_tgt);
-	tgt->buffer_free(tgt, &vi_tgt);
-	tgt->buffer_free(tgt, &q_tgt);
-	tgt->buffer_free(tgt, &out_tgt);
-	tgt->buffer_free(tgt, &kc_tgt);
-	tgt->buffer_free(tgt, &vc_tgt);
 }
 
 static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n_kv_heads,
@@ -1528,7 +1628,7 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 				  ((uint64_t)head_dim * 7) + ((uint64_t)pos * 3) + (uint64_t)sliding_window +
 				  ((uint64_t)flash * 5));
 
-	float *q = xmalloc((size_t)n * sizeof(float));
+	float *q = xnew(float, (size_t)n);
 	fill_random_f32(q, n, 1.0f);
 
 	kv_desc kvd = {.n_ctx		= n_ctx,
@@ -1555,8 +1655,8 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &out_tgt);
 	tgt->buffer_write_f32(tgt, &q_tgt, q, n);
 
-	float *kbuf = xmalloc((size_t)n_kv * sizeof(float));
-	float *vbuf = xmalloc((size_t)n_kv * sizeof(float));
+	float *kbuf = xnew(float, (size_t)n_kv);
+	float *vbuf = xnew(float, (size_t)n_kv);
 	for (int p = 0; p <= pos; p++) {
 		fill_random_f32(kbuf, n_kv, 1.0f);
 		fill_random_f32(vbuf, n_kv, 1.0f);
@@ -1585,10 +1685,10 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 	xfree(kbuf);
 	xfree(vbuf);
 	ref->attention_swa(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_heads, n_kv_heads,
-					   head_dim, n_ctx, 0, scale, sliding_window, n_kv_heads);
+					   head_dim, n_ctx, flash, scale, sliding_window, n_kv_heads);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &out_ref, y_ref, n);
 
 	status_code s_tgt;
@@ -1599,14 +1699,14 @@ static void test_op_attention_swa(backend *ref, backend *tgt, int n_heads, int n
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &out_tgt, y_got, n);
 
 	char label[160];
 	char detail[256];
 	snprintf(label, sizeof(label), "attention_swa h=%d/%d d=%d pos=%d win=%d flash=%d", n_heads,
 			 n_kv_heads, head_dim, pos, sliding_window, flash);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION_SWA, label, v, detail);
 
 	xfree(q);
@@ -1659,12 +1759,12 @@ static void test_op_kv_batch_put_layers(backend *b, int compacted) {
 	b->buffer_alloc_scratch(b, (size_t)n_heads * LHD[2] * sizeof(float), &qb);
 	b->buffer_alloc_scratch(b, (size_t)n_heads * LHD[2] * sizeof(float), &ob);
 
-	float *kf	= xmalloc((size_t)n_pos * LHD[2] * sizeof(float));
-	float *vf	= xmalloc((size_t)n_pos * LHD[2] * sizeof(float));
-	float *qf	= xmalloc((size_t)n_heads * LHD[2] * sizeof(float));
-	float *got	= xmalloc((size_t)n_heads * LHD[2] * sizeof(float));
-	float *krow = xmalloc((size_t)LHD[2] * sizeof(float));
-	float *vrow = xmalloc((size_t)LHD[2] * sizeof(float));
+	float *kf	= xnew(float, (size_t)n_pos *LHD[2]);
+	float *vf	= xnew(float, (size_t)n_pos *LHD[2]);
+	float *qf	= xnew(float, (size_t)n_heads *LHD[2]);
+	float *got	= xnew(float, (size_t)n_heads *LHD[2]);
+	float *krow = xnew(float, (size_t)LHD[2]);
+	float *vrow = xnew(float, (size_t)LHD[2]);
 	seed_test_rng(0x5A17ULL);
 	const int t0	 = (compacted && n_pos > cap) ? n_pos - cap : 0;
 	const int window = compacted ? cap : n_pos;
@@ -1749,9 +1849,9 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 				  ((uint64_t)n_prefill * 19) + ((uint64_t)sliding_window * 7) +
 				  ((uint64_t)flash * 23));
 
-	float *kf = xmalloc((size_t)n_steps * (size_t)n_kv * sizeof(float));
-	float *vf = xmalloc((size_t)n_steps * (size_t)n_kv * sizeof(float));
-	float *qf = xmalloc((size_t)n_steps * (size_t)n * sizeof(float));
+	float *kf = xnew(float, (size_t)n_steps *(size_t)n_kv);
+	float *vf = xnew(float, (size_t)n_steps *(size_t)n_kv);
+	float *qf = xnew(float, (size_t)n_steps *(size_t)n);
 	for (int t = 0; t < n_steps; t++) {
 		fill_random_f32(kf + (size_t)t * n_kv, n_kv, 1.0f);
 		fill_random_f32(vf + (size_t)t * n_kv, n_kv, 1.0f);
@@ -1783,11 +1883,11 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 		goto done_alloc;
 	}
 
-	float	   *y_all	   = xmalloc((size_t)n_steps * (size_t)n * sizeof(float));
-	float	   *y_ref	   = xmalloc((size_t)n * sizeof(float));
-	float	   *y_worst	   = xmalloc((size_t)n * sizeof(float));
+	float	   *y_all	   = xnew(float, (size_t)n_steps *(size_t)n);
+	float	   *y_ref	   = xnew(float, (size_t)n);
+	float	   *y_worst	   = xnew(float, (size_t)n);
 	int			worst_step = -1;
-	int		   *base_at	   = xmalloc((size_t)n_steps * sizeof(int));
+	int		   *base_at	   = xnew(int, (size_t)n_steps);
 	float		worst_abs  = 0.0f;
 	status_code s_worst	   = OK;
 	for (int start = 0; start < n_prefill; start += chunk) {
@@ -1836,7 +1936,7 @@ static void test_op_attention_swa_slide(backend *b, int n_heads, int n_kv_heads,
 		int t0 = (p + 1 > sliding_window) ? (p + 1 - sliding_window) : 0;
 		if (t0 < base_at[p])
 			t0 = base_at[p];
-		float *r = xmalloc((size_t)n * sizeof(float));
+		float *r = xnew(float, (size_t)n);
 		if (ref_all)
 			memcpy(r, ref_all + (size_t)p * n, (size_t)n * sizeof(float));
 		else {
@@ -1955,26 +2055,26 @@ static void test_op_attention_mla(backend *ref, backend *tgt, int n_heads, int q
 	seed_test_rng(0x5EED0000ULL + ((uint64_t)n_heads * 131) + ((uint64_t)qk_head * 17) +
 				  ((uint64_t)kv_lora * 7) + (uint64_t)pos);
 
-	float *q = xmalloc((size_t)n_heads * (size_t)qk_head * sizeof(float));
+	float *q = xnew(float, (size_t)n_heads *(size_t)qk_head);
 	fill_random_f32(q, n_heads * qk_head, 1.0f);
-	float **kv_a_all = xmalloc((size_t)n_t * sizeof(float *));
+	float **kv_a_all = xnew(float *, (size_t)n_t);
 	for (int t = 0; t < n_t; t++) {
-		kv_a_all[t] = xmalloc((size_t)total_dim * sizeof(float));
+		kv_a_all[t] = xnew(float, (size_t)total_dim);
 		fill_random_f32(kv_a_all[t], total_dim, 1.0f);
 	}
-	float *norm_w	= xmalloc((size_t)kv_lora * sizeof(float));
-	float *k_b		= xmalloc((size_t)n_heads * (size_t)qk_nope * (size_t)kv_lora * sizeof(float));
-	float *v_b		= xmalloc((size_t)n_heads * (size_t)kv_lora * (size_t)v_head * sizeof(float));
-	float *rope_cos = xmalloc((size_t)n_t * (size_t)half_rope * sizeof(float));
-	float *rope_sin = xmalloc((size_t)n_t * (size_t)half_rope * sizeof(float));
+	float *norm_w	= xnew(float, (size_t)kv_lora);
+	float *k_b		= xnew(float, (size_t)n_heads *(size_t)qk_nope *(size_t)kv_lora);
+	float *v_b		= xnew(float, (size_t)n_heads *(size_t)kv_lora *(size_t)v_head);
+	float *rope_cos = xnew(float, (size_t)n_t *(size_t)half_rope);
+	float *rope_sin = xnew(float, (size_t)n_t *(size_t)half_rope);
 	fill_random_f32(norm_w, kv_lora, 1.0f);
 	fill_random_f32(k_b, n_heads * qk_nope * kv_lora, 0.5f);
 	fill_random_f32(v_b, n_heads * kv_lora * v_head, 0.5f);
 	fill_random_f32(rope_cos, n_t * half_rope, 1.0f);
 	fill_random_f32(rope_sin, n_t * half_rope, 1.0f);
 
-	float *y_ref = xmalloc((size_t)n_out * sizeof(float));
-	float *y_got = xmalloc((size_t)n_out * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n_out);
+	float *y_got = xnew(float, (size_t)n_out);
 
 	typedef struct {
 		backend *b;
@@ -2015,7 +2115,7 @@ static void test_op_attention_mla(backend *ref, backend *tgt, int n_heads, int q
 	char detail[256];
 	snprintf(label, sizeof(label), "attention_mla h=%d qk=%d/%d/%d v=%d lora=%d pos=%d", n_heads,
 			 qk_head, qk_nope, qk_rope, v_head, kv_lora, pos);
-	verdict v = classify_output("loose", y_ref, y_got, n_out, OK, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n_out, OK, detail, sizeof(detail));
 	record_result(OPFAM_ATTENTION_MLA, label, v, detail);
 
 	for (int t = 0; t < n_t; t++)
@@ -2070,8 +2170,8 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	int is_host = backend_has_cap(tgt, BCAP_IS_HOST);
 
 	if (is_host) {
-		float *k = xmalloc((size_t)n_kv * sizeof(float));
-		float *v = xmalloc((size_t)n_kv * sizeof(float));
+		float *k = xnew(float, (size_t)n_kv);
+		float *v = xnew(float, (size_t)n_kv);
 		seed_test_rng(0x4B56ULL + ((uint64_t)n_kv_heads * 7) + ((uint64_t)head_dim * 3) +
 					  (uint64_t)pos);
 		fill_random_f32(k, n_kv, 1.0f);
@@ -2108,10 +2208,10 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 				tgt->synchronize(tgt);
 		}
 
-		uint16_t *k_ref = xmalloc((size_t)n_kv * sizeof(uint16_t));
-		uint16_t *v_ref = xmalloc((size_t)n_kv * sizeof(uint16_t));
-		uint16_t *k_got = xmalloc((size_t)n_kv * sizeof(uint16_t));
-		uint16_t *v_got = xmalloc((size_t)n_kv * sizeof(uint16_t));
+		uint16_t *k_ref = xnew(uint16_t, (size_t)n_kv);
+		uint16_t *v_ref = xnew(uint16_t, (size_t)n_kv);
+		uint16_t *k_got = xnew(uint16_t, (size_t)n_kv);
+		uint16_t *v_got = xnew(uint16_t, (size_t)n_kv);
 
 		uint16_t *kc_ref_p = kc_ref.handle;
 		uint16_t *vc_ref_p = vc_ref.handle;
@@ -2128,10 +2228,10 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 			memcpy(v_got + (h * head_dim), vc_tgt_p + base, (size_t)head_dim * sizeof(uint16_t));
 		}
 
-		float *k_ref_f = xmalloc((size_t)n_kv * sizeof(float));
-		float *k_got_f = xmalloc((size_t)n_kv * sizeof(float));
-		float *v_ref_f = xmalloc((size_t)n_kv * sizeof(float));
-		float *v_got_f = xmalloc((size_t)n_kv * sizeof(float));
+		float *k_ref_f = xnew(float, (size_t)n_kv);
+		float *k_got_f = xnew(float, (size_t)n_kv);
+		float *v_ref_f = xnew(float, (size_t)n_kv);
+		float *v_got_f = xnew(float, (size_t)n_kv);
 		for (int i = 0; i < n_kv; i++) {
 			k_ref_f[i] = test_f16_to_f32(k_ref[i]);
 			k_got_f[i] = test_f16_to_f32(k_got[i]);
@@ -2192,77 +2292,28 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	seed_test_rng(0x4B56ULL + ((uint64_t)n_kv_heads * 7) + ((uint64_t)head_dim * 3) +
 				  (uint64_t)pos);
 
-	float *q = xmalloc((size_t)n * sizeof(float));
+	float *q = xnew(float, (size_t)n);
 	fill_random_f32(q, n, 1.0f);
-	float **k_all = xmalloc((size_t)n_t * sizeof(float *));
-	float **v_all = xmalloc((size_t)n_t * sizeof(float *));
+	float **k_all = xnew(float *, (size_t)n_t);
+	float **v_all = xnew(float *, (size_t)n_t);
 	for (int t = 0; t < n_t; t++) {
-		k_all[t] = xmalloc((size_t)n_kv * sizeof(float));
-		v_all[t] = xmalloc((size_t)n_kv * sizeof(float));
+		k_all[t] = xnew(float, (size_t)n_kv);
+		v_all[t] = xnew(float, (size_t)n_kv);
 		fill_random_f32(k_all[t], n_kv, 1.0f);
 		fill_random_f32(v_all[t], n_kv, 1.0f);
 	}
 
-	buffer kc_ref  = {0};
-	buffer vc_ref  = {0};
-	buffer ki_ref  = {0};
-	buffer vi_ref  = {0};
-	buffer q_ref   = {0};
-	buffer out_ref = {0};
-	ref->kv_alloc(ref, &kvd, &kc_ref, &vc_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &ki_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n_kv * sizeof(float), &vi_ref);
-	for (int t = 0; t < n_t; t++) {
-		ref->buffer_write_f32(ref, &ki_ref, k_all[t], n_kv);
-		ref->buffer_write_f32(ref, &vi_ref, v_all[t], n_kv);
-		ref->kv_put(ref, &kc_ref, &vc_ref, 0, t, &ki_ref, &vi_ref, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-	}
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &q_ref);
-	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &out_ref);
-	ref->buffer_write_f32(ref, &q_ref, q, n);
-	ref->attention(ref, &q_ref, &kc_ref, &vc_ref, &out_ref, 0, pos, n_kv_heads, n_kv_heads,
-				   head_dim, n_ctx, 0, scale, n_kv_heads);
-	if (ref && ref->synchronize)
-		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
-	ref->buffer_read_f32(ref, &out_ref, y_ref, n);
-
-	buffer kc_tgt  = {0};
-	buffer vc_tgt  = {0};
-	buffer ki_tgt  = {0};
-	buffer vi_tgt  = {0};
-	buffer q_tgt   = {0};
-	buffer out_tgt = {0};
-	tgt->kv_alloc(tgt, &kvd, &kc_tgt, &vc_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &ki_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n_kv * sizeof(float), &vi_tgt);
-	for (int t = 0; t < n_t; t++) {
-		tgt->buffer_write_f32(tgt, &ki_tgt, k_all[t], n_kv);
-		tgt->buffer_write_f32(tgt, &vi_tgt, v_all[t], n_kv);
-		tgt->kv_put(tgt, &kc_tgt, &vc_tgt, 0, t, &ki_tgt, &vi_tgt, n_kv_heads, head_dim, n_ctx,
-					n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &q_tgt);
-	tgt->buffer_alloc_scratch(tgt, (size_t)n * sizeof(float), &out_tgt);
-	tgt->buffer_write_f32(tgt, &q_tgt, q, n);
+	float *y_ref = run_kv_attention(ref, &kvd, k_all, v_all, n_t, q, n, pos, n_kv_heads, n_kv_heads,
+									head_dim, n_ctx, 0, scale, false, NULL);
 	status_code s_tgt;
-	{
-		s_tgt = tgt->attention(tgt, &q_tgt, &kc_tgt, &vc_tgt, &out_tgt, 0, pos, n_kv_heads,
-							   n_kv_heads, head_dim, n_ctx, 0, scale, n_kv_heads);
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
-	tgt->buffer_read_f32(tgt, &out_tgt, y_got, n);
+	float *y_got = run_kv_attention(tgt, &kvd, k_all, v_all, n_t, q, n, pos, n_kv_heads, n_kv_heads,
+									head_dim, n_ctx, 0, scale, true, &s_tgt);
 
 	char label[112];
 	char detail[256];
 	snprintf(label, sizeof(label), "kv_put+attn h=%d d=%d pos=%d (indirect)", n_kv_heads, head_dim,
 			 pos);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	int dl = (int)strlen(detail);
@@ -2279,18 +2330,6 @@ static void test_op_kv_put(backend *ref, backend *tgt, int n_kv_heads, int head_
 	xfree(q);
 	xfree(y_ref);
 	xfree(y_got);
-	ref->buffer_free(ref, &ki_ref);
-	ref->buffer_free(ref, &vi_ref);
-	ref->buffer_free(ref, &q_ref);
-	ref->buffer_free(ref, &out_ref);
-	ref->buffer_free(ref, &kc_ref);
-	ref->buffer_free(ref, &vc_ref);
-	tgt->buffer_free(tgt, &ki_tgt);
-	tgt->buffer_free(tgt, &vi_tgt);
-	tgt->buffer_free(tgt, &q_tgt);
-	tgt->buffer_free(tgt, &out_tgt);
-	tgt->buffer_free(tgt, &kc_tgt);
-	tgt->buffer_free(tgt, &vc_tgt);
 }
 
 static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int head_dim,
@@ -2312,8 +2351,8 @@ static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int
 					   .n_layers	= 1,
 					   .n_kv_layers = 1};
 
-	float *k_all = xmalloc(total * sizeof(float));
-	float *v_all = xmalloc(total * sizeof(float));
+	float *k_all = xnew(float, total);
+	float *v_all = xnew(float, total);
 	seed_test_rng(0x4B57ULL + ((uint64_t)n_kv_heads * 11) + ((uint64_t)head_dim * 5) +
 				  (uint64_t)pos_start + (uint64_t)m);
 	fill_random_f32(k_all, (int)total, 1.0f);
@@ -2382,7 +2421,7 @@ static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int
 		float scale = 1.0f / sqrtf((float)head_dim);
 		int	  last	= pos_start + m - 1;
 
-		float *q = xmalloc((size_t)n_att * sizeof(float));
+		float *q = xnew(float, (size_t)n_att);
 		fill_random_f32(q, n_att, 1.0f);
 
 		buffer kc_ref = {0}, vc_ref = {0};
@@ -2420,8 +2459,8 @@ static void test_op_kv_put_batch(backend *ref, backend *tgt, int n_kv_heads, int
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 
-		float *y_batch = xmalloc((size_t)n_att * sizeof(float));
-		float *y_rows  = xmalloc((size_t)n_att * sizeof(float));
+		float *y_batch = xnew(float, (size_t)n_att);
+		float *y_rows  = xnew(float, (size_t)n_att);
 		tgt->buffer_read_f32(tgt, &out_a, y_batch, n_att);
 		tgt->buffer_read_f32(tgt, &out_b, y_rows, n_att);
 
@@ -2479,13 +2518,13 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 	seed_test_rng(0x4B56ULL + 0x8000ULL + ((uint64_t)n_kv_heads * 7) + ((uint64_t)head_dim * 3) +
 				  (uint64_t)pos);
 
-	float *q = xmalloc((size_t)n * sizeof(float));
+	float *q = xnew(float, (size_t)n);
 	fill_random_f32(q, n, 1.0f);
-	float **k_all = xmalloc((size_t)n_t * sizeof(float *));
-	float **v_all = xmalloc((size_t)n_t * sizeof(float *));
+	float **k_all = xnew(float *, (size_t)n_t);
+	float **v_all = xnew(float *, (size_t)n_t);
 	for (int t = 0; t < n_t; t++) {
-		k_all[t] = xmalloc((size_t)n_kv * sizeof(float));
-		v_all[t] = xmalloc((size_t)n_kv * sizeof(float));
+		k_all[t] = xnew(float, (size_t)n_kv);
+		v_all[t] = xnew(float, (size_t)n_kv);
 		fill_random_f32(k_all[t], n_kv, 1.0f);
 		fill_random_f32(v_all[t], n_kv, 1.0f);
 	}
@@ -2521,7 +2560,7 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 					 head_dim, n_ctx, fl, scale, n_kv_heads);
 		if (b->synchronize)
 			b->synchronize(b);
-		y_f16[fl] = xmalloc((size_t)n * sizeof(float));
+		y_f16[fl] = xnew(float, (size_t)n);
 		b->buffer_read_f32(b, &out_ref, y_f16[fl], n);
 	}
 
@@ -2556,8 +2595,8 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &q_q8_b);
 	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &out_q8);
 	b->buffer_write_f32(b, &q_q8_b, q, n);
-	float *k_flat = xmalloc((size_t)n_t * (size_t)n_kv * sizeof(float));
-	float *v_flat = xmalloc((size_t)n_t * (size_t)n_kv * sizeof(float));
+	float *k_flat = xnew(float, (size_t)n_t *(size_t)n_kv);
+	float *v_flat = xnew(float, (size_t)n_t *(size_t)n_kv);
 	for (int t = 0; t < n_t; t++) {
 		memcpy(k_flat + (size_t)t * n_kv, k_all[t], (size_t)n_kv * sizeof(float));
 		memcpy(v_flat + (size_t)t * n_kv, v_all[t], (size_t)n_kv * sizeof(float));
@@ -2572,7 +2611,7 @@ static void test_op_kv_quant_parity(backend *b, int n_kv_heads, int head_dim, in
 										 n_kv_heads, head_dim, n_ctx, fl, scale, n_kv_heads);
 		if (b->synchronize)
 			b->synchronize(b);
-		float *y_q8 = xmalloc((size_t)n * sizeof(float));
+		float *y_q8 = xnew(float, (size_t)n);
 		b->buffer_read_f32(b, &out_q8, y_q8, n);
 
 		const char *qn[2]	= {"f16", "q8_0"};
@@ -2633,7 +2672,7 @@ cleanup_ref:
 
 static float *ref_softmax_attn(const float *q, const float *k, const float *v, int n_heads, int kvh,
 							   int hd, int t0, int n_pos, float scale) {
-	float *ref = xmalloc((size_t)n_heads * hd * sizeof(float));
+	float *ref = xnew(float, (size_t)n_heads *hd);
 	memset(ref, 0, (size_t)n_heads * hd * sizeof(float));
 	int			 n_groups = n_heads / kvh;
 	static float sc[4096];
@@ -2684,7 +2723,7 @@ static void test_model_kv_size_shared(void) {
 	m.sliding_window				   = win;
 	m.layer_dims.n_layer_kv_from_start = n_kv_layers;
 	m.layers						   = xcalloc((size_t)n_layers, sizeof(*m.layers));
-	m.layer_dims.is_global_layer	   = xcalloc((size_t)n_layers, sizeof(uint8_t));
+	m.layer_dims.is_global_layer	   = xnew0(uint8_t, (size_t)n_layers);
 	for (int li = 0; li < n_layers; li++) {
 		int glob						 = (li % period) == (period - 1);
 		m.layers[li].is_global_layer	 = (uint8_t)glob;
@@ -2749,8 +2788,8 @@ static void test_kv_size_matches_alloc(backend *b, int compacted) {
 		record_result(OPFAM_KV_PUT, label, V_SKIP, "backend does not advertise BCAP_KV_POS_CAP");
 		return;
 	}
-	int *hd	 = xcalloc((size_t)n_layers, sizeof(int));
-	int *kvh = xcalloc((size_t)n_layers, sizeof(int));
+	int *hd	 = xnew0(int, (size_t)n_layers);
+	int *kvh = xnew0(int, (size_t)n_layers);
 	for (int i = 0; i < n_layers; i++) {
 		hd[i]  = LHD[i];
 		kvh[i] = LKVH[i];
@@ -2818,18 +2857,18 @@ static void test_op_kv_packed_layers(backend *b, kv_quant_type kq) {
 		return;
 	}
 
-	float *k_in = xmalloc((size_t)hd_max * 4 * sizeof(float));
-	float *v_in = xmalloc((size_t)hd_max * 4 * sizeof(float));
+	float *k_in = xnew(float, (size_t)hd_max * 4);
+	float *v_in = xnew(float, (size_t)hd_max * 4);
 	buffer kb = {0}, vb = {0};
 	b->buffer_alloc_scratch(b, (size_t)hd_max * 4 * sizeof(float), &kb);
 	b->buffer_alloc_scratch(b, (size_t)hd_max * 4 * sizeof(float), &vb);
-	float *q  = xmalloc((size_t)n_heads * hd_max * sizeof(float));
+	float *q  = xnew(float, (size_t)n_heads *hd_max);
 	buffer qb = {0}, ob = {0};
 	b->buffer_alloc_scratch(b, (size_t)n_heads * hd_max * sizeof(float), &qb);
 	b->buffer_alloc_scratch(b, (size_t)n_heads * hd_max * sizeof(float), &ob);
-	float *k_store = xmalloc((size_t)n_pos * LKVH[2] * LHD[2] * sizeof(float));
-	float *v_store = xmalloc((size_t)n_pos * LKVH[2] * LHD[2] * sizeof(float));
-	float *out	   = xmalloc((size_t)n_heads * hd_max * sizeof(float));
+	float *k_store = xnew(float, (size_t)n_pos *LKVH[2] * LHD[2]);
+	float *v_store = xnew(float, (size_t)n_pos *LKVH[2] * LHD[2]);
+	float *out	   = xnew(float, (size_t)n_heads *hd_max);
 
 	int	  worst = 0;
 	char  worst_d[256];
@@ -2936,7 +2975,7 @@ static void test_op_argmax(backend *ref, backend *tgt, int n) {
 		record_result(OPFAM_ARGMAX, label, V_SKIP, "backend has no native argmax");
 		return;
 	}
-	float *logits = xmalloc((size_t)n * sizeof(float));
+	float *logits = xnew(float, (size_t)n);
 	seed_test_rng(0xA6A6ULL + (uint64_t)n);
 	fill_random_f32(logits, n, 10.0f);
 	int winner = (int)(next_u32() % (uint32_t)n);
@@ -3008,8 +3047,8 @@ static void test_op_matmul_residual(backend *ref, backend *tgt, const qtype_info
 		return;
 	}
 
-	float *x		= xmalloc((size_t)k * sizeof(float));
-	float *residual = xmalloc((size_t)n * sizeof(float));
+	float *x		= xnew(float, (size_t)k);
+	float *residual = xnew(float, (size_t)n);
 	fill_random_f32(x, k, 1.0f);
 	fill_random_f32(residual, n, 1.0f);
 
@@ -3033,7 +3072,7 @@ static void test_op_matmul_residual(backend *ref, backend *tgt, const qtype_info
 	ref->matmul_residual(ref, &w_ref, qt->type, &x_ref, &r_ref, &y_ref_b, n, k);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, n);
 
 	buffer w_tgt = {0};
@@ -3052,12 +3091,12 @@ static void test_op_matmul_residual(backend *ref, backend *tgt, const qtype_info
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, n);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "%s matmul_residual N=%d K=%d", qt->name, n, k);
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_MATMUL_RESIDUAL, label, v, detail);
@@ -3092,10 +3131,10 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 	int half  = head_dim / 2;
 	int n_ctx = pos + 1;
 
-	float *q	 = xmalloc((size_t)nq * sizeof(float));
-	float *k	 = xmalloc((size_t)nk * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float *q	 = xnew(float, (size_t)nq);
+	float *k	 = xnew(float, (size_t)nk);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
 	seed_test_rng(0x5EEDULL + ((uint64_t)n_heads * 131) + ((uint64_t)n_kv_heads * 17) +
 				  ((uint64_t)head_dim * 7) + (uint64_t)pos);
 	fill_random_f32(q, nq, 1.0f);
@@ -3130,8 +3169,8 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 	ref->rope_qk(ref, &q_ref_b, &k_ref_b, n_heads, n_kv_heads, head_dim, pos, cos_v, sin_v);
 	if (ref && ref->synchronize)
 		ref->synchronize(ref);
-	float *q_ref = xmalloc((size_t)nq * sizeof(float));
-	float *k_ref = xmalloc((size_t)nk * sizeof(float));
+	float *q_ref = xnew(float, (size_t)nq);
+	float *k_ref = xnew(float, (size_t)nk);
 	ref->buffer_read_f32(ref, &q_ref_b, q_ref, nq);
 	ref->buffer_read_f32(ref, &k_ref_b, k_ref, nk);
 
@@ -3150,8 +3189,8 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
 	}
-	float *q_got = xmalloc((size_t)nq * sizeof(float));
-	float *k_got = xmalloc((size_t)nk * sizeof(float));
+	float *q_got = xnew(float, (size_t)nq);
+	float *k_got = xnew(float, (size_t)nk);
 	tgt->buffer_read_f32(tgt, &q_tgt, q_got, nq);
 	tgt->buffer_read_f32(tgt, &k_tgt, k_got, nk);
 
@@ -3159,14 +3198,14 @@ static void test_op_rope_qk(backend *ref, backend *tgt, int n_heads, int n_kv_he
 	char detail[256];
 	snprintf(label, sizeof(label), "rope_qk Q h=%d/%d d=%d pos=%d", n_heads, n_kv_heads, head_dim,
 			 pos);
-	verdict vq = classify_output("loose", q_ref, q_got, nq, s_tgt, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, nq, s_tgt, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, nq);
 	record_result(OPFAM_ROPE_QK, label, vq, detail);
 
 	snprintf(label, sizeof(label), "rope_qk K h=%d/%d d=%d pos=%d", n_heads, n_kv_heads, head_dim,
 			 pos);
-	verdict vk = classify_output("loose", k_ref, k_got, nk, s_tgt, detail, sizeof(detail));
+	verdict vk = classify_output("exact", k_ref, k_got, nk, s_tgt, detail, sizeof(detail));
 	if (vk != V_PASS && vk != V_SKIP)
 		compute_debug(k_ref, k_got, nk);
 	record_result(OPFAM_ROPE_QK, label, vk, detail);
@@ -3205,10 +3244,10 @@ static void test_op_partial_rope_qk(backend *ref, backend *tgt, int n_heads, int
 	int half  = rope_dim / 2;
 	int n_ctx = pos_start + n_rows;
 
-	float *q	 = xmalloc((size_t)nq * n_rows * sizeof(float));
-	float *k	 = xmalloc((size_t)nk * n_rows * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float *q	 = xnew(float, (size_t)nq *n_rows);
+	float *k	 = xnew(float, (size_t)nk *n_rows);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
 	seed_test_rng(0xB0A7ULL + ((uint64_t)n_heads * 131) + ((uint64_t)n_kv_heads * 17) +
 				  ((uint64_t)head_dim * 7) + ((uint64_t)rope_dim * 3) + (uint64_t)pos_start);
 	fill_random_f32(q, nq * n_rows, 1.0f);
@@ -3236,8 +3275,8 @@ static void test_op_partial_rope_qk(backend *ref, backend *tgt, int n_heads, int
 						 pos_start, cos_v, sin_v, n_rows);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *q_ref = xmalloc((size_t)nq * n_rows * sizeof(float));
-	float *k_ref = xmalloc((size_t)nk * n_rows * sizeof(float));
+	float *q_ref = xnew(float, (size_t)nq *n_rows);
+	float *k_ref = xnew(float, (size_t)nk *n_rows);
 	ref->buffer_read_f32(ref, &q_ref_b, q_ref, nq * n_rows);
 	ref->buffer_read_f32(ref, &k_ref_b, k_ref, nk * n_rows);
 
@@ -3249,22 +3288,22 @@ static void test_op_partial_rope_qk(backend *ref, backend *tgt, int n_heads, int
 											 rope_dim, pos_start, cos_v, sin_v, n_rows);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *q_got = xmalloc((size_t)nq * n_rows * sizeof(float));
-	float *k_got = xmalloc((size_t)nk * n_rows * sizeof(float));
+	float *q_got = xnew(float, (size_t)nq *n_rows);
+	float *k_got = xnew(float, (size_t)nk *n_rows);
 	tgt->buffer_read_f32(tgt, &q_tgt_b, q_got, nq * n_rows);
 	tgt->buffer_read_f32(tgt, &k_tgt_b, k_got, nk * n_rows);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "partial_rope_qk Q h=%d/%d d=%d rd=%d pos=%d m=%d", n_heads,
 			 n_kv_heads, head_dim, rope_dim, pos_start, n_rows);
-	verdict vq = classify_output("loose", q_ref, q_got, nq * n_rows, s_tgt, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, nq * n_rows, s_tgt, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, nq * n_rows);
 	record_result(OPFAM_ROPE_QK, label, vq, detail);
 
 	snprintf(label, sizeof(label), "partial_rope_qk K h=%d/%d d=%d rd=%d pos=%d m=%d", n_heads,
 			 n_kv_heads, head_dim, rope_dim, pos_start, n_rows);
-	verdict vk = classify_output("loose", k_ref, k_got, nk * n_rows, s_tgt, detail, sizeof(detail));
+	verdict vk = classify_output("exact", k_ref, k_got, nk * n_rows, s_tgt, detail, sizeof(detail));
 	if (vk != V_PASS && vk != V_SKIP)
 		compute_debug(k_ref, k_got, nk * n_rows);
 	record_result(OPFAM_ROPE_QK, label, vk, detail);
@@ -3296,7 +3335,7 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 	}
 	int	   n	   = n_heads * head_dim;
 	int	   mixed_n = 2 * n;
-	float *mixed   = xmalloc((size_t)mixed_n * n_rows * sizeof(float));
+	float *mixed   = xnew(float, (size_t)mixed_n *n_rows);
 	seed_test_rng(0x5A11ULL + ((uint64_t)n_heads * 31) + ((uint64_t)head_dim * 7) +
 				  (uint64_t)n_rows);
 	fill_random_f32(mixed, mixed_n * n_rows, 1.0f);
@@ -3307,8 +3346,8 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 	ref->buffer_alloc_scratch(ref, (size_t)n * n_rows * sizeof(float), &gb);
 	ref->buffer_write_f32(ref, &mb, mixed, mixed_n * n_rows);
 	ref->split_qgate(ref, &mb, &qb, &gb, n_heads, head_dim, n_rows);
-	float *q_ref = xmalloc((size_t)n * n_rows * sizeof(float));
-	float *g_ref = xmalloc((size_t)n * n_rows * sizeof(float));
+	float *q_ref = xnew(float, (size_t)n *n_rows);
+	float *g_ref = xnew(float, (size_t)n *n_rows);
 	ref->buffer_read_f32(ref, &qb, q_ref, n * n_rows);
 	ref->buffer_read_f32(ref, &gb, g_ref, n * n_rows);
 
@@ -3318,19 +3357,19 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 	tgt->buffer_alloc_scratch(tgt, (size_t)n * n_rows * sizeof(float), &gb2);
 	tgt->buffer_write_f32(tgt, &mb2, mixed, mixed_n * n_rows);
 	status_code st	  = tgt->split_qgate(tgt, &mb2, &qb2, &gb2, n_heads, head_dim, n_rows);
-	float	   *q_got = xmalloc((size_t)n * n_rows * sizeof(float));
-	float	   *g_got = xmalloc((size_t)n * n_rows * sizeof(float));
+	float	   *q_got = xnew(float, (size_t)n *n_rows);
+	float	   *g_got = xnew(float, (size_t)n *n_rows);
 	tgt->buffer_read_f32(tgt, &qb2, q_got, n * n_rows);
 	tgt->buffer_read_f32(tgt, &gb2, g_got, n * n_rows);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "split_qgate Q h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict vq = classify_output("loose", q_ref, q_got, n * n_rows, st, detail, sizeof(detail));
+	verdict vq = classify_output("exact", q_ref, q_got, n * n_rows, st, detail, sizeof(detail));
 	if (vq != V_PASS && vq != V_SKIP)
 		compute_debug(q_ref, q_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, vq, detail);
 	snprintf(label, sizeof(label), "split_qgate G h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict vg = classify_output("loose", g_ref, g_got, n * n_rows, st, detail, sizeof(detail));
+	verdict vg = classify_output("exact", g_ref, g_got, n * n_rows, st, detail, sizeof(detail));
 	if (vg != V_PASS && vg != V_SKIP)
 		compute_debug(g_ref, g_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, vg, detail);
@@ -3356,18 +3395,18 @@ static void test_op_split_qgate(backend *ref, backend *tgt, int n_heads, int hea
 		snprintf(label, sizeof(label), "split_qgate alias=%s Q h=%d d=%d m=%d",
 				 mode == 0 ? "mixed=q" : "mixed=gate", n_heads, head_dim, n_rows);
 		verdict va =
-			classify_output("loose", q_ref, q_got, n * n_rows, stt, detail, sizeof(detail));
+			classify_output("exact", q_ref, q_got, n * n_rows, stt, detail, sizeof(detail));
 		if (va != V_PASS && va != V_SKIP)
 			compute_debug(q_ref, q_got, n * n_rows);
 		record_result(OPFAM_ATTENTION, label, va, detail);
 		snprintf(label, sizeof(label), "split_qgate alias=%s G h=%d d=%d m=%d",
 				 mode == 0 ? "mixed=q" : "mixed=gate", n_heads, head_dim, n_rows);
 		verdict vg2 =
-			classify_output("loose", g_ref, g_got, n * n_rows, stt, detail, sizeof(detail));
+			classify_output("exact", g_ref, g_got, n * n_rows, stt, detail, sizeof(detail));
 		if (vg2 != V_PASS && vg2 != V_SKIP)
 			compute_debug(g_ref, g_got, n * n_rows);
 		record_result(OPFAM_ATTENTION, label, vg2, detail);
-		(void)sr;
+		UNUSED(sr);
 		ref->buffer_free(ref, &ar);
 		ref->buffer_free(ref, &ag);
 		tgt->buffer_free(tgt, &at);
@@ -3399,8 +3438,8 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 		return;
 	}
 	int	   n = n_heads * head_dim;
-	float *o = xmalloc((size_t)n * n_rows * sizeof(float));
-	float *g = xmalloc((size_t)n * n_rows * sizeof(float));
+	float *o = xnew(float, (size_t)n *n_rows);
+	float *g = xnew(float, (size_t)n *n_rows);
 	seed_test_rng(0xA77EULL + ((uint64_t)n_heads * 31) + ((uint64_t)head_dim * 7) +
 				  (uint64_t)n_rows);
 	fill_random_f32(o, n * n_rows, 1.0f);
@@ -3412,7 +3451,7 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 	ref->buffer_write_f32(ref, &ob, o, n * n_rows);
 	ref->buffer_write_f32(ref, &gb, g, n * n_rows);
 	ref->attn_output_gate(ref, &ob, &gb, n, n_rows);
-	float *o_ref = xmalloc((size_t)n * n_rows * sizeof(float));
+	float *o_ref = xnew(float, (size_t)n *n_rows);
 	ref->buffer_read_f32(ref, &ob, o_ref, n * n_rows);
 
 	buffer ob2 = {0}, gb2 = {0};
@@ -3421,12 +3460,12 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 	tgt->buffer_write_f32(tgt, &ob2, o, n * n_rows);
 	tgt->buffer_write_f32(tgt, &gb2, g, n * n_rows);
 	status_code st	  = tgt->attn_output_gate(tgt, &ob2, &gb2, n, n_rows);
-	float	   *o_got = xmalloc((size_t)n * n_rows * sizeof(float));
+	float	   *o_got = xnew(float, (size_t)n *n_rows);
 	tgt->buffer_read_f32(tgt, &ob2, o_got, n * n_rows);
 
 	char detail[256];
 	snprintf(label, sizeof(label), "attn_output_gate h=%d d=%d m=%d", n_heads, head_dim, n_rows);
-	verdict v = classify_output("loose", o_ref, o_got, n * n_rows, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", o_ref, o_got, n * n_rows, st, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(o_ref, o_got, n * n_rows);
 	record_result(OPFAM_ATTENTION, label, v, detail);
@@ -3443,7 +3482,7 @@ static void test_op_attn_output_gate(backend *ref, backend *tgt, int n_heads, in
 
 static float *test_dequant_weight_rows(backend *ref, const buffer *w_ref, const qtype_info *qt,
 									   int n, int k) {
-	float *wf  = xmalloc((size_t)n * (size_t)k * sizeof(float));
+	float *wf  = xnew(float, (size_t)n *(size_t)k);
 	buffer row = {0};
 	ref->buffer_alloc_scratch(ref, (size_t)k * sizeof(float), &row);
 	status_code st = OK;
@@ -3469,15 +3508,14 @@ static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
 	buffer		wb = {0}, yb = {0};
 	ref->buffer_alloc_weight(ref, &wd, &wb);
 	ref->buffer_alloc_scratch(ref, (size_t)n * (size_t)m * sizeof(float), &yb);
-	float	   *y  = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float	   *y  = xnew(float, (size_t)n *(size_t)m);
 	status_code st = ref->matmul_batch(ref, &wb, GGML_TYPE_F32, x_ref, &yb, n, k, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
 	if (st == OK)
 		ref->buffer_read_f32(ref, &yb, y, n * m);
 	else {
-		xfree(y);
-		y = NULL;
+		XFREE(y);
 	}
 	ref->buffer_free(ref, &wb);
 	ref->buffer_free(ref, &yb);
@@ -3491,7 +3529,7 @@ static void test_batch_cross_compare(backend *ref, const buffer *w_ref, const bu
 									 int m, status_code s_tgt) {
 	char detail[256];
 	if (s_tgt != OK ||
-		classify_output("loose", y_quant_act, y_tgt, n * m, OK, detail, sizeof(detail)) == V_PASS) {
+		classify_output("exact", y_quant_act, y_tgt, n * m, OK, detail, sizeof(detail)) == V_PASS) {
 		test_parity_compare_status(OPFAM_BATCH_PARITY, label, y_quant_act, y_tgt, n * m, s_tgt);
 		return;
 	}
@@ -3518,7 +3556,7 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 		record_result(OPFAM_BATCH_PARITY, label, V_SKIP, "reference cannot repack weight");
 		return;
 	}
-	float *x = xmalloc((size_t)k * (size_t)m * sizeof(float));
+	float *x = xnew(float, (size_t)k *(size_t)m);
 	seed_test_rng(0xBA7CULL + ((uint64_t)qt->type * 131) + ((uint64_t)n * 17) + (uint64_t)k +
 				  (uint64_t)m);
 	fill_random_f32(x, k * m, 1.0f);
@@ -3530,8 +3568,8 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 	ref->buffer_alloc_scratch(ref, (size_t)n * (size_t)m * sizeof(float), &yb_ref);
 	ref->buffer_write_f32(ref, &xb_ref, x, k * m);
 
-	float *y_batch	= xmalloc((size_t)n * (size_t)m * sizeof(float));
-	float *y_single = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *y_batch	= xnew(float, (size_t)n *(size_t)m);
+	float *y_single = xnew(float, (size_t)n *(size_t)m);
 	ref->matmul_batch(ref, &w_ref, qt->type, &xb_ref, &yb_ref, n, k, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
@@ -3550,7 +3588,10 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 		ref->buffer_free(ref, &yt);
 	}
 	snprintf(label, sizeof(label), "%s batch-vs-single N=%d K=%d M=%d", qt->name, n, k, m);
-	test_parity_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m, "loose");
+	if (qt->type == GGML_TYPE_F32 || qt->type == GGML_TYPE_F32_REPACKED)
+		test_batch_consistency_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m);
+	else
+		test_parity_compare(OPFAM_BATCH_PARITY, label, y_single, y_batch, n * m, "loose");
 
 	if (tgt->matmul_batch) {
 		buffer w_tgt = {0}, xb_tgt = {0}, yb_tgt = {0};
@@ -3561,7 +3602,7 @@ static void test_batch_matmul_parity(backend *ref, backend *tgt, const qtype_inf
 		status_code s_tgt = tgt->matmul_batch(tgt, &w_tgt, qt->type, &xb_tgt, &yb_tgt, n, k, m);
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
-		float *y_tgt = xmalloc((size_t)n * (size_t)m * sizeof(float));
+		float *y_tgt = xnew(float, (size_t)n *(size_t)m);
 		if (s_tgt == OK)
 			tgt->buffer_read_f32(tgt, &yb_tgt, y_tgt, n * m);
 		snprintf(label, sizeof(label), "%s batch cross N=%d K=%d M=%d", qt->name, n, k, m);
@@ -3597,10 +3638,10 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 
 	seed_test_rng(0xBA77ULL + ((uint64_t)n_heads * 31) + ((uint64_t)head_dim * 7) +
 				  (uint64_t)pos_start + (uint64_t)m);
-	float *q = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *q = xnew(float, (size_t)n *(size_t)m);
 	fill_random_f32(q, n * m, 1.0f);
-	float *k_all = xmalloc((size_t)n_kv * (size_t)n_t * sizeof(float));
-	float *v_all = xmalloc((size_t)n_kv * (size_t)n_t * sizeof(float));
+	float *k_all = xnew(float, (size_t)n_kv *(size_t)n_t);
+	float *v_all = xnew(float, (size_t)n_kv *(size_t)n_t);
 	fill_random_f32(k_all, n_kv * n_t, 1.0f);
 	fill_random_f32(v_all, n_kv * n_t, 1.0f);
 
@@ -3624,20 +3665,20 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 	ref->buffer_alloc_scratch(ref, (size_t)n * (size_t)m * sizeof(float), &yb_ref);
 	ref->buffer_write_f32(ref, &qb_ref, q, n * m);
 	ref->attention_batch(ref, &qb_ref, &kc_ref, &vc_ref, &yb_ref, 0, pos_start, n_heads, n_kv_heads,
-						 head_dim, n_ctx, 0, scale, n_kv_heads, m);
+						 head_dim, n_ctx, flash, scale, n_kv_heads, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *y_batch = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *y_batch = xnew(float, (size_t)n *(size_t)m);
 	ref->buffer_read_f32(ref, &yb_ref, y_batch, n * m);
 
-	float *y_single = xmalloc((size_t)n * (size_t)m * sizeof(float));
+	float *y_single = xnew(float, (size_t)n *(size_t)m);
 	for (int t = 0; t < m; t++) {
 		buffer qt = {0}, yt = {0};
 		ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &qt);
 		ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &yt);
 		ref->buffer_write_f32(ref, &qt, q + (size_t)t * n, n);
 		ref->attention(ref, &qt, &kc_ref, &vc_ref, &yt, 0, pos_start + t, n_heads, n_kv_heads,
-					   head_dim, n_ctx, 0, scale, n_kv_heads);
+					   head_dim, n_ctx, flash, scale, n_kv_heads);
 		if (ref->synchronize)
 			ref->synchronize(ref);
 		ref->buffer_read_f32(ref, &yt, y_single + (size_t)t * n, n);
@@ -3668,7 +3709,7 @@ static void test_batch_attention_parity(backend *ref, backend *tgt, int n_heads,
 								 n_kv_heads, head_dim, n_ctx, flash, scale, n_kv_heads, m);
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
-		float *y_tgt = xmalloc((size_t)n * (size_t)m * sizeof(float));
+		float *y_tgt = xnew(float, (size_t)n *(size_t)m);
 		if (s_tgt == OK)
 			tgt->buffer_read_f32(tgt, &yb_tgt, y_tgt, n * m);
 		snprintf(label, sizeof(label), "attention batch cross h=%d/%d d=%d pos=%d m=%d fl=%d",
@@ -3714,9 +3755,9 @@ static void test_batch_rope_parity(backend *ref, backend *tgt, int n_heads, int 
 	int half  = head_dim / 2;
 	int n_ctx = pos_start + m;
 
-	float *vec	 = xmalloc((size_t)N * (size_t)m * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float *vec	 = xnew(float, (size_t)N *(size_t)m);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
 	seed_test_rng(0xBA11ULL + ((uint64_t)n_heads * 131) + ((uint64_t)head_dim * 17) +
 				  (uint64_t)pos_start + (uint64_t)m);
 	fill_random_f32(vec, N * m, 1.0f);
@@ -3736,10 +3777,10 @@ static void test_batch_rope_parity(backend *ref, backend *tgt, int n_heads, int 
 	ref->rope_batch(ref, &vb_ref, n_heads, head_dim, pos_start, cos_v, sin_v, m);
 	if (ref->synchronize)
 		ref->synchronize(ref);
-	float *y_batch = xmalloc((size_t)N * (size_t)m * sizeof(float));
+	float *y_batch = xnew(float, (size_t)N *(size_t)m);
 	ref->buffer_read_f32(ref, &vb_ref, y_batch, N * m);
 
-	float *y_single = xmalloc((size_t)N * (size_t)m * sizeof(float));
+	float *y_single = xnew(float, (size_t)N *(size_t)m);
 	for (int t = 0; t < m; t++) {
 		buffer vt = {0};
 		ref->buffer_alloc_scratch(ref, (size_t)N * sizeof(float), &vt);
@@ -3763,7 +3804,7 @@ static void test_batch_rope_parity(backend *ref, backend *tgt, int n_heads, int 
 			tgt->rope_batch(tgt, &vb_tgt, n_heads, head_dim, pos_start, cos_v, sin_v, m);
 		if (tgt->synchronize)
 			tgt->synchronize(tgt);
-		float *y_tgt = xmalloc((size_t)N * (size_t)m * sizeof(float));
+		float *y_tgt = xnew(float, (size_t)N *(size_t)m);
 		if (s_tgt == OK)
 			tgt->buffer_read_f32(tgt, &vb_tgt, y_tgt, N * m);
 		snprintf(label, sizeof(label), "rope batch cross h=%d d=%d pos=%d m=%d", n_heads, head_dim,
@@ -3785,8 +3826,8 @@ static void test_edge_rmsnorm_zeros(backend *ref, backend *tgt) {
 	if (!tgt->rmsnorm)
 		return;
 	int	   N = 256;
-	float *x = xcalloc((size_t)N, sizeof(float));
-	float *w = xmalloc((size_t)N * sizeof(float));
+	float *x = xnew0(float, (size_t)N);
+	float *w = xnew(float, (size_t)N);
 	for (int i = 0; i < N; i++)
 		w[i] = 1.0f;
 
@@ -3799,7 +3840,7 @@ static void test_edge_rmsnorm_zeros(backend *ref, backend *tgt) {
 	ref->buffer_write_f32(ref, &x_ref, x, N);
 	ref->buffer_write_f32(ref, &w_ref, w, N);
 	ref->rmsnorm(ref, &x_ref, &w_ref, &y_ref_b, N, 1e-5f);
-	float *y_ref = xmalloc((size_t)N * sizeof(float));
+	float *y_ref = xnew(float, (size_t)N);
 	ref->buffer_read_f32(ref, &y_ref_b, y_ref, N);
 
 	buffer x_tgt = {0};
@@ -3813,7 +3854,7 @@ static void test_edge_rmsnorm_zeros(backend *ref, backend *tgt) {
 	status_code s_tgt = tgt->rmsnorm(tgt, &x_tgt, &w_tgt, &y_tgt, N, 1e-5f);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *y_got = xmalloc((size_t)N * sizeof(float));
+	float *y_got = xnew(float, (size_t)N);
 	tgt->buffer_read_f32(tgt, &y_tgt, y_got, N);
 
 	char label[96];
@@ -3854,7 +3895,7 @@ static void test_edge_determinism(backend *ref, backend *tgt) {
 	seed_test_rng(0xD31ULL);
 	fill_random_blocks(blocks, n_blocks, qt->bytes, qt->type);
 
-	float *x = xmalloc((size_t)K * sizeof(float));
+	float *x = xnew(float, (size_t)K);
 	fill_random_f32(x, K, 1.0f);
 
 	tensor_desc wd = {
@@ -3881,8 +3922,8 @@ static void test_edge_determinism(backend *ref, backend *tgt) {
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
 
-	float *y1 = xmalloc((size_t)N * sizeof(float));
-	float *y2 = xmalloc((size_t)N * sizeof(float));
+	float *y1 = xnew(float, (size_t)N);
+	float *y2 = xnew(float, (size_t)N);
 	tgt->buffer_read_f32(tgt, &y1_tgt, y1, N);
 	tgt->buffer_read_f32(tgt, &y2_tgt, y2, N);
 
@@ -3912,14 +3953,14 @@ static void test_edge_determinism(backend *ref, backend *tgt) {
 	tgt->buffer_free(tgt, &x_tgt);
 	tgt->buffer_free(tgt, &y1_tgt);
 	tgt->buffer_free(tgt, &y2_tgt);
-	(void)ref;
+	UNUSED(ref);
 }
 
 static void test_edge_argmax_all_equal(backend *ref, backend *tgt) {
 	if (!tgt->argmax)
 		return;
 	int	   n	  = 512;
-	float *logits = xmalloc((size_t)n * sizeof(float));
+	float *logits = xnew(float, (size_t)n);
 	for (int i = 0; i < n; i++)
 		logits[i] = 3.0f;
 
@@ -3961,8 +4002,8 @@ static void test_edge_ffn_activate_extremes(backend *ref, backend *tgt) {
 	if (!tgt->ffn_activate)
 		return;
 	int	   n = 256;
-	float *g = xmalloc((size_t)n * sizeof(float));
-	float *u = xmalloc((size_t)n * sizeof(float));
+	float *g = xnew(float, (size_t)n);
+	float *u = xnew(float, (size_t)n);
 	for (int i = 0; i < n; i++) {
 		switch (i % 4) {
 		case 0:
@@ -3993,7 +4034,7 @@ static void test_edge_ffn_activate_extremes(backend *ref, backend *tgt) {
 	ref->buffer_write_f32(ref, &g_ref, g, n);
 	ref->buffer_write_f32(ref, &u_ref, u, n);
 	ref->ffn_activate(ref, &g_ref, &u_ref, &o_ref, n);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &o_ref, y_ref, n);
 
 	buffer g_tgt = {0};
@@ -4007,13 +4048,13 @@ static void test_edge_ffn_activate_extremes(backend *ref, backend *tgt) {
 	status_code s_tgt = tgt->ffn_activate(tgt, &g_tgt, &u_tgt, &o_tgt, n);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &o_tgt, y_got, n);
 
 	char label[96];
 	char detail[256];
 	snprintf(label, sizeof(label), "ffn_activate saturated inputs (SwiGLU overflow)");
-	verdict v = classify_output("loose", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_got, n, s_tgt, detail, sizeof(detail));
 	if (v != V_PASS && v != V_SKIP)
 		compute_debug(y_ref, y_got, n);
 	record_result(OPFAM_EDGE_CASE, label, v, detail);
@@ -4040,9 +4081,9 @@ static void test_edge_rope_identity_table(backend *ref, backend *tgt) {
 	int pos		 = 2;
 	int n		 = n_heads * head_dim;
 
-	float *x	 = xmalloc((size_t)n * sizeof(float));
-	float *cos_v = xmalloc((size_t)n_ctx * half * sizeof(float));
-	float *sin_v = xmalloc((size_t)n_ctx * half * sizeof(float));
+	float *x	 = xnew(float, (size_t)n);
+	float *cos_v = xnew(float, (size_t)n_ctx *half);
+	float *sin_v = xnew(float, (size_t)n_ctx *half);
 	seed_test_rng(0xF05E0ULL);
 	fill_random_f32(x, n, 2.0f);
 	for (int i = 0; i < n_ctx * half; i++) {
@@ -4063,7 +4104,7 @@ static void test_edge_rope_identity_table(backend *ref, backend *tgt) {
 	ref->buffer_alloc_scratch(ref, (size_t)n * sizeof(float), &x_ref);
 	ref->buffer_write_f32(ref, &x_ref, x, n);
 	ref->rope(ref, &x_ref, n_heads, head_dim, pos, cos_v, sin_v);
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
+	float *y_ref = xnew(float, (size_t)n);
 	ref->buffer_read_f32(ref, &x_ref, y_ref, n);
 
 	buffer kc_tgt = {0};
@@ -4075,7 +4116,7 @@ static void test_edge_rope_identity_table(backend *ref, backend *tgt) {
 	status_code s_tgt = tgt->rope(tgt, &x_tgt, n_heads, head_dim, pos, cos_v, sin_v);
 	if (tgt->synchronize)
 		tgt->synchronize(tgt);
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *y_got = xnew(float, (size_t)n);
 	tgt->buffer_read_f32(tgt, &x_tgt, y_got, n);
 
 	char label[112];
@@ -4239,22 +4280,22 @@ static void test_op_matmul_batch_repack(backend *ref, backend *tgt, const qtype_
 
 	seed_test_rng(0x2B2BULL + (uint64_t)base->type * 131 + (uint64_t)n * 17 + (uint64_t)k +
 				  (uint64_t)m);
-	float *x = xmalloc((size_t)m * (size_t)k * sizeof(float));
+	float *x = xnew(float, (size_t)m *(size_t)k);
 	fill_random_f32(x, m * k, 1.0f);
 
 	buffer		xr	 = rs_scratch(ref, x, m * k);
 	buffer		yr	 = rs_scratch(ref, NULL, m * n);
 	buffer		xt	 = rs_scratch(tgt, x, m * k);
 	buffer		yt	 = rs_scratch(tgt, NULL, m * n);
-	float	   *yr_h = xmalloc((size_t)m * (size_t)n * sizeof(float));
-	float	   *yt_h = xmalloc((size_t)m * (size_t)n * sizeof(float));
+	float	   *yr_h = xnew(float, (size_t)m *(size_t)n);
+	float	   *yt_h = xnew(float, (size_t)m *(size_t)n);
 	status_code sr	 = ref->matmul_batch(ref, &w_ref, base->type, &xr, &yr, n, k, m);
 	status_code st	 = tgt->matmul_batch(tgt, &w_tgt, rt, &xt, &yt, n, k, m);
 	rs_read(ref, &yr, yr_h, m * n);
 	rs_read(tgt, &yt, yt_h, m * n);
 	char	detail[256];
 	verdict v =
-		classify_output("loose", yr_h, yt_h, m * n, st != OK ? st : sr, detail, sizeof(detail));
+		classify_output("exact", yr_h, yt_h, m * n, st != OK ? st : sr, detail, sizeof(detail));
 	record_result(OPFAM_MATMUL, label, v, detail);
 
 	buffer *all_r[] = {&w_ref, &xr, &yr};
@@ -4280,9 +4321,9 @@ static void test_multi_batch_shared_input(backend *ref, backend *tgt, uint32_t m
 	const int	   ns[3]	= {24, 16, 8};
 	const uint32_t types[3] = {GGML_TYPE_Q8_0_REPACKED, middle_type, GGML_TYPE_Q8_0_REPACKED};
 	int			   total	= (ns[0] + ns[1] + ns[2]) * m;
-	float		  *x		= xmalloc((size_t)k * m * sizeof(float));
-	float		  *expected = xmalloc((size_t)total * sizeof(float));
-	float		  *got		= xmalloc((size_t)total * sizeof(float));
+	float		  *x		= xnew(float, (size_t)k *m);
+	float		  *expected = xnew(float, (size_t)total);
+	float		  *got		= xnew(float, (size_t)total);
 	seed_test_rng(0x5A4EDULL + (uint64_t)middle_type * 17 + (uint64_t)m);
 	fill_random_f32(x, k * m, 1.0f);
 	for (int i = 0; i < total; i++)
@@ -4323,50 +4364,54 @@ static void test_multi_batch_shared_input(backend *ref, backend *tgt, uint32_t m
 	xfree(got);
 }
 
-static void test_ffn_activate_fused_batch(backend *tgt, int n, int m, int activation) {
+static void test_ffn_activate_fused_batch(backend *ref, backend *tgt, int n, int m,
+										  int activation) {
 	char label[128];
 	snprintf(label, sizeof(label), "ffn_activate_fused_batch %s N=%d M=%d",
 			 activation == 1 ? "GELU" : "SiLU", n, m);
-	if (!tgt->ffn_activate_fused_batch || !tgt->ffn_activate_ex) {
+	if (!tgt->ffn_activate_fused_batch || !ref->ffn_activate_ex) {
 		record_result(OPFAM_FFN_ACTIVATE_EX, label, V_SKIP, "backend lacks fused activation");
 		return;
 	}
 	int	   total	= n * m;
-	float *x		= xmalloc((size_t)(2 * total + 3) * sizeof(float));
-	float *expected = xmalloc((size_t)(total + 4) * sizeof(float));
-	float *got		= xmalloc((size_t)(total + 4) * sizeof(float));
+	float *x		= xnew(float, (size_t)(2 * total + 3));
+	float *expected = xnew(float, (size_t)(total + 4));
+	float *got		= xnew(float, (size_t)(total + 4));
 	seed_test_rng(0xF05EDULL + (uint64_t)n * 17 + (uint64_t)m + (uint64_t)activation);
 	fill_random_f32(x, 2 * total + 3, 4.0f);
 	for (int i = 0; i < total + 4; i++)
 		expected[i] = 1234.5f;
-	buffer		input	  = rs_scratch(tgt, x, 2 * total + 3);
-	buffer		reference = rs_scratch(tgt, expected, total + 4);
-	buffer		output	  = rs_scratch(tgt, expected, total + 4);
+	buffer		input_ref = rs_scratch(ref, x, 2 * total + 3);
+	buffer		ref_out	  = rs_scratch(ref, expected, total + 4);
 	status_code st		  = OK;
 	for (int row = 0; row < m && st == OK; row++) {
-		buffer g = buffer_slice(&input, (size_t)(3 + 2 * row * n) * sizeof(float),
+		buffer g = buffer_slice(&input_ref, (size_t)(3 + 2 * row * n) * sizeof(float),
 								(size_t)n * sizeof(float));
 		buffer u = buffer_slice(&g, (size_t)n * sizeof(float), (size_t)n * sizeof(float));
-		buffer o = buffer_slice(&reference, (size_t)(2 + row * n) * sizeof(float),
+		buffer o = buffer_slice(&ref_out, (size_t)(2 + row * n) * sizeof(float),
 								(size_t)n * sizeof(float));
-		st		 = tgt->ffn_activate_ex(tgt, &g, &u, &o, n, activation);
+		st		 = ref->ffn_activate_ex(ref, &g, &u, &o, n, activation);
 	}
-	rs_read(tgt, &reference, expected, total + 4);
-	buffer fused = buffer_slice(&input, 3 * sizeof(float), (size_t)2 * total * sizeof(float));
-	buffer out	 = buffer_slice(&output, 2 * sizeof(float), (size_t)total * sizeof(float));
+	rs_read(ref, &ref_out, expected, total + 4);
+	buffer input  = rs_scratch(tgt, x, 2 * total + 3);
+	buffer output = rs_scratch(tgt, expected, total + 4);
+	buffer fused  = buffer_slice(&input, 3 * sizeof(float), (size_t)2 * total * sizeof(float));
+	buffer out	  = buffer_slice(&output, 2 * sizeof(float), (size_t)total * sizeof(float));
 	if (st == OK)
 		st = tgt->ffn_activate_fused_batch(tgt, &fused, &out, n, activation, m);
 	rs_read(tgt, &output, got, total + 4);
 	char	detail[256];
-	verdict v = classify_output("loose", expected + 2, got + 2, total, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", expected + 2, got + 2, total, st, detail, sizeof(detail));
 	if (memcmp(expected, got, 2 * sizeof(float)) ||
 		memcmp(expected + total + 2, got + total + 2, 2 * sizeof(float))) {
 		v = V_FAIL;
 		snprintf(detail, sizeof(detail), "output guards overwritten");
 	}
 	record_result(OPFAM_FFN_ACTIVATE_EX, label, v, detail);
-	buffer *all[] = {&input, &reference, &output};
-	rs_free(tgt, all, 3);
+	buffer *rall[] = {&input_ref, &ref_out};
+	buffer *tall[] = {&input, &output};
+	rs_free(ref, rall, 2);
+	rs_free(tgt, tall, 2);
 	xfree(x);
 	xfree(expected);
 	xfree(got);
@@ -4423,9 +4468,9 @@ static void test_rs_embd_fill_rows(backend *ref, backend *tgt, uint32_t type, in
 	int		  n		= n_rows * dim;
 	seed_test_rng(0xE3BDULL + (uint64_t)type * 131 + (uint64_t)dim);
 	void  *blocks = test_make_weight(ref, qt, vocab, dim, NULL);
-	float *junk	  = xmalloc((size_t)n * sizeof(float));
-	float *y_ref  = xmalloc((size_t)n * sizeof(float));
-	float *y_got  = xmalloc((size_t)n * sizeof(float));
+	float *junk	  = xnew(float, (size_t)n);
+	float *y_ref  = xnew(float, (size_t)n);
+	float *y_got  = xnew(float, (size_t)n);
 	int	   tokens[16];
 	fill_random_f32(junk, n, 1.0f);
 	for (int i = 0; i < n_rows; i++)
@@ -4448,10 +4493,10 @@ static void test_rs_ffn_inplace(backend *ref, backend *tgt, int n, int activatio
 		rs_skip(label, "backend has no native ffn_activate_ex");
 		return;
 	}
-	float *g	 = xmalloc((size_t)n * sizeof(float));
-	float *u	 = xmalloc((size_t)n * sizeof(float));
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *g	 = xnew(float, (size_t)n);
+	float *u	 = xnew(float, (size_t)n);
+	float *y_ref = xnew(float, (size_t)n);
+	float *y_got = xnew(float, (size_t)n);
 	seed_test_rng(0x1A9ULL + (uint64_t)n * 7 + (uint64_t)activation);
 	fill_random_f32(g, n, 4.0f);
 	fill_random_f32(u, n, 4.0f);
@@ -4513,11 +4558,11 @@ static void test_rs_ple_chain(backend *ref, backend *tgt) {
 	seed_test_rng(0x9133ULL);
 	void  *gate_blocks = test_make_weight(ref, qt, RS_PLE, RS_DIM, NULL);
 	void  *proj_blocks = test_make_weight(ref, qt, RS_DIM, RS_PLE, NULL);
-	float *norm_w	   = xmalloc(RS_DIM * sizeof(float));
-	float *x		   = xmalloc(RS_DIM * sizeof(float));
-	float *slice	   = xmalloc(RS_PLE * sizeof(float));
-	float *y_ref	   = xmalloc(RS_DIM * sizeof(float));
-	float *y_got	   = xmalloc(RS_DIM * sizeof(float));
+	float *norm_w	   = xnew(float, RS_DIM);
+	float *x		   = xnew(float, RS_DIM);
+	float *slice	   = xnew(float, RS_PLE);
+	float *y_ref	   = xnew(float, RS_DIM);
+	float *y_got	   = xnew(float, RS_DIM);
 	fill_random_f32(norm_w, RS_DIM, 1.0f);
 	fill_random_f32(x, RS_DIM, 1.0f);
 	fill_random_f32(slice, RS_PLE, 1.0f);
@@ -4594,9 +4639,9 @@ static void test_rs_ffn_chain(backend *ref, backend *tgt, int inter, int m) {
 	void  *gate_blocks = test_make_weight(ref, qt, inter, RS_DIM, NULL);
 	void  *up_blocks   = test_make_weight(ref, qt, inter, RS_DIM, NULL);
 	void  *down_blocks = test_make_weight(ref, qt, RS_DIM, inter, NULL);
-	float *x		   = xmalloc((size_t)m * RS_DIM * sizeof(float));
-	float *y_ref	   = xmalloc((size_t)m * RS_DIM * sizeof(float));
-	float *y_got	   = xmalloc((size_t)m * RS_DIM * sizeof(float));
+	float *x		   = xnew(float, (size_t)m *RS_DIM);
+	float *y_ref	   = xnew(float, (size_t)m *RS_DIM);
+	float *y_got	   = xnew(float, (size_t)m *RS_DIM);
 	fill_random_f32(x, m * RS_DIM, 1.0f);
 	rs_ffn_chain(ref, qt, gate_blocks, up_blocks, down_blocks, inter, m, x, y_ref);
 	status_code s = rs_ffn_chain(tgt, qt, gate_blocks, up_blocks, down_blocks, inter, m, x, y_got);
@@ -4661,9 +4706,9 @@ static void test_rs_qkv_multi(backend *ref, backend *tgt, int n_q, int n_kv, int
 	void *blocks[3];
 	for (int i = 0; i < 3; i++)
 		blocks[i] = test_make_weight(ref, qt[i], n[i], k, NULL);
-	float *x	 = xmalloc((size_t)k * sizeof(float));
-	float *y_ref = xmalloc((size_t)total * sizeof(float));
-	float *y_got = xmalloc((size_t)total * sizeof(float));
+	float *x	 = xnew(float, (size_t)k);
+	float *y_ref = xnew(float, (size_t)total);
+	float *y_got = xnew(float, (size_t)total);
 	fill_random_f32(x, k, 1.0f);
 	rs_qkv(ref, 0, qt, (const void *const *)blocks, n, k, x, y_ref);
 	status_code s = rs_qkv(tgt, 1, qt, (const void *const *)blocks, n, k, x, y_got);
@@ -4694,9 +4739,9 @@ static void test_rs_unary(backend *ref, backend *tgt, int softcap, int n, float 
 		return;
 	}
 	seed_test_rng(0x50F7ULL + (uint64_t)n + (uint64_t)softcap);
-	float *x	 = xmalloc((size_t)n * sizeof(float));
-	float *y_ref = xmalloc((size_t)n * sizeof(float));
-	float *y_got = xmalloc((size_t)n * sizeof(float));
+	float *x	 = xnew(float, (size_t)n);
+	float *y_ref = xnew(float, (size_t)n);
+	float *y_got = xnew(float, (size_t)n);
 	fill_random_f32(x, n, magnitude);
 	rs_unary(ref, softcap, n, param, x, y_ref);
 	status_code s = rs_unary(tgt, softcap, n, param, x, y_got);
@@ -4736,10 +4781,10 @@ static void test_rs_copy_slices(backend *ref, backend *tgt, int total, int dst_o
 		return;
 	}
 	seed_test_rng(0xC0B7ULL + (uint64_t)total + (uint64_t)dst_off);
-	float *d	 = xmalloc((size_t)total * sizeof(float));
-	float *s	 = xmalloc((size_t)total * sizeof(float));
-	float *y_ref = xmalloc((size_t)total * sizeof(float));
-	float *y_got = xmalloc((size_t)total * sizeof(float));
+	float *d	 = xnew(float, (size_t)total);
+	float *s	 = xnew(float, (size_t)total);
+	float *y_ref = xnew(float, (size_t)total);
+	float *y_got = xnew(float, (size_t)total);
 	fill_random_f32(d, total, 1.0f);
 	fill_random_f32(s, total, 1.0f);
 	rs_copy_slices(ref, d, s, total, dst_off, src_off, len, y_ref);
@@ -4806,11 +4851,11 @@ static void test_rs_kv_mixed(backend *ref, backend *tgt, int n_kv) {
 	size_t	  kv_n	  = rows * n_kv * RS_KV_HD_MAX;
 	size_t	  q_n	  = rows * RS_KV_HEADS_Q * RS_KV_HD_MAX;
 	seed_test_rng(0x4E55ULL + (uint64_t)n_kv);
-	float *kf	 = xmalloc(kv_n * sizeof(float));
-	float *vf	 = xmalloc(kv_n * sizeof(float));
-	float *qf	 = xmalloc(q_n * sizeof(float));
-	float *y_ref = xcalloc(q_n, sizeof(float));
-	float *y_got = xcalloc(q_n, sizeof(float));
+	float *kf	 = xnew(float, kv_n);
+	float *vf	 = xnew(float, kv_n);
+	float *qf	 = xnew(float, q_n);
+	float *y_ref = xnew0(float, q_n);
+	float *y_got = xnew0(float, q_n);
 	fill_random_f32(kf, (int)kv_n, 1.0f);
 	fill_random_f32(vf, (int)kv_n, 1.0f);
 	fill_random_f32(qf, (int)q_n, 1.0f);
@@ -4878,7 +4923,7 @@ static int nop_gate(op_family fam, const char *op, const char *shape, const back
 static void nop_compare(op_family fam, const char *label, const float *y_ref, const float *y_tgt,
 						int n, status_code st) {
 	char	detail[256];
-	verdict v = classify_output("loose", y_ref, y_tgt, n, st, detail, sizeof(detail));
+	verdict v = classify_output("exact", y_ref, y_tgt, n, st, detail, sizeof(detail));
 	record_result(fam, label, v, detail);
 }
 
@@ -4891,7 +4936,7 @@ static buffer nop_scratch(backend *b, const float *data, int n) {
 }
 
 static buffer nop_zeros(backend *b, int n) {
-	float *zeros = xcalloc((size_t)n, sizeof(float));
+	float *zeros = xnew0(float, (size_t)n);
 	buffer buf	 = nop_scratch(b, zeros, n);
 	xfree(zeros);
 	return buf;
@@ -5250,6 +5295,89 @@ static void test_op_gdn(backend *ref, backend *tgt) {
 	status_code st = nop_gdn_run(tgt, dt, y_tgt);
 	nop_compare(OPFAM_GDN, label, y_ref, y_tgt, 3 * GDN_VALUE_DIM, st);
 	xfree(dt);
+	{
+		enum { T = 24 };
+		float *mixed = xmalloc((size_t)T * GDN_CONV_DIM * sizeof(float));
+		float *z	 = xmalloc((size_t)T * GDN_VALUE_DIM * sizeof(float));
+		float *alpha = xmalloc((size_t)T * GDN_NVH * sizeof(float));
+		float *beta	 = xmalloc((size_t)T * GDN_NVH * sizeof(float));
+		float *cw	 = xmalloc((size_t)GDN_CONV_DIM * GDN_KERNEL * sizeof(float));
+		float *dtv	 = xmalloc((size_t)GDN_NVH * sizeof(float));
+		float *av	 = xmalloc((size_t)GDN_NVH * sizeof(float));
+		float *nw	 = xmalloc((size_t)GDN_VD * sizeof(float));
+		size_t n1	 = (size_t)T * GDN_CONV_DIM;
+		size_t n2	 = (size_t)T * GDN_VALUE_DIM;
+		seed_test_rng(0x9911);
+		fill_random_f32(mixed, (int)n1, 1.0f);
+		fill_random_f32(z, (int)n2, 1.0f);
+		fill_random_f32(alpha, T * GDN_NVH, 0.5f);
+		fill_random_f32(beta, T * GDN_NVH, 0.5f);
+		fill_random_f32(cw, GDN_CONV_DIM * GDN_KERNEL, 0.5f);
+		fill_random_f32(dtv, GDN_NVH, 0.5f);
+		fill_random_f32(av, GDN_NVH, 0.5f);
+		fill_random_f32(nw, GDN_VD, 1.0f);
+		float	*yr		 = xmalloc(n2 * sizeof(float));
+		float	*yt		 = xmalloc(n2 * sizeof(float));
+		backend *bs[2]	 = {ref, tgt};
+		float	*outs[2] = {yr, yt};
+		for (int bi = 0; bi < 2; bi++) {
+			backend	   *b	  = bs[bi];
+			buffer		pb[8] = {nop_scratch(b, mixed, (int)n1),
+								 nop_scratch(b, z, (int)n2),
+								 nop_scratch(b, alpha, T * GDN_NVH),
+								 nop_scratch(b, beta, T * GDN_NVH),
+								 nop_scratch(b, cw, GDN_CONV_DIM * GDN_KERNEL),
+								 nop_scratch(b, dtv, GDN_NVH),
+								 nop_scratch(b, av, GDN_NVH),
+								 nop_scratch(b, nw, GDN_VD)};
+			buffer		cs	  = nop_zeros(b, GDN_CONV_DIM * GDN_HIST);
+			buffer		stb	  = nop_zeros(b, GDN_NVH * GDN_SS * GDN_VD);
+			buffer		yb	  = nop_zeros(b, (int)n2);
+			gdn_desc	dd	  = {.n_value_heads	 = GDN_NVH,
+								 .n_key_heads	 = GDN_NKH,
+								 .conv_dim		 = GDN_CONV_DIM,
+								 .conv_kernel	 = GDN_KERNEL,
+								 .key_dim		 = GDN_KEY_DIM,
+								 .state_size	 = GDN_SS,
+								 .value_head_dim = GDN_VD,
+								 .value_dim		 = GDN_VALUE_DIM,
+								 .eps			 = 1e-6f,
+								 .mixed			 = &pb[0],
+								 .z				 = &pb[1],
+								 .alpha			 = &pb[2],
+								 .beta			 = &pb[3],
+								 .conv_w		 = &pb[4],
+								 .dt			 = &pb[5],
+								 .a_vec			 = &pb[6],
+								 .norm_w		 = &pb[7],
+								 .conv_state	 = &cs,
+								 .state			 = &stb,
+								 .out			 = &yb,
+								 .n_tokens		 = T,
+								 .reset			 = 1};
+			status_code ss	  = b->gated_delta_net(b, &dd);
+			nop_read(b, &yb, outs[bi], (int)n2);
+			if (ss != OK)
+				st = ss;
+			nop_free(b, pb, 8);
+			b->buffer_free(b, &cs);
+			b->buffer_free(b, &stb);
+			b->buffer_free(b, &yb);
+		}
+		char lab2[128];
+		snprintf(lab2, sizeof(lab2), "gdn 24 tokens state=%d", GDN_SS);
+		nop_compare(OPFAM_GDN, lab2, yr, yt, (int)n2, st);
+		xfree(mixed);
+		xfree(z);
+		xfree(alpha);
+		xfree(beta);
+		xfree(cw);
+		xfree(dtv);
+		xfree(av);
+		xfree(nw);
+		xfree(yr);
+		xfree(yt);
+	}
 }
 
 static void test_op_mla_absorbed(backend *ref, backend *tgt) {
@@ -5331,8 +5459,8 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_matmul_batch(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 1536, 8);
 	test_op_embd_lookup(ref, tgt, rs_qtype(GGML_TYPE_IQ2_S), 256, 128);
 	static const int batch_shapes[][2] = {
-		{32, 32},	{64, 64},	{96, 64},	{64, 96},	  {128, 256},
-		{256, 512}, {512, 256}, {256, 256}, {2048, 2048},
+		{32, 32},  {64, 64},  {96, 64},	 {64, 96},	 {128, 256}, {128, 64},	 {32, 64},
+		{64, 128}, {512, 64}, {64, 512}, {256, 512}, {512, 256}, {256, 256}, {2048, 2048},
 	};
 	for (int qi = 0; qi < QTYPES_N; qi++)
 		for (int sh = 0; sh < (int)(sizeof(batch_shapes) / sizeof(batch_shapes[0])); sh++)
@@ -5345,9 +5473,10 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 								 24);
 	flush_family(OPFAM_MATMUL);
 	static const uint32_t repack_base[] = {
-		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
-		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
-		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
+		GGML_TYPE_F32,	  GGML_TYPE_F16,	 GGML_TYPE_BF16,  GGML_TYPE_Q4_0,	 GGML_TYPE_Q8_0,
+		GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,  GGML_TYPE_Q4_K,	 GGML_TYPE_Q5_K,
+		GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+		GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
 	};
 	for (size_t i = 0; i < sizeof(repack_base) / sizeof(repack_base[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_base[i]);
@@ -5366,7 +5495,9 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	} repack_tail_shapes[] = {
 		{GGML_TYPE_IQ4_NL, 1536, 1536, 6},	{GGML_TYPE_IQ4_NL, 1536, 1536, 17},
 		{GGML_TYPE_IQ4_NL, 1536, 6144, 17}, {GGML_TYPE_IQ4_NL, 2048, 1536, 17},
-		{GGML_TYPE_Q4_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 1},		{GGML_TYPE_Q4_K, 512, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 32},	{GGML_TYPE_Q5_K, 512, 1536, 1},
+		{GGML_TYPE_Q5_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 32},
 	};
 	for (size_t i = 0; i < sizeof(repack_tail_shapes) / sizeof(repack_tail_shapes[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_tail_shapes[i].type);
@@ -5395,6 +5526,7 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_embd_lookup_f32(ref, tgt);
 	flush_family(OPFAM_EMBD_LOOKUP);
 
+	test_op_rmsnorm(ref, tgt, 64);
 	test_op_rmsnorm(ref, tgt, 256);
 	test_op_rmsnorm(ref, tgt, 1536);
 	test_op_rmsnorm(ref, tgt, 2048);
@@ -5435,6 +5567,7 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_rope_ext(ref, tgt, 1, 512, 300, 1);
 	test_op_rope_ext(ref, tgt, 8, 256, 300, 0);
 	test_op_rope_ext(ref, tgt, 1, 256, 1000, 0);
+	test_rope_ext_cache_reuse(ref, tgt);
 	flush_family(OPFAM_ROPE_EXT);
 
 	test_op_add_inplace(ref, tgt, 256);
@@ -5487,11 +5620,13 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_ffn_activate_ex(ref, tgt, 6144, 1);
 	test_op_ffn_activate_ex(ref, tgt, 12288, 1);
 	for (int act = 0; act < 2; act++) {
-		test_ffn_activate_fused_batch(tgt, 31, 1, act);
-		test_ffn_activate_fused_batch(tgt, 12289, 1, act);
-		test_ffn_activate_fused_batch(tgt, 67, 5, act);
-		test_ffn_activate_fused_batch(tgt, 4608, 128, act);
-		test_ffn_activate_fused_batch(tgt, 12289, 3, act);
+		test_ffn_activate_fused_batch(ref, tgt, 31, 1, act);
+		test_ffn_activate_fused_batch(ref, tgt, 12289, 1, act);
+		test_ffn_activate_fused_batch(ref, tgt, 67, 5, act);
+		test_ffn_activate_fused_batch(ref, tgt, 4608, 128, act);
+		test_ffn_activate_fused_batch(ref, tgt, 12289, 3, act);
+		test_ffn_activate_fused_batch(ref, tgt, 96, 24, act);
+		test_ffn_activate_fused_batch(ref, tgt, 512, 24, act);
 	}
 	flush_family(OPFAM_FFN_ACTIVATE_EX);
 

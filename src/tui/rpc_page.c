@@ -73,7 +73,7 @@ static void draw(const page_state *st) {
 }
 
 static int validate_endpoint(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	rpc_endpoint ep;
 	return rpc_endpoint_parse(value, &ep, err, errlen);
 }

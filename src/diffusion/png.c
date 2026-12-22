@@ -111,6 +111,22 @@ static bool write_png_file(FILE *fp, const diffusion_image *img) {
 	return ok;
 }
 
+char *diffusion_image_encode_png(const diffusion_image *img, size_t *len) {
+	if (!crc_table[1])
+		crc_init();
+
+	char *buf = NULL;
+	FILE *fp  = open_memstream(&buf, len);
+	if (!fp)
+		return NULL;
+	bool ok = write_png_file(fp, img);
+	ok &= fclose(fp) == 0;
+	if (ok)
+		return buf;
+	free(buf);
+	return NULL;
+}
+
 status_code diffusion_image_write_png(const char *path, const diffusion_image *img) {
 	if (!crc_table[1])
 		crc_init();

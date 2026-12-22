@@ -5,16 +5,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 
 typedef struct {
 	atomic_int completed;
 } portability_job;
 
 static void portability_chunk(int begin, int end, int tid, void *ud) {
-	(void)tid;
+	UNUSED(tid);
 	portability_job *job = ud;
 	atomic_fetch_add(&job->completed, end - begin);
 }
@@ -24,8 +24,8 @@ typedef struct {
 } roster_job;
 
 static void roster_chunk(int begin, int end, int tid, void *ud) {
-	(void)begin;
-	(void)end;
+	UNUSED(begin);
+	UNUSED(end);
 	roster_job *job = ud;
 	atomic_fetch_or(&job->tids, 1u << tid);
 }
@@ -106,17 +106,8 @@ static void test_posix_file_io(void) {
 }
 
 static void test_posix_monitor(void) {
-	char path[512];
-	snprintf(path, sizeof(path), "%s/mon-XXXXXX", synth_fixture_dir);
-	int fd = mkstemp(path);
-	if (fd < 0) {
-		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_fixture", 0, "mkstemp failed");
-		return;
-	}
-	close(fd);
-	unlink(path);
 	monitor		mon;
-	status_code s = monitor_init(&mon, path);
+	status_code s = monitor_init(&mon, "127.0.0.1:0");
 	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_init", s == OK, "status=%d", s);
 	if (s != OK) {
 		monitor_free(&mon);
@@ -126,33 +117,40 @@ static void test_posix_monitor(void) {
 	int fdflags = fcntl(mon.fd, F_GETFD);
 	int ok		= flags >= 0 && fdflags >= 0 && (flags & O_NONBLOCK) && (fdflags & FD_CLOEXEC);
 	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_listener_flags", ok, "nonblock and cloexec");
-	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_connect", 0, "socket failed");
 		monitor_free(&mon);
 		return;
 	}
-	struct sockaddr_un addr = {0};
-	addr.sun_family			= AF_UNIX;
-	size_t len				= strlen(path);
-	if (len >= sizeof(addr.sun_path)) {
-		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_connect", 0, "socket path too long");
-		close(fd);
-		monitor_free(&mon);
-		return;
-	}
-	memcpy(addr.sun_path, path, len + 1);
-	socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
-	ok				   = connect(fd, (struct sockaddr *)&addr, addr_len) == 0;
+	struct sockaddr_in addr		= {0};
+	socklen_t		   addr_len = sizeof(addr);
+	ok							= getsockname(mon.fd, (struct sockaddr *)&addr, &addr_len) == 0 &&
+								  connect(fd, (struct sockaddr *)&addr, addr_len) == 0;
 	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_connect", ok, "connect");
 	if (ok) {
 		monitor_poll(&mon);
-		int client = mon.clients[0];
+		int client = mon.clients[0].fd;
 		flags	   = fcntl(client, F_GETFL);
 		fdflags	   = fcntl(client, F_GETFD);
 		ok		   = client >= 0 && flags >= 0 && fdflags >= 0 && (flags & O_NONBLOCK) &&
 					 (fdflags & FD_CLOEXEC);
 		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_client_flags", ok, "nonblock and cloexec");
+		char   snap[256] = {0};
+		size_t slen		 = 0;
+		while (slen + 1 < sizeof(snap) && !strstr(snap, "snapshot_end")) {
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			if (poll(&pfd, 1, 1000) <= 0)
+				break;
+			ssize_t r = read(fd, snap + slen, sizeof(snap) - 1 - slen);
+			if (r <= 0)
+				break;
+			slen += (size_t)r;
+			snap[slen] = '\0';
+		}
+		record_resultf(OPFAM_EDGE_CASE, "posix.monitor_snapshot",
+					   strstr(snap, "snapshot_begin") && strstr(snap, "snapshot_end"),
+					   "snapshot lines");
 		monitor_send(&mon, "%s", "{\"test\":true}");
 		struct pollfd pfd		 = {.fd = fd, .events = POLLIN};
 		char		  buf[64]	 = {0};
@@ -170,8 +168,7 @@ static void test_posix_monitor(void) {
 	if (fd >= 0)
 		close(fd);
 	monitor_free(&mon);
-	ok = access(path, F_OK) < 0 && errno == ENOENT;
-	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_cleanup", ok, "socket removed");
+	record_resultf(OPFAM_EDGE_CASE, "posix.monitor_cleanup", mon.fd < 0, "listener closed");
 }
 
 void run_portability_tests(void) {

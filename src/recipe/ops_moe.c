@@ -102,13 +102,13 @@ static int moe_grouped_topk_select(const float *scores, int E, int K, int n_grou
 	float *cand_score = cand_score_stack;
 	int	  *cand_eid	  = cand_eid_stack;
 	if (n_group > GROUP_STACK_CAP) {
-		group_sum  = xmalloc((size_t)n_group * sizeof(float));
-		group_kept = xmalloc((size_t)n_group * sizeof(float));
-		group_sel  = xmalloc((size_t)n_group * sizeof(int));
+		group_sum  = xnew(float, (size_t)n_group);
+		group_kept = xnew(float, (size_t)n_group);
+		group_sel  = xnew(int, (size_t)n_group);
 	}
 	if (E > CAND_STACK_CAP) {
-		cand_score = xmalloc((size_t)E * sizeof(float));
-		cand_eid   = xmalloc((size_t)E * sizeof(int));
+		cand_score = xnew(float, (size_t)E);
+		cand_eid   = xnew(int, (size_t)E);
 	}
 
 	int epg		= E / n_group;
@@ -255,8 +255,7 @@ int moe_router_emit_ex(int E, int K, int use_softmax, int norm_topk, float route
 		float *scores = scores_scratch;
 		float  scores_stack[8192];
 		if (!scores)
-			scores = (E <= (int)ARRAY_LEN(scores_stack)) ? scores_stack
-														 : xmalloc((size_t)E * sizeof(float));
+			scores = (E <= (int)ARRAY_LEN(scores_stack)) ? scores_stack : xnew(float, (size_t)E);
 		for (int e = 0; e < E; e++)
 			scores[e] = num_sigmoidf(logits[e]) + (bias ? bias[e] : 0.0f);
 		K = moe_grouped_topk_select(scores, E, K, n_group, topk_group, top_idx, top_score);
@@ -275,12 +274,12 @@ int moe_router_emit_ex(int E, int K, int use_softmax, int norm_topk, float route
 }
 
 static void moe_router_emit_chunk(int begin, int end, int tid, void *v) {
-	(void)tid;
+	UNUSED(tid);
 	moe_router_emit_job *j = v;
 	for (int row = begin; row < end; row++) {
 		float		*logits	 = j->bs->moe_router_logits.p + (size_t)row * j->E;
-		int			*row_ids = j->bs->moe_router_ids + (size_t)row * j->K;
-		float		*row_w	 = j->bs->moe_router_w + (size_t)row * j->K;
+		int			*row_ids = ((int *)j->bs->moe_router_ids.p) + (size_t)row * j->K;
+		float		*row_w	 = ((float *)j->bs->moe_router_w.p) + (size_t)row * j->K;
 		const float *bias	 = (const float *)j->L->router_bias.host_ptr;
 		int			 K_row	 = moe_router_emit_ex(
 			j->E, j->K, j->uses_softmax, j->norm_topk, j->routed_scale, j->n_group, j->topk_group,
@@ -295,37 +294,33 @@ static void moe_router_emit_chunk(int begin, int end, int tid, void *v) {
 
 static void moe_batch_ensure_rowslots(batch_scratch *bs, int rows, int K) {
 	size_t need = (size_t)rows * (size_t)K;
-	if ((size_t)bs->moe_rowslots_cap < need) {
-		bs->moe_router_ids	  = xrealloc(bs->moe_router_ids, need * sizeof(int));
-		bs->moe_router_w	  = xrealloc(bs->moe_router_w, need * sizeof(float));
-		bs->moe_union_ids	  = xrealloc(bs->moe_union_ids, need * sizeof(int));
-		bs->moe_union_rows	  = xrealloc(bs->moe_union_rows, need * sizeof(int));
-		bs->moe_union_kidx	  = xrealloc(bs->moe_union_kidx, need * sizeof(int));
-		bs->moe_union_offsets = xrealloc(bs->moe_union_offsets, (need + 1) * sizeof(int));
-		bs->moe_union_cursor  = xrealloc(bs->moe_union_cursor, need * sizeof(int));
-		bs->moe_union_count	  = xrealloc(bs->moe_union_count, need * sizeof(int));
-		bs->moe_rowslots_cap  = (int)need;
-	}
+	grow_buf_ensure(&bs->moe_router_ids, need * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_router_w, need * sizeof(float), 0);
+	grow_buf_ensure(&bs->moe_union_ids, need * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_union_rows, need * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_union_kidx, need * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_union_offsets, (need + 1) * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_union_cursor, need * sizeof(int), 0);
+	grow_buf_ensure(&bs->moe_union_count, need * sizeof(int), 0);
 }
 
 static void moe_batch_ensure_experts(batch_scratch *bs, int E) {
-	if (bs->moe_expert_alloc < E) {
-		bs->moe_expert_union_idx = xrealloc(bs->moe_expert_union_idx, (size_t)E * sizeof(int));
-		bs->moe_expert_seen_gen	 = xrealloc(bs->moe_expert_seen_gen, (size_t)E * sizeof(int));
-		memset(bs->moe_expert_seen_gen, 0, (size_t)E * sizeof(int));
-		bs->moe_expert_gen	 = 0;
-		bs->moe_expert_alloc = E;
+	size_t bytes = (size_t)E * sizeof(int);
+	if (bs->moe_expert_union_idx.cap < bytes) {
+		grow_buf_ensure(&bs->moe_expert_union_idx, bytes, 0);
+		grow_buf_ensure(&bs->moe_expert_seen_gen, bytes, 0);
+		memset(bs->moe_expert_seen_gen.p, 0, bytes);
+		bs->moe_expert_gen = 0;
 	}
 }
 
 static void moe_union_slots_ensure(batch_scratch *bs, int n_union) {
-	if (bs->moe_union_slots_cap < n_union) {
-		moe_expert_slot *grown =
-			xrealloc(bs->moe_union_slots, (size_t)n_union * sizeof(moe_expert_slot));
-		size_t old_n = (size_t)bs->moe_union_slots_cap;
-		memset(grown + old_n, 0, ((size_t)n_union - old_n) * sizeof(moe_expert_slot));
-		bs->moe_union_slots		= grown;
-		bs->moe_union_slots_cap = n_union;
+	size_t need = (size_t)n_union * sizeof(moe_expert_slot);
+	if (bs->moe_union_slots.cap < need) {
+		size_t old_n = bs->moe_union_slots.cap / sizeof(moe_expert_slot);
+		grow_buf_ensure(&bs->moe_union_slots, need, 0);
+		memset((char *)bs->moe_union_slots.p + old_n * sizeof(moe_expert_slot), 0,
+			   ((size_t)n_union - old_n) * sizeof(moe_expert_slot));
 	}
 }
 
@@ -370,8 +365,8 @@ static status_code moe_router_emit_device(exec_ctx *ctx, backend *a, const buffe
 				  rows, E);
 			return ERR_FORMAT;
 		}
-		bs->moe_router_ids[i] = id < 0 ? -1 : id;
-		bs->moe_router_w[i]	  = out[n_slots + i];
+		((int *)bs->moe_router_ids.p)[i] = id < 0 ? -1 : id;
+		((float *)bs->moe_router_w.p)[i] = out[n_slots + i];
 	}
 	return OK;
 }
@@ -475,90 +470,89 @@ status_code moe_router_batch(exec_ctx *ctx) {
 
 	int n_union = 0;
 	for (int row = 0; row < ctx->rows.n_rows; row++) {
-		const int *row_ids = ctx->bs->moe_router_ids + (size_t)row * K;
+		const int *row_ids = ((int *)ctx->bs->moe_router_ids.p) + (size_t)row * K;
 		for (int k = 0; k < K; k++) {
 			int eid = row_ids[k];
 			if (eid < 0)
 				continue;
 			int union_idx;
-			if (ctx->bs->moe_expert_seen_gen[eid] == gen) {
-				union_idx = ctx->bs->moe_expert_union_idx[eid];
+			if (((int *)ctx->bs->moe_expert_seen_gen.p)[eid] == gen) {
+				union_idx = ((int *)ctx->bs->moe_expert_union_idx.p)[eid];
 			} else {
-				union_idx							= n_union++;
-				ctx->bs->moe_expert_seen_gen[eid]	= gen;
-				ctx->bs->moe_expert_union_idx[eid]	= union_idx;
-				ctx->bs->moe_union_ids[union_idx]	= eid;
-				ctx->bs->moe_union_count[union_idx] = 0;
+				union_idx									   = n_union++;
+				((int *)ctx->bs->moe_expert_seen_gen.p)[eid]   = gen;
+				((int *)ctx->bs->moe_expert_union_idx.p)[eid]  = union_idx;
+				((int *)ctx->bs->moe_union_ids.p)[union_idx]   = eid;
+				((int *)ctx->bs->moe_union_count.p)[union_idx] = 0;
 			}
-			ctx->bs->moe_union_count[union_idx]++;
+			((int *)ctx->bs->moe_union_count.p)[union_idx]++;
 		}
 	}
 	ctx->bs->moe_n_union = n_union;
 
-	ctx->bs->moe_union_offsets[0] = 0;
+	((int *)ctx->bs->moe_union_offsets.p)[0] = 0;
 	for (int u = 0; u < n_union; u++)
-		ctx->bs->moe_union_offsets[u + 1] =
-			ctx->bs->moe_union_offsets[u] + ctx->bs->moe_union_count[u];
+		((int *)ctx->bs->moe_union_offsets.p)[u + 1] =
+			((int *)ctx->bs->moe_union_offsets.p)[u] + ((int *)ctx->bs->moe_union_count.p)[u];
 
 	{
-		int *cursor = ctx->bs->moe_union_cursor;
+		int *cursor = ((int *)ctx->bs->moe_union_cursor.p);
 		for (int u = 0; u < n_union; u++)
-			cursor[u] = ctx->bs->moe_union_offsets[u];
+			cursor[u] = ((int *)ctx->bs->moe_union_offsets.p)[u];
 		for (int row = 0; row < ctx->rows.n_rows; row++) {
-			const int *row_ids = ctx->bs->moe_router_ids + (size_t)row * K;
+			const int *row_ids = ((int *)ctx->bs->moe_router_ids.p) + (size_t)row * K;
 			for (int k = 0; k < K; k++) {
 				if (row_ids[k] < 0)
 					continue;
-				int u						  = ctx->bs->moe_expert_union_idx[row_ids[k]];
-				int slot					  = cursor[u]++;
-				ctx->bs->moe_union_rows[slot] = row;
-				ctx->bs->moe_union_kidx[slot] = k;
+				int u	 = ((int *)ctx->bs->moe_expert_union_idx.p)[row_ids[k]];
+				int slot = cursor[u]++;
+				((int *)ctx->bs->moe_union_rows.p)[slot] = row;
+				((int *)ctx->bs->moe_union_kidx.p)[slot] = k;
 			}
 		}
 	}
 
 	{
-		arr_ensure((void **)&(ctx->bs->moe_union_order), (n_union), &(ctx->bs->moe_union_order_cap),
-				   sizeof(*(ctx->bs->moe_union_order)));
-		arr_ensure((void **)&(ctx->bs->moe_union_sorted_ids), (n_union),
-				   &(ctx->bs->moe_union_sorted_ids_cap), sizeof(*(ctx->bs->moe_union_sorted_ids)));
+		grow_buf_ensure(&ctx->bs->moe_union_order, (size_t)n_union * sizeof(int), 0);
+		grow_buf_ensure(&ctx->bs->moe_union_sorted_ids, (size_t)n_union * sizeof(int), 0);
 		int all_single = 1;
 		for (int u = 0; u < n_union; u++)
-			if (ctx->bs->moe_union_count[u] != 1) {
+			if (((int *)ctx->bs->moe_union_count.p)[u] != 1) {
 				all_single = 0;
 				break;
 			}
 		if (all_single) {
 			for (int i = 0; i < n_union; i++) {
-				ctx->bs->moe_union_order[i]		 = i;
-				ctx->bs->moe_union_sorted_ids[i] = ctx->bs->moe_union_ids[i];
+				((int *)ctx->bs->moe_union_order.p)[i]		= i;
+				((int *)ctx->bs->moe_union_sorted_ids.p)[i] = ((int *)ctx->bs->moe_union_ids.p)[i];
 			}
 		} else {
-			arr_ensure((void **)&(ctx->bs->moe_order_pairs), (n_union),
-					   &(ctx->bs->moe_order_pairs_cap), sizeof(*(ctx->bs->moe_order_pairs)));
+			grow_buf_ensure(&ctx->bs->moe_order_pairs, (size_t)n_union * sizeof(moe_order_pair), 0);
 			for (int u = 0; u < n_union; u++)
-				ctx->bs->moe_order_pairs[u] =
-					(moe_order_pair){.cnt = ctx->bs->moe_union_count[u], .u = u};
-			qsort(ctx->bs->moe_order_pairs, (size_t)n_union, sizeof(moe_order_pair),
-				  moe_order_pair_cmp);
+				((moe_order_pair *)ctx->bs->moe_order_pairs.p)[u] =
+					(moe_order_pair){.cnt = ((int *)ctx->bs->moe_union_count.p)[u], .u = u};
+			qsort(((moe_order_pair *)ctx->bs->moe_order_pairs.p), (size_t)n_union,
+				  sizeof(moe_order_pair), moe_order_pair_cmp);
 			for (int i = 0; i < n_union; i++) {
-				ctx->bs->moe_union_order[i] = ctx->bs->moe_order_pairs[i].u;
-				ctx->bs->moe_union_sorted_ids[i] =
-					ctx->bs->moe_union_ids[ctx->bs->moe_order_pairs[i].u];
+				((int *)ctx->bs->moe_union_order.p)[i] =
+					((moe_order_pair *)ctx->bs->moe_order_pairs.p)[i].u;
+				((int *)ctx->bs->moe_union_sorted_ids.p)[i] =
+					((int *)ctx->bs->moe_union_ids
+						 .p)[((moe_order_pair *)ctx->bs->moe_order_pairs.p)[i].u];
 			}
 		}
 	}
 
 	{
 		int total_slots = ctx->rows.n_rows * K;
-		arr_ensure((void **)&(ctx->bs->moe_per_token_slots), (total_slots),
-				   &(ctx->bs->moe_per_token_slots_cap), sizeof(*(ctx->bs->moe_per_token_slots)));
+		grow_buf_ensure(&ctx->bs->moe_per_token_slots,
+						(size_t)total_slots * sizeof(moe_expert_slot), 0);
 	}
 
 	moe_union_slots_ensure(ctx->bs, n_union);
 
-	status_code rst = moe_stream_resolve(ctx->m, ctx->li, ctx->bs->moe_union_sorted_ids, n_union,
-										 ctx->bs->moe_union_slots);
+	status_code rst = moe_stream_resolve(ctx->m, ctx->li, ((int *)ctx->bs->moe_union_sorted_ids.p),
+										 n_union, ((moe_expert_slot *)ctx->bs->moe_union_slots.p));
 	if (rst != OK) {
 		ERROR("moe_router_batch: moe_stream_resolve failed (layer=%d, union=%d, st=%d)", ctx->li,
 			  n_union, rst);
@@ -605,11 +599,11 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 	memset(slot_out, 0, (size_t)n_rows * K * dim * sizeof(float));
 
 	for (int i = 0; i < n_union; i++) {
-		int				 u	  = bs->moe_union_order[i];
-		int				 cnt  = bs->moe_union_count[u];
-		const int		*rows = bs->moe_union_rows + bs->moe_union_offsets[u];
-		const int		*kidx = bs->moe_union_kidx + bs->moe_union_offsets[u];
-		moe_expert_slot *es	  = &bs->moe_union_slots[i];
+		int				 u	  = ((int *)bs->moe_union_order.p)[i];
+		int				 cnt  = ((int *)bs->moe_union_count.p)[u];
+		const int		*rows = ((int *)bs->moe_union_rows.p) + ((int *)bs->moe_union_offsets.p)[u];
+		const int		*kidx = ((int *)bs->moe_union_kidx.p) + ((int *)bs->moe_union_offsets.p)[u];
+		moe_expert_slot *es	  = &((moe_expert_slot *)bs->moe_union_slots.p)[i];
 		if (cnt <= 0 || es->eid < 0 || !es->gate_w)
 			continue;
 		moe_stream_wait_slot(es);
@@ -648,7 +642,7 @@ static status_code moe_experts_grouped(exec_ctx *ctx, backend *a, int dim, int K
 
 		float ds = es->down_scale;
 		for (int c = 0; c < cnt; c++) {
-			float		 w = bs->moe_router_w[(size_t)rows[c] * K + kidx[c]];
+			float		 w = ((float *)bs->moe_router_w.p)[(size_t)rows[c] * K + kidx[c]];
 			const float *y = Y + (size_t)c * dim;
 			float		*o = slot_out + ((size_t)rows[c] * K + kidx[c]) * dim;
 			if (ds == 1.0f) {
@@ -683,18 +677,15 @@ static moe_pack moe_pack_get(batch_scratch *bs, int n_union, int n_rows, int K) 
 	size_t o_w		= o_rows + moe_pack_align(n_pack * sizeof(int));
 	size_t o_own	= o_w + moe_pack_align(n_pack * sizeof(float));
 	size_t total	= o_own + (size_t)n_union * sizeof(backend *);
-	if (bs->moe_pack_cap < total) {
-		xfree(bs->moe_pack);
-		bs->moe_pack	 = xmalloc_aligned(total, 16);
-		bs->moe_pack_cap = total;
-	}
-	memset(bs->moe_pack, 0, total);
-	return (moe_pack){.experts		  = (moe_resident_expert *)bs->moe_pack,
-					  .counts		  = (int *)(bs->moe_pack + o_counts),
-					  .idx			  = (int *)(bs->moe_pack + o_idx),
-					  .rows_packed	  = (int *)(bs->moe_pack + o_rows),
-					  .weights_packed = (float *)(bs->moe_pack + o_w),
-					  .owners		  = (backend **)(bs->moe_pack + o_own)};
+	grow_buf_ensure(&bs->moe_pack, total, 16);
+	memset(bs->moe_pack.p, 0, total);
+	char *pack = bs->moe_pack.p;
+	return (moe_pack){.experts		  = (moe_resident_expert *)pack,
+					  .counts		  = (int *)(pack + o_counts),
+					  .idx			  = (int *)(pack + o_idx),
+					  .rows_packed	  = (int *)(pack + o_rows),
+					  .weights_packed = (float *)(pack + o_w),
+					  .owners		  = (backend **)(pack + o_own)};
 }
 
 static status_code moe_experts_resident_grouped(exec_ctx *ctx, backend *a, int dim, int K, int I,
@@ -718,11 +709,11 @@ static status_code moe_experts_resident_grouped(exec_ctx *ctx, backend *a, int d
 	float				*weights_packed = pack.weights_packed;
 	int					 packed			= 0;
 	for (int i = 0; i < n_union; i++) {
-		int				 u	  = bs->moe_union_order[i];
-		int				 cnt  = bs->moe_union_count[u];
-		const int		*rows = bs->moe_union_rows + bs->moe_union_offsets[u];
-		const int		*kidx = bs->moe_union_kidx + bs->moe_union_offsets[u];
-		moe_expert_slot *es	  = &bs->moe_union_slots[i];
+		int				 u	  = ((int *)bs->moe_union_order.p)[i];
+		int				 cnt  = ((int *)bs->moe_union_count.p)[u];
+		const int		*rows = ((int *)bs->moe_union_rows.p) + ((int *)bs->moe_union_offsets.p)[u];
+		const int		*kidx = ((int *)bs->moe_union_kidx.p) + ((int *)bs->moe_union_offsets.p)[u];
+		moe_expert_slot *es	  = &((moe_expert_slot *)bs->moe_union_slots.p)[i];
 		if (cnt <= 0) {
 			counts[i] = 0;
 			continue;
@@ -743,8 +734,9 @@ static status_code moe_experts_resident_grouped(exec_ctx *ctx, backend *a, int d
 		experts[i].up_scale		 = es->up_scale;
 		experts[i].down_scale	 = es->down_scale;
 		for (int c = 0; c < cnt; c++) {
-			rows_packed[packed]	   = rows[c];
-			weights_packed[packed] = ctx->bs->moe_router_w[(size_t)rows[c] * K + kidx[c]];
+			rows_packed[packed] = rows[c];
+			weights_packed[packed] =
+				((float *)ctx->bs->moe_router_w.p)[(size_t)rows[c] * K + kidx[c]];
 			packed++;
 		}
 	}
@@ -770,9 +762,9 @@ static void moe_experts_batch_split(exec_ctx *ctx, backend *a, int dim, int K, i
 	backend **owners = pack.owners;
 	int		  any	 = 0;
 	for (int i = 0; i < n_union; i++) {
-		int				 u	= bs->moe_union_order[i];
-		moe_expert_slot *es = &bs->moe_union_slots[i];
-		if (bs->moe_union_count[u] > 0 && es->eid >= 0 && es->dev_ready) {
+		int				 u	= ((int *)bs->moe_union_order.p)[i];
+		moe_expert_slot *es = &((moe_expert_slot *)bs->moe_union_slots.p)[i];
+		if (((int *)bs->moe_union_count.p)[u] > 0 && es->eid >= 0 && es->dev_ready) {
 			owners[i] = es->dev_gate.owner;
 			any |= owners[i] != NULL;
 		}
@@ -798,11 +790,11 @@ static void moe_experts_batch_split(exec_ctx *ctx, backend *a, int dim, int K, i
 		for (int i = i0; i < n_union; i++) {
 			if (owners[i] != eb)
 				continue;
-			int				 u		   = bs->moe_union_order[i];
-			int				 cnt	   = bs->moe_union_count[u];
-			const int		*rows	   = bs->moe_union_rows + bs->moe_union_offsets[u];
-			const int		*kidx	   = bs->moe_union_kidx + bs->moe_union_offsets[u];
-			moe_expert_slot *es		   = &bs->moe_union_slots[i];
+			int		   u	= ((int *)bs->moe_union_order.p)[i];
+			int		   cnt	= ((int *)bs->moe_union_count.p)[u];
+			const int *rows = ((int *)bs->moe_union_rows.p) + ((int *)bs->moe_union_offsets.p)[u];
+			const int *kidx = ((int *)bs->moe_union_kidx.p) + ((int *)bs->moe_union_offsets.p)[u];
+			moe_expert_slot *es		   = &((moe_expert_slot *)bs->moe_union_slots.p)[i];
 			idx[n_e]				   = i;
 			counts[n_e]				   = cnt;
 			experts[n_e].gate_w		   = &es->dev_gate;
@@ -817,8 +809,9 @@ static void moe_experts_batch_split(exec_ctx *ctx, backend *a, int dim, int K, i
 			experts[n_e].up_scale	   = es->up_scale;
 			experts[n_e].down_scale	   = es->down_scale;
 			for (int c = 0; c < cnt; c++) {
-				rows_packed[packed]	   = rows[c];
-				weights_packed[packed] = bs->moe_router_w[(size_t)rows[c] * K + kidx[c]];
+				rows_packed[packed] = rows[c];
+				weights_packed[packed] =
+					((float *)bs->moe_router_w.p)[(size_t)rows[c] * K + kidx[c]];
 				packed++;
 			}
 			n_e++;
@@ -846,7 +839,7 @@ static void moe_experts_batch_split(exec_ctx *ctx, backend *a, int dim, int K, i
 		}
 		if (st == OK) {
 			for (int j = 0; j < n_e; j++)
-				bs->moe_union_count[bs->moe_union_order[idx[j]]] = 0;
+				((int *)bs->moe_union_count.p)[((int *)bs->moe_union_order.p)[idx[j]]] = 0;
 		} else {
 			WARN("moe expert batch on '%s' failed (st=%d) -- falling back to cpu",
 				 eb->name ? eb->name : "?", (int)st);
@@ -860,19 +853,18 @@ static void moe_experts_batch_split(exec_ctx *ctx, backend *a, int dim, int K, i
 static void moe_release_batch_slots(model *m, int li, batch_scratch *bs, int n_rows, int K,
 									int n_union) {
 	for (int i = 0; i < n_union; i++) {
-		moe_expert_slot *us = &bs->moe_union_slots[i];
+		moe_expert_slot *us = &((moe_expert_slot *)bs->moe_union_slots.p)[i];
 		if (us->owned && us->heap_buf) {
-			xfree(us->heap_buf);
-			us->heap_buf = NULL;
-			us->eid		 = -1;
+			XFREE(us->heap_buf);
+			us->eid = -1;
 		}
 	}
-	moe_stream_release_slots(m, li, bs->moe_union_slots, n_union);
+	moe_stream_release_slots(m, li, ((moe_expert_slot *)bs->moe_union_slots.p), n_union);
 
 	for (int i = 0; i < n_union; i++)
-		bs->moe_union_slots[i].eid = -1;
+		((moe_expert_slot *)bs->moe_union_slots.p)[i].eid = -1;
 	for (int i = 0; i < n_rows * K; i++) {
-		moe_expert_slot *es = &bs->moe_per_token_slots[i];
+		moe_expert_slot *es = &((moe_expert_slot *)bs->moe_per_token_slots.p)[i];
 		es->eid				= -1;
 		es->owned			= 0;
 		es->heap_buf		= NULL;
@@ -911,30 +903,34 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 
 	int n_union = ctx->bs->moe_union_pending_n;
 	for (int i = 0; i < ctx->rows.n_rows * K; i++)
-		ctx->bs->moe_per_token_slots[i].eid = -1;
+		((moe_expert_slot *)ctx->bs->moe_per_token_slots.p)[i].eid = -1;
 	for (int i = 0; i < n_union; i++) {
-		int		   u	= ctx->bs->moe_union_order[i];
-		int		   cnt	= ctx->bs->moe_union_count[u];
-		const int *rows = ctx->bs->moe_union_rows + ctx->bs->moe_union_offsets[u];
-		const int *kidx = ctx->bs->moe_union_kidx + ctx->bs->moe_union_offsets[u];
+		int		   u   = ((int *)ctx->bs->moe_union_order.p)[i];
+		int		   cnt = ((int *)ctx->bs->moe_union_count.p)[u];
+		const int *rows =
+			((int *)ctx->bs->moe_union_rows.p) + ((int *)ctx->bs->moe_union_offsets.p)[u];
+		const int *kidx =
+			((int *)ctx->bs->moe_union_kidx.p) + ((int *)ctx->bs->moe_union_offsets.p)[u];
 		for (int c = 0; c < cnt; c++) {
-			moe_expert_slot slot = ctx->bs->moe_union_slots[i];
+			moe_expert_slot slot = ((moe_expert_slot *)ctx->bs->moe_union_slots.p)[i];
 			if (c > 0) {
 				slot.owned	  = 0;
 				slot.heap_buf = NULL;
 			}
-			ctx->bs->moe_per_token_slots[(size_t)rows[c] * K + kidx[c]] = slot;
+			((moe_expert_slot *)ctx->bs->moe_per_token_slots.p)[(size_t)rows[c] * K + kidx[c]] =
+				slot;
 		}
 		if (cnt > 1)
 			moe_stream_record_extra_hits(ctx->m, ctx->li, cnt - 1, cnt - 1,
-										 ctx->bs->moe_union_slots[i].pinned);
+										 ((moe_expert_slot *)ctx->bs->moe_union_slots.p)[i].pinned);
 	}
 
 	if (monitor_active(g_monitor)) {
 		for (int row = 0; row < ctx->rows.n_rows; row++) {
-			const int	*row_ids = ctx->bs->moe_router_ids + (size_t)row * K;
-			const float *row_w	 = ctx->bs->moe_router_w + (size_t)row * K;
-			monitor_emit_moe_experts(g_monitor, ctx->li, -1, row_ids, row_w, K);
+			const int	*row_ids = ((int *)ctx->bs->moe_router_ids.p) + (size_t)row * K;
+			const float *row_w	 = ((float *)ctx->bs->moe_router_w.p) + (size_t)row * K;
+			monitor_emit_moe_experts(g_monitor, ctx->s->monitor_session, ctx->s->monitor_request,
+									 ctx->li, -1, row_ids, row_w, K);
 		}
 	}
 
@@ -982,7 +978,7 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 		job.m		 = ctx->m;
 		job.a		 = backend_host();
 		job.bs		 = ctx->bs;
-		job.slot_buf = ctx->bs->moe_per_token_slots;
+		job.slot_buf = ((moe_expert_slot *)ctx->bs->moe_per_token_slots.p);
 		job.li		 = ctx->li;
 		job.top_k	 = K;
 		job.inter	 = I;
@@ -1030,7 +1026,8 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 		for (int row = 0; row < ctx->rows.n_rows; row++) {
 			const float *xb_row = xb_host + (size_t)row * dim;
 			for (int k = 0; k < K; k++) {
-				moe_expert_slot *es = &ctx->bs->moe_per_token_slots[(size_t)row * K + k];
+				moe_expert_slot *es =
+					&((moe_expert_slot *)ctx->bs->moe_per_token_slots.p)[(size_t)row * K + k];
 				if (es->eid < 0 || !es->gate_w)
 					continue;
 				moe_stream_wait_slot(es);
@@ -1055,7 +1052,7 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 						y_h[d] *= ds;
 				}
 
-				float  w	   = ctx->bs->moe_router_w[(size_t)row * K + k];
+				float  w	   = ((float *)ctx->bs->moe_router_w.p)[(size_t)row * K + k];
 				float *out_row = ctx->bs->moe_out.p + (size_t)row * dim;
 				for (int d = 0; d < dim; d++)
 					out_row[d] += w * y_h[d];
@@ -1364,7 +1361,7 @@ static void moe_batch_expert_chunk(int begin, int end, int tid, void *ctx) {
 		}
 
 		const float *xb_row = j->xb_base + (size_t)row * j->dim;
-		float		*w		= &j->bs->moe_router_w[(size_t)row * j->top_k + k];
+		float		*w		= &((float *)j->bs->moe_router_w.p)[(size_t)row * j->top_k + k];
 		if (moe_expert_exec(&cx, es, xb_row, *w, tid) != OK)
 			memset(cx.out, 0, (size_t)j->dim * sizeof(float));
 	}

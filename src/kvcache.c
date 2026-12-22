@@ -9,10 +9,14 @@
 
 static int kvcache_layer_kv_heads(const model *m, int layer);
 
+static inline bool kvcache_backend_is_primary_or_host(const model *m, const backend *be) {
+	return be == m->backend || backend_has_cap((backend *)be, BCAP_IS_HOST);
+}
+
 static inline int kvcache_kv_heads_stride(const kvcache *c, const model *m, int layer,
 										  const backend *be) {
 	if (be && (m->arch_info->has_variable_layer_dims || m->arch_info->is_hybrid_recurrent) &&
-		(backend_has_cap((backend *)be, BCAP_IS_HOST) || be == m->backend))
+		kvcache_backend_is_primary_or_host(m, be))
 		return kvcache_layer_kv_heads(m, layer);
 	return c->n_kv_heads_max;
 }
@@ -114,9 +118,9 @@ static int kvcache_layer_kv_heads(const model *m, int layer) {
 static status_code kvcache_alloc_layer_state_bufs(kvcache_hybrid *q, const model *m,
 												  int (*layer_wants)(const model *, int)) {
 	const size_t n = (size_t)m->n_layers;
-	q->conv_buf	   = xcalloc(n, sizeof(buffer));
-	q->state_buf   = xcalloc(n, sizeof(buffer));
-	q->latent_buf  = xcalloc(n, sizeof(buffer));
+	q->conv_buf	   = xnew0(buffer, n);
+	q->state_buf   = xnew0(buffer, n);
+	q->latent_buf  = xnew0(buffer, n);
 	for (int li = 0; li < m->n_layers; li++) {
 		if (layer_wants && !layer_wants(m, li))
 			continue;
@@ -134,8 +138,8 @@ static status_code kvcache_alloc_layer_state_bufs(kvcache_hybrid *q, const model
 }
 
 static int kvcache_kda_layer(const model *m, int li) {
-	(void)m;
-	(void)li;
+	UNUSED(m);
+	UNUSED(li);
 	return 1;
 }
 
@@ -242,23 +246,23 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 			s->kpool	   = m->qsa.kpool;
 			s->top_blocks  = m->qsa.top_k / m->qsa.kpool;
 			s->max_sel	   = m->qsa.top_k + m->qsa.kpool;
-			s->sel_k   = xcalloc((size_t)s->max_sel * s->n_kv_heads * s->head_dim, sizeof(float));
-			s->sel_v   = xcalloc((size_t)s->max_sel * s->n_kv_heads * s->head_dim, sizeof(float));
-			s->sel_pos = xcalloc((size_t)s->max_sel, sizeof(int));
-			s->heap_score = xcalloc((size_t)s->top_blocks, sizeof(float));
-			s->heap_idx	  = xcalloc((size_t)s->top_blocks, sizeof(int));
-			s->k		  = xcalloc((size_t)m->n_layers, sizeof(float *));
-			s->v		  = xcalloc((size_t)m->n_layers, sizeof(float *));
-			s->pool		  = xcalloc((size_t)m->n_layers, sizeof(float *));
-			s->acc		  = xcalloc((size_t)m->n_layers, sizeof(float *));
+			s->sel_k	   = xnew0(float, (size_t)s->max_sel * s->n_kv_heads * s->head_dim);
+			s->sel_v	   = xnew0(float, (size_t)s->max_sel * s->n_kv_heads * s->head_dim);
+			s->sel_pos	   = xnew0(int, (size_t)s->max_sel);
+			s->heap_score  = xnew0(float, (size_t)s->top_blocks);
+			s->heap_idx	   = xnew0(int, (size_t)s->top_blocks);
+			s->k		   = xnew0(float *, (size_t)m->n_layers);
+			s->v		   = xnew0(float *, (size_t)m->n_layers);
+			s->pool		   = xnew0(float *, (size_t)m->n_layers);
+			s->acc		   = xnew0(float *, (size_t)m->n_layers);
 			for (int li = 0; li < m->n_layers; li++) {
 				if (model_layer_is_recurrent(m, li))
 					continue;
 				size_t kv	= (size_t)n_ctx * (size_t)m->n_kv_heads * (size_t)m->head_dim;
-				s->k[li]	= kv ? xcalloc(kv, sizeof(float)) : NULL;
-				s->v[li]	= kv ? xcalloc(kv, sizeof(float)) : NULL;
-				s->pool[li] = xcalloc((size_t)s->n_pool * (size_t)s->idx_dim, sizeof(float));
-				s->acc[li]	= xcalloc((size_t)s->kpool * (size_t)s->idx_dim, sizeof(float));
+				s->k[li]	= kv ? xnew0(float, kv) : NULL;
+				s->v[li]	= kv ? xnew0(float, kv) : NULL;
+				s->pool[li] = xnew0(float, (size_t)s->n_pool *(size_t)s->idx_dim);
+				s->acc[li]	= xnew0(float, (size_t)s->kpool *(size_t)s->idx_dim);
 			}
 			c->qsa = s;
 		}
@@ -308,9 +312,9 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 	int *layer_head_dim	  = NULL;
 	int *layer_n_kv_heads = NULL;
 	if ((m->arch_info->has_variable_layer_dims || is_hybrid) &&
-		(backend_has_cap(kv_backend, BCAP_IS_HOST) || kv_backend == m->backend)) {
-		layer_head_dim	 = xcalloc(m->n_layers, sizeof(int));
-		layer_n_kv_heads = xcalloc(m->n_layers, sizeof(int));
+		kvcache_backend_is_primary_or_host(m, kv_backend)) {
+		layer_head_dim	 = xnew0(int, m->n_layers);
+		layer_n_kv_heads = xnew0(int, m->n_layers);
 		for (int i = 0; i < m->n_layers; i++) {
 			layer_head_dim[i]	= model_layer_head_dim(m, i);
 			layer_n_kv_heads[i] = kvcache_layer_kv_heads(m, i);
@@ -319,7 +323,7 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 
 	int *layer_pos_cap = NULL;
 	if (backend_has_cap(kv_backend, BCAP_KV_POS_CAP) && n_kv_layers > 0 && m->sliding_window > 0) {
-		layer_pos_cap = xcalloc((size_t)n_kv_layers, sizeof(int));
+		layer_pos_cap = xnew0(int, (size_t)n_kv_layers);
 		for (int i = 0; i < n_kv_layers; i++)
 			layer_pos_cap[i] = model_kv_layer_pos_cap(m, n_ctx, i);
 	}
@@ -406,25 +410,19 @@ void kvcache_free(kvcache *c) {
 		xfree(c->hybrid->conv_state);
 		xfree(c->hybrid->recurrent_state);
 		xfree(c->hybrid->ple_state);
-		xfree(c->hybrid);
-		c->hybrid = NULL;
+		XFREE(c->hybrid);
 	}
 	kvcache_qsa_free(c->qsa);
 	c->qsa = NULL;
-	xfree(c->primary_remap);
-	c->primary_remap   = NULL;
+	XFREE(c->primary_remap);
 	c->n_primary_remap = 0;
-	xfree(c->slot_devices);
-	c->slot_devices	  = NULL;
+	XFREE(c->slot_devices);
 	c->n_slot_devices = 0;
-	xfree(c->kv_transfer_buf);
-	c->kv_transfer_buf = NULL;
+	XFREE(c->kv_transfer_buf);
 	c->kv_transfer_cap = 0;
-	xfree(c->kv_native_buf);
-	c->kv_native_buf = NULL;
+	XFREE(c->kv_native_buf);
 	c->kv_native_cap = 0;
-	xfree(c->shift_tables.p);
-	c->shift_tables.p	= NULL;
+	XFREE(c->shift_tables.p);
 	c->shift_tables.cap = 0;
 	memset(c, 0, sizeof(*c));
 }
@@ -442,7 +440,7 @@ static int kvcache_register_device(kvcache *c, backend *b) {
 static status_code kvcache_map_slots(kvcache *c, const model *m) {
 	if (c->slot_devices)
 		return OK;
-	c->slot_devices	  = xcalloc((size_t)m->n_layers, sizeof(unsigned));
+	c->slot_devices	  = xnew0(unsigned, (size_t)m->n_layers);
 	c->n_slot_devices = m->n_layers;
 	for (int i = 0; i < m->n_layers; i++) {
 		backend *lb	 = model_layer_backend(m, i);
@@ -503,7 +501,7 @@ static status_code kvcache_alloc_primary_slots(kvcache *c, const model *m, backe
 static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, backend *be, buffer *k,
 									   buffer *v, int **remap_out, int *n_slots_out) {
 	unsigned bit	 = 1u << dev;
-	int		*remap	 = xcalloc((size_t)m->n_layers, sizeof(int));
+	int		*remap	 = xnew0(int, (size_t)m->n_layers);
 	int		 n_slots = kvcache_slot_remap(c, m, bit, remap);
 	if (n_slots == 0) {
 		xfree(remap);
@@ -537,10 +535,10 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 
 	bool per_layer_dims =
 		(m->arch_info->has_variable_layer_dims || m->arch_info->is_hybrid_recurrent) &&
-		(backend_has_cap(be, BCAP_IS_HOST) || be == m->backend);
-	int *slot_list		= xcalloc((size_t)n_slots, sizeof(int));
-	int *layer_head_dim = per_layer_dims ? xcalloc((size_t)n_slots, sizeof(int)) : NULL;
-	int *layer_n_kv		= per_layer_dims ? xcalloc((size_t)n_slots, sizeof(int)) : NULL;
+		kvcache_backend_is_primary_or_host(m, be);
+	int *slot_list		= xnew0(int, (size_t)n_slots);
+	int *layer_head_dim = per_layer_dims ? xnew0(int, (size_t)n_slots) : NULL;
+	int *layer_n_kv		= per_layer_dims ? xnew0(int, (size_t)n_slots) : NULL;
 	for (int i = 0; i < m->n_layers; i++) {
 		if (remap[i] < 0)
 			continue;
@@ -559,7 +557,7 @@ static status_code kvcache_alloc_slots(kvcache *c, const model *m, int dev, back
 
 	int *pos_cap = NULL;
 	if (backend_has_cap(be, BCAP_KV_POS_CAP) && m->sliding_window > 0) {
-		pos_cap = xcalloc((size_t)n_slots, sizeof(int));
+		pos_cap = xnew0(int, (size_t)n_slots);
 		for (int i = 0; i < n_slots; i++)
 			pos_cap[i] = model_kv_layer_pos_cap(m, c->n_ctx, slot_list[i]);
 	}
@@ -1062,7 +1060,6 @@ status_code kvcache_adopt_device_conv_state(kvcache *c, const model *m) {
 	status_code s = kvcache_alloc_layer_state_bufs(q, m, kvcache_recurrent_layer);
 	if (s != OK)
 		return s;
-	xfree(q->conv_state);
-	q->conv_state = NULL;
+	XFREE(q->conv_state);
 	return OK;
 }

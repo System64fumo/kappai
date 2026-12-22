@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ROPE_TABLE_BLOCK 4096
-
 typedef struct {
 	float *cos_out;
 	float *sin_out;
@@ -28,35 +26,18 @@ void compute_scratch_init(compute_scratch *s) {
 }
 
 static void rope_table_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	rope_table_job *j = ctx;
-	for (int col = begin; col < end; col++) {
-		double freq		= pow(j->theta_scale, (double)col);
-		double step_cos = cos(freq);
-		double step_sin = sin(freq);
-		float *cos_col	= j->cos_out + col;
-		float *sin_col	= j->sin_out + col;
-		for (int base = 0; base < j->n_ctx; base += ROPE_TABLE_BLOCK) {
-			int	   stop	 = base + ROPE_TABLE_BLOCK > j->n_ctx ? j->n_ctx : base + ROPE_TABLE_BLOCK;
-			double angle = freq * (double)base;
-			double c	 = cos(angle);
-			double s	 = sin(angle);
-			cos_col[(ptrdiff_t)base * j->half] = (float)c;
-			sin_col[(ptrdiff_t)base * j->half] = (float)s;
-			for (int pos = base + 1; pos < stop; pos++) {
-				double nc						  = (c * step_cos) - (s * step_sin);
-				s								  = (c * step_sin) + (s * step_cos);
-				c								  = nc;
-				cos_col[(ptrdiff_t)pos * j->half] = (float)c;
-				sin_col[(ptrdiff_t)pos * j->half] = (float)s;
-			}
-		}
+	for (int pos = begin; pos < end; pos++) {
+		size_t off = (size_t)pos * (size_t)j->half;
+		rope_cs_row(j->cos_out + off, j->sin_out + off, 1, j->half, (double)pos, j->theta_scale,
+					NULL);
 	}
 }
 
 static void build_rope_table(float *cos_out, float *sin_out, int n_ctx, int head_dim, float theta) {
 	const int	   half		   = head_dim / 2;
-	const double   theta_scale = pow(theta, -2.0 / (double)head_dim);
+	const double   theta_scale = (double)powf(theta, -2.0f / (float)head_dim);
 	rope_table_job job		   = {.cos_out	   = cos_out,
 								  .sin_out	   = sin_out,
 								  .n_ctx	   = n_ctx,
@@ -64,12 +45,12 @@ static void build_rope_table(float *cos_out, float *sin_out, int n_ctx, int head
 								  .theta_scale = theta_scale};
 
 	tpool *pool = tpool_fetch_pool();
-	if (pool && tpool_n_threads(pool) > 1 && half >= tpool_n_threads(pool) &&
+	if (pool && tpool_n_threads(pool) > 1 && n_ctx >= tpool_n_threads(pool) &&
 		tpool_current_tid() < 0) {
-		tpool_parallel_for(pool, half, 1, rope_table_chunk, &job);
+		tpool_parallel_for(pool, n_ctx, 1, rope_table_chunk, &job);
 		return;
 	}
-	rope_table_chunk(0, half, -1, &job);
+	rope_table_chunk(0, n_ctx, -1, &job);
 }
 
 typedef struct rope_entry {
@@ -155,18 +136,15 @@ static void scratch_free_device_buffers(compute_scratch *s) {
 		scratch_mirror *mir = &s->mirror[d];
 		if (mir->bs) {
 			batch_scratch_free(mir->bs);
-			xfree(mir->bs);
-			mir->bs = NULL;
+			XFREE(mir->bs);
 		}
 		mir->be = NULL;
 	}
 	s->n_mirrors	   = 0;
 	s->mirrors_alloced = 0;
-	xfree(s->run.transfer_buf);
-	s->run.transfer_buf		= NULL;
+	XFREE(s->run.transfer_buf);
 	s->run.transfer_buf_cap = 0;
-	xfree(s->logits_host);
-	s->logits_host = NULL;
+	XFREE(s->logits_host);
 	s->logits_view = NULL;
 }
 
@@ -187,10 +165,8 @@ static void scratch_free_host_buffers(compute_scratch *s) {
 	s->moe.all_outs.p	 = NULL;
 	s->moe.scratch.p	 = NULL;
 	s->moe.xb_f.p		 = NULL;
-	xfree(s->moe.slot_buf);
-	s->moe.slot_buf = NULL;
-	xfree(s->moe.slot_dev);
-	s->moe.slot_dev = NULL;
+	XFREE(s->moe.slot_buf);
+	XFREE(s->moe.slot_dev);
 	expert_dev_scratch_release(&s->moe.expert_dev);
 
 	float_buf *buffers[] = {
@@ -206,8 +182,7 @@ static void scratch_free_host_buffers(compute_scratch *s) {
 
 	if (s->bs) {
 		batch_scratch_free(s->bs);
-		xfree(s->bs);
-		s->bs = NULL;
+		XFREE(s->bs);
 	}
 }
 

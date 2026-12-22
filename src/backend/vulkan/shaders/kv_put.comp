@@ -98,8 +98,8 @@ void main() {
 		vals[j] = v;
 		amax	= max(amax, abs(v));
 	}
-	float d	 = amax / 127.0;
-	float id = d > 0.0 ? 1.0 / d : 0.0;
+	float d	 = div_exact(amax, 127.0);
+	float id = d > 0.0 ? div_exact(1.0, d) : 0.0;
 
 	uint d16 = float_to_half(d) & 0xFFFFu;
 	uint qb[34];
@@ -107,7 +107,7 @@ void main() {
 	qb[1] = d16 >> 8u;
 	for (int j = 0; j < 32; j++) {
 		float qf		 = clamp(vals[j] * id, -127.0, 127.0);
-		qb[2u + uint(j)] = uint(int(round(qf))) & 0xFFu;
+		qb[2u + uint(j)] = uint(round_even(qf)) & 0xFFu;
 	}
 
 	uint blk_off	= row_base + uint(b) * 34u;

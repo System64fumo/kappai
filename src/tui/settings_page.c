@@ -17,6 +17,7 @@ typedef enum {
 	ITEM_MODELS_DIR,
 	ITEM_DEFAULT_MODE,
 	ITEM_CONFIRM_DELETE,
+	ITEM_MONITOR_ADDRESS,
 	ITEM_MODELS,
 	ITEM_SETUP,
 	ITEM_RPC,
@@ -42,6 +43,9 @@ static const page_item ITEMS[] = {
 	{ITEM_DEFAULT_MODE, "Default run mode", "run mode selected when the menu starts"},
 	{ITEM_CONFIRM_DELETE, "Confirm before delete", "ask before deleting a saved config"},
 	{ITEM_SETUP, "Run setup guide...", "walk through the first-run setup and quick tour again"},
+	{ITEM_SECTION, "Monitoring", ""},
+	{ITEM_MONITOR_ADDRESS, "Monitor address",
+	 "host:port for configs with monitoring on, view with kappai-monitor host:port"},
 	{ITEM_SECTION, "Models", ""},
 	{ITEM_MODELS, "Manage models...",
 	 "browse installed models, download new ones from Hugging Face, delete or add custom models"},
@@ -94,6 +98,9 @@ static void format_value(const page_state *st, int row, char *out, size_t cap) {
 	case ITEM_CONFIRM_DELETE:
 		snprintf(out, cap, "%s", c->confirm_delete ? "on" : "off");
 		break;
+	case ITEM_MONITOR_ADDRESS:
+		snprintf(out, cap, "%s", c->monitor_address);
+		break;
 	default:
 		break;
 	}
@@ -136,7 +143,7 @@ static void draw(const page_state *st) {
 }
 
 static int validate_models_dir(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	char expanded[TUI_PATH_MAX];
 	return tui_models_dir_check(value, expanded, sizeof(expanded), err, errlen);
 }
@@ -163,6 +170,27 @@ static void edit_default_mode(page_state *st) {
 	commit(st);
 }
 
+static int validate_monitor_address(const char *value, char *err, size_t errlen, void *ud) {
+	UNUSED(ud);
+	struct addrinfo *list;
+	int				 rc = monitor_resolve(value, AI_PASSIVE, &list);
+	if (rc != 0) {
+		snprintf(err, errlen, "expected host:port (%s)", gai_strerror(rc));
+		return -1;
+	}
+	freeaddrinfo(list);
+	return 0;
+}
+
+static void edit_monitor_address(page_state *st) {
+	char buf[MONITOR_ADDRESS_MAX];
+	if (ui_input("Monitor address (host:port)", st->cfg.monitor_address, buf, sizeof(buf),
+				 validate_monitor_address, NULL, NULL) <= 0)
+		return;
+	snprintf(st->cfg.monitor_address, sizeof(st->cfg.monitor_address), "%s", buf);
+	commit(st);
+}
+
 static void activate(page_state *st) {
 	st->status[0] = '\0';
 	switch (ITEMS[st->row].kind) {
@@ -175,6 +203,9 @@ static void activate(page_state *st) {
 	case ITEM_CONFIRM_DELETE:
 		st->cfg.confirm_delete = !st->cfg.confirm_delete;
 		commit(st);
+		break;
+	case ITEM_MONITOR_ADDRESS:
+		edit_monitor_address(st);
 		break;
 	case ITEM_MODELS:
 		model_manager_run();

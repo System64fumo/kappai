@@ -215,7 +215,7 @@ static bool qwen_image_detect(const gguf_ctx *dit) {
 }
 
 static void bind_layer_params(qwen_image *m) {
-	m->layer_params = xcalloc((size_t)m->n_layers * LP_COUNT, sizeof(cg_param));
+	m->layer_params = xnew0(cg_param, (size_t)m->n_layers * LP_COUNT);
 	for (int li = 0; li < m->n_layers; li++) {
 		dit_layer *l   = &m->layers[li];
 		cg_param  *row = &m->layer_params[(size_t)li * LP_COUNT];
@@ -267,7 +267,7 @@ static status_code load_dit(qwen_image *m) {
 		else
 			s = tensor_upload_f32(m->be, t, 0, 0, qwen_global_tensors[i].scale, dst);
 	}
-	m->layers = xcalloc((size_t)m->n_layers, sizeof(dit_layer));
+	m->layers = xnew0(dit_layer, (size_t)m->n_layers);
 	for (int li = 0; li < m->n_layers && s == OK; li++)
 		s = load_layer(m, li, &m->layers[li]);
 	if (s == OK)
@@ -487,7 +487,7 @@ static status_code step_plan(qwen_image *m, int rows, int n_tokens, cg_plan **ou
 
 static float *rope_from_positions(const qwen_image *m, int *pos, int rows) {
 	int	   half	 = m->head_dim / 2;
-	float *table = xmalloc((size_t)rows * m->head_dim * sizeof(float));
+	float *table = xnew(float, (size_t)rows * m->head_dim);
 	for (int r = 0; r < rows; r++) {
 		float *cs  = table + (size_t)r * half * 2;
 		int	   idx = 0;
@@ -503,7 +503,7 @@ static float *rope_from_positions(const qwen_image *m, int *pos, int rows) {
 }
 
 static float *text_rope(const qwen_image *m, int rows) {
-	int *pos = xmalloc((size_t)rows * ROPE_AXES * sizeof(int));
+	int *pos = xnew(int, (size_t)rows *ROPE_AXES);
 	for (int i = 0; i < rows; i++)
 		pos[i * ROPE_AXES] = pos[i * ROPE_AXES + 1] = pos[i * ROPE_AXES + 2] = i;
 	return rope_from_positions(m, pos, rows);
@@ -511,7 +511,7 @@ static float *text_rope(const qwen_image *m, int rows) {
 
 static float *image_rope(const qwen_image *m, latent_shape shape, int n_tokens) {
 	int	 rows = shape.lw * shape.lh;
-	int *pos  = xmalloc((size_t)rows * ROPE_AXES * sizeof(int));
+	int *pos  = xnew(int, (size_t)rows *ROPE_AXES);
 	for (int i = 0; i < rows; i++) {
 		pos[i * ROPE_AXES]	   = n_tokens;
 		pos[i * ROPE_AXES + 1] = i / shape.lw - (shape.lh - shape.lh / 2);

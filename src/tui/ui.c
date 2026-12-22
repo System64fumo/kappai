@@ -26,7 +26,7 @@ volatile sig_atomic_t ui_interrupt = 0;
 static int			  g_colors	   = 0;
 
 static void on_sigint(int sig) {
-	(void)sig;
+	UNUSED(sig);
 	ui_interrupt = 1;
 }
 

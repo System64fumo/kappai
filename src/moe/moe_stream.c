@@ -320,8 +320,7 @@ static _Thread_local size_t tl_bounce_align = 0;
 static void *bounce_buf_get(size_t align, size_t need) {
 	if (tl_bounce_buf && tl_bounce_align == align && tl_bounce_cap >= need)
 		return tl_bounce_buf;
-	xfree(tl_bounce_buf);
-	tl_bounce_buf = NULL;
+	XFREE(tl_bounce_buf);
 	tl_bounce_buf = xmalloc_aligned(need, align);
 	if (!tl_bounce_buf) {
 		tl_bounce_buf	= NULL;
@@ -335,8 +334,7 @@ static void *bounce_buf_get(size_t align, size_t need) {
 }
 
 void moe_stream_thread_cleanup(void) {
-	xfree(tl_bounce_buf);
-	tl_bounce_buf	= NULL;
+	XFREE(tl_bounce_buf);
 	tl_bounce_cap	= 0;
 	tl_bounce_align = 0;
 }
@@ -492,7 +490,7 @@ static int moe_fill_chunk_do_read(moe_fill_chunk *ch) {
 }
 
 static void moe_fill_chunk_run(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	moe_fill_chunk *chunks = (moe_fill_chunk *)ctx;
 	for (int i = begin; i < end; i++) {
 		moe_fill_chunk *ch = &chunks[i];
@@ -653,8 +651,7 @@ static status_code moe_pin_copy_slot(struct model *m, moe_stream_cache *c, int l
 	moe_fill_chunk_run(0, n, 0, chunks);
 
 	if (atomic_load_explicit(&err, memory_order_relaxed)) {
-		xfree(s->heap_buf);
-		s->heap_buf	 = NULL;
+		XFREE(s->heap_buf);
 		s->heap_size = 0;
 		s->gate_w = s->up_w = s->down_w = NULL;
 		return ERR_IO;
@@ -839,7 +836,7 @@ static status_code moe_plan_hcs(const struct model *m, const config *cfg, moe_hc
 
 	p->n_pinned = n_dev + pin_host;
 	p->lru_cap	= lru_cap;
-	p->pin_be	= xcalloc((size_t)(p->n_pinned > 0 ? p->n_pinned : 1), sizeof(backend *));
+	p->pin_be	= xnew0(backend *, (size_t)(p->n_pinned > 0 ? p->n_pinned : 1));
 	int idx		= 0;
 	int left	= n_dev;
 	for (int i = 0; i < m->n_expert_parts; i++) {
@@ -906,8 +903,8 @@ static bool moe_plan_pins(const struct model *m, const config *cfg, int tier_par
 		part_be[host_part] = NULL;
 
 	int cap		 = n_dev + pin_host + listed_total;
-	p->pin_be	 = xcalloc((size_t)(cap > 0 ? cap : 1), sizeof(backend *));
-	p->pin_ids	 = xcalloc((size_t)(cap > 0 ? cap : 1), sizeof(int));
+	p->pin_be	 = xnew0(backend *, (size_t)(cap > 0 ? cap : 1));
+	p->pin_ids	 = xnew0(int, (size_t)(cap > 0 ? cap : 1));
 	char *used	 = xcalloc((size_t)n_exp, 1);
 	int	  n_head = 0;
 
@@ -1095,8 +1092,8 @@ static status_code moe_upload_resident(struct model *m, moe_stream_cache *c) {
 	size_t			chunk_cap	   = (size_t)window * (max_expert / MOE_CHUNK_TARGET_BYTES + 6);
 	moe_fill_chunk *chunks		   = xmalloc(chunk_cap * sizeof(*chunks));
 	moe_upload_item *items		   = xcalloc((size_t)window, sizeof(*items));
-	void		   **bufs		   = xcalloc((size_t)window, sizeof(void *));
-	size_t			*buf_sz		   = xcalloc((size_t)window, sizeof(size_t));
+	void		   **bufs		   = xnew0(void *, (size_t)window);
+	size_t			*buf_sz		   = xnew0(size_t, (size_t)window);
 	char			*layer_dev	   = xcalloc((size_t)m->n_layers, 1);
 	char			*layer_partial = xcalloc((size_t)m->n_layers, 1);
 
@@ -1239,7 +1236,7 @@ status_code moe_stream_cache_init(struct model *m) {
 	if (c->n_pinned > m->moe.n_experts)
 		c->n_pinned = m->moe.n_experts;
 
-	int *pin_list	= xmalloc((size_t)m->moe.n_experts * sizeof(int));
+	int *pin_list	= xnew(int, (size_t)m->moe.n_experts);
 	int	 n_pin_list = 0;
 	if (!full_resident && !hcs_parts && cfg->moe_pin_list && cfg->moe_pin_list[0]) {
 		const char *p = cfg->moe_pin_list;
@@ -1305,13 +1302,13 @@ status_code moe_stream_cache_init(struct model *m) {
 		pthread_mutex_init(&L->mtx, NULL);
 		L->lru_cap		 = lru_cap;
 		L->n_lru		 = 0;
-		L->lru_slots	 = xcalloc(lru_cap, sizeof(moe_expert_slot));
-		L->lru_freq		 = xcalloc(lru_cap, sizeof(uint32_t));
+		L->lru_slots	 = xnew0(moe_expert_slot, lru_cap);
+		L->lru_freq		 = xnew0(uint32_t, lru_cap);
 		L->decay_counter = 0;
-		L->eid_to_lru	 = xmalloc((size_t)m->moe.n_experts * sizeof(int));
-		L->eid_to_pinned = xmalloc((size_t)m->moe.n_experts * sizeof(int));
-		L->heap_idx		 = xmalloc((size_t)lru_cap * sizeof(int));
-		L->heap_pos		 = xmalloc((size_t)lru_cap * sizeof(int));
+		L->eid_to_lru	 = xnew(int, (size_t)m->moe.n_experts);
+		L->eid_to_pinned = xnew(int, (size_t)m->moe.n_experts);
+		L->heap_idx		 = xnew(int, (size_t)lru_cap);
+		L->heap_pos		 = xnew(int, (size_t)lru_cap);
 		L->heap_n		 = 0;
 		for (int s = 0; s < lru_cap; s++)
 			L->heap_pos[s] = -1;
@@ -1330,12 +1327,12 @@ status_code moe_stream_cache_init(struct model *m) {
 
 		if (c->tier_be) {
 			L->tstate	   = xcalloc((size_t)m->moe.n_experts, sizeof(*L->tstate));
-			L->eid_to_tier = xmalloc((size_t)m->moe.n_experts * sizeof(int));
+			L->eid_to_tier = (_Atomic int *)xnew(int, (size_t)m->moe.n_experts);
 			for (int e = 0; e < m->moe.n_experts; e++)
 				L->eid_to_tier[e] = -1;
 			if (m->layers[i].experts) {
 				L->tier_cap	  = plan.tier_cap;
-				L->tier_slots = xcalloc((size_t)L->tier_cap, sizeof(moe_expert_slot));
+				L->tier_slots = xnew0(moe_expert_slot, (size_t)L->tier_cap);
 				for (int t = 0; t < L->tier_cap; t++) {
 					L->tier_slots[t].eid = -1;
 					atomic_init(&L->tier_slots[t].io_ready, 1);
@@ -1350,7 +1347,7 @@ status_code moe_stream_cache_init(struct model *m) {
 		L->n_pinned		= 0;
 		L->pinned_slots = NULL;
 		if (n_pin_this_layer > 0 && m->layers[i].experts) {
-			L->pinned_slots = xcalloc(n_pin_this_layer, sizeof(moe_expert_slot));
+			L->pinned_slots = xnew0(moe_expert_slot, n_pin_this_layer);
 			for (int pi = 0; pi < n_pin_this_layer; pi++) {
 				int e = n_pin_list > 0 ? pin_list[pi] : c->pin_ids ? c->pin_ids[pi] : pi;
 				if (e < 0 || e >= m->moe.n_experts)
@@ -1406,7 +1403,7 @@ status_code moe_stream_cache_init(struct model *m) {
 
 		if (n_total > 0) {
 			moe_expert_slot **slots = (moe_expert_slot **)xmalloc((size_t)n_total * sizeof(*slots));
-			int				 *layers = (int *)xmalloc((size_t)n_total * sizeof(int));
+			int				 *layers = (int *)xnew(int, (size_t)n_total);
 			int				  idx	 = 0;
 			for (int i = 0; i < m->n_layers; i++) {
 				for (int pi = 0; pi < c->layers[i].n_pinned; pi++) {
@@ -1566,7 +1563,7 @@ static void fault_wait(const void *ptr, size_t bytes, long page_size) {
 	for (uintptr_t p = r.start; p < r.start + r.len; p += (uintptr_t)page_size) {
 		acc |= *((const volatile uint8_t *)p);
 	}
-	(void)acc;
+	UNUSED(acc);
 }
 
 static void drop_pages(const moe_stream_cache *c, const void *ptr, size_t bytes) {
@@ -1893,8 +1890,7 @@ static void miss_commit(moe_expert_slot *out_slot, moe_miss_entry *me, struct mo
 	pthread_mutex_lock(&L->mtx);
 	if (fetch_st != OK || !tmp->heap_buf) {
 		if (tmp->heap_buf) {
-			xfree(tmp->heap_buf);
-			tmp->heap_buf = NULL;
+			XFREE(tmp->heap_buf);
 		}
 		if (s && atomic_load_explicit(&s->gen, memory_order_acquire) == my_gen) {
 			if (atomic_load_explicit(&s->inuse, memory_order_acquire) == 0) {
@@ -1904,8 +1900,7 @@ static void miss_commit(moe_expert_slot *out_slot, moe_miss_entry *me, struct mo
 						L->eid_to_lru[s->eid] = -1;
 					s->eid = -1;
 				}
-				xfree(s->heap_buf);
-				s->heap_buf	 = NULL;
+				XFREE(s->heap_buf);
 				s->heap_size = 0;
 				s->gate_w = s->up_w = s->down_w = NULL;
 			}
@@ -2382,7 +2377,7 @@ status_code moe_stream_resolve(struct model *m, int layer, const int *expert_ids
 		if (pool) {
 			pthread_mutex_lock(&g_fetch_pool_mtx);
 			size_t			need_chunks = moe_miss_chunk_budget(m, layer, misses, n_misses);
-			moe_fill_chunk *chunks		= xmalloc(need_chunks * sizeof(moe_fill_chunk));
+			moe_fill_chunk *chunks		= xnew(moe_fill_chunk, need_chunks);
 			int				n_chunks	= 0;
 
 			for (int i = 0; i < n_misses; i++) {
@@ -2495,7 +2490,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 	int		*need_fetch = need_fetch_stack;
 	void	*prep_heap	= NULL;
 	if (n_k > MOE_MAX_TOPK) {
-		prep_heap  = xmalloc((size_t)n_k * sizeof(int));
+		prep_heap  = xnew(int, (size_t)n_k);
 		need_fetch = prep_heap;
 	}
 	int n_need = 0;
@@ -2521,7 +2516,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 	op->items		   = NULL;
 	op->n_items		   = 0;
 	op->n_misses	   = 0;
-	op->misses		   = xcalloc((size_t)n_k, sizeof(moe_miss_entry));
+	op->misses		   = xnew0(moe_miss_entry, (size_t)n_k);
 
 	resolve_collect_misses(c, L, m, layer, expert_ids, op->now, out_slots, need_fetch, n_need,
 						   op->misses, &op->n_misses, NULL, NULL);
@@ -2536,8 +2531,8 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 
 	size_t need_chunks = moe_miss_chunk_budget(m, layer, op->misses, op->n_misses);
 
-	op->chunks		   = xmalloc(need_chunks * sizeof(moe_fill_chunk));
-	op->chunk_miss_idx = xmalloc(need_chunks * sizeof(int));
+	op->chunks		   = xnew(moe_fill_chunk, need_chunks);
+	op->chunk_miss_idx = xnew(int, need_chunks);
 	size_t chunk_cap   = need_chunks;
 
 	int n_chunks = 0;
@@ -2591,7 +2586,7 @@ moe_stream_op *moe_stream_resolve_prep(struct model *m, int layer, const int *ex
 		}
 
 		int n_items = op->n_chunks + n_k;
-		op->items	= xcalloc((size_t)n_items, sizeof(moe_op_item));
+		op->items	= xnew0(moe_op_item, (size_t)n_items);
 		int it		= 0;
 
 		for (int k = 0; k < n_k; k++)
@@ -2625,7 +2620,7 @@ int moe_stream_op_compute_k(const moe_stream_op *op, int item) {
 }
 
 void moe_stream_op_fill_run(moe_stream_op *op, int item, int tid) {
-	(void)tid;
+	UNUSED(tid);
 	if (item < 0 || item >= op->n_items)
 		return;
 	int ci = op->items[item].chunk;

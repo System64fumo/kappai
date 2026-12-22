@@ -1,6 +1,8 @@
 #include "engine.h"
 #include "decision.h"
+#include "diffusion/diffusion.h"
 #include "loader/loader.h"
+#include "tts/tts.h"
 
 #include "backend/backend.h"
 #include "common.h"
@@ -35,7 +37,7 @@ static int g_stdout_isatty = 0;
 static context *g_ctx = NULL;
 
 static void on_sigint(int sig) {
-	(void)sig;
+	UNUSED(sig);
 	if (g_ctx) {
 		g_ctx->interrupt = 1;
 	}
@@ -361,6 +363,17 @@ static int engine_load(context *ctx, cli_args *a) {
 		return ERR_UNSUPPORTED;
 	}
 
+	if (tts_probe(ec->model) || diffusion_probe(ec->model)) {
+		if (!a->is_server) {
+			ERROR("TTS and diffusion models run with their own tool or kappai-server");
+			return ERR_UNSUPPORTED;
+		}
+		if (has_preparsed)
+			gguf_free(&preparsed);
+		memset(ctx, 0, sizeof(*ctx));
+		return OK;
+	}
+
 	const char *model_base = path_basename(ec->model);
 
 	DEBUG("model path: %s", ec->model);
@@ -383,7 +396,7 @@ static int engine_load(context *ctx, cli_args *a) {
 		INFO("moe: streaming enabled cache_cap=%d pin=%d", ec->moe_cache_cap, ec->moe_pin);
 	}
 
-	ctx->chat.enable_thinking = ec->reasoning;
+	chat_template_set_reasoning(&ctx->chat, ec->reasoning, ec->reasoning_effort);
 	DEBUG("reasoning=%s", ec->reasoning ? "on" : "off");
 
 	if (ec->debug_forward) {
@@ -475,5 +488,6 @@ int engine_run(context *ctx, cli_args *a) {
 }
 
 void engine_shutdown(context *ctx) {
-	context_free(ctx);
+	if (ctx->m.arch_info)
+		context_free(ctx);
 }

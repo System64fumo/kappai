@@ -11,6 +11,8 @@
 static log_config	   g_log	 = {.level = LOG_INFO, .color = 1, .stream = NULL};
 static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
 
+#define PROGRESS_SINK_INTERVAL_MS 100
+
 static int g_progress_on_screen = 0;
 
 static const char *level_name(log_level level) {
@@ -163,14 +165,32 @@ static void progress_render(progress *p) {
 	pthread_mutex_unlock(&g_log_mtx);
 }
 
-void progress_start(progress *p, const char *label, uint64_t total) {
+static void progress_init(progress *p, const char *label, uint64_t total, bool active) {
 	memset(p, 0, sizeof(*p));
 	snprintf(p->label, sizeof(p->label), "%s", label ? label : "");
-	p->total		= total;
-	p->current		= 0;
-	p->active		= (g_log.level <= LOG_INFO);
-	p->last_draw_ms = 0;
+	p->total  = total;
+	p->active = active;
+}
+
+void progress_start(progress *p, const char *label, uint64_t total) {
+	progress_init(p, label, total, g_log.level <= LOG_INFO);
 	progress_render(p);
+}
+
+void progress_start_quiet(progress *p, const char *label, uint64_t total) {
+	progress_init(p, label, total, false);
+}
+
+void progress_set_sink(progress *p, void (*sink)(uint64_t, uint64_t, void *), void *ud) {
+	p->sink	   = sink;
+	p->sink_ud = ud;
+}
+
+static void progress_report(progress *p, uint64_t now) {
+	if (p->current < p->total && now - p->last_sink_ms < PROGRESS_SINK_INTERVAL_MS)
+		return;
+	p->last_sink_ms = now;
+	p->sink(p->current, p->total, p->sink_ud);
 }
 
 void progress_set_label(progress *p, const char *label) {
@@ -181,11 +201,12 @@ void progress_set_label(progress *p, const char *label) {
 }
 
 void progress_update(progress *p, uint64_t current) {
+	p->current	 = current;
+	uint64_t now = time_ms();
+	if (p->sink)
+		progress_report(p, now);
 	if (!p->active)
 		return;
-	p->current = current;
-
-	uint64_t now = time_ms();
 	if (current < p->total && now - p->last_draw_ms < 33)
 		return;
 	p->last_draw_ms = now;

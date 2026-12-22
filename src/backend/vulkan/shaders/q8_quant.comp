@@ -123,13 +123,13 @@ void main() {
 	float iscale = amax > 0.0 ? div_exact(-127.0, maxv) : 0.0;
 	ivec4 q;
 	for (int j = 0; j < 4; j++)
-		q[j] = clamp(round_away(iscale * v[j]), -127, 127);
+		q[j] = clamp(round_q8k(iscale, v[j]), -127, 127);
 #else
 	float d	  = div_exact(amax, 127.0);
 	float inv = d > 0.0 ? div_exact(1.0, d) : 0.0;
 	ivec4 q;
 	for (int j = 0; j < 4; j++)
-		q[j] = clamp(round_away(v[j] * inv), -127, 127);
+		q[j] = clamp(round_even(v[j] * inv), -127, 127);
 #endif
 	s_sum[tid] = q.x + q.y + q.z + q.w;
 	barrier();

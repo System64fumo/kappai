@@ -1,6 +1,7 @@
 #version 310 es
 #extension GL_EXT_gpu_shader5 : enable
 #include "numeric.glsl"
+#include "rms_reduce.glsl"
 precision highp float;
 precision highp int;
 layout(local_size_x = 64) in;
@@ -42,19 +43,20 @@ layout(location = 10) uniform int u_sigmoid_gate;
 
 const int MAX_PER_THREAD = 8;
 
-shared float s_red[64];
+float gdn_softplus(float x) {
+	if (x > 20.0)
+		return x;
+	if (x < -20.0)
+		return num_exp(x);
+	return num_log1p_cr(num_exp(x));
+}
 
-float reduce_sum(int tid, float v_in) {
-	s_red[tid] = v_in;
-	barrier();
-	for (int s = 32; s > 0; s >>= 1) {
-		if (tid < s)
-			s_red[tid] += s_red[tid + s];
-		barrier();
-	}
-	float r = s_red[0];
-	barrier();
-	return r;
+float gdn_rms_inv_sqrt(uint tid, float hi, float lo, float eps, float num) {
+	vec2  s = rms_reduce_sum(tid, hi, lo);
+	float h = s.x;
+	float l = s.y;
+	dd_add(h, l, eps, 0.0);
+	return h;
 }
 
 void main(void) {
@@ -69,31 +71,32 @@ void main(void) {
 	uint sbase = uint(vh) * uint(kd) * uint(vd);
 
 	for (int t = 0; t < u_n_tokens; t++) {
-		bool  rz	  = u_reset != 0 && t == 0;
-		uint  cbase	  = uint(t) * uint(u_conv_dim);
-		uint  qbase	  = cbase + uint(kh) * uint(kd);
-		uint  kbase	  = cbase + uint(u_key_dim) + uint(kh) * uint(kd);
-		uint  vbase	  = cbase + uint(2 * u_key_dim) + uint(vh) * uint(vd);
-		uint  zbase	  = uint(t) * uint(u_value_dim) + uint(vh) * uint(vd);
-		float alpha_t = alpha[uint(t) * uint(u_n_value_heads) + uint(vh)];
-		float beta_t  = beta[uint(t) * uint(u_n_value_heads) + uint(vh)];
-		float sp_arg  = alpha_t + head_params[vh];
-		float sp	  = sp_arg > 20.0 ? sp_arg : log(1.0 + num_exp(sp_arg));
-		float decay	  = num_exp(head_params[u_n_value_heads + vh] * sp);
-		float bg	  = num_sigmoid(beta_t);
+		bool		  rz		= u_reset != 0 && t == 0;
+		uint		  cbase		= uint(t) * uint(u_conv_dim);
+		uint		  qbase		= cbase + uint(kh) * uint(kd);
+		uint		  kbase		= cbase + uint(u_key_dim) + uint(kh) * uint(kd);
+		uint		  vbase		= cbase + uint(2 * u_key_dim) + uint(vh) * uint(vd);
+		uint		  zbase		= uint(t) * uint(u_value_dim) + uint(vh) * uint(vd);
+		float		  alpha_t	= alpha[uint(t) * uint(u_n_value_heads) + uint(vh)];
+		float		  beta_t	= beta[uint(t) * uint(u_n_value_heads) + uint(vh)];
+		precise float sp_arg	= alpha_t + head_params[vh];
+		precise float decay_arg = head_params[u_n_value_heads + vh] * gdn_softplus(sp_arg);
+		float		  decay		= num_exp(decay_arg);
+		float		  bg		= num_sigmoid(beta_t);
 
-		float qss = 0.0;
-		float kss = 0.0;
+		float qhi = 0.0;
+		float qlo = 0.0;
+		float khi = 0.0;
+		float klo = 0.0;
 		for (int d = tid; d < kd; d += 64) {
-			float qv  = conv_out[qbase + uint(d)];
-			float kv_ = conv_out[kbase + uint(d)];
-			qss += qv * qv;
-			kss += kv_ * kv_;
+			dd_add_square(qhi, qlo, conv_out[qbase + uint(d)]);
+			dd_add_square(khi, klo, conv_out[kbase + uint(d)]);
 		}
-		qss		 = reduce_sum(tid, qss);
-		kss		 = reduce_sum(tid, kss);
-		float qn = inversesqrt(float(kd)) / sqrt(u_eps + qss);
-		float kn = 1.0 / sqrt(u_eps + kss);
+		float qv_	 = gdn_rms_inv_sqrt(uint(tid), qhi, qlo, u_eps, 0.0);
+		float kv2	 = gdn_rms_inv_sqrt(uint(tid), khi, klo, u_eps, 0.0);
+		float qscale = div_exact(1.0, num_sqrt(float(kd)));
+		float qn	 = div_exact(qscale, num_sqrt(qv_));
+		float kn	 = div_exact(1.0, num_sqrt(kv2));
 
 		float y[MAX_PER_THREAD];
 		for (int jj = 0; jj < per; jj++) {
@@ -104,36 +107,45 @@ void main(void) {
 			}
 			uint  scol = sbase + uint(j);
 			float mem  = 0.0;
-			for (int d = 0; d < kd; d++)
-				mem += (rz ? 0.0 : state[scol + uint(d) * uint(vd)]) * decay *
-					   (conv_out[kbase + uint(d)] * kn);
-			float delta = (conv_out[vbase + uint(j)] - mem) * bg;
-			float yacc	= 0.0;
 			for (int d = 0; d < kd; d++) {
-				uint  idx = scol + uint(d) * uint(vd);
-				float row =
-					(rz ? 0.0 : state[idx]) * decay + (conv_out[kbase + uint(d)] * kn) * delta;
-				state[idx] = row;
-				yacc += row * (conv_out[qbase + uint(d)] * qn);
+				uint		  idx  = scol + uint(d) * uint(vd);
+				precise float rowv = (rz ? 0.0 : state[idx]) * decay;
+				state[idx]		   = rowv;
+				precise float ks   = conv_out[kbase + uint(d)] * kn;
+				mem				   = num_fma(rowv, ks, mem);
+			}
+			precise float dm	= conv_out[vbase + uint(j)] - mem;
+			precise float delta = dm * bg;
+			float		  yacc	= 0.0;
+			for (int d = 0; d < kd; d++) {
+				uint		  idx = scol + uint(d) * uint(vd);
+				precise float ks  = conv_out[kbase + uint(d)] * kn;
+				precise float qs  = conv_out[qbase + uint(d)] * qn;
+				float		  row = num_fma(ks, delta, state[idx]);
+				state[idx]		  = row;
+				yacc			  = num_fma(row, qs, yacc);
 			}
 			y[jj] = yacc;
 		}
 
-		float yss = 0.0;
+		float yhi = 0.0;
+		float ylo = 0.0;
 		for (int jj = 0; jj < per; jj++) {
 			int j = tid + 64 * jj;
 			if (j < vd)
-				yss += y[jj] * y[jj];
+				dd_add_square(yhi, ylo, y[jj]);
 		}
-		yss			  = reduce_sum(tid, yss);
-		float inv_rms = 1.0 / sqrt(u_eps + yss / float(vd));
+		vec2  ys	  = rms_reduce_sum(uint(tid), yhi, ylo);
+		float inv_rms = num_rms_scale_dd(ys.x, ys.y, vd, u_eps);
 		for (int jj = 0; jj < per; jj++) {
 			int j = tid + 64 * jj;
 			if (j >= vd)
 				continue;
-			float zv			  = z[zbase + uint(j)];
-			float zg			  = u_sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
-			out_[zbase + uint(j)] = y[jj] * inv_rms * norm_w[j] * zg;
+			float		  zv	  = z[zbase + uint(j)];
+			float		  zg	  = u_sigmoid_gate != 0 ? num_sigmoid(zv) : num_silu(zv);
+			precise float t1	  = y[jj] * inv_rms;
+			precise float t2	  = t1 * norm_w[j];
+			out_[zbase + uint(j)] = t2 * zg;
 		}
 	}
 }

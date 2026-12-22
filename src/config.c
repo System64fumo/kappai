@@ -61,7 +61,7 @@ config config_defaults(void) {
 	c.mtp_min_prob		 = 0.0f;
 	c.tpool_spin_us		 = 20;
 	c.tpool_done_spin_us = 20;
-	c.server_slots		 = 4;
+	c.server_slots		 = CONFIG_DEFAULT_SERVER_SLOTS;
 
 	return c;
 }
@@ -146,6 +146,11 @@ void config_usage(FILE *fp, bool is_server) {
 
 	if (is_server) {
 		fprintf(fp, "Server:\n"
+					"  --vocoder <path>         vocoder GGUF for TTS models\n"
+					"  --vae <path>             VAE for diffusion models\n"
+					"  --llm <path>             text encoder for diffusion models\n"
+					"  --steps <n>              default diffusion steps\n"
+					"  --cfg-scale <f>          default diffusion guidance\n"
 					"  --host <addr>            bind address (default: 127.0.0.1)\n"
 					"  --port <n>               listen port (default: 8080)\n"
 					"  --api-key <key>          require 'Authorization: Bearer <key>' on /v1 "
@@ -155,33 +160,32 @@ void config_usage(FILE *fp, bool is_server) {
 					"(default: 4)\n");
 	}
 
-	fprintf(fp,
-			"Tools / debug:\n"
-			"  --list-devices           list available compute devices and exit\n"
-			"  --dump-metadata          print raw GGUF metadata and exit\n"
-			"  --debug-prompt           print exact tokens/text fed to the model for every "
-			"prefill (chat turns, idle prefill, warmup, cache resync)\n"
-			"  --grep-vocab <substr>    print vocab entries containing <substr> and exit\n"
-			"  --monitor [path]         enable monitoring socket (default: /tmp/kappai.monitor)\n"
-			"  --time                   print per-stage timing breakdown\n"
-			"  --debug-forward          print per-layer activation stats for first token\n"
-			"  --tpool-spin <us>        worker wake spin budget in microseconds (default: "
-			"20)\n"
-			"  --tpool-done-spin <us>   completion spin budget in microseconds (default: "
-			"20)\n"
-			"  --debug                  enable debug-level logging\n"
-			"  --disable-failsafes      skip memory guardrails (unsafe; debug only)\n"
-			"  -h, --help               show this help\n");
+	fprintf(fp, "Tools / debug:\n"
+				"  --list-devices           list available compute devices and exit\n"
+				"  --dump-metadata          print raw GGUF metadata and exit\n"
+				"  --debug-prompt           print exact tokens/text fed to the model for every "
+				"prefill (chat turns, idle prefill, warmup, cache resync)\n"
+				"  --grep-vocab <substr>    print vocab entries containing <substr> and exit\n"
+				"  --monitor [host:port]    enable JSON monitoring (default: 127.0.0.1:8765)\n"
+				"  --time                   print per-stage timing breakdown\n"
+				"  --debug-forward          print per-layer activation stats for first token\n"
+				"  --tpool-spin <us>        worker wake spin budget in microseconds (default: "
+				"20)\n"
+				"  --tpool-done-spin <us>   completion spin budget in microseconds (default: "
+				"20)\n"
+				"  --debug                  enable debug-level logging\n"
+				"  --disable-failsafes      skip memory guardrails (unsafe; debug only)\n"
+				"  -h, --help               show this help\n");
 }
 
 void cli_args_defaults(cli_args *a) {
 	memset(a, 0, sizeof(*a));
 
 	a->n_predict	  = -1;
-	a->temperature	  = 0.80f;
-	a->top_k		  = 40;
-	a->top_p		  = 0.90f;
-	a->min_p		  = 0.10f;
+	a->temperature	  = CONFIG_DEFAULT_TEMPERATURE;
+	a->top_k		  = CONFIG_DEFAULT_TOP_K;
+	a->top_p		  = CONFIG_DEFAULT_TOP_P;
+	a->min_p		  = CONFIG_DEFAULT_MIN_P;
 	a->repeat_penalty = 1.0f;
 	a->repeat_last_n  = 64;
 	a->output_stream  = true;
@@ -189,7 +193,8 @@ void cli_args_defaults(cli_args *a) {
 	a->warmup		= true;
 	a->server_host	= "127.0.0.1";
 	a->server_port	= 8080;
-	a->server_slots = 4;
+	a->server_slots = CONFIG_DEFAULT_SERVER_SLOTS;
+	a->image		= diffusion_params_defaults();
 }
 
 int parse_bool_token(const char *s) {
@@ -423,7 +428,12 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		OPT_MTP,
 		OPT_MTP_DRAFT,
 		OPT_TPOOL_SPIN,
-		OPT_TPOOL_DONE_SPIN
+		OPT_TPOOL_DONE_SPIN,
+		OPT_VOCODER,
+		OPT_VAE,
+		OPT_LLM,
+		OPT_STEPS,
+		OPT_CFG_SCALE
 	};
 
 	cli_option_desc opts[] = {
@@ -465,6 +475,11 @@ int parse_args(int argc, char **argv, config *cfg, cli_args *a) {
 		{"ngl", OPT_NGL, CLI_OPT_INT, &cfg->ngl, -1, INT_MAX},
 		{"metrics", OPT_METRICS, CLI_OPT_METRICS, NULL, 0, 0},
 		{"warmup", OPT_WARMUP, CLI_OPT_BOOL_FLAG, &a->warmup, 0, 0},
+		{"vocoder", OPT_VOCODER, CLI_OPT_STRING, &a->vocoder, 0, 0},
+		{"vae", OPT_VAE, CLI_OPT_STRING, &a->diffusion.vae, 0, 0},
+		{"llm", OPT_LLM, CLI_OPT_STRING, &a->diffusion.llm, 0, 0},
+		{"steps", OPT_STEPS, CLI_OPT_INT, &a->image.steps, 1, 1000},
+		{"cfg-scale", OPT_CFG_SCALE, CLI_OPT_FLOAT, &a->image.cfg_scale, 0.0, 100.0},
 		{"host", OPT_HOST, CLI_OPT_STRING, &a->server_host, 0, 0},
 		{"port", OPT_PORT, CLI_OPT_PORT, NULL, 0, 0},
 		{"api-key", OPT_API_KEY, CLI_OPT_STRING, &a->server_api_key, 0, 0},

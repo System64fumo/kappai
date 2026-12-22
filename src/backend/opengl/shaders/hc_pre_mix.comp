@@ -28,8 +28,8 @@ void main(void) {
 		return;
 	float acc = 0.0;
 	for (int h = 0; h < u_n_hc; h++) {
-		float pre = num_sigmoid(num_fma(mixes[h], scale[0], base[h])) + u_eps;
-		acc += pre * stream[h * u_dim + i];
+		precise float pre = num_sigmoid(num_fma(mixes[h], scale[0], base[h])) + u_eps;
+		acc				  = num_fma(pre, stream[h * u_dim + i], acc);
 	}
 	x[i] = acc;
 }

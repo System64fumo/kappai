@@ -1188,7 +1188,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	memset(t, 0, sizeof(*t));
 	str_arena_init(&t->chunk_cache_pool);
 	t->chunk_cache_cap = TOK_CHUNK_CACHE_SLOTS;
-	t->chunk_cache	   = xcalloc(t->chunk_cache_cap, sizeof(tok_cache_entry));
+	t->chunk_cache	   = xnew0(tok_cache_entry, t->chunk_cache_cap);
 
 	tokenizer_tables_ensure();
 	gpt2_byte_table_ensure();
@@ -1218,7 +1218,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		return ERR_FORMAT;
 	}
 	t->n_tokens = n_toks;
-	t->tokens	= xcalloc(n_toks, sizeof(vocab_token));
+	t->tokens	= xnew0(vocab_token, n_toks);
 	for (size_t i = 0; i < n_toks; i++) {
 		t->tokens[i].text	  = toks[i];
 		t->tokens[i].text_len = strlen(toks[i]);
@@ -1229,7 +1229,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	while (cap < n_toks * 2)
 		cap <<= 1;
 	t->hash_capacity = cap;
-	t->hash			 = xcalloc(cap, sizeof(tok_hash_entry));
+	t->hash			 = xnew0(tok_hash_entry, cap);
 	for (size_t i = 0; i < n_toks; i++) {
 		hash_insert((tok_hash_entry *)t->hash, cap, t->tokens[i].text, t->tokens[i].text_len,
 					(int32_t)i);
@@ -1259,8 +1259,8 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	if (t->n_byte_fallback > 0)
 		DEBUG("tokenizer: %u byte-fallback pieces registered", t->n_byte_fallback);
 
-	t->token_id_to_byte = xmalloc(n_toks * sizeof(int16_t));
-	t->token_char_len	= xmalloc(n_toks * sizeof(int32_t));
+	t->token_id_to_byte = xnew(int16_t, n_toks);
+	t->token_char_len	= xnew(int32_t, n_toks);
 	for (size_t i = 0; i < n_toks; i++) {
 		t->token_id_to_byte[i] =
 			(t->tokens[i].type == TOK_TYPE_BYTE) ? (int16_t)byte_token_value(&t->tokens[i]) : -1;
@@ -1282,7 +1282,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		t->token_char_len[i] = n_chars;
 	}
 
-	t->token_decoded_len = xmalloc(n_toks * sizeof(int32_t));
+	t->token_decoded_len = xnew(int32_t, n_toks);
 
 	const char *const *merges	= NULL;
 	size_t			   n_merges = 0;
@@ -1291,8 +1291,8 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		while (mcap < n_merges * 2)
 			mcap <<= 1;
 		t->merge_hash_capacity = mcap;
-		t->merge_hash		   = xcalloc(mcap, sizeof(tok_hash_entry));
-		t->merge_token_ids	   = xmalloc(n_merges * sizeof(int32_t));
+		t->merge_hash		   = xnew0(tok_hash_entry, mcap);
+		t->merge_token_ids	   = xnew(int32_t, n_merges);
 		for (size_t i = 0; i < n_merges; i++)
 			t->merge_token_ids[i] = -1;
 		for (size_t i = 0; i < n_merges; i++) {
@@ -1355,6 +1355,25 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 				t->eot_id = id;
 		}
 	}
+	t->n_eog_ids = 0;
+	if (t->eos_id >= 0 && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+		t->eog_ids[t->n_eog_ids++] = t->eos_id;
+	if (t->eot_id >= 0 && t->eot_id != t->eos_id && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+		t->eog_ids[t->n_eog_ids++] = t->eot_id;
+	{
+		static const char *eog_strs[] = {"<eos>", "<|tool_response>"};
+		for (size_t ei = 0; ei < ARRAY_LEN(eog_strs); ei++) {
+			int32_t id = hash_lookup((const tok_hash_entry *)t->hash, cap, eog_strs[ei],
+									 strlen(eog_strs[ei]));
+			if (id < 0)
+				continue;
+			bool seen = false;
+			for (uint32_t j = 0; j < t->n_eog_ids; j++)
+				seen = seen || t->eog_ids[j] == id;
+			if (!seen && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
+				t->eog_ids[t->n_eog_ids++] = id;
+		}
+	}
 	if (gguf_get_i32(g, "tokenizer.ggml.padding_token_id", &v) == OK)
 		t->pad_id = v;
 	else
@@ -1381,7 +1400,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	{
 		size_t cap = 0, off = 0;
 		char  *pool	   = NULL;
-		t->decoded_off = xmalloc(n_toks * sizeof(int32_t));
+		t->decoded_off = xnew(int32_t, n_toks);
 		for (size_t i = 0; i < n_toks; i++) {
 			t->decoded_off[i] = (int32_t)off;
 			size_t bound	  = t->tokens[i].text_len + 1;
@@ -1427,7 +1446,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		t->add_eos = 0;
 
 	t->n_special_ids = 0;
-	t->special_ids	 = xmalloc(n_toks * sizeof(int32_t));
+	t->special_ids	 = xnew(int32_t, n_toks);
 	for (size_t i = 0; i < n_toks; i++) {
 		if (t->tokens[i].type == TOK_TYPE_CONTROL || t->tokens[i].type == TOK_TYPE_USER_DEFINED) {
 			t->special_ids[t->n_special_ids++] = (int32_t)i;
@@ -1453,7 +1472,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 			t->special_by_first_byte_off[b2 + 1] = t->special_by_first_byte_off[b2] + counts[b2];
 		}
 		size_t total			 = t->special_by_first_byte_off[256];
-		t->special_by_first_byte = total ? xmalloc(total * sizeof(int32_t)) : NULL;
+		t->special_by_first_byte = total ? xnew(int32_t, total) : NULL;
 		size_t cursor[256];
 		for (int b2 = 0; b2 < 256; b2++)
 			cursor[b2] = t->special_by_first_byte_off[b2];
@@ -1512,10 +1531,9 @@ void tokenizer_free(tokenizer *t) {
 int tokenizer_is_eog(const tokenizer *t, int32_t id) {
 	if (id < 0)
 		return 0;
-	if (t->eos_id >= 0 && id == t->eos_id)
-		return 1;
-	if (t->eot_id >= 0 && id == t->eot_id)
-		return 1;
+	for (uint32_t i = 0; i < t->n_eog_ids; i++)
+		if (id == t->eog_ids[i])
+			return 1;
 	return 0;
 }
 

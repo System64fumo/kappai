@@ -60,7 +60,7 @@ void cpu_rope_one(float *v, int n_heads, int head_dim, const float *rope_cos, co
 			float v0		= vh[2 * j];
 			float v1		= vh[(2 * j) + 1];
 			vh[2 * j]		= fmaf(-v1, s, v0 * c);
-			vh[(2 * j) + 1] = fmaf(v1, c, v0 * s);
+			vh[(2 * j) + 1] = fmaf(v0, s, v1 * c);
 		}
 	}
 }
@@ -80,7 +80,7 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 						 const float *freq_factors) {
 	cpu_priv *p = self->priv;
 	if (freq_factors) {
-		status_code err = cpu_rope_one_factored(p, (float *)cpu_ptr(vec), n_heads, head_dim, pos,
+		status_code err = cpu_rope_one_factored(p, cpu_f32(vec), n_heads, head_dim, pos,
 												self->rope_theta, freq_factors, self->rope_neox);
 		if (err)
 			return err;
@@ -88,7 +88,7 @@ status_code cpu_rope_ext(backend *self, buffer *vec, int n_heads, int head_dim, 
 		int			 half	  = head_dim / 2;
 		const float *rope_cos = rope_cos_base + ((size_t)pos * half);
 		const float *rope_sin = rope_sin_base + ((size_t)pos * half);
-		cpu_rope_one((float *)cpu_ptr(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
+		cpu_rope_one(cpu_f32(vec), n_heads, head_dim, rope_cos, rope_sin, self->rope_neox);
 	}
 	return OK;
 }
@@ -98,7 +98,7 @@ static void cpu_rope_ext_batch_row(float *v, int n_heads, int half, const float 
 }
 
 void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_rope_ext_batch_job *j	 = ctx;
 	int						half = j->head_dim / 2;
 
@@ -120,12 +120,12 @@ void cpu_rope_ext_batch_chunk(int begin, int end, int tid, void *ctx) {
 						float v0	  = vh[jj];
 						float v1	  = vh[jj + half];
 						vh[jj]		  = fmaf(-v1, s, v0 * c);
-						vh[jj + half] = fmaf(v1, c, v0 * s);
+						vh[jj + half] = fmaf(v0, s, v1 * c);
 					} else {
 						float v0		 = vh[2 * jj];
 						float v1		 = vh[(2 * jj) + 1];
 						vh[2 * jj]		 = fmaf(-v1, s, v0 * c);
-						vh[(2 * jj) + 1] = fmaf(v1, c, v0 * s);
+						vh[(2 * jj) + 1] = fmaf(v0, s, v1 * c);
 					}
 				}
 			}
@@ -317,8 +317,12 @@ static void cpu_attn_head_chunk(int begin, int end, int tid, void *ctx) {
 		if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 			const uint16_t *k16 = j->kl_base + ((size_t)kvh * j->kvh_stride);
 			const uint16_t *v16 = j->vl_base + ((size_t)kvh * j->kvh_stride);
-			cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
-									 j->n_heads, j->scale);
+			if (j->flash_attn)
+				cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+											  j->n_pos, j->scale);
+			else
+				cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
+										 j->n_heads, j->scale);
 			continue;
 		}
 		if (j->kv_quant == KV_QUANT_Q8_0) {
@@ -358,8 +362,12 @@ static void cpu_attn_kvh_chunk(int begin, int end, int tid, void *ctx) {
 			if (j->decode_order && j->kv_quant == KV_QUANT_F16) {
 				const uint16_t *k16 = j->kl_base + ((size_t)kvh * j->kvh_stride);
 				const uint16_t *v16 = j->vl_base + ((size_t)kvh * j->kvh_stride);
-				cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim, j->n_pos,
-										 j->n_heads, j->scale);
+				if (j->flash_attn)
+					cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+												  j->n_pos, j->scale);
+				else
+					cpu_attention_decode_f16(k16, v16, j->hd_stride, qh, out_h, j->head_dim,
+											 j->n_pos, j->n_heads, j->scale);
 				continue;
 			}
 			if (j->kv_quant == KV_QUANT_Q8_0) {
@@ -379,10 +387,12 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 							   int sliding_window, int n_kv_heads_active) {
 	cpu_priv *p		   = self->priv;
 	int		  n_active = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
+	if (n_active <= 0)
+		return ERR_INVALID_ARG;
 
 	int			 n_groups = (n_heads + n_active - 1) / n_active;
-	const float *qf		  = (const float *)cpu_ptr(q);
-	float		*outf	  = (float *)cpu_ptr(out);
+	const float *qf		  = cpu_cf32(q);
+	float		*outf	  = cpu_f32(out);
 
 	int hd_stride_elems = head_dim;
 
@@ -487,10 +497,14 @@ status_code cpu_attention_impl(backend *self, const buffer *q, const buffer *k_c
 
 		const float *qh	   = qf + ((size_t)h * head_dim);
 		float		*out_h = outf + ((size_t)h * head_dim);
-		if (p->kv_quant == KV_QUANT_F16)
-			cpu_attention_decode_f16(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos,
-									 n_heads, scale);
-		else
+		if (p->kv_quant == KV_QUANT_F16) {
+			if (flash_attn)
+				cpu_attention_flash_f16_llama(k_slice, v_slice, hd_stride, qh, out_h, head_dim,
+											  n_pos, scale);
+			else
+				cpu_attention_decode_f16(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos,
+										 n_heads, scale);
+		} else
 			cpu_attention_inner(k_slice, v_slice, hd_stride, qh, out_h, head_dim, n_pos, scale,
 								flash_attn, scores);
 	}
@@ -524,6 +538,15 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 		int			 kvh   = h / j->n_groups;
 		const float *qh	   = j->qf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
 		float		*out_h = j->outf + ((((size_t)row * j->n_heads) + h) * j->head_dim);
+		if (j->p->kv_quant == KV_QUANT_F16 && !j->kv_f32 && j->flash_attn) {
+			const uint16_t *k16 =
+				j->kl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			const uint16_t *v16 =
+				j->vl_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
+			cpu_attention_flash_f16_llama(k16, v16, j->hd_stride, qh, out_h, j->head_dim, n_pos,
+										  j->scale);
+			continue;
+		}
 		if (j->kv_f32) {
 			const float *k_slice =
 				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
@@ -567,7 +590,9 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 									 int n_kv_heads_active, int m) {
 	cpu_priv *p		   = self->priv;
 	int		  n_active = n_kv_heads_active > 0 ? n_kv_heads_active : n_kv_heads;
-	int		  n_groups = (n_heads + n_active - 1) / n_active;
+	if (n_active <= 0)
+		return ERR_INVALID_ARG;
+	int n_groups = (n_heads + n_active - 1) / n_active;
 
 	size_t			  rows = cpu_kv_layer_rows(p, layer, n_ctx);
 	size_t			  base = p->kv_base_pos ? p->kv_base_pos[layer] : 0;
@@ -585,8 +610,8 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 
 	cpu_attn_batch_job job = {.kl_base		  = view.k_base,
 							  .vl_base		  = view.v_base,
-							  .qf			  = (const float *)cpu_ptr(q),
-							  .outf			  = (float *)cpu_ptr(out),
+							  .qf			  = cpu_cf32(q),
+							  .outf			  = cpu_f32(out),
 							  .n_groups		  = n_groups,
 							  .head_dim		  = head_dim,
 							  .hd_stride	  = view.hd_stride,
@@ -626,7 +651,7 @@ status_code cpu_ffn_activate_ex(backend *self, const buffer *gate, const buffer 
 }
 
 void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	float	   **pp = ctx;
 	float		*x	= pp[0];
 	const float *y	= pp[1];
@@ -635,7 +660,7 @@ void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_ffn_act_batch_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *g = j->g + ((size_t)row * j->n);
@@ -643,7 +668,7 @@ void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx) {
 		float		*o = j->o + ((size_t)row * j->n);
 		if (j->activation == 1) {
 			for (int i = 0; i < j->n; i++)
-				o[i] = gelu_tanh(g[i]) * u[i];
+				o[i] = num_gelu_tanh(g[i]) * u[i];
 		} else {
 			for (int i = 0; i < j->n; i++) {
 				float gv = g[i];
@@ -676,7 +701,7 @@ static void cpu_attn_mla_head_compute(const cpu_attn_mla_job *j, int h) {
 }
 
 static void cpu_attn_mla_head_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_attn_mla_job *j = ctx;
 	for (int h = begin; h < end; h++)
 		cpu_attn_mla_head_compute(j, h);
@@ -688,26 +713,24 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
 							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
 							  float scale) {
-	(void)k_b_type;
-	(void)v_b_type;
+	UNUSED(k_b_type);
+	UNUSED(v_b_type);
 	cpu_priv	*p			  = self->priv;
 	int			 total_dim	  = kv_lora + qk_rope;
-	const float *qf			  = (const float *)cpu_ptr(q);
-	float		*outf		  = (float *)cpu_ptr(out);
-	const float *cache		  = (const float *)cpu_ptr(kv_cache);
-	const float *k_b		  = (const float *)cpu_ptr(k_b_w);
-	const float *v_b		  = (const float *)cpu_ptr(v_b_w);
+	const float *qf			  = cpu_cf32(q);
+	float		*outf		  = cpu_f32(out);
+	const float *cache		  = cpu_cf32(kv_cache);
+	const float *k_b		  = cpu_cf32(k_b_w);
+	const float *v_b		  = cpu_cf32(v_b_w);
 	size_t		 layer_stride = (size_t)total_dim * (size_t)n_ctx;
 	const float *layer_c	  = cache + ((size_t)layer * layer_stride);
 
 	int n_pos	  = pos + 1;
 	int half_rope = qk_rope / 2;
 
-	size_t		krot_need = (size_t)n_pos * qk_rope * sizeof(float);
-	status_code grow_st	  = cpu_buf_grow((void **)&p->mla_krot.buf, &p->mla_krot.cap, krot_need, 1);
-	if (grow_st != OK)
-		return grow_st;
-	float *k_pe_rot_all = p->mla_krot.buf;
+	size_t krot_need = (size_t)n_pos * qk_rope * sizeof(float);
+	grow_buf_ensure(&p->mla_krot.buf, krot_need, 1);
+	float *k_pe_rot_all = p->mla_krot.buf.p;
 
 	int cached_n_pos = p->mla_krot.n_pos_cached;
 	int can_incr =
@@ -728,8 +751,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 			float s			 = t_rope_sin[j];
 			float a			 = k_pe[2 * j];
 			float b			 = k_pe[(2 * j) + 1];
-			dst[2 * j]		 = fmaf(-b, s, a * c);
-			dst[(2 * j) + 1] = fmaf(b, c, a * s);
+			dst[2 * j]		 = fmaf(a, c, -(b * s));
+			dst[(2 * j) + 1] = fmaf(a, s, b * c);
 		}
 		p->mla_krot.n_pos_cached = n_pos;
 	} else {
@@ -744,8 +767,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 				float s			 = t_rope_sin[j];
 				float a			 = k_pe[2 * j];
 				float b			 = k_pe[(2 * j) + 1];
-				dst[2 * j]		 = fmaf(-b, s, a * c);
-				dst[(2 * j) + 1] = fmaf(b, c, a * s);
+				dst[2 * j]		 = fmaf(a, c, -(b * s));
+				dst[(2 * j) + 1] = fmaf(a, s, b * c);
 			}
 		}
 		p->mla_krot.layer_c_cached	 = layer_c;
@@ -791,21 +814,24 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 }
 
 void cpu_rmsnorm_add_batch_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_rmsnorm_add_batch_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *xr	   = j->x + ((size_t)row * j->n);
 		const float *rr	   = j->residual + ((size_t)row * j->n);
 		float		*yr	   = j->y + ((size_t)row * j->n);
-		float		 ss	   = rmsnorm_sum_sq(xr, j->n);
+		double		 ss	   = rmsnorm_sum_sq(xr, j->n);
 		float		 scale = num_rms_scale(ss, j->n, j->eps);
-		for (int i = 0; i < j->n; i++)
-			yr[i] = fmaf(xr[i] * scale, j->w[i], rr[i]) * j->out_scale;
+		for (int i = 0; i < j->n; i++) {
+			float nw = (xr[i] * scale) * j->w[i];
+			__asm__ volatile("" : "+w"(nw));
+			yr[i] = (rr[i] + nw) * j->out_scale;
+		}
 	}
 }
 
 void cpu_softcap_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_softcap_job *j		 = ctx;
 	float			*x		 = j->x;
 	float			 inv_cap = j->inv_cap;
@@ -815,7 +841,7 @@ void cpu_softcap_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_split_qgate_job *j			  = ctx;
 	int					 q_out		  = j->n_heads * j->head_dim;
 	int					 mixed_stride = 2 * q_out;
@@ -835,19 +861,19 @@ void cpu_split_qgate_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_attn_output_gate_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_attn_output_gate_job *j = ctx;
 	int						  n = j->n;
 	for (int row = begin; row < end; row++) {
 		float		*o = j->out + (size_t)row * n;
 		const float *g = j->gate + (size_t)row * n;
 		for (int i = 0; i < n; i++)
-			o[i] *= sigmoidf(g[i]);
+			o[i] *= num_sigmoidf(g[i]);
 	}
 }
 
 void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_partial_rope_qk_job *j = ctx;
 	for (int row = begin; row < end; row++) {
 		const float *cosv = j->cos_base + (size_t)(j->pos0 + row) * j->half;
@@ -860,14 +886,14 @@ void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx) {
 }
 
 void cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx) {
-	(void)tid;
+	UNUSED(tid);
 	cpu_ffn_down_act_args *a = ctx;
 	const float *restrict g	 = a->g;
 	const float *restrict u	 = a->u;
 	float *restrict o		 = a->o;
 	if (a->activation == 1) {
 		for (int i = begin; i < end; i++)
-			o[i] = gelu_tanh(g[i]) * u[i];
+			o[i] = num_gelu_tanh(g[i]) * u[i];
 	} else {
 		for (int i = begin; i < end; i++) {
 			float gv = g[i];
@@ -896,7 +922,7 @@ static void rmsnorm_inplace(float *x, const float *w, int n, float eps) {
 }
 
 status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
-	(void)self;
+	UNUSED(self);
 	for (int i = 0; i < d->dim; i++) {
 		float acc = 0.0f;
 		for (int h = 0; h < d->n_hc; h++)
@@ -906,127 +932,7 @@ status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
 	return OK;
 }
 
-static void l2_normalize_heads(float *x, int n_heads, int head_dim) {
-	cpu_l2_normalize_heads(x, n_heads, head_dim);
-}
-
-static void causal_conv_silu(float *state, const float *w, float *x, int channels, int kernel) {
-	cpu_causal_conv_silu(state, w, x, channels, kernel);
-}
-
-static void kda_heads(int begin, int end, int tid, void *arg) {
-	(void)tid;
-	kda_job *j = arg;
-	cpu_kda_heads_range(j->state, j->q, j->k, j->v, j->g, j->beta, j->out, j->head_dim, begin, end);
-}
-
-status_code cpu_kda(backend *self, const kda_host_desc *d) {
-	const int dim = d->dim, H = d->n_heads, S = d->head_dim, D = H * S;
-	const int K = d->conv_kernel, hist = K - 1;
-
-	float *q	= d->ws;
-	float *k	= q + D;
-	float *v	= k + D;
-	float *g	= v + D;
-	float *o	= g + D;
-	float *g2	= o + D;
-	float *tmp	= g2 + D;
-	float *beta = tmp + S;
-
-	status_code st = cpu_matmul_vec(self, &d->wq, d->x, q, D, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->wk, d->x, k, D, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->wv, d->x, v, D, dim);
-	if (st != OK)
-		return st;
-	causal_conv_silu(d->conv_state, d->conv_q, q, D, K);
-	causal_conv_silu(d->conv_state + (size_t)D * hist, d->conv_k, k, D, K);
-	causal_conv_silu(d->conv_state + (size_t)2 * D * hist, d->conv_v, v, D, K);
-	l2_normalize_heads(q, H, S);
-	l2_normalize_heads(k, H, S);
-
-	st = cpu_matmul_vec(self, &d->f_a, d->x, tmp, S, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->f_b, tmp, g, D, S);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->beta, d->x, beta, H, dim);
-	if (st != OK)
-		return st;
-	cpu_kda_gates(g, beta, d->dt_bias, d->ssm_a, H, S, d->gate_lower_bound);
-
-	kda_job job	 = {d->state, q, k, v, g, beta, o, S};
-	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
-	if (pool && tpool_current_tid() < 0)
-		tpool_parallel_for(pool, H, 1, kda_heads, &job);
-	else
-		kda_heads(0, H, -1, &job);
-
-	st = cpu_matmul_vec(self, &d->g_a, d->x, tmp, S, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->g_b, tmp, g2, D, S);
-	if (st != OK)
-		return st;
-	for (int h = 0; h < H; h++) {
-		float *oh = o + (size_t)h * S;
-		rmsnorm_inplace(oh, d->out_norm, S, d->norm_eps);
-		for (int i = 0; i < S; i++)
-			oh[i] *= sigmoidf(g2[h * S + i]);
-	}
-	return cpu_matmul_vec(self, &d->wo, o, d->out, dim, D);
-}
-
-status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
-	const int dim = d->dim, H = d->n_heads, R = d->kv_lora;
-	const int qk = d->qk_head, vh = d->v_head, ql = d->q_lora;
-	const int n_pos			 = d->pos + 1;
-	const int scratch_stride = n_pos + R;
-
-	float *qa	 = d->ws;
-	float *q	 = qa + ql;
-	float *q_abs = q + (size_t)H * qk;
-	float *kv	 = q_abs + (size_t)H * R;
-	float *ho	 = kv + R;
-	float *scr	 = ho + (size_t)H * vh;
-
-	status_code st = cpu_matmul_vec(self, &d->q_a, d->x, qa, ql, dim);
-	if (st != OK)
-		return st;
-	rmsnorm_inplace(qa, d->q_a_norm, ql, d->norm_eps);
-	st = cpu_matmul_vec(self, &d->q_b, qa, q, H * qk, ql);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->kv_a, d->x, kv, R, dim);
-	if (st != OK)
-		return st;
-	rmsnorm_inplace(kv, d->kv_a_norm, R, d->norm_eps);
-	memcpy(d->latent_cache + (size_t)d->pos * R, kv, (size_t)R * sizeof(float));
-
-	for (int h = 0; h < H; h++) {
-		const float *qh = q + (size_t)h * qk;
-		const float *kh = d->k_b + (size_t)h * R * qk;
-		for (int r = 0; r < R; r++)
-			q_abs[(size_t)h * R + r] = dot_f32(kh + (size_t)r * qk, qh, qk);
-	}
-
-	mla_job job	 = {q_abs,			d->latent_cache,		d->v_b, ho, scr, n_pos, R, vh,
-					scratch_stride, 1.0f / sqrtf((float)qk)};
-	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
-	if (pool && tpool_current_tid() < 0 && tpool_n_threads(pool) <= d->n_threads + 1)
-		tpool_parallel_for(pool, H, 1, cpu_mla_heads_chunk, &job);
-	else
-		cpu_mla_heads_chunk(0, H, -1, &job);
-
-	return cpu_matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
-}
-
-status_code cpu_ffn_activate_batch(backend *self, const buffer *gate, const buffer *up, buffer *out,
-								   int n, int activation, int m) {
-	cpu_priv			 *p	  = self->priv;
-	cpu_ffn_act_batch_job job = {
-		.g = cpu_ptr(gate), .u = cpu_ptr(up), .o = cpu_ptr(out), .n = n, .activation = activation};
-	cpu_run_batch(p->pool, m, cpu_ffn_act_batch_chunk, &job);
-	return OK;
-}
+#include "backend/cpu/recurrent_kernels.h"
 
 status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 	const int hc = d->n_hc, dim = d->dim, flat = hc * dim;
@@ -1044,8 +950,8 @@ status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 
 	float pre[HC_SUPPORTED];
 	for (int h = 0; h < hc; h++) {
-		pre[h]	   = sigmoidf(fmaf(mixes[h], d->scale[0], d->base[h])) + d->eps;
-		d->coef[h] = 2.0f * sigmoidf(fmaf(mixes[hc + h], d->scale[1], d->base[hc + h]));
+		pre[h]	   = num_sigmoidf(fmaf(mixes[h], d->scale[0], d->base[h])) + d->eps;
+		d->coef[h] = 2.0f * num_sigmoidf(fmaf(mixes[hc + h], d->scale[1], d->base[hc + h]));
 	}
 	float *comb = d->coef + hc;
 	for (int j = 0; j < hc * hc; j++)
@@ -1062,7 +968,7 @@ status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 }
 
 status_code cpu_hc_post(backend *self, const hc_post_host_desc *d) {
-	(void)self;
+	UNUSED(self);
 	const int	 hc	  = d->n_hc;
 	const int	 dim  = d->dim;
 	const float *post = d->coef;
@@ -1103,20 +1009,15 @@ static inline float attn_dec_score_c(const float *restrict qh, const uint16_t *r
 	return tlo + thi;
 }
 
+#include "backend/cpu/attention_decode.h"
+
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
 							  float scale) {
 	int pairs		 = head_dim / 2;
-	int split_groups = pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
-	int chunk		 = (256 + n_heads - 1) / n_heads;
-	if (chunk > 64)
-		chunk = 64;
-	int n_splits = (n_pos + 16 - 1) / 16;
-	if (n_splits > chunk)
-		n_splits = chunk;
-	if (n_splits < 1)
-		n_splits = 1;
-	int chunk_r = (n_pos + n_splits - 1) / n_splits;
+	int split_groups = attn_dec_split_groups(pairs);
+	int n_splits	 = attn_dec_n_splits(n_pos, n_heads);
+	int chunk_r		 = (n_pos + n_splits - 1) / n_splits;
 
 	static _Thread_local float *dec_scratch		= NULL;
 	static _Thread_local size_t dec_scratch_cap = 0;
@@ -1155,18 +1056,7 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 				const uint16_t *kt = k_slice + ((size_t)(t0 + t) * kv_stride);
 				scor[t]			   = attn_dec_score_c(qh, kt, head_dim) * scale;
 			}
-			float mp[ATTN_DEC_WG / 4];
-			for (int b = 0; b < ATTN_DEC_WG / 4; b++) {
-				float x0 = scor[b * 4 + 0];
-				float x1 = scor[b * 4 + 1];
-				float x2 = scor[b * 4 + 2];
-				float x3 = scor[b * 4 + 3];
-				mp[b]	 = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
-			}
-			float m_tile = mp[0];
-			for (int b = 1; b < ATTN_DEC_WG / 4; b++)
-				m_tile = fmaxf(m_tile, mp[b]);
-			float m_new = fmaxf(m_run, m_tile);
+			float m_new = fmaxf(m_run, attn_dec_tile_max(scor));
 			for (int t = 0; t < ATTN_DEC_WG; t++)
 				etl[t] = t < len ? num_expf(scor[t] - m_new) : 0.0f;
 			float alpha = (m_new == m_run) ? 1.0f : num_expf(m_run - m_new);
@@ -1190,57 +1080,10 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			}
 		}
 
-		for (int p = 0; p < pairs; p++) {
-			float o0 = o_g[p * 2];
-			float o1 = o_g[p * 2 + 1];
-			for (int g = 1; g < split_groups; g++) {
-				o0 += o_g[((size_t)g * pairs + p) * 2];
-				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-			}
-			o_s[((size_t)split * pairs + p) * 2]	 = o0;
-			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
-		}
-		m_s[split]	 = m_run;
-		float lsplit = l_g[0];
-		for (int g = 1; g < split_groups; g++)
-			lsplit += l_g[(size_t)g * pairs];
-		l_s[split] = lsplit;
+		attn_dec_collapse_groups(o_g, l_g, pairs, split_groups, o_s + (size_t)split * pairs * 2,
+								 l_s + split);
+		m_s[split] = m_run;
 	}
 
-	if (n_splits == 1) {
-		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			out_h[2 * p]	 = o_s[p * 2] * inv;
-			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
-		}
-	} else {
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? m_s[i] : -INFINITY;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] = fmaxf(red[i], red[i + r]);
-		float m_max = red[0];
-		float w[64];
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
-					   ? num_expf(m_s[i] - m_max)
-					   : 0.0f;
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] += red[i + r];
-		float l		= red[0];
-		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			float o0 = 0.0f;
-			float o1 = 0.0f;
-			for (int s = 0; s < n_splits; s++) {
-				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
-				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
-			}
-			out_h[2 * p]	 = o0 * inv_l;
-			out_h[2 * p + 1] = o1 * inv_l;
-		}
-	}
+	attn_dec_merge_splits(o_s, l_s, m_s, red, n_splits, pairs, out_h);
 }

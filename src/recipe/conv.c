@@ -33,7 +33,7 @@ status_code conv_load(backend *be, const gguf_tensor *w, const gguf_tensor *bias
 }
 
 void conv_free(backend *be, conv_layer *c) {
-	(void)be;
+	UNUSED(be);
 	weight_free(&c->w);
 	buffer_release(&c->bias);
 	buffer_release(&c->col_scratch);

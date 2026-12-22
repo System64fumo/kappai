@@ -111,13 +111,13 @@ status_code safetensors_parse(gguf_ctx *ctx, void *data, size_t fsize, int fd, v
 	ctx->tensors	 = ts;
 	ctx->n_tensors	 = ti;
 	ctx->n_kv		 = n_meta;
-	ctx->kv_keys	 = xcalloc(n_meta ? n_meta : 1, sizeof(char *));
-	ctx->kv_types	 = xcalloc(n_meta ? n_meta : 1, sizeof(uint32_t));
-	ctx->kv_vals	 = xcalloc(n_meta ? n_meta : 1, sizeof(uint64_t));
-	ctx->kv_strs	 = xcalloc(n_meta ? n_meta : 1, sizeof(gguf_str));
-	ctx->kv_arr_type = xcalloc(n_meta ? n_meta : 1, sizeof(uint32_t));
-	ctx->kv_arr_len	 = xcalloc(n_meta ? n_meta : 1, sizeof(uint64_t));
-	ctx->kv_arr_data = xcalloc(n_meta ? n_meta : 1, sizeof(void *));
+	ctx->kv_keys	 = xnew0(char *, n_meta ? n_meta : 1);
+	ctx->kv_types	 = xnew0(uint32_t, n_meta ? n_meta : 1);
+	ctx->kv_vals	 = xnew0(uint64_t, n_meta ? n_meta : 1);
+	ctx->kv_strs	 = xnew0(gguf_str, n_meta ? n_meta : 1);
+	ctx->kv_arr_type = xnew0(uint32_t, n_meta ? n_meta : 1);
+	ctx->kv_arr_len	 = xnew0(uint64_t, n_meta ? n_meta : 1);
+	ctx->kv_arr_data = xnew0(void *, n_meta ? n_meta : 1);
 	size_t ki		 = 0;
 	if (meta) {
 		json_object_object_foreach(meta, key, val) {

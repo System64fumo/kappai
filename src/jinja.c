@@ -221,8 +221,7 @@ static void strlist_free(strlist *sl) {
 		return;
 	for (size_t i = 0; i < sl->n; i++)
 		xfree(sl->msgs[i]);
-	xfree(sl->msgs);
-	sl->msgs = NULL;
+	XFREE(sl->msgs);
 	sl->n = sl->cap = 0;
 }
 
@@ -1326,7 +1325,7 @@ static void parse_if_tail(parser *p, stmt_node *s) {
 		inner->then_body = parse_block(p);
 		parse_if_tail(p, inner);
 		s->else_body		   = new_stmt(ST_LIST);
-		s->else_body->items	   = xmalloc(sizeof(stmt_node *));
+		s->else_body->items	   = xnew(stmt_node *, 1);
 		s->else_body->items[0] = inner;
 		s->else_body->n_items  = 1;
 	} else if (stmt_kw_is(p, "else")) {
@@ -2030,8 +2029,8 @@ static char *trim_dup(const char *s, int left, int right) {
 }
 
 static jinja_value *filter_trim(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	char *dup = trim_dup(value_as_cstr(base), 1, 1);
 	return jinja_string_take(dup);
 }
@@ -2043,8 +2042,8 @@ static jinja_value *filter_default(eval_ctx *ctx, jinja_value *base, expr_arg *a
 }
 
 static jinja_value *filter_length(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	size_t n = 0;
 	if (base && base->type == JV_LIST)
 		n = base->as.list.n;
@@ -2054,8 +2053,8 @@ static jinja_value *filter_length(eval_ctx *ctx, jinja_value *base, expr_arg *ar
 }
 
 static jinja_value *filter_upper(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	char *dup = xstrdup(value_as_cstr(base));
 	for (char *c = dup; *c; c++)
 		*c = toupper((unsigned char)*c);
@@ -2063,8 +2062,8 @@ static jinja_value *filter_upper(eval_ctx *ctx, jinja_value *base, expr_arg *arg
 }
 
 static jinja_value *filter_capitalize(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	char *dup = xstrdup(value_as_cstr(base));
 	if (dup[0])
 		dup[0] = toupper((unsigned char)dup[0]);
@@ -2084,8 +2083,8 @@ static jinja_value *filter_replace(eval_ctx *ctx, jinja_value *base, expr_arg *a
 }
 
 static jinja_value *filter_lower(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	char *dup = xstrdup(value_as_cstr(base));
 	for (char *c = dup; *c; c++)
 		*c = tolower((unsigned char)*c);
@@ -2093,8 +2092,8 @@ static jinja_value *filter_lower(eval_ctx *ctx, jinja_value *base, expr_arg *arg
 }
 
 static jinja_value *filter_dictsort(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	return dictsort_value(base);
 }
 
@@ -2152,23 +2151,23 @@ static jinja_value *filter_sort(eval_ctx *ctx, jinja_value *base, expr_arg *args
 }
 
 static jinja_value *filter_int(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	return jinja_int(base && base->type == JV_INT ? base->as.integer.value
 												  : strtoll(value_as_cstr(base), NULL, 10));
 }
 
 static jinja_value *filter_first(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	if (base && base->type == JV_LIST && base->as.list.n > 0)
 		return base->as.list.items[0];
 	return jinja_none();
 }
 
 static jinja_value *filter_last(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	if (base && base->type == JV_LIST && base->as.list.n > 0)
 		return base->as.list.items[base->as.list.n - 1];
 	return jinja_none();
@@ -2204,20 +2203,20 @@ static jinja_value *filter_tojson(eval_ctx *ctx, jinja_value *base, expr_arg *ar
 }
 
 static jinja_value *filter_passthrough(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	return base;
 }
 
 static jinja_value *filter_string(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	return jinja_string(value_as_cstr(base));
 }
 
 static jinja_value *filter_items(eval_ctx *ctx, jinja_value *base, expr_arg *args) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	jinja_value *out = jinja_list();
 	if (base && base->type == JV_DICT) {
 		for (jinja_dict_entry *en = base->as.dict; en; en = en->next) {
@@ -2283,7 +2282,7 @@ static jinja_value *eval_filter(eval_ctx *ctx, expr_node *e) {
 }
 
 static jinja_value *method_get(eval_ctx *ctx, jinja_value *base, expr_arg *args, const char *name) {
-	(void)name;
+	UNUSED(name);
 	const char	*key = args ? value_as_cstr(eval_expr(ctx, args->val)) : "";
 	jinja_value *v	 = dict_get(base, key);
 	if (v)
@@ -2295,8 +2294,8 @@ static jinja_value *method_get(eval_ctx *ctx, jinja_value *base, expr_arg *args,
 
 static jinja_value *method_split(eval_ctx *ctx, jinja_value *base, expr_arg *args,
 								 const char *name) {
-	(void)ctx;
-	(void)name;
+	UNUSED(ctx);
+	UNUSED(name);
 	const char	*sep = args ? value_as_cstr(eval_expr(ctx, args->val)) : NULL;
 	const char	*s	 = value_as_cstr(base);
 	jinja_value *out = jinja_list();
@@ -2321,8 +2320,8 @@ static jinja_value *method_split(eval_ctx *ctx, jinja_value *base, expr_arg *arg
 
 static jinja_value *method_strip(eval_ctx *ctx, jinja_value *base, expr_arg *args,
 								 const char *name) {
-	(void)ctx;
-	(void)args;
+	UNUSED(ctx);
+	UNUSED(args);
 	int	  left	= strcmp(name, "rstrip") != 0;
 	int	  right = strcmp(name, "lstrip") != 0;
 	char *dup	= trim_dup(value_as_cstr(base), left, right);

@@ -192,7 +192,7 @@ static void pin_swapped_slots(interference *x, const cg_graph *g, const cg_node 
 static void collect_graph(interference *x, const cg_graph *g) {
 	size_t	  max_uses = (size_t)g->n_nodes * RECIPE_SLOT_MAX + RECIPE_SLOT_MAX * CG_SECTION_COUNT;
 	cg_range *ranges   = graph_value_ranges(g);
-	hidden_use *uses   = xmalloc((max_uses + 1) * sizeof(hidden_use));
+	hidden_use *uses   = xnew(hidden_use, (max_uses + 1));
 	int			n_uses = collect_hidden_uses(g, uses);
 	collect_value_conflicts(x, g, ranges);
 	collect_use_conflicts(x, g, ranges, uses, n_uses);
@@ -420,8 +420,8 @@ static int part_in_carry(const part_plan *p, uint8_t slot) {
 part_plan *part_plan_build(const model *m) {
 	if (!m || !m->backend)
 		return NULL;
-	part_plan *p		   = xcalloc(1, sizeof(part_plan));
-	p->nodes			   = xcalloc((size_t)m->n_layers * 2 + 2, sizeof(part_node));
+	part_plan *p		   = xnew0(part_plan, 1);
+	p->nodes			   = xnew0(part_node, (size_t)m->n_layers * 2 + 2);
 	p->carry[p->n_carry++] = (part_carry){.slot = RECIPE_SLOT_X, .row_elems = m->dim};
 	if (m->arch_info->has_hyper_connections)
 		p->carry[p->n_carry++] =
@@ -490,7 +490,7 @@ static void vrange_merge(cg_range *r, cg_range from) {
 
 static cg_range *vrange_roots(const cg_graph *c) {
 	cg_range *ranges = graph_value_ranges(c);
-	cg_range *roots	 = xmalloc((size_t)(c->n_values + 1) * sizeof(cg_range));
+	cg_range *roots	 = xnew(cg_range, (size_t)(c->n_values + 1));
 	for (int v = 0; v < c->n_values; v++)
 		roots[v] = (cg_range){.start = INT_MAX, .end = -1};
 	for (int v = 0; v < c->n_values; v++)
@@ -539,8 +539,8 @@ static bool layout_needs_arena(const cg_graph *c, const cg_range *r, int v) {
 }
 
 void cg_arena_layout_plan(cg_arena_layout *l, const cg_graph *c, const cg_range *r) {
-	int			*order	= xmalloc((size_t)(c->n_values + 1) * sizeof(int));
-	layout_span *taken	= xmalloc((size_t)(c->n_values + 1) * sizeof(layout_span));
+	int			*order	= xnew(int, (size_t)(c->n_values + 1));
+	layout_span *taken	= xnew(layout_span, (size_t)(c->n_values + 1));
 	int			 n		= 0;
 	l->arena_floats		= 0;
 	l->unplanned_floats = 0;
@@ -571,12 +571,11 @@ void cg_arena_layout_plan(cg_arena_layout *l, const cg_graph *c, const cg_range 
 }
 
 void cg_arena_layout_release(cg_arena_layout *l) {
-	xfree(l->offset);
-	l->offset = NULL;
+	XFREE(l->offset);
 }
 
 status_code cg_arena_layout_build(cg_arena_layout *l, const cg_graph *c) {
-	l->offset	= xmalloc((size_t)(c->n_values + 1) * sizeof(size_t));
+	l->offset	= xnew(size_t, (size_t)(c->n_values + 1));
 	cg_range *r = vrange_roots(c);
 	cg_arena_layout_plan(l, c, r);
 	xfree(r);
@@ -638,7 +637,7 @@ status_code cg_plan_build(cg_builder *g, backend *be, const char *label, cg_plan
 	p->graph	  = g;
 	p->label	  = label;
 	p->profiling  = log_get_level() <= LOG_DEBUG;
-	p->steps	  = xcalloc((size_t)g->g->n_nodes + 1, sizeof(cg_node_step));
+	p->steps	  = xnew0(cg_node_step, (size_t)g->g->n_nodes + 1);
 	status_code s = cg_builder_validate(g) == 0 ? vg_check_params(g) : ERR_FORMAT;
 	if (s == OK)
 		s = vg_resolve_steps(p, be);

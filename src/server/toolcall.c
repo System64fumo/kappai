@@ -473,8 +473,7 @@ static int payload_funcargs(const char *p, size_t len, size_t pos, char **name_o
 			if (parse_funcarg_value(p + vstart, pos - vstart, &val)) {
 				json_object_object_add(args, key, val);
 			}
-			xfree(key);
-			key = NULL;
+			XFREE(key);
 			if (pos < len && p[pos] == ',') {
 				pos++;
 				vstart = pos;

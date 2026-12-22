@@ -67,6 +67,81 @@ enum { PREFILL_BRANCHES_MAX_ROWS = 512 };
 static void sync_invalidate_cb(void *ud);
 static void sync_set(context *c, const char *render, size_t len, int32_t tok);
 
+static void monitor_phase_begin(context *c, const char *phase, int tokens, uint64_t *out_t0) {
+	if (!monitor_active(c->monitor))
+		return;
+	monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, phase, "begin", 0,
+					   tokens);
+	if (out_t0)
+		*out_t0 = time_us();
+}
+
+static void monitor_phase_end(context *c, const char *phase, int tokens, uint64_t t0) {
+	if (!monitor_active(c->monitor))
+		return;
+	uint64_t ms = t0 ? (time_us() - t0) / 1000 : 0;
+	monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, phase, "end", ms,
+					   tokens);
+}
+
+void context_monitor_note_token(context *c) {
+	uint64_t now = time_us();
+	if (c->monitor_last_token_us) {
+		uint64_t delta = now - c->monitor_last_token_us;
+		if (c->monitor_token_lat_n < (int)ARRAY_LEN(c->monitor_token_lat_us))
+			c->monitor_token_lat_us[c->monitor_token_lat_n++] =
+				(uint32_t)(delta > UINT32_MAX ? UINT32_MAX : delta);
+	}
+	c->monitor_last_token_us = now;
+	if (!c->monitor_first_token_us)
+		c->monitor_first_token_us = now;
+	c->monitor_live_tokens++;
+	if (monitor_active(c->monitor) && monitor_has_clients(c->monitor) &&
+		now - c->monitor_last_live_metrics_us >= 200000) {
+		uint64_t turn_start = c->monitor_turn_start_us ? c->monitor_turn_start_us : now;
+		uint64_t dec_start	= c->monitor_decode_start_us ? c->monitor_decode_start_us : now;
+		double	 elapsed_ms = (double)(now - dec_start) / 1000.0;
+		double	 total_ms	= (double)(now - turn_start) / 1000.0;
+		double	 ttft_ms =
+			c->monitor_first_token_us && c->monitor_turn_start_us
+				? (double)(c->monitor_first_token_us - c->monitor_turn_start_us) / 1000.0
+				: 0.0;
+		monitor_metrics mm = {
+			.ttft_ms   = ttft_ms,
+			.total_ms  = total_ms,
+			.decode_ms = elapsed_ms,
+			.decode_tps =
+				elapsed_ms > 0 ? (double)c->monitor_live_tokens * 1000.0 / elapsed_ms : 0.0,
+			.tokens_per_sec =
+				total_ms > 0 ? (double)c->monitor_live_tokens * 1000.0 / total_ms : 0.0,
+			.completion_tokens = c->monitor_live_tokens,
+		};
+		monitor_emit_metrics(c->monitor, c->monitor_session, c->monitor_request, "decode", &mm);
+		c->monitor_last_live_metrics_us = now;
+	}
+}
+
+static int cmp_u32(const void *a, const void *b) {
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+	return (x > y) - (x < y);
+}
+
+static void monitor_latency_percentiles(const context *c, double *p50, double *p95, double *p99) {
+	*p50 = *p95 = *p99 = 0.0;
+	int n			   = c->monitor_token_lat_n;
+	if (n <= 0)
+		return;
+	uint32_t sorted[ARRAY_LEN(c->monitor_token_lat_us)];
+	memcpy(sorted, c->monitor_token_lat_us, (size_t)n * sizeof(sorted[0]));
+	qsort(sorted, (size_t)n, sizeof(sorted[0]), cmp_u32);
+	int i50 = (int)(0.50 * (double)(n - 1) + 0.5);
+	int i95 = (int)(0.95 * (double)(n - 1) + 0.5);
+	int i99 = (int)(0.99 * (double)(n - 1) + 0.5);
+	*p50	= (double)sorted[i50] / 1000.0;
+	*p95	= (double)sorted[i95] / 1000.0;
+	*p99	= (double)sorted[i99] / 1000.0;
+}
+
 static void prefill_progress_start_chunk(prefill_progress *pp, int chunk_offset, int chunk_size) {
 	pp->chunk_offset		 = chunk_offset;
 	pp->chunk_size			 = chunk_size;
@@ -78,7 +153,7 @@ static void prefill_progress_start_chunk(prefill_progress *pp, int chunk_offset,
 static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_progress, int batched,
 									  void *ud) {
 	prefill_progress *pp = (prefill_progress *)ud;
-	(void)token_progress;
+	UNUSED(token_progress);
 
 	if (pp->prev_layer_idx > 0 && layer_idx <= pp->prev_layer_idx) {
 		pp->slow_path = 1;
@@ -112,15 +187,44 @@ static void prefill_progress_on_layer(int layer_idx, int n_layers, int token_pro
 		pp->chained_cb(layer_idx, n_layers, (int)done, batched, pp->chained_ud);
 }
 
-prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens) {
+static void context_progress_sink(uint64_t current, uint64_t total, void *ud) {
+	context		  *c		 = (context *)ud;
+	int			   processed = c->prefill_base + (int)current;
+	int			   all		 = MAX(c->last_prompt_tokens, c->prefill_base + (int)total);
+	prefill_report report	 = {
+		.processed = MIN(processed, all), .total = all, .cache = c->last_prompt_cached};
+	c->prefill_cb(c->prefill_ud, &report);
+}
+
+static bool context_progress_open(context *c, progress *p, int n, bool quiet) {
+	bool show	= n > 1 && !quiet;
+	bool report = n > 1 && c->prefill_cb;
+	if (!show && !report)
+		return false;
+	if (show)
+		progress_start(p, "prompt processing", (uint64_t)n);
+	else
+		progress_start_quiet(p, "prompt processing", (uint64_t)n);
+	if (report) {
+		c->prefill_base = c->kv.n_pos;
+		progress_set_sink(p, context_progress_sink, c);
+		progress_update(p, 0);
+	}
+	return true;
+}
+
+prefill_progress_handle *context_prefill_progress_begin(context *c, int n_tokens, bool quiet) {
+	progress prog;
+	if (!context_progress_open(c, &prog, n_tokens, quiet))
+		return NULL;
 	prefill_progress_handle *h = xcalloc(1, sizeof(*h));
+	h->prog					   = prog;
 	h->saved_cb				   = c->scratch.layer_cb;
 	h->saved_ud				   = c->scratch.layer_cb_ud;
-	progress_start(&h->prog, "prompt processing", (uint64_t)n_tokens);
-	h->pp.prog		   = &h->prog;
-	h->pp.total_tokens = n_tokens;
-	h->pp.chained_cb   = h->saved_cb;
-	h->pp.chained_ud   = h->saved_ud;
+	h->pp.prog				   = &h->prog;
+	h->pp.total_tokens		   = n_tokens;
+	h->pp.chained_cb		   = h->saved_cb;
+	h->pp.chained_ud		   = h->saved_ud;
 	compute_set_layer_progress_cb(&c->scratch, prefill_progress_on_layer, &h->pp);
 	return h;
 }
@@ -367,14 +471,13 @@ status_code context_init(context *c, const config *cfg) {
 	memset(c, 0, sizeof(*c));
 	c->device_hist_slot =
 		__atomic_fetch_add(&g_next_hist_slot, 1, __ATOMIC_RELAXED) % DEVICE_SAMPLE_SLOTS;
+	c->monitor_session		= 1;
+	c->monitor_request_auto = true;
+	c->monitor_slot			= -1;
+	snprintf(c->monitor_kind, sizeof(c->monitor_kind), "%s", "cli");
+	snprintf(c->monitor_label, sizeof(c->monitor_label), "%s", "cli");
 
-	const char *mon_path =
-		cfg->monitor ? (cfg->monitor[0] ? cfg->monitor : "/tmp/kappai.monitor") : NULL;
-	if (mon_path) {
-		monitor_init(&c->monitor, mon_path);
-		atomic_store(&g_monitor, &c->monitor);
-	} else
-		monitor_reset(&c->monitor);
+	c->monitor = cfg->monitor ? monitor_acquire(cfg->monitor) : NULL;
 
 	status_code s	   = ERR_INVALID_ARG;
 	backend	   *mtp_be = NULL;
@@ -393,6 +496,7 @@ status_code context_init(context *c, const config *cfg) {
 			backend_best_device(best, sizeof(best));
 		const char *requested = auto_device ? best : cfg->device;
 		if (backend_parse_device(requested, name, sizeof(name), &device_index) != 0) {
+			monitor_release(c->monitor);
 			ERROR("invalid device spec '%s' (expected <backend><n>, e.g. vulkan0)", requested);
 			return ERR_INVALID_ARG;
 		}
@@ -401,21 +505,25 @@ status_code context_init(context *c, const config *cfg) {
 	}
 	if (s != OK) {
 		ERROR("failed to initialize device '%s'", cfg->device ? cfg->device : "auto");
+		monitor_release(c->monitor);
 		return s;
 	}
 	backend_host_use(c->backend);
 	backend_set_fallback_warn(0);
 
-	monitor_emit_load_phase_backend(&c->monitor, cfg->device);
+	monitor_emit_load_phase_backend(c->monitor, cfg->device);
 
-	monitor_emit_load_phase_model_start(&c->monitor, cfg->model);
+	monitor_emit_load_phase_model_start(c->monitor, cfg->model);
+	uint64_t load_phase_t0 = time_us();
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, 0, 0, "load", "begin", 0, 0);
 
 	uint64_t load_t0 = time_us();
 	s				 = model_load_parse(&c->m, cfg->model, c->backend, cfg->use_mmap, cfg->repack,
 										cfg->preparsed_gguf);
 	if (s != OK) {
 		ERROR("failed to parse model '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_backend;
 	}
 	c->m.max_batch = MAX(cfg->server_slots, 1);
@@ -522,24 +630,24 @@ status_code context_init(context *c, const config *cfg) {
 	s = model_upload_weights(&c->m);
 	if (s != OK) {
 		ERROR("failed to upload weights for '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
 		ERROR("failed to build recipe for '%s'", cfg->model);
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 	s = model_ngram_cache_init(&c->m);
 	if (s != OK) {
 		ERROR("failed to allocate n-gram row cache");
-		monitor_emit_load_phase_model_failed(&c->monitor, s);
+		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
 	}
 
 	uint64_t load_us = time_us() - load_t0;
-	monitor_emit_load_phase_model_done(&c->monitor, load_us / 1000, c->m.n_layers, c->m.dim,
+	monitor_emit_load_phase_model_done(c->monitor, load_us / 1000, c->m.n_layers, c->m.dim,
 									   c->m.vocab_size);
 
 	s = tokenizer_init(&c->tok, &c->m.gctx);
@@ -648,13 +756,18 @@ status_code context_init(context *c, const config *cfg) {
 
 	sampler_init(&c->samp, cfg->seed);
 	sampler_set_vocab(&c->samp, c->m.vocab_size);
-	c->fed_ids.p   = xmalloc((size_t)n_ctx * sizeof(int32_t));
+	c->fed_ids.p   = xnew(int32_t, (size_t)n_ctx);
 	c->fed_ids.cap = n_ctx;
 
 	if (cfg->mtp && mtp_init(c, cfg, mtp_be) != OK)
 		WARN("mtp: unavailable, running without multi-token prediction");
 
-	monitor_log_listening(&c->monitor);
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, 0, 0, "load", "end", (time_us() - load_phase_t0) / 1000, 0);
+	monitor_emit_model_identity(c->monitor, &c->m);
+	monitor_emit_runtime_config(c->monitor, c, cfg);
+	monitor_emit_memory(c->monitor, c, cfg, "load");
+	monitor_log_listening(c->monitor);
 	return OK;
 
 fail_kv:
@@ -671,8 +784,7 @@ fail_model:
 	c->mem_store = NULL;
 fail_backend:
 	context_destroy_extra_backends(c);
-	monitor_free(&c->monitor);
-	atomic_store(&g_monitor, NULL);
+	monitor_release(c->monitor);
 	context_release_backend(c);
 	return s;
 }
@@ -682,8 +794,7 @@ void context_free(context *c) {
 		return;
 	context_idle_prefill_wait(c);
 	context_release_thread(c);
-	monitor_free(&c->monitor);
-	atomic_store(&g_monitor, NULL);
+	monitor_release(c->monitor);
 	sampler_free(&c->samp);
 	mtp_free(c);
 	coop_close(c->coop);
@@ -706,11 +817,19 @@ void context_free(context *c) {
 
 void context_reset_session(context *c) {
 	context_idle_prefill_wait(c);
-	c->idle.prefilled	 = false;
-	c->idle.reuse		 = 0;
-	c->samp.recent_count = 0;
-	c->samp.recent_head	 = 0;
-	c->device_hist_valid = false;
+	c->idle.prefilled		= false;
+	c->idle.reuse			= 0;
+	c->samp.recent_count	= 0;
+	c->samp.recent_head		= 0;
+	c->device_hist_valid	= false;
+	c->cache_reused_tokens	= 0;
+	c->cache_hits			= 0;
+	c->cache_misses			= 0;
+	c->cache_evicted_tokens = 0;
+	c->cache_rewinds		= 0;
+	c->cache_shifts			= 0;
+	c->cache_shift_chunks	= 0;
+	c->cache_shift_tokens	= 0;
 	chat_template_clear_messages(&c->chat);
 	c->tail_boundary_valid = false;
 	sync_set(c, NULL, 0, 0);
@@ -750,7 +869,7 @@ status_code context_slot_init(context *s, const context *e) {
 	s->decode_step			= NULL;
 	s->decode_step_ud		= NULL;
 
-	s->fed_ids.p   = xmalloc((size_t)e->fed_ids.cap * sizeof(int32_t));
+	s->fed_ids.p   = xnew(int32_t, (size_t)e->fed_ids.cap);
 	s->fed_ids.n   = e->fed_ids.n;
 	s->fed_ids.cap = e->fed_ids.cap;
 	memcpy(s->fed_ids.p, e->fed_ids.p, (size_t)e->fed_ids.n * sizeof(int32_t));
@@ -775,7 +894,7 @@ status_code context_slot_init(context *s, const context *e) {
 	s->tok.bpe_arena_cap	 = 0;
 	s->tok.bpe_pcs_cache	 = NULL;
 	s->tok.bpe_pcs_cache_cap = 0;
-	s->tok.chunk_cache		 = xcalloc((size_t)e->tok.chunk_cache_cap, sizeof(tok_cache_entry));
+	s->tok.chunk_cache		 = xnew0(tok_cache_entry, (size_t)e->tok.chunk_cache_cap);
 	s->tok.chunk_cache_used	 = 0;
 	memset(&s->tok.chunk_cache_pool, 0, sizeof(s->tok.chunk_cache_pool));
 	memset(&s->tok.bpe_sp, 0, sizeof(s->tok.bpe_sp));
@@ -946,6 +1065,10 @@ static void context_rewind(context *c, int32_t pos) {
 		pos = c->fed_ids.n;
 	if (pos > c->kv.n_pos)
 		pos = c->kv.n_pos;
+	if (c->kv.n_pos > pos) {
+		c->cache_evicted_tokens += (uint64_t)(c->kv.n_pos - pos);
+		c->cache_rewinds++;
+	}
 	c->fed_ids.n = pos;
 	c->kv.n_pos	 = pos;
 }
@@ -985,6 +1108,10 @@ static bool kv_reuse_plan_shift(context *c, const kv_reuse_plan *plan) {
 			WARN("kv shift failed (%s); refeeding tail", status_str(st));
 			return false;
 		}
+		c->cache_shifts++;
+		c->cache_shift_chunks += (uint64_t)n_moves;
+		for (int i = 0; i < n_moves; i++)
+			c->cache_shift_tokens += (uint64_t)moves[i].n_rows;
 	}
 	INFO("kv shift: %d chunk(s), %d token(s) reused after mismatch", plan->n, n_reused);
 	return true;
@@ -993,6 +1120,12 @@ static bool kv_reuse_plan_shift(context *c, const kv_reuse_plan *plan) {
 static int32_t context_reuse_prefix(context *c, const int32_t *ids, int n, kv_reuse_plan *plan) {
 	plan->n		  = 0;
 	int32_t reuse = fed_ids_common_prefix(c, ids, n);
+	if (reuse > 0) {
+		c->cache_hits++;
+		c->cache_reused_tokens += (uint64_t)reuse;
+	} else {
+		c->cache_misses++;
+	}
 	if (n > 0 && reuse == n && reuse < c->fed_ids.n)
 		reuse--;
 	if (reuse >= c->fed_ids.n) {
@@ -1038,7 +1171,8 @@ static prefill_result context_prefill_with_plan(context *c, const int32_t *token
 	total.rc = part.rc;
 	total.us += part.us;
 	n_fed += n_tokens - done;
-	total.tps = total.us > 0 ? n_fed * 1.0e6 / (double)total.us : part.tps;
+	total.n_fed = n_fed;
+	total.tps	= total.us > 0 ? n_fed * 1.0e6 / (double)total.us : part.tps;
 	return total;
 }
 
@@ -1057,9 +1191,12 @@ static int context_feed_token_inner(context *c, int32_t token, float *logits_out
 		return ERR_INVALID_ARG;
 	fed_ids_sync(c);
 	int			pos = c->kv.n_pos;
-	status_code cst = c->decode_step ? c->decode_step(c->decode_step_ud, token, pos, logits_out)
-									 : compute_forward(&c->m, &c->kv, &c->scratch, token, pos,
-													   c->flash_attn, logits_out);
+	status_code cst;
+	if (c->decode_step) {
+		cst					   = c->decode_step(c->decode_step_ud, token, pos, logits_out);
+		c->scratch.logits_view = NULL;
+	} else
+		cst = compute_forward(&c->m, &c->kv, &c->scratch, token, pos, c->flash_attn, logits_out);
 	if (cst == ERR_INTERRUPTED)
 		return ERR_INTERRUPTED;
 	if (cst != OK) {
@@ -1187,9 +1324,7 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 	if (chunk > n)
 		chunk = n;
 	progress prog;
-	int		 show_progress = n > 1 && !quiet;
-	if (show_progress)
-		progress_start(&prog, "prompt processing", (uint64_t)n);
+	bool	 show_progress = context_progress_open(c, &prog, n, quiet);
 
 	prefill_progress  pp		  = {0};
 	layer_progress_cb saved_cb	  = c->scratch.layer_cb;
@@ -1329,7 +1464,7 @@ status_code context_prefill_branches(context *c, const int32_t *const *seqs, con
 		seg_rows[i]			 = lens[i];
 		seg_pos[i]			 = base;
 		states[i]			 = *h;
-		states[i].conv_state = xmalloc(h->conv_total * sizeof(float));
+		states[i].conv_state = xnew(float, h->conv_total);
 		memcpy(states[i].conv_state, h->conv_state, h->conv_total * sizeof(float));
 		views[i]		= c->kv;
 		views[i].hybrid = &states[i];
@@ -1471,19 +1606,52 @@ int32_t context_sample_next(context *c) {
 }
 
 static void sub_token_cb(int layer_idx, int n_layers, int token_progress, int batched, void *ud) {
-	(void)batched;
+	UNUSED(batched);
 	context *c = ud;
-	if (!monitor_active(&c->monitor))
+	if (!monitor_active(c->monitor))
 		return;
 	moe_stats_summary ms;
 	moe_stream_summarize(&c->m, &ms);
-	monitor_record_layer_event(&c->monitor, &c->layer_tracker, layer_idx, n_layers, token_progress,
-							   &ms);
+	monitor_record_layer_event(c->monitor, c->monitor_session, c->monitor_request,
+							   &c->layer_tracker, layer_idx, n_layers, token_progress, &ms);
+	if (!monitor_has_clients(c->monitor))
+		return;
+	uint64_t now = time_us();
+	if (now - c->monitor_last_device_stats_us >= 500000) {
+		monitor_emit_device_stats(c->monitor, c, "live");
+		c->monitor_last_device_stats_us = now;
+	}
+	if (now - c->monitor_last_live_metrics_us < 200000)
+		return;
+	const char *phase = c->layer_tracker.phase;
+	if (!phase || strcmp(phase, "decode") == 0)
+		return;
+	if (c->monitor_prefill_start_us && c->monitor_prefill_tokens > 0) {
+		uint64_t turn_start = c->monitor_turn_start_us ? c->monitor_turn_start_us : now;
+		double	 elapsed_ms = (double)(now - c->monitor_prefill_start_us) / 1000.0;
+		double	 total_ms	= (double)(now - turn_start) / 1000.0;
+		double	 frac		= n_layers > 0 ? (double)layer_idx / (double)n_layers : 0.0;
+		if (frac > 1.0)
+			frac = 1.0;
+		int				done = (int)(frac * (double)c->monitor_prefill_tokens);
+		monitor_metrics mm	 = {
+			.total_ms		   = total_ms,
+			.prefill_ms		   = elapsed_ms,
+			.prefill_tps	   = elapsed_ms > 0 ? (double)done * 1000.0 / elapsed_ms : 0.0,
+			.tokens_per_sec	   = total_ms > 0 ? (double)done * 1000.0 / total_ms : 0.0,
+			.prompt_tokens	   = c->monitor_prefill_tokens,
+			.completion_tokens = 0,
+		};
+		monitor_emit_metrics(c->monitor, c->monitor_session, c->monitor_request, "prefill", &mm);
+		c->monitor_last_live_metrics_us = now;
+	}
 }
 
 static void monitor_setup_cb(context *c, const char *phase, int token_idx, int phase_tokens) {
-	if (!monitor_active(&c->monitor))
+	if (!monitor_active(c->monitor))
 		return;
+	c->scratch.monitor_session = c->monitor_session;
+	c->scratch.monitor_request = c->monitor_request;
 	monitor_begin_phase(&c->layer_tracker, phase, token_idx, phase_tokens);
 	compute_set_layer_progress_cb(&c->scratch, sub_token_cb, c);
 }
@@ -1503,23 +1671,26 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 						  (samp->temperature <= 0.0f || samp->top_k == 1) && c->backend->argmax);
 	if (device_sample)
 		context_sync_device_history(c);
-	bool	 pipelined	  = device_pick && context_token_regs_usable(c, device_sample);
-	bool	 has_fed_tok  = false;
-	int32_t	 last_fed_tok = -1;
-	uint64_t last_poll_us = 0;
+	bool	 pipelined		 = device_pick && context_token_regs_usable(c, device_sample);
+	bool	 has_fed_tok	 = false;
+	int32_t	 last_fed_tok	 = -1;
+	uint64_t last_poll_us	 = 0;
+	uint64_t decode_start_us = time_us();
 
 	for (int i = 0; max_tokens < 0 || i < max_tokens; i++) {
 		if (c->interrupt)
 			break;
-		if (monitor_active(&c->monitor)) {
+		if (monitor_active(c->monitor)) {
 			uint64_t now_us = time_us();
 			if (now_us - last_poll_us >= MONITOR_POLL_INTERVAL_US) {
-				monitor_poll(&c->monitor);
+				monitor_poll(c->monitor);
 				last_poll_us = now_us;
 			}
 		}
 		monitor_setup_cb(c, "decode", i, i + 1);
 
+		uint64_t sampling_t0 = 0;
+		monitor_phase_begin(c, "sampling", 1, &sampling_t0);
 		int32_t tok		  = 0;
 		bool	spec_fed  = false;
 		bool	host_redo = false;
@@ -1575,17 +1746,21 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 			}
 			tok = context_sample_next(c);
 		}
+		monitor_phase_end(c, "sampling", 1, sampling_t0);
 		if (tokenizer_is_eog(&c->tok, tok)) {
 			if (spec_fed)
 				c->kv.n_pos--;
 			break;
 		}
-		char piece[256];
-		int	 pn = tokenizer_decode(&c->tok, &tok, 1, piece, sizeof(piece), &c->scratch.prof);
+		char	 piece[256];
+		uint64_t detok_t0 = 0;
+		monitor_phase_begin(c, "detokenize", 1, &detok_t0);
+		int pn = tokenizer_decode(&c->tok, &tok, 1, piece, sizeof(piece), &c->scratch.prof);
+		monitor_phase_end(c, "detokenize", 1, detok_t0);
 		if (pn < 0)
 			pn = 0;
 		piece[pn] = '\0';
-		if (on_token || monitor_active(&c->monitor)) {
+		if (on_token || monitor_active(c->monitor)) {
 			if (!ttft_captured) {
 				if (out_ttft_us)
 					*out_ttft_us = time_us() - ttft_start_us;
@@ -1593,9 +1768,11 @@ static int context_decode_loop(context *c, int max_tokens, const sampler_params 
 			}
 			if (on_token)
 				on_token(tok, piece, pn, ud);
-			if (monitor_active(&c->monitor))
-				monitor_emit_token(&c->monitor, i, tok, c->kv.n_pos - 1 - (spec_fed ? 1 : 0), piece,
-								   pn);
+			if (monitor_active(c->monitor)) {
+				monitor_emit_token(c->monitor, c->monitor_session, c->monitor_request, i, tok,
+								   c->kv.n_pos - 1 - (spec_fed ? 1 : 0), piece, pn);
+				context_monitor_note_token(c);
+			}
 		}
 		generated++;
 		float *logits_out = device_pick ? NULL : c->scratch.logits_host;
@@ -1639,14 +1816,22 @@ static void send_generation_end(context *c, int generated, double pf_tps, double
 								double ttft_ms) {
 	moe_stats_summary ms;
 	moe_stream_summarize(&c->m, &ms);
-	monitor_emit_end(&c->monitor, generated, pf_tps, dec_tps, ttft_ms, &ms);
+	monitor_emit_end(c->monitor, c->monitor_session, c->monitor_request, generated, pf_tps, dec_tps,
+					 ttft_ms, &ms);
 }
 
 void context_monitor_send_start(context *c) {
-	monitor_emit_start(&c->monitor, c->m.arch_info ? c->m.arch_info->gguf_name : "?", c->m.n_layers,
-					   c->m.dim, c->n_ctx, c->m.vocab_size,
-					   c->m.arch_info ? c->m.arch_info->is_moe : 0, c->m.moe.n_experts,
-					   c->m.moe.n_experts_used);
+	if (c->monitor_request_auto)
+		c->monitor_request++;
+	if (monitor_active(c->monitor)) {
+		c->scratch.monitor_session = c->monitor_session;
+		c->scratch.monitor_request = c->monitor_request;
+	}
+	monitor_emit_start(c->monitor, c->monitor_session, c->monitor_request, c->monitor_kind,
+					   c->monitor_label, c->monitor_slot, c->monitor_session_key,
+					   c->m.arch_info ? c->m.arch_info->gguf_name : "?", c->m.n_layers, c->m.dim,
+					   c->n_ctx, c->m.vocab_size, c->m.arch_info ? c->m.arch_info->is_moe : 0,
+					   c->m.moe.n_experts, c->m.moe.n_experts_used);
 }
 
 static void context_debug_print_feed(context *c, const char *phase, const int32_t *tokens,
@@ -1684,16 +1869,27 @@ static prefill_result context_prefill_tokens_internal(context *c, const int32_t 
 	prefill_result result = {0};
 	monitor_setup_cb(c, phase, 0, n_tokens);
 	context_debug_print_feed(c, phase, tokens, n_tokens, c->kv.n_pos);
-	uint64_t t_start = time_us();
-	result.rc		 = context_feed_tokens_batch(c, tokens, n_tokens, quiet);
+	uint64_t t_start			= time_us();
+	c->monitor_prefill_start_us = t_start;
+	c->monitor_prefill_tokens	= n_tokens;
+	if (!c->monitor_turn_start_us)
+		c->monitor_turn_start_us = t_start;
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, phase, "begin", 0,
+						   n_tokens);
+	result.rc = context_feed_tokens_batch(c, tokens, n_tokens, quiet);
 	ensure_sync(c->backend);
 	uint64_t t_end = time_us();
 	result.us	   = t_end - t_start;
 	result.tps	   = n_tokens > 0 ? n_tokens * 1.0e6 / (double)result.us : 0.0;
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, phase, "end",
+						   result.us / 1000, n_tokens);
 	if (observe_tokens)
 		for (int i = 0; i < n_tokens; i++)
 			sampler_observe(&c->samp, tokens[i]);
-	monitor_emit_prefill(&c->monitor, n_tokens, result.us / 1000, result.tps);
+	monitor_emit_prefill(c->monitor, c->monitor_session, c->monitor_request, n_tokens,
+						 result.us / 1000, result.tps);
 	return result;
 }
 
@@ -1770,8 +1966,15 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 	context_monitor_send_start(c);
 	bool prof_was_on = c->scratch.prof.enabled;
 
-	int32_t		   n_pos_before = c->kv.n_pos;
-	prefill_result pf = context_prefill_with_plan(c, tokens, n_tokens, plan, "prefill", false);
+	int32_t n_pos_before = c->kv.n_pos;
+	int		shifted		 = 0;
+	for (int i = 0; i < plan->n; i++)
+		shifted += plan->chunks[i].n_rows;
+	c->last_prompt_cached = MAX(c->last_prompt_tokens - (n_tokens - shifted), 0);
+	prefill_result pf	  = context_prefill_with_plan(c, tokens, n_tokens, plan, "prefill", false);
+	c->last_prefill_us	  = pf.us;
+	if (pf.rc >= 0)
+		c->last_prompt_cached = MAX(c->last_prompt_tokens - pf.n_fed, 0);
 	if (pf.rc == ERR_INTERRUPTED) {
 		ERROR("prefill interrupted at pos %d of %d -- session poisoned, resetting before "
 			  "the next turn",
@@ -1799,9 +2002,14 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 	sampler_set_params(&c->samp, samp->temperature, samp->top_k, samp->top_p, samp->min_p,
 					   samp->repeat_penalty, samp->repeat_last_n);
 
-	uint64_t t_dec_start = time_us();
-	uint64_t ttft_us	 = 0;
-	int		 generated	 = -1;
+	uint64_t t_dec_start	 = time_us();
+	c->monitor_token_lat_n	 = 0;
+	c->monitor_last_token_us = 0;
+	uint64_t ttft_us		 = 0;
+	int		 generated		 = -1;
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, "decode", "begin", 0,
+						   max_tokens);
 	if (c->mtp)
 		generated =
 			mtp_decode_loop(c, max_tokens, on_token, ud, t_turn_start_us, &ttft_us, out_unfed_tail);
@@ -1810,10 +2018,43 @@ static int run_generation(context *c, const int32_t *tokens, int n_tokens, int m
 										&ttft_us, out_unfed_tail);
 	ensure_sync(c->backend);
 	uint64_t t_dec_end = time_us();
+	if (monitor_active(c->monitor))
+		monitor_emit_phase(c->monitor, c->monitor_session, c->monitor_request, "decode", "end",
+						   (t_dec_end - t_dec_start) / 1000, generated > 0 ? generated : 0);
 
-	uint64_t decode_us	= t_dec_end - t_dec_start;
-	double	 decode_tps = generated > 0 ? generated * 1.0e6 / (double)decode_us : 0.0;
-	double	 ttft_ms	= (double)ttft_us / 1000.0;
+	uint64_t	decode_us	= t_dec_end - t_dec_start;
+	double		decode_tps	= generated > 0 ? generated * 1.0e6 / (double)decode_us : 0.0;
+	double		ttft_ms		= (double)ttft_us / 1000.0;
+	uint64_t	total_us	= time_us() - t_turn_start_us;
+	const char *stop_reason = generated < 0 || c->session_poisoned ? "error"
+							  : c->interrupt					   ? "cancelled"
+							  : c->context_limit_hit || (max_tokens >= 0 && generated >= max_tokens)
+								  ? "length"
+								  : "stop";
+	(void)stop_reason;
+	if (monitor_active(c->monitor)) {
+		double p50, p95, p99;
+		monitor_latency_percentiles(c, &p50, &p95, &p99);
+		monitor_metrics mm = {
+			.ttft_ms		   = ttft_ms,
+			.total_ms		   = (double)total_us / 1000.0,
+			.prefill_ms		   = (double)pf.us / 1000.0,
+			.prefill_tps	   = pf.tps,
+			.decode_ms		   = (double)decode_us / 1000.0,
+			.decode_tps		   = decode_tps,
+			.itl_p50_ms		   = p50,
+			.itl_p95_ms		   = p95,
+			.itl_p99_ms		   = p99,
+			.tokens_per_sec	   = total_us > 0 ? (double)generated * 1.0e6 / (double)total_us : 0.0,
+			.prompt_tokens	   = c->last_prompt_tokens,
+			.prompt_cached	   = c->last_prompt_cached,
+			.completion_tokens = generated > 0 ? generated : 0,
+		};
+		monitor_emit_metrics(c->monitor, c->monitor_session, c->monitor_request, "done", &mm);
+		monitor_emit_device_stats(c->monitor, c, "request");
+		monitor_emit_cache(c->monitor, c, "request");
+		monitor_emit_memory(c->monitor, c, config_get(), "request");
+	}
 	if (log_get_level() <= LOG_INFO)
 		fputc('\n', stderr);
 	if (show_pp_tg && metrics_spec && metrics_spec[0])
@@ -1906,11 +2147,18 @@ int context_chat_turn_msg(context *c, const chat_message *msg, bool add_generati
 	profile_reset(&c->scratch.prof);
 	int n = -1;
 	fed_ids_sync(c);
+	uint64_t tok_t0 = 0;
+	monitor_phase_begin(c, "tokenize", 1, &tok_t0);
 	if (!tail_encode_ids(c, ids, &n))
 		goto restore_fail;
+	monitor_phase_end(c, "tokenize", n > 0 ? n : 0, tok_t0);
 
 	kv_reuse_plan plan;
-	int32_t		  reuse = context_reuse_prefix(c, ids, n, &plan);
+	uint64_t	  resync_t0 = 0;
+	monitor_phase_begin(c, "cache_resync", 0, &resync_t0);
+	int32_t reuse = context_reuse_prefix(c, ids, n, &plan);
+	monitor_phase_end(c, "cache_resync", reuse, resync_t0);
+	c->last_prompt_tokens = n;
 	if (c->idle.prefilled) {
 		if (reuse > c->idle.reuse)
 			for (int32_t i = c->idle.reuse; i < reuse; i++)
@@ -1994,7 +2242,10 @@ int context_completion_ids(context *c, const int32_t *ids, int n, int max_tokens
 
 	fed_ids_sync(c);
 	kv_reuse_plan plan;
-	int32_t		  reuse = context_reuse_prefix(c, ids, n, &plan);
+	uint64_t	  resync_t0 = 0;
+	monitor_phase_begin(c, "cache_resync", 0, &resync_t0);
+	int32_t reuse = context_reuse_prefix(c, ids, n, &plan);
+	monitor_phase_end(c, "cache_resync", reuse, resync_t0);
 
 	bool unfed_tail = false;
 	return run_generation(c, ids + reuse, n - reuse, max_tokens, samp, on_token, ud, 1, "",
@@ -2013,7 +2264,10 @@ int context_completion(context *c, const char *prompt, int max_tokens, const sam
 		ids[n++] = c->tok.bos_id;
 
 	profile_reset(&c->scratch.prof);
+	uint64_t tok_t0 = 0;
+	monitor_phase_begin(c, "tokenize", 1, &tok_t0);
 	int r = tokenizer_encode_with_specials(&c->tok, prompt, 0, ids + n, cap - n, &c->scratch.prof);
+	monitor_phase_end(c, "tokenize", r > 0 ? r : 0, tok_t0);
 	if (r < 0)
 		return ERR_INVALID_ARG;
 	n += r;

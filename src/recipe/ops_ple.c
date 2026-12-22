@@ -77,7 +77,7 @@ static status_code qwen4_ple_build(exec_ctx *ctx) {
 	status_code st = buffer_ensure_scratch(a, &ctx->bs->ple_all, (size_t)n * cols * sizeof(float));
 	if (st != OK)
 		return st;
-	float *emb = xmalloc((size_t)n * cols * sizeof(float));
+	float *emb = xnew(float, (size_t)n *cols);
 	if (!emb)
 		return ERR_OUT_OF_MEMORY;
 	int32_t idx[64];
@@ -160,12 +160,12 @@ status_code op_ple_ngram(exec_ctx *ctx) {
 	const int	kern  = p->conv_kernel;
 	const int	dil	  = p->ngram_size;
 	const int	hist  = (kern - 1) * dil;
-	float	   *cw	  = xmalloc((size_t)kern * hcd * sizeof(float));
-	float	   *key	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *val	  = xmalloc((size_t)dim * sizeof(float));
-	float	   *qry	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *gated = xmalloc((size_t)hcd * sizeof(float));
-	float	   *normd = xmalloc((size_t)hcd * sizeof(float));
+	float	   *cw	  = xnew(float, (size_t)kern *hcd);
+	float	   *key	  = xnew(float, (size_t)hcd);
+	float	   *val	  = xnew(float, (size_t)dim);
+	float	   *qry	  = xnew(float, (size_t)hcd);
+	float	   *gated = xnew(float, (size_t)hcd);
+	float	   *normd = xnew(float, (size_t)hcd);
 	status_code st	  = OK;
 	if (!cw || !key || !val || !qry || !gated || !normd) {
 		st = ERR_OUT_OF_MEMORY;
@@ -231,20 +231,27 @@ static status_code ple_ensure_norm_w(backend *a, compute_scratch *s, model *m,
 	if (st != OK)
 		return st;
 	const weight_ref *norm = &m->layer_dims.per_layer_proj_norm_w;
+	float			 *tmp  = xnew(float, (size_t)n_embd_per_layer);
+	if (!tmp)
+		return ERR_OUT_OF_MEMORY;
 	if (norm->host_ptr) {
-		st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w, norm->host_ptr, n_embd_per_layer);
-	} else if (a->copy_buffer && norm->buf.handle && norm->buf.owner == a) {
-		st = a->copy_buffer(a, &norm->buf, &s->model.ple_proj_norm_w, n_embd_per_layer);
-	} else if (a->buffer_read_f32 && a->buffer_write_f32 && norm->buf.handle &&
-			   norm->buf.owner == a) {
-		float *tmp = xmalloc((size_t)n_embd_per_layer * sizeof(float));
-		st		   = a->buffer_read_f32(a, &norm->buf, tmp, n_embd_per_layer);
-		if (st == OK)
-			st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w, tmp, n_embd_per_layer);
-		xfree(tmp);
+		memcpy(tmp, norm->host_ptr, (size_t)n_embd_per_layer * sizeof(float));
+		st = OK;
+	} else if (a->buffer_read_f32 && norm->buf.handle && norm->buf.owner == a) {
+		st = a->buffer_read_f32(a, &norm->buf, tmp, n_embd_per_layer);
+	} else if (norm->buf.handle && norm->buf.owner == a && norm->buf.host_ptr) {
+		memcpy(tmp, norm->buf.host_ptr, (size_t)n_embd_per_layer * sizeof(float));
+		st = OK;
 	} else {
 		st = ERR_UNSUPPORTED;
 	}
+	if (st == OK) {
+		const float input_scale = 1.0f / sqrtf(2.0f);
+		for (int i = 0; i < n_embd_per_layer; i++)
+			tmp[i] *= input_scale;
+		st = a->buffer_write_f32(a, &s->model.ple_proj_norm_w, tmp, n_embd_per_layer);
+	}
+	xfree(tmp);
 	if (st != OK)
 		return st;
 	s->model.ple_proj_norm_w_uploaded = 1;
@@ -259,9 +266,10 @@ static void ple_build_plan_fill(ple_build_plan *p, struct model *m, backend *dev
 	p->n_layers			= m->n_layers;
 	p->total_ple		= p->n_embd_per_layer * p->n_layers;
 	p->dim				= m->dim;
-	p->n_embd_sqrt		= sqrtf((float)p->n_embd_per_layer);
-	p->inv_sqrt_ple		= m->dim_sqrt > 0 ? 1.0f / m->dim_sqrt : 0.0f;
-	p->eps				= m->norm_eps;
+	p->n_embd_sqrt		= sqrtf((float)p->n_embd_per_layer) / sqrtf(2.0f);
+	float proj_scale	= 1.0f / sqrtf((float)m->dim);
+	p->inv_sqrt_ple		= proj_scale;
+	p->eps				= m->norm_eps / (proj_scale * proj_scale);
 }
 
 static int ple_build_dev_caps_ok(backend *a, const struct model *m, int batched) {
@@ -391,10 +399,9 @@ static status_code ple_host_project_row(const ple_build_plan *p, const float *in
 	if (chunk > p->total_ple)
 		chunk = p->total_ple;
 
-	uint8_t *raw = xmalloc(row_bytes * (size_t)chunk);
-	float	*f32 =
-		t->type == GGML_TYPE_F32 ? NULL : xmalloc((size_t)chunk * (size_t)dim * sizeof(float));
-	status_code st = (raw && (t->type == GGML_TYPE_F32 || f32)) ? OK : ERR_OUT_OF_MEMORY;
+	uint8_t	   *raw = xmalloc(row_bytes * (size_t)chunk);
+	float	   *f32 = t->type == GGML_TYPE_F32 ? NULL : xnew(float, (size_t)chunk *(size_t)dim);
+	status_code st	= (raw && (t->type == GGML_TYPE_F32 || f32)) ? OK : ERR_OUT_OF_MEMORY;
 	for (int row0 = 0; row0 < p->total_ple && st == OK; row0 += chunk) {
 		int n_rows = p->total_ple - row0 < chunk ? p->total_ple - row0 : chunk;
 		st		   = gguf_tensor_read_rows(&p->m->gctx, t, (uint64_t)row0, row_bytes, n_rows, raw);
@@ -425,19 +432,13 @@ static void ple_host_finish(const ple_build_plan *p, float *ple, float *proj, in
 	ple_build_plan *mp = (ple_build_plan *)p;
 	if (!mp->host)
 		mp->host = backend_host();
-	backend *host	 = mp->host;
-	buffer proj_view = buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
-	host->scale_inplace(host, &proj_view, p->inv_sqrt_ple, n_rows * p->total_ple);
-	buffer w_view =
+	backend *host = mp->host;
+	buffer	 w_view =
 		buffer_host_view(host, (void *)norm_w, (size_t)p->n_embd_per_layer * sizeof(float));
-	for (int row = 0; row < n_rows; row++) {
-		buffer row_buf = buffer_host_view(host, proj + (size_t)row * p->total_ple,
-										  (size_t)p->total_ple * sizeof(float));
-		ple_norm_layers(host, &w_view, &row_buf, p->n_layers, p->n_embd_per_layer, p->eps);
-	}
-	buffer ple_view	  = buffer_host_view(host, ple, (size_t)n_rows * p->total_ple * sizeof(float));
 	buffer proj_view2 = buffer_host_view(host, proj, (size_t)n_rows * p->total_ple * sizeof(float));
-	host->ple_combine(host, &ple_view, &proj_view2, n_rows * p->total_ple, 0.70710678118654752f);
+	ple_norm_layers(host, &w_view, &proj_view2, n_rows * p->n_layers, p->n_embd_per_layer, p->eps);
+	buffer ple_view = buffer_host_view(host, ple, (size_t)n_rows * p->total_ple * sizeof(float));
+	host->ple_combine(host, &ple_view, &proj_view2, n_rows * p->total_ple, 1.0f);
 }
 
 static int ple_inject_plan_fill(ple_inject_plan *p, struct model *m, int li) {
@@ -530,25 +531,16 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 		if (st != OK)
 			return st;
 
-		st = a->scale_inplace(a, &proj_buf, plan.inv_sqrt_ple, n_rows * total_ple);
-		if (st != OK)
-			return st;
-
 		st = ple_ensure_norm_w(a, ctx->s, m, plan.n_embd_per_layer);
 		if (st != OK)
 			return st;
 
-		for (int row = 0; row < n_rows; row++) {
-			buffer row_view = proj_buf;
-			row_view.offset = (size_t)row * total_ple * sizeof(float);
-			st = ple_norm_layers(a, &ctx->s->model.ple_proj_norm_w, &row_view, n_layers,
-								 plan.n_embd_per_layer, plan.eps);
-			if (st != OK)
-				return st;
-		}
+		st = ple_norm_layers(a, &ctx->s->model.ple_proj_norm_w, &proj_buf, n_rows * n_layers,
+							 plan.n_embd_per_layer, plan.eps);
+		if (st != OK)
+			return st;
 
-		return a->ple_combine(a, &ctx->bs->ple_all, &proj_buf, n_rows * total_ple,
-							  0.70710678118654752f);
+		return a->ple_combine(a, &ctx->bs->ple_all, &proj_buf, n_rows * total_ple, 1.0f);
 	}
 
 	ensure_sync(a);
@@ -582,22 +574,25 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 		}
 	}
 
-	const float *norm_w	  = m->layer_dims.per_layer_proj_norm_w.host_ptr;
-	float		*norm_tmp = NULL;
-	if (!norm_w) {
-		norm_tmp = xmalloc((size_t)plan.n_embd_per_layer * sizeof(float));
-		if (!norm_tmp)
-			return ERR_OUT_OF_MEMORY;
+	const float *norm_raw = m->layer_dims.per_layer_proj_norm_w.host_ptr;
+	float		*norm_buf = xnew(float, (size_t)plan.n_embd_per_layer);
+	if (!norm_buf)
+		return ERR_OUT_OF_MEMORY;
+	if (norm_raw)
+		memcpy(norm_buf, norm_raw, (size_t)plan.n_embd_per_layer * sizeof(float));
+	else {
 		st =
-			ple_host_load_f32_row(m, "per_layer_proj_norm.weight", norm_tmp, plan.n_embd_per_layer);
+			ple_host_load_f32_row(m, "per_layer_proj_norm.weight", norm_buf, plan.n_embd_per_layer);
 		if (st != OK) {
-			xfree(norm_tmp);
+			xfree(norm_buf);
 			return st;
 		}
-		norm_w = norm_tmp;
 	}
-	ple_host_finish(&plan, ple, ple_proj, n_rows, norm_w);
-	xfree(norm_tmp);
+	const float input_scale = 1.0f / sqrtf(2.0f);
+	for (int i = 0; i < plan.n_embd_per_layer; i++)
+		norm_buf[i] *= input_scale;
+	ple_host_finish(&plan, ple, ple_proj, n_rows, norm_buf);
+	xfree(norm_buf);
 
 	if (!a->buffer_write_f32) {
 		ERROR("ple_build: backend '%s' lacks buffer_write_f32; cannot upload host-built PLE",
@@ -711,9 +706,10 @@ status_code ple_proj_inject_batch(exec_ctx *ctx) {
 		goto ple_cleanup;
 	}
 
-	buffer *aob = batch_slot(ctx->bs, ctx->op->in[1]);
+	buffer	*aob	 = batch_slot(ctx->bs, ctx->op->in[1]);
+	backend *down_be = op_backend_pick(a, a->matmul_ffn_down_batch != NULL);
+	backend *act_be	 = a;
 	if (caps & PLE_CAP_FUSED_DOWN) {
-		backend *down_be = op_backend_pick(a, a->matmul_ffn_down_batch != NULL);
 		st = down_be->matmul_ffn_down_batch(down_be, plan.proj_w, plan.proj_type, &ple_inp_b,
 											&ple_slice_b, aob, inj_dim, n_embd_per_layer,
 											ACTIVATION_GELU, n_rows);
@@ -722,7 +718,6 @@ status_code ple_proj_inject_batch(exec_ctx *ctx) {
 			goto ple_cleanup;
 		}
 	} else {
-		backend *act_be = a;
 		if (!a->ffn_activate_batch) {
 			act_be = backend_host();
 			if (!act_be || !act_be->ffn_activate_batch) {
@@ -743,6 +738,29 @@ status_code ple_proj_inject_batch(exec_ctx *ctx) {
 			ERROR("ple_proj_inject_batch: matmul_batch(ple_proj) failed (st=%d)", (int)st);
 			goto ple_cleanup;
 		}
+	}
+	if (!model_layer_has_kv(ctx->m, ctx->li) && n_rows > 1) {
+		buffer x_row	 = batch_row_view(xb2b, n_rows - 1, inj_dim);
+		buffer gate_row	 = batch_row_view(&ple_inp_b, n_rows - 1, n_embd_per_layer);
+		buffer slice_row = batch_row_view(&ple_slice_b, n_rows - 1, n_embd_per_layer);
+		buffer out_row	 = batch_row_view(aob, n_rows - 1, inj_dim);
+		st = mm_be->matmul_batch(mm_be, plan.gate_w, plan.gate_type, &x_row, &gate_row,
+								 n_embd_per_layer, inj_dim, 1);
+		if (st != OK)
+			goto ple_cleanup;
+		if (caps & PLE_CAP_FUSED_DOWN) {
+			st = down_be->matmul_ffn_down_batch(down_be, plan.proj_w, plan.proj_type, &gate_row,
+												&slice_row, &out_row, inj_dim, n_embd_per_layer,
+												ACTIVATION_GELU, 1);
+		} else {
+			st = act_be->ffn_activate_batch(act_be, &gate_row, &slice_row, &gate_row,
+											n_embd_per_layer, ACTIVATION_GELU, 1);
+			if (st == OK)
+				st = mm_be->matmul_batch(mm_be, plan.proj_w, plan.proj_type, &gate_row, &out_row,
+										 inj_dim, n_embd_per_layer, 1);
+		}
+		if (st != OK)
+			goto ple_cleanup;
 	}
 	profile_end(&ctx->s->prof, &pps);
 

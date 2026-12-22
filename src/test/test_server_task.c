@@ -58,7 +58,7 @@ static void task_test_run(server_task *task, void *ud) {
 }
 
 static void task_test_immediate(server_task *task, void *ud) {
-	(void)task;
+	UNUSED(task);
 	int *result = ud;
 	*result		= 123;
 }

@@ -19,6 +19,7 @@ static tui_settings current;
 static void settings_defaults(tui_settings *t) {
 	memset(t, 0, sizeof(*t));
 	t->confirm_delete = true;
+	snprintf(t->monitor_address, sizeof(t->monitor_address), "%s", MONITOR_DEFAULT_ADDRESS);
 }
 
 const tui_settings *tui_settings_get(void) {
@@ -71,6 +72,8 @@ static void apply_line(const char *line) {
 		return;
 	if (key_is(key, "models_dir"))
 		copy_value(current.models_dir, sizeof(current.models_dir), val);
+	else if (key_is(key, "monitor_address"))
+		copy_value(current.monitor_address, sizeof(current.monitor_address), val);
 	else if (key_is(key, "default_mode"))
 		current.default_server = val.len == 6 && strncasecmp(val.p, "server", 6) == 0;
 	else if (key_is(key, "custom_model") && current.n_custom < TUI_CUSTOM_MAX)
@@ -177,9 +180,10 @@ int tui_settings_save(const tui_settings *next, char *err, size_t errlen) {
 	fchmod(fileno(fp), 0600);
 	fprintf(fp,
 			"[tui]\nmodels_dir = %s\ndefault_mode = %s\nconfirm_delete = "
-			"%s\nsetup_done = %s\n",
+			"%s\nsetup_done = %s\nmonitor_address = %s\n",
 			next->models_dir, next->default_server ? "server" : "chat",
-			next->confirm_delete ? "on" : "off", next->setup_done ? "on" : "off");
+			next->confirm_delete ? "on" : "off", next->setup_done ? "on" : "off",
+			next->monitor_address);
 	for (int i = 0; i < next->n_custom; i++)
 		fprintf(fp, "custom_model = %s\n", next->custom_models[i]);
 	if (fclose(fp) != 0 || rename(tmp, path) != 0) {

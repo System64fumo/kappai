@@ -117,7 +117,8 @@ static const field_desc MAIN_FIELDS[] = {
 	S_MODEL_PATH("mtp_model", "MTP model",
 				 "GGUF holding the MTP head; shown when the main model has none", mtp_model,
 				 SC_PATH_MAX, "language"),
-	S_STR("monitor", "Monitor socket", "monitoring socket path, empty = off", monitor, SC_PATH_MAX),
+	S_BOOL("monitoring", "Monitoring", "stream events to the monitor address set in settings",
+		   monitoring),
 };
 
 static const field_desc DIFFUSION_FIELDS[] = {
@@ -139,7 +140,13 @@ static const field_desc TTS_FIELDS[] = {
 };
 
 static const field_desc ENGINE_FIELDS[] = {
-	S_BOOL("reasoning", "Reasoning", "allow model thinking", reasoning),
+	{.key	  = "reasoning",
+	 .label	  = "Reasoning",
+	 .hint	  = "thinking effort",
+	 .type	  = FLD_STR,
+	 .offset  = offsetof(saved_config, reasoning),
+	 .max_len = SC_TEXT_MAX,
+	 .uik	  = UIK_SELECT},
 	S_BOOL("flash_attn", "Flash attention", "flash attention kernels", flash_attn),
 	S_INT("ctx_size", "Context size", "0 = max trained limit", ctx_size, 0, INT_MAX),
 	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto",
@@ -174,7 +181,7 @@ static const field_desc NGRAM_FIELDS[] = {
 static const field_desc SAMPLING_FIELDS[] = {
 	S_STR("system", "System prompt", "default system prompt, single line", system, SC_SYSTEM_MAX),
 	S_U64("seed", "Seed", "0/* = random each run", seed),
-	S_FLT("temperature", "Temperature", "0 = greedy", temperature, 0.0, 1000.0),
+	S_FLT("temperature", "Temperature", "0 = greedy", temperature, 0.0, 2.0),
 	S_INT("top_k", "Top-k", "0 = disabled", top_k, 0, INT_MAX),
 	S_FLT("top_p", "Top-p", "1.0 = disabled", top_p, 0.0, 1.0),
 	S_FLT("min_p", "Min-p", "0.0 = disabled", min_p, 0.0, 1.0),
@@ -381,7 +388,7 @@ void sc_defaults(saved_config *sc) {
 
 	sc->use_mmap   = c.use_mmap;
 	sc->flash_attn = c.flash_attn;
-	sc->reasoning  = c.reasoning;
+	snprintf(sc->reasoning, sizeof(sc->reasoning), "%s", c.reasoning ? "default" : "off");
 	sc->moe_stream = c.moe_stream;
 
 	sc->temperature	   = a.temperature;
@@ -1029,49 +1036,13 @@ int sc_delete(const sc_entry *entry, char *err, size_t errlen) {
 	return 0;
 }
 
-void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
-	*cfg = config_defaults();
-	cli_args_defaults(a);
-
-	cfg->model		  = sc->model[0] ? sc->model : NULL;
-	cfg->repack		  = sc->repack[0] ? sc->repack : NULL;
-	cfg->moe_pin_list = sc->moe_pin_list[0] ? sc->moe_pin_list : NULL;
-	cfg->monitor	  = sc->monitor[0] ? sc->monitor : NULL;
-	cfg->seed		  = sc->seed;
-	cfg->ctx_size	  = sc->ctx_size;
-	hcs_materialize(&sc->hcs, sc->model, cfg);
-	cfg->use_mmap		= sc->use_mmap;
-	cfg->flash_attn		= sc->flash_attn;
-	cfg->moe_stream		= sc->moe_stream;
-	cfg->moe_preload	= sc->moe_preload;
-	cfg->ngram_cache_mb = sc->ngram_cache_mb;
-	cfg->reasoning		= sc->reasoning;
-	cfg->mtp			= sc->mtp;
-	cfg->mtp_draft		= sc->mtp_draft;
-	cfg->mtp_min_prob	= sc->mtp_min_prob;
-	if (!cfg->mtp_device)
-		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
-	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;
-
-	a->system		  = sc->system;
-	a->temperature	  = sc->temperature;
-	a->top_k		  = sc->top_k;
-	a->top_p		  = sc->top_p;
-	a->min_p		  = sc->min_p;
-	a->repeat_penalty = sc->repeat_penalty;
-	a->repeat_last_n  = sc->repeat_last_n;
-	snprintf(a->metrics, sizeof(a->metrics), "%s", sc->metrics);
-	a->warmup		  = sc->warmup;
-	a->server_host	  = sc->host[0] ? sc->host : "127.0.0.1";
-	a->server_port	  = sc->server_port;
-	a->server_slots	  = sc->server_slots > 0 ? sc->server_slots : 4;
-	a->server_api_key = sc->api_key[0] ? sc->api_key : NULL;
-	cfg->server_slots = a->server_slots;
+static const char *primary_device(const saved_config *sc) {
+	return sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
 }
 
 void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, diffusion_params *p,
 							  diffusion_output *out) {
-	const char *dit = sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
+	const char *dit = primary_device(sc);
 	const char *vae =
 		sc->hcs.enabled && sc->diffusion_vae_device[0] ? sc->diffusion_vae_device : dit;
 	const char *llm =
@@ -1097,14 +1068,59 @@ void sc_materialize_diffusion(const saved_config *sc, diffusion_files *files, di
 	*out = (diffusion_output){.dir = sc->output_dir, .name = sc->name};
 }
 
+void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
+	*cfg = config_defaults();
+	cli_args_defaults(a);
+
+	cfg->model		  = sc->model[0] ? sc->model : NULL;
+	cfg->repack		  = sc->repack[0] ? sc->repack : NULL;
+	cfg->moe_pin_list = sc->moe_pin_list[0] ? sc->moe_pin_list : NULL;
+	cfg->monitor	  = sc->monitoring ? tui_settings_get()->monitor_address : NULL;
+	cfg->seed		  = sc->seed;
+	cfg->ctx_size	  = sc->ctx_size;
+	hcs_materialize(&sc->hcs, sc->model, cfg);
+	cfg->use_mmap		 = sc->use_mmap;
+	cfg->flash_attn		 = sc->flash_attn;
+	cfg->moe_stream		 = sc->moe_stream;
+	cfg->moe_preload	 = sc->moe_preload;
+	cfg->ngram_cache_mb	 = sc->ngram_cache_mb;
+	int reasoning_toggle = parse_bool_token(sc->reasoning);
+	cfg->reasoning = reasoning_toggle < 0 ? strcmp(sc->reasoning, "none") != 0 : reasoning_toggle;
+	cfg->reasoning_effort =
+		reasoning_toggle < 0 && strcmp(sc->reasoning, "default") != 0 ? sc->reasoning : NULL;
+	cfg->mtp		  = sc->mtp;
+	cfg->mtp_draft	  = sc->mtp_draft;
+	cfg->mtp_min_prob = sc->mtp_min_prob;
+	if (!cfg->mtp_device)
+		cfg->mtp_device = sc->hcs.enabled && sc->mtp_device[0] ? sc->mtp_device : NULL;
+	cfg->mtp_model = sc->mtp_model[0] ? sc->mtp_model : NULL;
+	a->vocoder	   = sc->vocoder[0] ? sc->vocoder : NULL;
+	diffusion_output out;
+	sc_materialize_diffusion(sc, &a->diffusion, &a->image, &out);
+	a->image.preview_path = NULL;
+
+	a->system		  = sc->system;
+	a->temperature	  = sc->temperature;
+	a->top_k		  = sc->top_k;
+	a->top_p		  = sc->top_p;
+	a->min_p		  = sc->min_p;
+	a->repeat_penalty = sc->repeat_penalty;
+	a->repeat_last_n  = sc->repeat_last_n;
+	snprintf(a->metrics, sizeof(a->metrics), "%s", sc->metrics);
+	a->warmup		  = sc->warmup;
+	a->server_host	  = sc->host[0] ? sc->host : "127.0.0.1";
+	a->server_port	  = sc->server_port;
+	a->server_slots	  = sc->server_slots > 0 ? sc->server_slots : CONFIG_DEFAULT_SERVER_SLOTS;
+	a->server_api_key = sc->api_key[0] ? sc->api_key : NULL;
+	cfg->server_slots = a->server_slots;
+}
+
 void sc_materialize_tts(const saved_config *sc, tts_files *files, tts_params *params,
 						const char **out_dir) {
-	const char *device =
-		sc->hcs.enabled && sc->hcs.n_devices > 0 ? sc->hcs.devices[0].name : "auto";
 	*files = (tts_files){
 		.model	 = sc->model,
 		.vocoder = sc->vocoder,
-		.device	 = device,
+		.device	 = primary_device(sc),
 	};
 	*params	 = (tts_params){.seed = sc->seed};
 	*out_dir = sc->output_dir;

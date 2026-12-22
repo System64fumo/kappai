@@ -250,7 +250,7 @@ static cg_builder *vae_graph(const diffusion_vae *v, int H, int W) {
 }
 
 static float *denormalize_latent(const vae_latent_stats *st, const float *latent, int pixels) {
-	float *z = xmalloc((size_t)pixels * st->channels * sizeof(float));
+	float *z = xnew(float, (size_t)pixels * st->channels);
 	for (int p = 0; p < pixels; p++)
 		for (int c = 0; c < st->channels; c++)
 			z[(size_t)p * st->channels + c] =
@@ -276,7 +276,7 @@ status_code diffusion_vae_decode(diffusion_vae *v, cg_arena *arena, const float 
 	int			 H	  = shape.lh * output_scale(v);
 	size_t		 n	  = (size_t)H * W * v->head.oc;
 	float		*z	  = denormalize_latent(v->stats, latent, shape.lh * shape.lw);
-	float		*host = xmalloc(n * sizeof(float));
+	float		*host = xnew(float, n);
 	cg_exec_args args = {.host_in = {[VAE_INPUT] = z}, .host_out = {[VAE_OUTPUT] = host}};
 	s				  = cg_graph_run(v->be, arena, plan, &args);
 	cg_plan_free(plan);

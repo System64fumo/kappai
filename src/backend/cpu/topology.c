@@ -55,8 +55,8 @@ static long read_cpu_sysfs(int cpu, const char *file) {
 	fclose(f);
 	return value;
 #else
-	(void)cpu;
-	(void)file;
+	UNUSED(cpu);
+	UNUSED(file);
 	return -1;
 #endif
 }
@@ -92,8 +92,8 @@ static long read_domain_capacity(int cpu, long *cache, int cache_cap) {
 			cache[siblings[i]] = best;
 	return best;
 #else
-	(void)cache;
-	(void)cache_cap;
+	UNUSED(cache);
+	UNUSED(cache_cap);
 	return read_cpu_sysfs(cpu, "cpu_capacity");
 #endif
 }

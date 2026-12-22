@@ -32,36 +32,36 @@ void main(void) {
 
 	float comb[MAX_HC * MAX_HC];
 	for (int j = 0; j < hc * hc; j++)
-		comb[j] = mixes[2 * hc + j] * scale[2] + base[2 * hc + j];
+		comb[j] = num_fma(mixes[2 * hc + j], scale[2], base[2 * hc + j]);
 
 	for (int src = 0; src < hc; src++) {
 		float mx = comb[src * hc];
 		for (int d = 1; d < hc; d++)
 			mx = max(mx, comb[src * hc + d]);
-		float sum = 0.0;
-		for (int d = 0; d < hc; d++) {
-			comb[src * hc + d] = num_exp(comb[src * hc + d] - mx);
-			sum += comb[src * hc + d];
-		}
 		for (int d = 0; d < hc; d++)
-			comb[src * hc + d] = comb[src * hc + d] / sum + u_eps;
+			comb[src * hc + d] = num_exp(comb[src * hc + d] - mx);
+		precise float sum =
+			(comb[src * hc] + comb[src * hc + 1]) + (comb[src * hc + 2] + comb[src * hc + 3]);
+		for (int d = 0; d < hc; d++) {
+			precise float q	   = div_exact(comb[src * hc + d], sum);
+			comb[src * hc + d] = q + u_eps;
+		}
 	}
 	for (int it = 0; it < u_iters; it++) {
 		if (it > 0) {
 			for (int src = 0; src < hc; src++) {
-				float sum = u_eps;
+				precise float sum = u_eps + ((comb[src * hc] + comb[src * hc + 1]) +
+											 (comb[src * hc + 2] + comb[src * hc + 3]));
 				for (int d = 0; d < hc; d++)
-					sum += comb[src * hc + d];
-				for (int d = 0; d < hc; d++)
-					comb[src * hc + d] /= sum;
+					comb[src * hc + d] = div_exact(comb[src * hc + d], sum);
 			}
 		}
 		for (int d = 0; d < hc; d++) {
-			float sum = u_eps;
+			precise float sum = u_eps;
 			for (int src = 0; src < hc; src++)
-				sum += comb[src * hc + d];
+				sum = sum + comb[src * hc + d];
 			for (int src = 0; src < hc; src++)
-				comb[src * hc + d] /= sum;
+				comb[src * hc + d] = div_exact(comb[src * hc + d], sum);
 		}
 	}
 	for (int j = 0; j < hc * hc; j++)

@@ -45,6 +45,7 @@ typedef struct {
 } layer_run;
 
 static const op_handler g_op_handlers[OP_KIND_COUNT];
+static status_code		op_host_dispatch(exec_ctx *ctx);
 
 uint32_t ple_inject_caps(const backend *a) {
 	return (backend_has_cap(a, BCAP_IS_HOST) ? 0 : PLE_CAP_HEAP) |
@@ -264,9 +265,15 @@ static status_code layer_run_schedule(layer_run *w) {
 		exec_step *step = &sch->steps[k];
 		if (step->op_index < next)
 			continue;
-		int			advance;
-		uint64_t	t0 = prof_on ? time_ns() : 0;
-		status_code st = layer_run_step(w, &ctx, sch->ops, sch->n_ops, step, &advance);
+		int		 advance;
+		uint64_t t0		 = prof_on ? time_ns() : 0;
+		backend *busy_be = step->fn == op_host_dispatch ? backend_host() : ctx.layer_be;
+		if (!busy_be)
+			busy_be = w->m->backend;
+		uint64_t	busy_t0 = backend_busy_enabled() ? time_ns() : 0;
+		status_code st		= layer_run_step(w, &ctx, sch->ops, sch->n_ops, step, &advance);
+		if (busy_t0)
+			backend_busy_add(busy_be, time_ns() - busy_t0);
 		if (prof_on)
 			exec_step_account(step, t0);
 		if (st != OK)
@@ -310,8 +317,12 @@ static status_code exec_outer_schedule(const struct exec_plan *plan, const exec_
 			.logits_out = logits_out,
 			.caps		= step->caps,
 		};
-		uint64_t	t0 = prof_on ? time_ns() : 0;
-		status_code st = step->fn(&ctx);
+		uint64_t	t0		= prof_on ? time_ns() : 0;
+		backend	   *busy_be = step->fn == op_host_dispatch ? backend_host() : m->backend;
+		uint64_t	busy_t0 = backend_busy_enabled() ? time_ns() : 0;
+		status_code st		= step->fn(&ctx);
+		if (busy_t0)
+			backend_busy_add(busy_be, time_ns() - busy_t0);
 		if (prof_on)
 			exec_step_account(step, t0);
 		if (st != OK) {
@@ -329,7 +340,7 @@ static int exec_schedule_build(exec_schedule *sch, const cg_graph *g, cg_section
 	sch->n_steps = g->section_begin[section + 1] - begin;
 	sch->ops	 = ops;
 	sch->n_ops	 = n_ops;
-	sch->steps	 = xcalloc((size_t)sch->n_steps + 1, sizeof(exec_step));
+	sch->steps	 = xnew0(exec_step, (size_t)sch->n_steps + 1);
 	for (int k = 0; k < sch->n_steps; k++) {
 		const cg_node	*n	= &g->nodes[begin + k];
 		const recipe_op *op = &ops[n->recipe_index];
@@ -439,7 +450,7 @@ status_code exec_plan_build(model_recipe *r, const struct model *m) {
 	struct exec_plan *p	 = xcalloc(1, sizeof(*p));
 	p->n_variants		 = gs->n_graphs;
 	p->n_layers			 = m->n_layers;
-	p->layer			 = xcalloc((size_t)gs->n_graphs, sizeof(exec_schedule));
+	p->layer			 = xnew0(exec_schedule, (size_t)gs->n_graphs);
 	p->post.weight_layer = r->post_weight_layer;
 	int ok = exec_schedule_build(&p->pre, gs->graphs[0], CG_SECTION_PRE, graph_set_pre_ops(gs),
 								 r->n_pre_ops) == OK &&
@@ -457,7 +468,7 @@ status_code exec_plan_build(model_recipe *r, const struct model *m) {
 	exec_resolve_steps(&p->post, gs, -1, m->backend);
 	for (int v = 0; v < gs->n_graphs; v++)
 		exec_resolve_steps(&p->layer[v], gs, v, NULL);
-	p->wtab = xcalloc((size_t)MAX(m->n_layers, 1) * WIDX_COUNT, sizeof(weight_ref *));
+	p->wtab = xnew0(weight_ref *, (size_t)MAX(m->n_layers, 1) * WIDX_COUNT);
 	for (int li = 0; li < m->n_layers; li++)
 		for (int w = 0; w < WIDX_COUNT; w++)
 			p->wtab[(size_t)li * WIDX_COUNT + w] = resolve_weight_ref(m, li, (uint8_t)w);

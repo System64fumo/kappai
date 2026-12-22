@@ -417,7 +417,7 @@ bool ui_toggle(const char *title, const char *const choices[], int n, bool *sel)
 	if (n <= 0)
 		return false;
 
-	bool *work = xmalloc((size_t)n * sizeof(bool));
+	bool *work = xnew(bool, (size_t)n);
 	memcpy(work, sel, (size_t)n * sizeof(bool));
 	int	 cur	= 0;
 	int	 top	= 0;

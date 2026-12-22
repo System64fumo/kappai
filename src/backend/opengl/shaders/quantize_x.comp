@@ -2,6 +2,7 @@
 #extension GL_EXT_gpu_shader5 : enable
 #include "matmul_micro.glsl"
 #include "numeric.glsl"
+#include "rms_reduce.glsl"
 precision highp float;
 precision highp int;
 
@@ -59,7 +60,6 @@ layout(std430, binding = 4) writeonly buffer NormYBuf {
 	float ny[];
 };
 layout(location = 8) uniform float u_eps;
-shared float s_ss[64];
 #endif
 
 void main(void) {
@@ -69,25 +69,19 @@ void main(void) {
 	float xv[32];
 #ifdef FUSED_NORM
 	bool  in_range = bi < u_k_blocks;
-	float part	   = 0.0;
+	float hi	   = 0.0;
+	float lo	   = 0.0;
 	for (int j = 0; j < 32; j++) {
 		xv[j] = in_range ? xin(uint(xb + j)) : 0.0;
-		part += xv[j] * xv[j];
+		dd_add_square(hi, lo, xv[j]);
 	}
-	uint tid  = gl_LocalInvocationID.x;
-	s_ss[tid] = part;
-	barrier();
-	for (uint r = 32u; r > 0u; r >>= 1u) {
-		if (tid < r)
-			s_ss[tid] += s_ss[tid + r];
-		barrier();
-	}
-	float inv = 1.0 / sqrt(s_ss[0] / float(u_k) + u_eps);
+	float inv = rms_reduce_scale(gl_LocalInvocationID.x, hi, lo, u_k, u_eps);
 	if (!in_range)
 		return;
 	for (int j = 0; j < 32; j++) {
-		xv[j]	   = xv[j] * inv * nw[bi * 32 + j];
-		ny[xb + j] = xv[j];
+		precise float t = xv[j] * inv;
+		xv[j]			= t * nw[bi * 32 + j];
+		ny[xb + j]		= xv[j];
 	}
 #else
 	if (bi >= u_k_blocks)
@@ -108,9 +102,10 @@ void main(void) {
 	int	  qv[32];
 	int	  qsum = 0;
 	for (int j = 0; j < 32; j++) {
-		int v = round_away(xv[j] * id);
-		v	  = v > 127 ? 127 : (v < -127 ? -127 : v);
-		qv[j] = v;
+		precise float t = xv[j] * id;
+		int			  v = int(roundEven(t));
+		v				= v > 127 ? 127 : (v < -127 ? -127 : v);
+		qv[j]			= v;
 		qsum += v;
 	}
 	uint base = uint(row * u_row_words + bi * 44);

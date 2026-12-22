@@ -6,7 +6,7 @@ precision highp int;
 #ifndef ATTN_WG
 #define ATTN_WG 64
 #endif
-#define LANES 16
+#define LANES 8
 #define PASS_TOKENS (ATTN_WG / LANES)
 #define MAX_HEAD_DIM 512
 #define MAX_PAIR_SLOTS (MAX_HEAD_DIM / 2 / ATTN_WG)
@@ -59,8 +59,15 @@ float k_partial(uint row, int lane, int pairs) {
 	float a = 0.0;
 	if (u_kv_q8 == 0) {
 		uint wb = row >> 1u;
-		for (int p = lane; p < pairs; p += LANES)
-			a += dot(unpackHalf2x16(kcache[wb + uint(p)]), q2[p]);
+		for (int i = lane; i < pairs * 2; i += LANES) {
+			uint  kw = kcache[wb + uint(i >> 1)];
+			float kv = unpackHalf2x16(kw).x;
+			if ((i & 1) != 0)
+				kv = unpackHalf2x16(kw).y;
+			vec2  qq = q2[i >> 1];
+			float qe = (i & 1) != 0 ? qq.y : qq.x;
+			a		 = num_fma(qe, kv, a);
+		}
 		return a;
 	}
 	for (int p = lane; p < pairs; p += LANES) {
@@ -137,10 +144,13 @@ void main(void) {
 		int	  tok	= t0 + int(tid);
 		float score = neg_inf;
 		if (tok < t_end) {
-			float s = 0.0;
-			for (int l = 0; l < LANES; l++)
-				s += partial[int(tid) * LANES + l];
-			score = s * u_scale;
+			int			  pb = int(tid) * LANES;
+			precise float lo =
+				(partial[pb] + partial[pb + 1]) + (partial[pb + 2] + partial[pb + 3]);
+			precise float hi =
+				(partial[pb + 4] + partial[pb + 5]) + (partial[pb + 6] + partial[pb + 7]);
+			precise float s = lo + hi;
+			score			= s * u_scale;
 		}
 		s_tile[tid] = score;
 		barrier();
@@ -153,10 +163,12 @@ void main(void) {
 		float m_tile = neg_inf;
 		for (int t = 0; t < ATTN_WG / 4; t++)
 			m_tile = max(m_tile, m_part[t]);
-		float m_new = max(m_run, m_tile);
-		e_tile[tid] = tok < t_end ? num_exp(score - m_new) : 0.0;
-		float alpha = (m_new == m_run) ? 1.0 : num_exp(m_run - m_new);
-		m_run		= m_new;
+		float		  m_new = max(m_run, m_tile);
+		precise float sd	= score - m_new;
+		e_tile[tid]			= tok < t_end ? num_exp(sd) : 0.0;
+		precise float ad	= m_run - m_new;
+		float		  alpha = (m_new == m_run) ? 1.0 : num_exp(ad);
+		m_run				= m_new;
 		barrier();
 
 		l_part *= alpha;
@@ -166,40 +178,22 @@ void main(void) {
 				o_acc[j] *= alpha;
 				o_acc2[j] *= alpha;
 			}
-			int t = slot_group;
-			for (; t + split_groups < len; t += split_groups * 2) {
-				float e0 = e_tile[t];
-				float e1 = e_tile[t + split_groups];
-				uint  r0 = kv_base + uint(t0 + t) * row_stride;
-				uint  r1 = kv_base + uint(t0 + t + split_groups) * row_stride;
-				for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
-					int p = slot_pair + j * ATTN_WG;
-					if (p >= pairs)
-						break;
-					o_acc[j] += e0 * v_pair(r0, p);
-					o_acc2[j] += e1 * v_pair(r1, p);
-				}
-				l_part += e0;
-				l_part2 += e1;
-			}
-			if (t < len) {
+			for (int t = slot_group; t < len; t += split_groups) {
 				float e	  = e_tile[t];
 				uint  row = kv_base + uint(t0 + t) * row_stride;
 				for (int j = 0; j < MAX_PAIR_SLOTS; j++) {
 					int p = slot_pair + j * ATTN_WG;
 					if (p >= pairs)
 						break;
-					o_acc[j] += e * v_pair(row, p);
+					vec2 vp	   = v_pair(row, p);
+					o_acc[j].x = num_fma(e, vp.x, o_acc[j].x);
+					o_acc[j].y = num_fma(e, vp.y, o_acc[j].y);
 				}
 				l_part += e;
 			}
 		}
 		barrier();
 	}
-
-	for (int j = 0; j < MAX_PAIR_SLOTS; j++)
-		o_acc[j] += o_acc2[j];
-	l_part += l_part2;
 
 	uint pbase	   = (h * uint(u_n_splits) + uint(split)) * uint(head_dim + 2);
 	bool final_out = u_n_splits == 1;
@@ -215,7 +209,7 @@ void main(void) {
 				l += l_red[g * pairs + slot_pair];
 			}
 			if (final_out) {
-				float inv_l	  = l > 0.0 ? 1.0 / l : 0.0;
+				float inv_l	  = l > 0.0 ? div_exact(1.0, l) : 0.0;
 				uint  ob	  = h * uint(head_dim) + uint(slot_pair * 2);
 				out_[ob]	  = o.x * inv_l;
 				out_[ob + 1u] = o.y * inv_l;
@@ -231,7 +225,7 @@ void main(void) {
 		}
 		return;
 	}
-	float inv_l = l_part > 0.0 ? 1.0 / l_part : 0.0;
+	float inv_l = l_part > 0.0 ? div_exact(1.0, l_part) : 0.0;
 	if (!final_out && tid == 0u) {
 		part[pbase]		 = m_run;
 		part[pbase + 1u] = l_part;

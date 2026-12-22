@@ -27,7 +27,7 @@ static void draw_set_run(draw_set *ds, uint64_t seed, const float *logits, int v
 		ndraws = N_DRAWS;
 	memset(ds->seen, 0, sizeof(ds->seen));
 	ds->n	   = ndraws;
-	float *buf = xmalloc((size_t)vocab * sizeof(float));
+	float *buf = xnew(float, (size_t)vocab);
 	for (int i = 0; i < ndraws; i++) {
 		memcpy(buf, logits, (size_t)vocab * sizeof(float));
 		ds->draws[i] = sampler_sample(&s, buf, vocab);

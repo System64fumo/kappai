@@ -236,7 +236,7 @@ static void switch_tab(browser *b, int dir) {
 }
 
 static int validate_custom(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	char expanded[SC_PATH_MAX];
 	return tui_custom_check(value, expanded, sizeof(expanded), err, errlen);
 }
@@ -333,7 +333,7 @@ static model_pick_result browse(bool manage, const char *title, const char *sugg
 								const char *current, char *out, size_t cap) {
 	browser b;
 	memset(&b, 0, sizeof(b));
-	b.visible = xcalloc(LIB_MAX_MODELS, sizeof(int));
+	b.visible = xnew0(int, LIB_MAX_MODELS);
 	b.manage  = manage;
 	b.current = current;
 	model_lib_load(&b.lib);

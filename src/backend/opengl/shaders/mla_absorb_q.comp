@@ -1,4 +1,6 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+#include "numeric.glsl"
 precision highp float;
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer KbBuf {
@@ -21,8 +23,30 @@ void main(void) {
 	int	  h	  = idx / u_kv_lora;
 	int	  row = idx * u_qk_head;
 	int	  qh  = h * u_qk_head;
-	float s	  = 0.0;
-	for (int i = 0; i < u_qk_head; i++)
-		s += k_b[row + i] * q[qh + i];
-	q_abs[idx] = s;
+	float L[16];
+	for (int l = 0; l < 16; l++)
+		L[l] = 0.0;
+	for (int i0 = 0; i0 < u_qk_head; i0 += 16) {
+		for (int l = 0; l < 16; l++) {
+			int i = i0 + l;
+			if (i < u_qk_head)
+				L[l] = num_fma(k_b[row + i], q[qh + i], L[l]);
+		}
+	}
+	precise float a0  = L[0] + L[8];
+	precise float a1  = L[1] + L[9];
+	precise float a2  = L[2] + L[10];
+	precise float a3  = L[3] + L[11];
+	precise float a4  = L[4] + L[12];
+	precise float a5  = L[5] + L[13];
+	precise float a6  = L[6] + L[14];
+	precise float a7  = L[7] + L[15];
+	precise float b0  = a0 + a4;
+	precise float b1  = a1 + a5;
+	precise float b2  = a2 + a6;
+	precise float b3  = a3 + a7;
+	precise float s01 = b0 + b1;
+	precise float s23 = b2 + b3;
+	float		  s	  = s01 + s23;
+	q_abs[idx]		  = s;
 }

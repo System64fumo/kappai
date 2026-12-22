@@ -123,7 +123,7 @@ static void commit(setup_state *st) {
 }
 
 static int validate_absolute(const char *value, char *err, size_t errlen, void *ud) {
-	(void)ud;
+	UNUSED(ud);
 	char expanded[TUI_PATH_MAX];
 	return tui_expand_path(value, expanded, sizeof(expanded), err, errlen);
 }

@@ -47,7 +47,7 @@ void sampler_init(sampler *s, uint64_t seed) {
 	s->top_p		   = 1.0f;
 	s->repeat_penalty  = 1.0f;
 	s->recent_capacity = 256;
-	s->recent		   = xmalloc(s->recent_capacity * sizeof(int32_t));
+	s->recent		   = xnew(int32_t, s->recent_capacity);
 }
 
 void sampler_clone(sampler *dst, const sampler *src) {
@@ -106,7 +106,7 @@ void sampler_set_params(sampler *s, float temp, int top_k, float top_p, float mi
 	if (repeat_last_n > 0) {
 		s->repeat_last_n = repeat_last_n;
 		if (repeat_last_n > s->recent_capacity) {
-			int32_t *grown = xmalloc((size_t)repeat_last_n * sizeof(int32_t));
+			int32_t *grown = xnew(int32_t, (size_t)repeat_last_n);
 			for (int i = 0; i < s->recent_count; i++)
 				grown[i] = s->recent[(s->recent_head + i) % s->recent_capacity];
 			xfree(s->recent);
@@ -128,7 +128,7 @@ void sampler_observe(sampler *s, int32_t token) {
 	}
 }
 
-static int32_t sampler_argmax_f32(const float *logits, int vocab) {
+int32_t sampler_argmax(const float *logits, int vocab) {
 	if (vocab <= 0)
 		return 0;
 	int32_t best  = 0;
@@ -139,10 +139,6 @@ static int32_t sampler_argmax_f32(const float *logits, int vocab) {
 			best  = i;
 		}
 	return best;
-}
-
-int32_t sampler_argmax(const float *logits, int vocab) {
-	return sampler_argmax_f32(logits, vocab);
 }
 
 static int top_k_heap(sampler *s, const float *logits, int vocab, int k, sampler_top_k_entry *out) {

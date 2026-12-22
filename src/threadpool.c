@@ -7,6 +7,7 @@
 
 #include "threadpool.h"
 #include "backend/cpu/common.h"
+#include "backend/cpu/topology.h"
 #include "common.h"
 #include "config.h"
 #include "log.h"
@@ -130,8 +131,7 @@ static void tlocal_cleanup(void *v) {
 	tlocal_slot *s = v;
 	while (s) {
 		if (s->ptr && *s->ptr) {
-			xfree(*s->ptr);
-			*s->ptr = NULL;
+			XFREE(*s->ptr);
 		}
 		tlocal_slot *n = s->next;
 		xfree(s);
@@ -172,7 +172,7 @@ static bool tpool_pin_current(int cpu) {
 	CPU_SET(cpu, &set);
 	return sched_setaffinity(0, sizeof(set), &set) == 0;
 #else
-	(void)cpu;
+	UNUSED(cpu);
 	return false;
 #endif
 }
@@ -234,7 +234,7 @@ static inline void tpool_run_timed(tpool_slot *slot, tpool_chunk_fn fn, int begi
 	int n = end - begin;
 	if (n <= 0)
 		return;
-	if (!stats_enabled) {
+	if (!stats_enabled && !backend_busy_enabled()) {
 		fn(begin, end, tid, ctx);
 		return;
 	}
@@ -691,6 +691,36 @@ void tpool_destroy(tpool *pool) {
 
 int tpool_n_threads(const tpool *pool) {
 	return pool ? pool->n_threads : 1;
+}
+
+void tpool_busy_by_cluster(const tpool *pool, uint64_t *busy_ns, uint64_t *calls,
+						   int max_clusters) {
+	if (!pool || !busy_ns || max_clusters <= 0)
+		return;
+	const cpu_topology *topo = cpu_topology_get();
+	for (int i = 0; i < pool->n_threads; i++) {
+		uint64_t b = atomic_load_explicit(&pool->slot[i].total_busy_ns, memory_order_relaxed);
+		uint64_t c = atomic_load_explicit(&pool->slot[i].total_items, memory_order_relaxed);
+		if (!b && !c)
+			continue;
+		int cpu		= pool->member_cpu[i];
+		int cluster = 0;
+		if (cpu >= 0) {
+			bool found = false;
+			for (int k = 0; k < topo->n_clusters && !found; k++)
+				for (int j = 0; j < topo->clusters[k].n_cpus; j++)
+					if (topo->clusters[k].cpus[j] == cpu) {
+						cluster = k;
+						found	= true;
+						break;
+					}
+		}
+		if (cluster < max_clusters) {
+			busy_ns[cluster] += b;
+			if (calls)
+				calls[cluster] += c;
+		}
+	}
 }
 
 void tpool_set_worker_cleanup(tpool *pool, tpool_worker_cleanup_fn fn) {

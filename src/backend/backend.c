@@ -64,13 +64,18 @@ static struct {
 static int g_n_lib_load_fails = 0;
 static int g_backend_path_env = 0;
 
-static backend			 *g_host_backend	= NULL;
-static pthread_once_t	  g_host_once		= PTHREAD_ONCE_INIT;
-static _Atomic(backend *) g_host_override	= NULL;
-static const char		 *g_host_first_file = "?";
-static int				  g_host_first_line = 0;
-static const char		 *g_host_first_func = "?";
-static _Atomic bool		  g_host_requested	= false;
+static backend			 *g_host_backend		 = NULL;
+static pthread_once_t	  g_host_once			 = PTHREAD_ONCE_INIT;
+static _Atomic(backend *) g_host_override		 = NULL;
+static const char		 *g_host_first_file		 = "?";
+static int				  g_host_first_line		 = 0;
+static const char		 *g_host_first_func		 = "?";
+static _Atomic bool		  g_host_requested		 = false;
+_Atomic int				  g_backend_busy_enabled = 0;
+
+void backend_busy_set_enabled(int enabled) {
+	atomic_store_explicit(&g_backend_busy_enabled, enabled ? 1 : 0, memory_order_relaxed);
+}
 
 static void lib_note_search_dir(const char *dir) {
 	if (!dir || !*dir || g_n_lib_search_dirs >= HFB_LIB_MAX)
@@ -377,8 +382,7 @@ static void log_op_homes(backend *b) {
 			int	   is_native = b->matmul_type_native((backend *)b, types[i].t);
 			char  *dst		 = is_native ? native : nonnative;
 			size_t len		 = strlen(dst);
-			snprintf(dst + len, is_native ? sizeof(native) : sizeof(nonnative), "%s%s",
-					 len ? ", " : "", types[i].n);
+			snprintf(dst + len, sizeof(native) - len, "%s%s", len ? ", " : "", types[i].n);
 		}
 		DEBUG("backend '%s': matmul native types: %s", b->name, native[0] ? native : "(none)");
 		if (nonnative[0])
@@ -387,7 +391,7 @@ static void log_op_homes(backend *b) {
 }
 
 static status_code make_backend(backend_reg_entry *e, int device_index, backend **out) {
-	backend	   *b = xcalloc(1, sizeof(backend));
+	backend	   *b = xnew0(backend, 1);
 	status_code s = e->ctor(b);
 	if (s != OK) {
 		xfree(b);
@@ -471,7 +475,7 @@ static status_code backend_host_template(backend *out) {
 }
 
 static status_code backend_create_host_at(int device_index, backend **out) {
-	backend	   *b = xcalloc(1, sizeof(backend));
+	backend	   *b = xnew0(backend, 1);
 	status_code s = backend_host_template(b);
 	if (s != OK) {
 		xfree(b);
@@ -783,11 +787,28 @@ status_code buffer_ensure_scratch(backend *a, buffer *b, size_t bytes) {
 
 status_code buffer_alloc_f32(backend *a, size_t floats, buffer *out) {
 	memset(out, 0, sizeof(*out));
-	return a->buffer_alloc_scratch(a, floats * sizeof(float), out);
+	status_code s = a->buffer_alloc_scratch(a, floats * sizeof(float), out);
+	if (s != OK || floats == 0 || !a->buffer_write_f32)
+		return s;
+	if (floats > (size_t)INT_MAX) {
+		buffer_release(out);
+		return ERR_INVALID_ARG;
+	}
+	float *zeros = xcalloc(floats, sizeof(float));
+	if (!zeros) {
+		buffer_release(out);
+		return ERR_OUT_OF_MEMORY;
+	}
+	s = a->buffer_write_f32(a, out, zeros, (int)floats);
+	xfree(zeros);
+	if (s != OK)
+		buffer_release(out);
+	return s;
 }
 
 status_code buffer_upload_f32(backend *a, const float *host, size_t floats, buffer *out) {
-	status_code s = buffer_alloc_f32(a, floats, out);
+	memset(out, 0, sizeof(*out));
+	status_code s = a->buffer_alloc_scratch(a, floats * sizeof(float), out);
 	if (s == OK)
 		s = a->buffer_write_f32(a, out, host, (int)floats);
 	if (s != OK)

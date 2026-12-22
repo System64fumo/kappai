@@ -65,8 +65,8 @@ status_code resident_experts_batch(srv_session *s, const buffer *xb, buffer *out
 								   int dim, int inter, int use_gelu, int n_experts,
 								   const moe_resident_expert *experts, const int *counts,
 								   const int *rows_packed, const float *weights_packed) {
-	(void)n_rows;
-	(void)use_gelu;
+	UNUSED(n_rows);
+	UNUSED(use_gelu);
 	backend *be		 = s->be;
 	int		 max_cnt = 0;
 	for (int i = 0; i < n_experts; i++)

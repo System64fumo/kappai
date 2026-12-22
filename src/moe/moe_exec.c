@@ -199,8 +199,7 @@ int moe_exec_dispatch(moe_exec_request *rq, backend *local, const buffer *xb, co
 		rq->x = xh;
 	}
 	if (!s->moe.slot_dev)
-		s->moe.slot_dev =
-			xcalloc((size_t)MOE_MAX_TOPK * MOE_EXEC_MAX_TARGETS, sizeof(moe_expert_slot));
+		s->moe.slot_dev = xnew0(moe_expert_slot, (size_t)MOE_MAX_TOPK * MOE_EXEC_MAX_TARGETS);
 
 	int n_dev = 0;
 	for (int pass = 0; pass < 2; pass++)

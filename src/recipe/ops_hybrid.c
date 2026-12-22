@@ -9,17 +9,14 @@ static status_code split_qgate_run(exec_ctx *ctx, backend *t) {
 }
 
 status_code op_split_qgate_native(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = split_qgate_run(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, split_qgate_run(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_split_qgate(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = split_qgate_run(ctx, OP_BACKEND(exec_layer_backend(ctx), split_qgate));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps,
+							split_qgate_run(ctx, OP_BACKEND(exec_layer_backend(ctx), split_qgate)));
 }
 
 static status_code partial_rope_qk_run(exec_ctx *ctx, backend *t) {
@@ -46,17 +43,13 @@ static status_code partial_rope_qk_dynamic(exec_ctx *ctx) {
 }
 
 status_code op_partial_rope_qk_native(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = partial_rope_qk_run(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, partial_rope_qk_run(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_partial_rope_qk(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = partial_rope_qk_dynamic(ctx);
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, partial_rope_qk_dynamic(ctx));
 }
 
 static status_code attn_output_gate_run(exec_ctx *ctx, backend *t) {
@@ -67,18 +60,14 @@ static status_code attn_output_gate_run(exec_ctx *ctx, backend *t) {
 }
 
 status_code op_attn_output_gate_native(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st = attn_output_gate_run(ctx, exec_layer_backend(ctx));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(ctx, ps, attn_output_gate_run(ctx, exec_layer_backend(ctx)));
 }
 
 status_code op_attn_output_gate(exec_ctx *ctx) {
-	profile_scope ps = profile_begin(&ctx->s->prof, ctx->op->stage);
-	status_code	  st =
-		attn_output_gate_run(ctx, OP_BACKEND(exec_layer_backend(ctx), attn_output_gate));
-	profile_end(&ctx->s->prof, &ps);
-	return st;
+	profile_scope ps = exec_profile_begin(ctx);
+	return exec_profile_end(
+		ctx, ps, attn_output_gate_run(ctx, OP_BACKEND(exec_layer_backend(ctx), attn_output_gate)));
 }
 
 static buffer gdn_rows(const buffer *whole, int row0, int row_elems, int n_rows) {
@@ -588,10 +577,10 @@ static status_code qwen4_hc_mix(exec_ctx *ctx, const weight_ref *norm, const wei
 	if (!stream || !x || !wn || !wd || !wu || (with_inject && !coef))
 		return ERR_INVALID_ARG;
 
-	float	   *xn	  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *lo	  = xmalloc((size_t)(hclr + hc) * sizeof(float));
-	float	   *gate  = xmalloc((size_t)hcd * sizeof(float));
-	float	   *mixed = xmalloc((size_t)dim * sizeof(float));
+	float	   *xn	  = xnew(float, (size_t)hcd);
+	float	   *lo	  = xnew(float, (size_t)(hclr + hc));
+	float	   *gate  = xnew(float, (size_t)hcd);
+	float	   *mixed = xnew(float, (size_t)dim);
 	status_code st	  = OK;
 	if (!xn || !lo || !gate || !mixed)
 		st = ERR_OUT_OF_MEMORY;

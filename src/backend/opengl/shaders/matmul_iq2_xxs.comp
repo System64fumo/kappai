@@ -1,6 +1,8 @@
 #version 310 es
+#extension GL_EXT_gpu_shader5 : enable
 precision highp float;
 precision highp int;
+#include "numeric.glsl"
 
 layout(local_size_x = 32) in;
 #define MATMUL_XQ_TYPE uint
@@ -12,6 +14,9 @@ layout(local_size_x = 32) in;
 #include "matmul_micro.glsl"
 
 #define ROWS 32
+#ifndef MT
+#define MT 1
+#endif
 #if defined(IQ3_XXS)
 #define IQX_BASE 2560u
 #define IQX_BLOCK_BYTES 98u
@@ -92,7 +97,207 @@ void store_row(uint idx, float acc) {
 		y[g_mi * uint(u_n) + idx] = acc;
 }
 
+#if defined(Q3_K)
+uint rb_u32(uint o) {
+	return rb(o) | (rb(o + 1u) << 8u) | (rb(o + 2u) << 16u) | (rb(o + 3u) << 24u);
+}
+
+void main(void) {
+	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
+	uint mb	  = uint(max(u_m, 1));
+	uint mtl  = (mb + uint(MT) - 1u) / uint(MT);
+	uint col0 = (wgid % mtl) * uint(MT);
+	wgid	  = wgid / mtl;
+	uint row  = wgid * uint(ROWS) + gl_LocalInvocationID.x;
+	if (int(row) >= u_n)
+		return;
+#ifdef REPACKED
+	uint group	   = row / 8u;
+	uint lane	   = row % 8u;
+	uint group_off = group * uint(u_k_blocks) * 880u;
+#else
+	uint rw = row * uint(u_k_blocks) * 110u;
+#endif
+	float acc[MT];
+	for (int c = 0; c < MT; c++)
+		acc[c] = 0.0;
+	for (int bi = 0; bi < u_k_blocks; bi++) {
+		uint  xbq[MT];
+		float xd[MT];
+		for (int c = 0; c < MT; c++) {
+			uint cc = min(col0 + uint(c), mb - 1u);
+			xbq[c]	= cc * uint(u_x_stride) + uint(bi) * 212u;
+			xd[c]	= uintBitsToFloat(xq[xbq[c] + 80u]);
+		}
+#ifdef REPACKED
+		uint blk  = group_off + uint(bi) * 880u;
+		uint d_o  = blk + lane * 2u;
+		uint sc_o = blk + 16u + lane * 12u;
+		uint hm_o = blk + 112u + lane * 32u;
+		uint qs_o = blk + 368u + lane * 64u;
+#else
+		uint blk  = rw + uint(bi) * 110u;
+		uint hm_o = blk;
+		uint qs_o = blk + 32u;
+		uint sc_o = blk + 96u;
+		uint d_o  = blk + 108u;
+#endif
+		float dw = h2f(rb(d_o) | (rb(d_o + 1u) << 8u));
+		uint  a0 = rb_u32(sc_o);
+		uint  a1 = rb_u32(sc_o + 4u);
+		uint  tp = rb_u32(sc_o + 8u);
+		uint  k1 = 0x03030303u;
+		uint  k2 = 0x0F0F0F0Fu;
+		uvec4 sw =
+			uvec4((a0 & k2) | (((tp >> 0u) & k1) << 4u), (a1 & k2) | (((tp >> 2u) & k1) << 4u),
+				  ((a0 >> 4u) & k2) | (((tp >> 4u) & k1) << 4u),
+				  ((a1 >> 4u) & k2) | (((tp >> 6u) & k1) << 4u));
+		int total[MT];
+		for (int c = 0; c < MT; c++)
+			total[c] = 0;
+		for (int half_i = 0; half_i < 2; half_i++) {
+			for (int j = 0; j < 4; j++) {
+				uint mask = 1u << uint(j + 4 * half_i);
+				int	 acc0[MT];
+				int	 acc1[MT];
+				for (int c = 0; c < MT; c++) {
+					acc0[c] = 0;
+					acc1[c] = 0;
+				}
+				for (int l = 0; l < 16; l++) {
+					uint q0b = rb(qs_o + uint(half_i * 32 + l));
+					uint q1b = rb(qs_o + uint(half_i * 32 + l + 16));
+					int	 q0	 = int((q0b >> uint(2 * j)) & 3u);
+					int	 q1	 = int((q1b >> uint(2 * j)) & 3u);
+					int	 h0	 = (rb(hm_o + uint(l)) & mask) != 0u ? 0 : 4;
+					int	 h1	 = (rb(hm_o + uint(l + 16)) & mask) != 0u ? 0 : 4;
+					int	 wv0 = q0 - h0;
+					int	 wv1 = q1 - h1;
+					for (int c = 0; c < MT; c++) {
+						{
+							acc0[c] += wv0 * xq8(xbq[c], half_i * 128 + j * 32 + l);
+							acc1[c] += wv1 * xq8(xbq[c], half_i * 128 + j * 32 + 16 + l);
+						}
+					}
+				}
+				int si	= half_i * 8 + 2 * j;
+				int sc0 = int((sw[si >> 2] >> uint(8 * (si & 3))) & 0xFFu) - 32;
+				int sc1 = int((sw[(si + 1) >> 2] >> uint(8 * ((si + 1) & 3))) & 0xFFu) - 32;
+				for (int c = 0; c < MT; c++)
+					total[c] += sc0 * acc0[c] + sc1 * acc1[c];
+			}
+		}
+		for (int c = 0; c < MT; c++) {
+			{
+				precise float dd = dw * xd[c];
+				precise float pr = dd * float(total[c]);
+				acc[c]			 = acc[c] + pr;
+			}
+		}
+	}
+	for (int c = 0; c < MT; c++) {
+		if (col0 + uint(c) < mb) {
+			g_mi = col0 + uint(c);
+			store_row(row, acc[c]);
+		}
+	}
+}
+#elif defined(REPACKED) && !defined(IQ3_S)
+#if defined(IQ2_S)
+#define RP_NS 16u
+#else
+#define RP_NS 8u
+#endif
+#define RP_BLOCK_GROUP_BYTES (8u * (2u + RP_NS + 128u))
 #if defined(IQ4_XS)
+const int RP_CB[16] =
+	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+#elif defined(IQ3_XXS)
+const int RP_CB[16] = int[16](4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62);
+#else
+const int RP_CB[16] = int[16](8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+#endif
+
+int rp_scale(uint o) {
+	return bitfieldExtract(int(rb(o)), 0, 8);
+}
+
+void main(void) {
+	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
+	uint mb	  = uint(max(u_m, 1));
+	uint mtl  = (mb + uint(MT) - 1u) / uint(MT);
+	uint col0 = (wgid % mtl) * uint(MT);
+	wgid	  = wgid / mtl;
+	uint row  = wgid * uint(ROWS) + gl_LocalInvocationID.x;
+	if (int(row) >= u_n)
+		return;
+	uint group	   = row / 8u;
+	uint lane	   = row % 8u;
+	uint group_off = group * uint(u_k_blocks) * RP_BLOCK_GROUP_BYTES;
+
+	float acc[MT];
+	for (int c = 0; c < MT; c++)
+		acc[c] = 0.0;
+	for (int bi = 0; bi < u_k_blocks; bi++) {
+		uint  xbq[MT];
+		float xd[MT];
+		for (int c = 0; c < MT; c++) {
+			uint cc = min(col0 + uint(c), mb - 1u);
+			xbq[c]	= cc * uint(u_x_stride) + uint(bi) * 212u;
+			xd[c]	= uintBitsToFloat(xq[xbq[c] + 80u]);
+		}
+		uint  blk  = group_off + uint(bi) * RP_BLOCK_GROUP_BYTES;
+		float dw   = h2f(rb(blk + lane * 2u) | (rb(blk + lane * 2u + 1u) << 8u));
+		uint  sc_o = blk + 16u + lane * RP_NS;
+		uint  qs_o = blk + 16u + 8u * RP_NS + lane * 128u;
+		int	  total[4];
+		for (int c = 0; c < MT; c++)
+			total[c] = 0;
+		for (int ib = 0; ib < 8; ib++) {
+			int s0[MT];
+			int s1[MT];
+			for (int c = 0; c < MT; c++) {
+				s0[c] = 0;
+				s1[c] = 0;
+			}
+			for (int j = 0; j < 16; j++) {
+				uint qb = rb(qs_o + uint(ib * 16 + j));
+				int	 w0 = RP_CB[qb & 0xFu];
+				int	 w1 = RP_CB[qb >> 4u];
+				for (int c = 0; c < MT; c++) {
+					{
+						s0[c] += w0 * xq8(xbq[c], ib * 32 + j);
+						s1[c] += w1 * xq8(xbq[c], ib * 32 + 16 + j);
+					}
+				}
+			}
+#if defined(IQ2_S)
+			int a0 = rp_scale(sc_o + uint(2 * ib));
+			int a1 = rp_scale(sc_o + uint(2 * ib + 1));
+			for (int c = 0; c < MT; c++)
+				total[c] += a0 * s0[c] + a1 * s1[c];
+#else
+			int a0 = rp_scale(sc_o + uint(ib));
+			for (int c = 0; c < MT; c++)
+				total[c] += a0 * (s0[c] + s1[c]);
+#endif
+		}
+		precise float t = IQX_SCALE * dw;
+		for (int c = 0; c < MT; c++) {
+			{
+				precise float dd = t * xd[c];
+				acc[c]			 = num_fma(dd, float(total[c]), acc[c]);
+			}
+		}
+	}
+	for (int c = 0; c < MT; c++) {
+		if (col0 + uint(c) < mb) {
+			g_mi = col0 + uint(c);
+			store_row(row, acc[c]);
+		}
+	}
+}
+#elif defined(IQ4_XS)
 void main(void) {
 	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
 	uint mb	  = uint(max(u_m, 1));
@@ -106,13 +311,13 @@ void main(void) {
 
 	float acc = 0.0;
 	for (int bi = 0; bi < u_k_blocks; bi++) {
-		uint  xbq	 = g_mi * uint(u_x_stride) + uint(bi) * 212u;
-		float xd	 = uintBitsToFloat(xq[xbq + 80u]);
-		uint  bo	 = uint(bi) * IQX_BLOCK_BYTES;
-		float dw	 = h2f(rb(bo + rw) | (rb(bo + 1u + rw) << 8u));
-		float scaled = dw * xd;
-		int	  total	 = 0;
-		uint  shw	 = rb(bo + 2u + rw) | (rb(bo + 3u + rw) << 8u);
+		uint		  xbq	 = g_mi * uint(u_x_stride) + uint(bi) * 212u;
+		float		  xd	 = uintBitsToFloat(xq[xbq + 80u]);
+		uint		  bo	 = uint(bi) * IQX_BLOCK_BYTES;
+		float		  dw	 = h2f(rb(bo + rw) | (rb(bo + 1u + rw) << 8u));
+		precise float scaled = dw * xd;
+		int			  total	 = 0;
+		uint		  shw	 = rb(bo + 2u + rw) | (rb(bo + 3u + rw) << 8u);
 		for (int ib = 0; ib < 8; ib++) {
 			uint slw   = rb(bo + 4u + uint(ib >> 1) + rw);
 			int	 sl	   = int((slw >> uint(4u * uint(ib & 1))) & 0xFu);
@@ -128,7 +333,7 @@ void main(void) {
 			}
 			total += dl * sum;
 		}
-		acc += scaled * float(total);
+		acc = num_fma(scaled, float(total), acc);
 	}
 	store_row(row, acc);
 }
@@ -170,7 +375,8 @@ void main(void) {
 			}
 			total += sc * group_sum;
 		}
-		acc += dw * xd * float(total);
+		precise float dd = dw * xd;
+		acc				 = num_fma(dd, float(total), acc);
 	}
 	store_row(row, acc);
 }
@@ -188,12 +394,12 @@ void main(void) {
 
 	float acc = 0.0;
 	for (int bi = 0; bi < u_k_blocks; bi++) {
-		uint  xbq	 = g_mi * uint(u_x_stride) + uint(bi) * 212u;
-		float xd	 = uintBitsToFloat(xq[xbq + 80u]);
-		uint  bo	 = uint(bi) * IQX_BLOCK_BYTES;
-		float dw	 = h2f(rb(bo + rw) | (rb(bo + 1u + rw) << 8u));
-		float scaled = dw * xd * IQX_SCALE;
-		int	  total	 = 0;
+		uint		  xbq	 = g_mi * uint(u_x_stride) + uint(bi) * 212u;
+		float		  xd	 = uintBitsToFloat(xq[xbq + 80u]);
+		uint		  bo	 = uint(bi) * IQX_BLOCK_BYTES;
+		float		  dw	 = h2f(rb(bo + rw) | (rb(bo + 1u + rw) << 8u));
+		precise float scaled = (IQX_SCALE * dw) * xd;
+		int			  total	 = 0;
 #if defined(IQ3_XXS)
 		for (int ib = 0; ib < 8; ib++) {
 			uint qs_ib = bo + 2u + uint(ib) * 8u + rw;
@@ -331,7 +537,7 @@ void main(void) {
 			total += sc * sum;
 		}
 #endif
-		acc += scaled * float(total);
+		acc = num_fma(scaled, float(total), acc);
 	}
 	store_row(row, acc);
 }
