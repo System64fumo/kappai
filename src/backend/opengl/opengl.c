@@ -2871,6 +2871,23 @@ static status_code gl_ensure_token_regs(gl_priv *p) {
 	return p->tok_reg && p->tok_rb ? OK : ERR_OUT_OF_MEMORY;
 }
 
+static status_code gl_token_reg_fence(gl_priv *p, int reg) {
+	gl_barrier_if_pending(p);
+	glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+	glBindBuffer(GL_COPY_READ_BUFFER, p->tok_reg->name);
+	glBindBuffer(GL_COPY_WRITE_BUFFER, p->tok_rb->name);
+	glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)(reg * 4),
+						(GLintptr)(reg * 4), 4);
+	glBindBuffer(GL_COPY_READ_BUFFER, 0);
+	glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+	if (p->tok_fence[reg])
+		glDeleteSync(p->tok_fence[reg]);
+	p->tok_fence[reg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	p->stats.flushes++;
+	glFlush();
+	return p->tok_fence[reg] ? OK : ERR_INTERNAL;
+}
+
 static status_code gl_argmax_to_reg(backend *self, const buffer *logits, int n, int reg) {
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
@@ -2893,20 +2910,7 @@ static status_code gl_argmax_to_reg(backend *self, const buffer *logits, int n, 
 	gl_pu(pipe, "u_slot", reg);
 	gl_launch(p, 1, 1, 1);
 
-	gl_barrier_if_pending(p);
-	glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-	glBindBuffer(GL_COPY_READ_BUFFER, p->tok_reg->name);
-	glBindBuffer(GL_COPY_WRITE_BUFFER, p->tok_rb->name);
-	glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)(reg * 4),
-						(GLintptr)(reg * 4), 4);
-	glBindBuffer(GL_COPY_READ_BUFFER, 0);
-	glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-	if (p->tok_fence[reg])
-		glDeleteSync(p->tok_fence[reg]);
-	p->tok_fence[reg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-	p->stats.flushes++;
-	glFlush();
-	return p->tok_fence[reg] ? OK : ERR_INTERNAL;
+	return gl_token_reg_fence(p, reg);
 }
 
 static status_code gl_read_token_reg(backend *self, int reg, int32_t *out_token) {
@@ -3139,20 +3143,7 @@ static status_code gl_sample_to_reg(backend *self, const buffer *logits, int n,
 	if (s != OK)
 		return s;
 
-	gl_barrier_if_pending(p);
-	glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-	glBindBuffer(GL_COPY_READ_BUFFER, p->tok_reg->name);
-	glBindBuffer(GL_COPY_WRITE_BUFFER, p->tok_rb->name);
-	glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)(reg * 4),
-						(GLintptr)(reg * 4), 4);
-	glBindBuffer(GL_COPY_READ_BUFFER, 0);
-	glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-	if (p->tok_fence[reg])
-		glDeleteSync(p->tok_fence[reg]);
-	p->tok_fence[reg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-	p->stats.flushes++;
-	glFlush();
-	return p->tok_fence[reg] ? OK : ERR_INTERNAL;
+	return gl_token_reg_fence(p, reg);
 }
 
 static status_code gl_sample(backend *self, const buffer *logits, int n,

@@ -119,13 +119,8 @@ typedef struct {
 } cpu_rope_cs_cache;
 
 typedef struct {
-	uint32_t w_type;
-	uint32_t w_type2;
-	uint32_t w_type3;
-	uint32_t w_type4;
-	uint32_t w_type5;
-	uint32_t w_type6;
-	uint32_t w_type7;
+	const uint32_t *w_types;
+	int				n_w_types;
 	status_code (*prepare)(tpool *pool, const void *xq, size_t row_stride_blocks, int k, int m,
 						   uint32_t w_type, void **out, size_t *capacity);
 	status_code (*prepare_f32)(tpool *pool, const float *x, int k, int m, uint32_t w_type,
@@ -133,6 +128,18 @@ typedef struct {
 	void (*matmul)(const void *w, const void *packed, float *y, int y_row_stride, int n, int k,
 				   int m, uint32_t w_type, int col_begin);
 } cpu_matmul_packing;
+
+static inline bool cpu_is_qk_repacked(uint32_t type) {
+	return type == GGML_TYPE_Q3_K_REPACKED || type == GGML_TYPE_Q4_K_REPACKED ||
+		   type == GGML_TYPE_Q5_K_REPACKED || type == GGML_TYPE_Q6_K_REPACKED;
+}
+
+static inline bool cpu_packing_accepts(const cpu_matmul_packing *plan, uint32_t type) {
+	for (int i = 0; i < plan->n_w_types; i++)
+		if (plan->w_types[i] == type)
+			return true;
+	return false;
+}
 
 typedef struct {
 	quant_scratch			  qscratch;

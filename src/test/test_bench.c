@@ -383,6 +383,60 @@ static int bench_perf_profile_calls(double best_us) {
 	return (int)ceil(calls);
 }
 
+typedef struct {
+	bool			started_rec;
+	bool			started_stat;
+	const char	   *rec_events;
+	const char	   *stat_events;
+	FILE		   *stat_capture;
+	bench_perf_proc rec_proc;
+	bench_perf_proc stat_proc;
+} bench_perf_session;
+
+static void bench_perf_session_start(bench_perf_session *s, const char *raw_path) {
+	s->rec_proc.ctl_w = s->rec_proc.ack_r = -1;
+	s->stat_proc.ctl_w = s->stat_proc.ack_r = -1;
+#if defined(__linux__)
+	unlink(raw_path);
+	const int mode = bench_perf_probe_mode();
+	if (mode == BENCH_PERF_MODE_NONE)
+		return;
+	s->stat_events	= bench_perf_stat_events[mode];
+	s->started_stat = bench_perf_stat_start(&s->stat_proc, s->stat_events, &s->stat_capture);
+	if (g_bench_perf_record_mode == BENCH_PERF_MODE_UNSET)
+		g_bench_perf_record_mode = mode;
+	for (int rm = g_bench_perf_record_mode; rm <= BENCH_PERF_MODE_SW; rm++) {
+		s->rec_events = bench_perf_record_events[rm];
+		if (!s->rec_events)
+			break;
+		s->started_rec = bench_perf_rec_start(&s->rec_proc, s->rec_events, raw_path);
+		if (s->started_rec) {
+			g_bench_perf_record_mode = rm;
+			break;
+		}
+	}
+#else
+	UNUSED(raw_path);
+#endif
+}
+
+static char *bench_perf_session_finish(bench_perf_session *s, size_t *stat_len) {
+	char *stat_buf = NULL;
+#if defined(__linux__)
+	if (s->started_rec)
+		bench_perf_proc_finish(&s->rec_proc, true);
+	if (s->started_stat) {
+		bench_perf_proc_finish(&s->stat_proc, true);
+		stat_buf = bench_perf_read_capture(s->stat_capture, stat_len);
+		fclose(s->stat_capture);
+	}
+#else
+	UNUSED(s);
+	UNUSED(stat_len);
+#endif
+	return stat_buf;
+}
+
 static void bench_perf_profile(const char *out_dir, const char *device, const qtype_info *qt, int n,
 							   int k, int m, int iters, int reps, double best_us, int best_iter,
 							   const double *times, backend *b, const buffer *w, uint32_t w_type,
@@ -405,60 +459,19 @@ static void bench_perf_profile(const char *out_dir, const char *device, const qt
 
 	int profile_calls = bench_perf_profile_calls(best_us);
 
-	bool			started_rec	 = false;
-	bool			started_stat = false;
-	uint64_t		profile_us	 = 0;
-	const char	   *rec_events	 = NULL;
-	const char	   *stat_events	 = NULL;
-	FILE		   *stat_capture = NULL;
-	bench_perf_proc rec_proc;
-	bench_perf_proc stat_proc;
-	memset(&rec_proc, 0, sizeof(rec_proc));
-	memset(&stat_proc, 0, sizeof(stat_proc));
-	rec_proc.ctl_w = rec_proc.ack_r = -1;
-	stat_proc.ctl_w = stat_proc.ack_r = -1;
-#if defined(__linux__)
-	unlink(raw_path);
-	const int mode = bench_perf_probe_mode();
-	if (mode != BENCH_PERF_MODE_NONE) {
-		stat_events	 = bench_perf_stat_events[mode];
-		started_stat = bench_perf_stat_start(&stat_proc, stat_events, &stat_capture);
-		if (g_bench_perf_record_mode == BENCH_PERF_MODE_UNSET)
-			g_bench_perf_record_mode = mode;
-		for (int rm = g_bench_perf_record_mode; rm <= BENCH_PERF_MODE_SW; rm++) {
-			rec_events = bench_perf_record_events[rm];
-			if (!rec_events)
-				break;
-			started_rec = bench_perf_rec_start(&rec_proc, rec_events, raw_path);
-			if (started_rec) {
-				g_bench_perf_record_mode = rm;
-				break;
-			}
-		}
-	}
-	if (started_rec || started_stat) {
+	bench_perf_session perf = {0};
+	bench_perf_session_start(&perf, raw_path);
+	uint64_t profile_us = 0;
+	if (perf.started_rec || perf.started_stat) {
 		const uint64_t p0 = time_us();
 		for (int call = 0; call < profile_calls; call++)
 			b->matmul_batch(b, w, w_type, xb, yb, n, k, m);
 		if (b->synchronize)
 			b->synchronize(b);
 		profile_us = time_us() - p0;
-		if (started_rec)
-			bench_perf_proc_finish(&rec_proc, true);
-		if (started_stat)
-			bench_perf_proc_finish(&stat_proc, true);
 	}
-#endif
-
-	char  *stat_buf = NULL;
 	size_t stat_len = 0;
-#if defined(__linux__)
-	if (started_stat) {
-		stat_buf = bench_perf_read_capture(stat_capture, &stat_len);
-		fclose(stat_capture);
-		stat_capture = NULL;
-	}
-#endif
+	char  *stat_buf = bench_perf_session_finish(&perf, &stat_len);
 
 	FILE *fp = fopen(txt_path, "w");
 	if (!fp) {
@@ -496,11 +509,11 @@ static void bench_perf_profile(const char *out_dir, const char *device, const qt
 	fprintf(fp, "profile_target_us=%.0f\n", BENCH_PERF_PROFILE_TARGET_US);
 	fprintf(fp, "profile_calls=%d\n", profile_calls);
 	fprintf(fp, "profile_measured_us=%llu\n", (unsigned long long)profile_us);
-	fprintf(fp, "perf_record_events=%s\n", rec_events ? rec_events : "");
-	fprintf(fp, "perf_stat_events=%s\n", stat_events ? stat_events : "");
+	fprintf(fp, "perf_record_events=%s\n", perf.rec_events ? perf.rec_events : "");
+	fprintf(fp, "perf_stat_events=%s\n", perf.stat_events ? perf.stat_events : "");
 	fprintf(fp, "perf_data_file=%s\n", raw_path);
-	fprintf(fp, "perf_record_ok=%d\n", started_rec ? 1 : 0);
-	fprintf(fp, "perf_stat_ok=%d\n", started_stat ? 1 : 0);
+	fprintf(fp, "perf_record_ok=%d\n", perf.started_rec ? 1 : 0);
+	fprintf(fp, "perf_stat_ok=%d\n", perf.started_stat ? 1 : 0);
 
 	fprintf(fp, "\n[iterations]\n");
 	fprintf(fp, "iteration\tcall_us\tbatch_us\n");
@@ -519,7 +532,7 @@ static void bench_perf_profile(const char *out_dir, const char *device, const qt
 
 	fprintf(fp, "\n[perf_report]\n");
 #if defined(__linux__)
-	if (started_rec && bench_perf_file_has_data(raw_path)) {
+	if (perf.started_rec && bench_perf_file_has_data(raw_path)) {
 		if (!bench_perf_report_to_file(raw_path, fp))
 			fprintf(fp, "perf_report_error=perf report failed\n");
 	} else {
@@ -530,7 +543,7 @@ static void bench_perf_profile(const char *out_dir, const char *device, const qt
 #endif
 	fclose(fp);
 	xfree(stat_buf);
-	if (!started_rec)
+	if (!perf.started_rec)
 		fprintf(stderr, "perf log: perf record failed for %s M=%d\n", qt->name, m);
 }
 
@@ -833,60 +846,21 @@ static void bench_attn_profile(const char *out_dir, const char *device, backend 
 	snprintf(raw_path, sizeof(raw_path), "%s/%s.perf.data", dev_dir, case_name);
 	snprintf(txt_path, sizeof(txt_path), "%s/%s.txt", dev_dir, case_name);
 
-	const int		profile_calls = bench_perf_profile_calls(best_us);
-	bool			started_rec	  = false;
-	bool			started_stat  = false;
-	uint64_t		profile_us	  = 0;
-	const char	   *rec_events	  = NULL;
-	const char	   *stat_events	  = NULL;
-	FILE		   *stat_capture  = NULL;
-	bench_perf_proc rec_proc;
-	bench_perf_proc stat_proc;
-	memset(&rec_proc, 0, sizeof(rec_proc));
-	memset(&stat_proc, 0, sizeof(stat_proc));
-	rec_proc.ctl_w = rec_proc.ack_r = -1;
-	stat_proc.ctl_w = stat_proc.ack_r = -1;
-#if defined(__linux__)
-	unlink(raw_path);
-	const int mode = bench_perf_probe_mode();
-	if (mode != BENCH_PERF_MODE_NONE) {
-		stat_events	 = bench_perf_stat_events[mode];
-		started_stat = bench_perf_stat_start(&stat_proc, stat_events, &stat_capture);
-		if (g_bench_perf_record_mode == BENCH_PERF_MODE_UNSET)
-			g_bench_perf_record_mode = mode;
-		for (int rm = g_bench_perf_record_mode; rm <= BENCH_PERF_MODE_SW; rm++) {
-			rec_events = bench_perf_record_events[rm];
-			if (!rec_events)
-				break;
-			started_rec = bench_perf_rec_start(&rec_proc, rec_events, raw_path);
-			if (started_rec) {
-				g_bench_perf_record_mode = rm;
-				break;
-			}
-		}
-	}
-	if (started_rec || started_stat) {
+	const int		   profile_calls = bench_perf_profile_calls(best_us);
+	bench_perf_session perf			 = {0};
+	bench_perf_session_start(&perf, raw_path);
+	uint64_t profile_us = 0;
+	if (perf.started_rec || perf.started_stat) {
 		const uint64_t p0 = time_us();
 		for (int call = 0; call < profile_calls; call++)
 			bench_attn_once(b, qb, kc, vc, ob, c);
 		if (b->synchronize)
 			b->synchronize(b);
 		profile_us = time_us() - p0;
-		if (started_rec)
-			bench_perf_proc_finish(&rec_proc, true);
-		if (started_stat)
-			bench_perf_proc_finish(&stat_proc, true);
 	}
-#endif
-	char  *stat_buf = NULL;
 	size_t stat_len = 0;
-#if defined(__linux__)
-	if (started_stat) {
-		stat_buf = bench_perf_read_capture(stat_capture, &stat_len);
-		fclose(stat_capture);
-		stat_capture = NULL;
-	}
-#endif
+	char  *stat_buf = bench_perf_session_finish(&perf, &stat_len);
+
 	FILE *fp = fopen(txt_path, "w");
 	if (!fp) {
 		fprintf(stderr, "perf log: cannot write '%s': %s\n", txt_path, strerror(errno));
@@ -918,11 +892,11 @@ static void bench_attn_profile(const char *out_dir, const char *device, backend 
 	fprintf(fp, "profile_target_us=%.0f\n", BENCH_PERF_PROFILE_TARGET_US);
 	fprintf(fp, "profile_calls=%d\n", profile_calls);
 	fprintf(fp, "profile_measured_us=%llu\n", (unsigned long long)profile_us);
-	fprintf(fp, "perf_record_events=%s\n", rec_events ? rec_events : "");
-	fprintf(fp, "perf_stat_events=%s\n", stat_events ? stat_events : "");
+	fprintf(fp, "perf_record_events=%s\n", perf.rec_events ? perf.rec_events : "");
+	fprintf(fp, "perf_stat_events=%s\n", perf.stat_events ? perf.stat_events : "");
 	fprintf(fp, "perf_data_file=%s\n", raw_path);
-	fprintf(fp, "perf_record_ok=%d\n", started_rec ? 1 : 0);
-	fprintf(fp, "perf_stat_ok=%d\n", started_stat ? 1 : 0);
+	fprintf(fp, "perf_record_ok=%d\n", perf.started_rec ? 1 : 0);
+	fprintf(fp, "perf_stat_ok=%d\n", perf.started_stat ? 1 : 0);
 	fprintf(fp, "\n[iterations]\n");
 	fprintf(fp, "iteration\tcall_us\n");
 	for (int it = 0; it < iters; it++)
@@ -938,7 +912,7 @@ static void bench_attn_profile(const char *out_dir, const char *device, backend 
 #endif
 	fprintf(fp, "\n[perf_report]\n");
 #if defined(__linux__)
-	if (started_rec && bench_perf_file_has_data(raw_path)) {
+	if (perf.started_rec && bench_perf_file_has_data(raw_path)) {
 		if (!bench_perf_report_to_file(raw_path, fp))
 			fprintf(fp, "perf_report_error=perf report failed\n");
 	} else {

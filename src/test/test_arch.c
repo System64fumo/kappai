@@ -1247,6 +1247,24 @@ static void synth_model_free(synth_model *sm) {
 	xfree(sm);
 }
 
+static void run_prefill_logits(synth_model *sm, backend *be, const int32_t *prompt, int n_prefill,
+							   int n_ctx, int flash_attn, float *logits) {
+	kvcache kv;
+	kvcache_init(&kv, &sm->m, n_ctx, KV_QUANT_F16);
+	compute_scratch s;
+	compute_scratch_init(&s);
+	(void)compute_scratch_ensure(&s, &sm->m, n_ctx);
+	for (int i = 0; i < n_prefill; i++) {
+		float *out = (i == n_prefill - 1) ? logits : NULL;
+		compute_forward(&sm->m, &kv, &s, prompt[i], i, flash_attn, out);
+		kv.n_pos++;
+	}
+	if (be->synchronize)
+		be->synchronize(be);
+	compute_scratch_free(&s);
+	kvcache_free(&kv);
+}
+
 static void test_arch_pipeline(backend *ref, backend *tgt, const synth_cfg *cfg, int n_prefill,
 							   int flash_attn) {
 	int n_ctx = n_prefill + 16;
@@ -1262,38 +1280,8 @@ static void test_arch_pipeline(backend *ref, backend *tgt, const synth_cfg *cfg,
 	float *logits_ref = xnew(float, (size_t)cfg->vocab);
 	float *logits_tgt = xnew(float, (size_t)cfg->vocab);
 
-	{
-		kvcache kv;
-		kvcache_init(&kv, &sm_ref->m, n_ctx, KV_QUANT_F16);
-		compute_scratch s;
-		compute_scratch_init(&s);
-		(void)compute_scratch_ensure(&s, &sm_ref->m, n_ctx);
-		for (int i = 0; i < n_prefill; i++) {
-			float *out = (i == n_prefill - 1) ? logits_ref : NULL;
-			compute_forward(&sm_ref->m, &kv, &s, prompt[i], i, flash_attn, out);
-			kv.n_pos++;
-		}
-		if (ref->synchronize)
-			ref->synchronize(ref);
-		compute_scratch_free(&s);
-		kvcache_free(&kv);
-	}
-	{
-		kvcache kv;
-		kvcache_init(&kv, &sm_tgt->m, n_ctx, KV_QUANT_F16);
-		compute_scratch s;
-		compute_scratch_init(&s);
-		(void)compute_scratch_ensure(&s, &sm_tgt->m, n_ctx);
-		for (int i = 0; i < n_prefill; i++) {
-			float *out = (i == n_prefill - 1) ? logits_tgt : NULL;
-			compute_forward(&sm_tgt->m, &kv, &s, prompt[i], i, flash_attn, out);
-			kv.n_pos++;
-		}
-		if (tgt->synchronize)
-			tgt->synchronize(tgt);
-		compute_scratch_free(&s);
-		kvcache_free(&kv);
-	}
+	run_prefill_logits(sm_ref, ref, prompt, n_prefill, n_ctx, flash_attn, logits_ref);
+	run_prefill_logits(sm_tgt, tgt, prompt, n_prefill, n_ctx, flash_attn, logits_tgt);
 
 	int32_t am_ref = sampler_argmax(logits_ref, cfg->vocab);
 	int32_t am_tgt = sampler_argmax(logits_tgt, cfg->vocab);
@@ -1799,11 +1787,45 @@ static status_code run_decode_steps(synth_model *sm, const int32_t *tokens, int 
 	return st;
 }
 
+static int32_t *split_tokens(model_arch arch, int n, int vocab) {
+	int32_t *tokens = xnew(int32_t, (size_t)n);
+	seed_test_rng(0x5A117ULL + (uint64_t)arch);
+	for (int i = 0; i < n; i++)
+		tokens[i] = (int32_t)(next_u32() % (uint32_t)vocab);
+	return tokens;
+}
+
+static void record_split_diff(const char *label, status_code st, const float *logits_ref,
+							  const float *logits_mix, size_t per_run, int vocab) {
+	char  detail[320];
+	float ref_max = 0, worst = 0;
+	int	  worst_step = -1;
+	for (size_t i = 0; st == OK && i < per_run; i++) {
+		ref_max = fmaxf(ref_max, fabsf(logits_ref[i]));
+		float d = fabsf(logits_ref[i] - logits_mix[i]);
+		if (isnan(d) || d > worst) {
+			worst	   = isnan(d) ? INFINITY : d;
+			worst_step = (int)(i / (size_t)vocab);
+		}
+	}
+
+	if (st != OK) {
+		snprintf(detail, sizeof(detail), "status=%d", st);
+		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
+	} else if (ref_max == 0.0f || worst > 0.0f) {
+		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
+				 ref_max, worst_step);
+		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
+	} else {
+		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
+		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
+	}
+}
+
 static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg *cfg,
 								  int split_begin, bool host_leads, int n_prefill, int n_decode) {
 	const char *arch_name = arch_lookup(arch)->gguf_name;
 	char		label[160];
-	char		detail[320];
 	snprintf(label, sizeof(label), "mixed_split[%s %s split=%d]", arch_name,
 			 host_leads ? "host_first" : "host_last", split_begin);
 
@@ -1815,10 +1837,7 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 	int			 n_ctx = n_prefill + n_decode + 8;
 	synth_model *sm	   = synth_model_build(ref, arch, cfg, n_ctx);
 
-	int32_t *tokens = xnew(int32_t, (size_t)(n_prefill + n_decode));
-	seed_test_rng(0x5A117ULL + (uint64_t)arch);
-	for (int i = 0; i < n_prefill + n_decode; i++)
-		tokens[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
+	int32_t *tokens = split_tokens(arch, n_prefill + n_decode, cfg->vocab);
 
 	size_t per_run	  = (size_t)(n_decode + 1) * (size_t)cfg->vocab;
 	float *logits_ref = xnew0(float, per_run);
@@ -1838,28 +1857,7 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 	if (st == OK)
 		st = run_decode_steps(sm, tokens, n_prefill, n_decode, n_ctx, cfg->vocab, logits_mix);
 
-	float ref_max = 0, worst = 0;
-	int	  worst_step = -1;
-	for (size_t i = 0; st == OK && i < per_run; i++) {
-		ref_max = fmaxf(ref_max, fabsf(logits_ref[i]));
-		float d = fabsf(logits_ref[i] - logits_mix[i]);
-		if (isnan(d) || d > worst) {
-			worst	   = isnan(d) ? INFINITY : d;
-			worst_step = (int)(i / (size_t)cfg->vocab);
-		}
-	}
-
-	if (st != OK) {
-		snprintf(detail, sizeof(detail), "status=%d", st);
-		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.0f) {
-		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
-				 ref_max, worst_step);
-		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else {
-		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
-		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
-	}
+	record_split_diff(label, st, logits_ref, logits_mix, per_run, cfg->vocab);
 
 	xfree(logits_ref);
 	xfree(logits_mix);
@@ -1870,7 +1868,6 @@ static void test_arch_mixed_split(backend *ref, model_arch arch, const synth_cfg
 static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cfg *cfg,
 								   int n_prefill, int n_decode) {
 	char label[160];
-	char detail[320];
 	snprintf(label, sizeof(label), "multi_device[%s 3 devices]", arch_lookup(arch)->gguf_name);
 
 	backend *extra_a = NULL;
@@ -1885,10 +1882,7 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 	int			 n_ctx = n_prefill + n_decode + 8;
 	synth_model *sm	   = synth_model_build(ref, arch, cfg, n_ctx);
 
-	int32_t *tokens = xnew(int32_t, (size_t)(n_prefill + n_decode));
-	seed_test_rng(0x5A117ULL + (uint64_t)arch);
-	for (int i = 0; i < n_prefill + n_decode; i++)
-		tokens[i] = (int32_t)(next_u32() % (uint32_t)cfg->vocab);
+	int32_t *tokens = split_tokens(arch, n_prefill + n_decode, cfg->vocab);
 
 	size_t per_run	  = (size_t)(n_decode + 1) * (size_t)cfg->vocab;
 	float *logits_ref = xnew0(float, per_run);
@@ -1907,28 +1901,7 @@ static void test_arch_multi_device(backend *ref, model_arch arch, const synth_cf
 	if (st == OK)
 		st = run_decode_steps(sm, tokens, n_prefill, n_decode, n_ctx, cfg->vocab, logits_mix);
 
-	float ref_max = 0, worst = 0;
-	int	  worst_step = -1;
-	for (size_t i = 0; st == OK && i < per_run; i++) {
-		ref_max = fmaxf(ref_max, fabsf(logits_ref[i]));
-		float d = fabsf(logits_ref[i] - logits_mix[i]);
-		if (isnan(d) || d > worst) {
-			worst	   = isnan(d) ? INFINITY : d;
-			worst_step = (int)(i / (size_t)cfg->vocab);
-		}
-	}
-
-	if (st != OK) {
-		snprintf(detail, sizeof(detail), "status=%d", st);
-		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else if (ref_max == 0.0f || worst > 0.0f) {
-		snprintf(detail, sizeof(detail), "bit_diff=%.4f ref_max=%.4f first_bad_step=%d", worst,
-				 ref_max, worst_step);
-		record_result(OPFAM_ARCH_GENERATE, label, V_FAIL, detail);
-	} else {
-		snprintf(detail, sizeof(detail), "bit-identical ref_max=%.2f", ref_max);
-		record_result(OPFAM_ARCH_GENERATE, label, V_PASS, detail);
-	}
+	record_split_diff(label, st, logits_ref, logits_mix, per_run, cfg->vocab);
 
 	xfree(logits_ref);
 	xfree(logits_mix);
@@ -1961,38 +1934,8 @@ static void test_arch_error_compounding(backend *ref, backend *tgt, const synth_
 		float *logits_ref = xnew(float, (size_t)cfg.vocab);
 		float *logits_tgt = xnew(float, (size_t)cfg.vocab);
 
-		{
-			kvcache kv;
-			kvcache_init(&kv, &sm_ref->m, n_ctx, KV_QUANT_F16);
-			compute_scratch s;
-			compute_scratch_init(&s);
-			(void)compute_scratch_ensure(&s, &sm_ref->m, n_ctx);
-			for (int i = 0; i < n_prefill; i++) {
-				float *out = (i == n_prefill - 1) ? logits_ref : NULL;
-				compute_forward(&sm_ref->m, &kv, &s, prompt[i], i, flash_attn, out);
-				kv.n_pos++;
-			}
-			if (ref->synchronize)
-				ref->synchronize(ref);
-			compute_scratch_free(&s);
-			kvcache_free(&kv);
-		}
-		{
-			kvcache kv;
-			kvcache_init(&kv, &sm_tgt->m, n_ctx, KV_QUANT_F16);
-			compute_scratch s;
-			compute_scratch_init(&s);
-			(void)compute_scratch_ensure(&s, &sm_tgt->m, n_ctx);
-			for (int i = 0; i < n_prefill; i++) {
-				float *out = (i == n_prefill - 1) ? logits_tgt : NULL;
-				compute_forward(&sm_tgt->m, &kv, &s, prompt[i], i, flash_attn, out);
-				kv.n_pos++;
-			}
-			if (tgt->synchronize)
-				tgt->synchronize(tgt);
-			compute_scratch_free(&s);
-			kvcache_free(&kv);
-		}
+		run_prefill_logits(sm_ref, ref, prompt, n_prefill, n_ctx, flash_attn, logits_ref);
+		run_prefill_logits(sm_tgt, tgt, prompt, n_prefill, n_ctx, flash_attn, logits_tgt);
 
 		int32_t am_ref = sampler_argmax(logits_ref, cfg.vocab);
 		int32_t am_tgt = sampler_argmax(logits_tgt, cfg.vocab);

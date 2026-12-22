@@ -535,6 +535,17 @@ void tsg_build_chat_llama(const char *path, const tsg_llama_spec *s) {
 		tsg_write_failed(path);
 	tsg_tensor_free_all(&w);
 }
+static void tsg_add_expert_stacks(tsg_writer *w, int i, int dim, int inter, int n_experts) {
+	const char *names[] = {"gate", "up", "down"};
+	for (int part = 0; part < 3; part++) {
+		bool is_down = part == 2;
+		char nm[128];
+		snprintf(nm, sizeof(nm), "blk.%d.ffn_%s_exps.weight", i, names[part]);
+		tsg_add3(w, nm, (uint64_t)(is_down ? inter : dim), (uint64_t)(is_down ? dim : inter),
+				 (uint64_t)n_experts, 0.06f);
+	}
+}
+
 void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 	tsg_writer w;
 	tsg_winit(&w);
@@ -661,15 +672,7 @@ void tsg_build_lfm2(const char *path, const tsg_lfm2_spec *s) {
 		if (s->n_experts > 0 && i >= s->dense_layers) {
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_w), 0.30f);
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, router_bias), 0.10f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
-					 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
-					 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->moe_inter, (uint64_t)s->dim, (uint64_t)s->n_experts,
-					 0.06f);
+			tsg_add_expert_stacks(&w, i, s->dim, s->moe_inter, s->n_experts);
 		} else {
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);
@@ -725,8 +728,7 @@ void tsg_build_glm_dsa(const char *path, const tsg_dsa_spec *s) {
 	for (int i = 0; i < s->n_layers; i++)
 		lm.layers[i].is_moe_layer = i >= s->dense_layers;
 
-	int	 V = s->vocab;
-	char nm[128];
+	int V = s->vocab;
 	tsg_add2(&w, "token_embd.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
 	tsg_add1(&w, "output_norm.weight", (uint64_t)s->dim, -1.0f);
 	tsg_add2(&w, "output.weight", (uint64_t)s->dim, (uint64_t)V, 0.10f);
@@ -748,15 +750,7 @@ void tsg_build_glm_dsa(const char *path, const tsg_dsa_spec *s) {
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_gate_w), 0.06f);
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_up_w), 0.06f);
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, shexp_down_w), 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
-					 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->dim, (uint64_t)s->moe_inter, (uint64_t)s->n_experts,
-					 0.06f);
-			snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", i);
-			tsg_add3(&w, nm, (uint64_t)s->moe_inter, (uint64_t)s->dim, (uint64_t)s->n_experts,
-					 0.06f);
+			tsg_add_expert_stacks(&w, i, s->dim, s->moe_inter, s->n_experts);
 		} else {
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, gate_w), 0.08f);
 			tsg_spec_add(&w, &lm, i, offsetof(layer_weights, up_w), 0.08f);

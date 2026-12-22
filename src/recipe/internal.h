@@ -350,6 +350,14 @@ static inline backend *exec_layer_backend(const exec_ctx *ctx) {
 	return ctx->m->backend;
 }
 
+static inline profile_scope exec_profile_begin(exec_ctx *ctx) {
+	return profile_begin(&ctx->s->prof, ctx->op->stage);
+}
+
+static inline status_code exec_profile_end(exec_ctx *ctx, profile_scope ps, status_code st) {
+	profile_end(&ctx->s->prof, &ps);
+	return st;
+}
 static inline uint32_t exec_caps(const exec_ctx *ctx, uint32_t (*resolve)(const backend *)) {
 	return ctx->caps ? ctx->caps : (resolve(exec_layer_backend(ctx)) | EXEC_CAPS_RESOLVED);
 }

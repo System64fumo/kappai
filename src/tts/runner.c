@@ -1,5 +1,6 @@
 #include "log.h"
 #include "profile.h"
+#include "sigint.h"
 #include "tts/tts.h"
 
 #include <limits.h>
@@ -10,22 +11,6 @@
 
 #define TTS_PROMPT_MAX 8192
 #define TTS_ERR_MAX 512
-
-static volatile sig_atomic_t g_interrupt;
-
-static void on_sigint(int sig) {
-	UNUSED(sig);
-	g_interrupt = 1;
-}
-
-static void install_sigint_handler(int flags) {
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_sigint;
-	sa.sa_flags	  = flags;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGINT, &sa, NULL);
-}
 
 static bool auto_output_path(const char *dir, uint64_t seed, char *buf, size_t cap) {
 	time_t	  now = time(NULL);

@@ -1262,231 +1262,8 @@ status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
 	return OK;
 }
 
-static void l2_normalize_heads(float *x, int n_heads, int head_dim) {
-	cpu_l2_normalize_heads(x, n_heads, head_dim);
-}
-
-static void causal_conv_silu(float *state, const float *w, float *x, int channels, int kernel) {
-	cpu_causal_conv_silu(state, w, x, channels, kernel);
-}
-
-static void kda_heads(int begin, int end, int tid, void *arg) {
-	UNUSED(tid);
-	kda_job *j = arg;
-	cpu_kda_heads_range(j->state, j->q, j->k, j->v, j->g, j->beta, j->out, j->head_dim, begin, end);
-}
-
-status_code cpu_kda(backend *self, const kda_host_desc *d) {
-	const int dim = d->dim, H = d->n_heads, S = d->head_dim, D = H * S;
-	const int K = d->conv_kernel, hist = K - 1;
-
-	float *q	= d->ws;
-	float *k	= q + D;
-	float *v	= k + D;
-	float *g	= v + D;
-	float *o	= g + D;
-	float *g2	= o + D;
-	float *tmp	= g2 + D;
-	float *beta = tmp + S;
-
-	status_code st = cpu_matmul_vec(self, &d->wq, d->x, q, D, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->wk, d->x, k, D, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->wv, d->x, v, D, dim);
-	if (st != OK)
-		return st;
-	causal_conv_silu(d->conv_state, d->conv_q, q, D, K);
-	causal_conv_silu(d->conv_state + (size_t)D * hist, d->conv_k, k, D, K);
-	causal_conv_silu(d->conv_state + (size_t)2 * D * hist, d->conv_v, v, D, K);
-	l2_normalize_heads(q, H, S);
-	l2_normalize_heads(k, H, S);
-
-	st = cpu_matmul_vec(self, &d->f_a, d->x, tmp, S, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->f_b, tmp, g, D, S);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->beta, d->x, beta, H, dim);
-	if (st != OK)
-		return st;
-	cpu_kda_gates(g, beta, d->dt_bias, d->ssm_a, H, S, d->gate_lower_bound);
-
-	kda_job job	 = {d->state, q, k, v, g, beta, o, S};
-	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
-	if (pool && tpool_current_tid() < 0)
-		tpool_parallel_for(pool, H, 1, kda_heads, &job);
-	else
-		kda_heads(0, H, -1, &job);
-
-	st = cpu_matmul_vec(self, &d->g_a, d->x, tmp, S, dim);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->g_b, tmp, g2, D, S);
-	if (st != OK)
-		return st;
-	for (int h = 0; h < H; h++) {
-		float *oh = o + (size_t)h * S;
-		rmsnorm_inplace(oh, d->out_norm, S, d->norm_eps);
-		for (int i = 0; i < S; i++)
-			oh[i] *= num_sigmoidf(g2[h * S + i]);
-	}
-	return cpu_matmul_vec(self, &d->wo, o, d->out, dim, D);
-}
-
-status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
-	const int dim = d->dim, H = d->n_heads, R = d->kv_lora;
-	const int qk = d->qk_head, vh = d->v_head, ql = d->q_lora;
-	const int n_pos			 = d->pos + 1;
-	const int scratch_stride = n_pos + R;
-
-	float *qa	 = d->ws;
-	float *q	 = qa + ql;
-	float *q_abs = q + (size_t)H * qk;
-	float *kv	 = q_abs + (size_t)H * R;
-	float *ho	 = kv + R;
-	float *scr	 = ho + (size_t)H * vh;
-
-	status_code st = cpu_matmul_vec(self, &d->q_a, d->x, qa, ql, dim);
-	if (st != OK)
-		return st;
-	rmsnorm_inplace(qa, d->q_a_norm, ql, d->norm_eps);
-	st = cpu_matmul_vec(self, &d->q_b, qa, q, H * qk, ql);
-	if (st == OK)
-		st = cpu_matmul_vec(self, &d->kv_a, d->x, kv, R, dim);
-	if (st != OK)
-		return st;
-	rmsnorm_inplace(kv, d->kv_a_norm, R, d->norm_eps);
-	memcpy(d->latent_cache + (size_t)d->pos * R, kv, (size_t)R * sizeof(float));
-
-	for (int h = 0; h < H; h++) {
-		const float *qh = q + (size_t)h * qk;
-		const float *kh = d->k_b + (size_t)h * R * qk;
-		for (int r = 0; r < R; r++)
-			q_abs[(size_t)h * R + r] = dot_f32(kh + (size_t)r * qk, qh, qk);
-	}
-
-	mla_job job	 = {q_abs,			d->latent_cache,		d->v_b, ho, scr, n_pos, R, vh,
-					scratch_stride, 1.0f / sqrtf((float)qk)};
-	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
-	if (pool && tpool_current_tid() < 0 && tpool_n_threads(pool) <= d->n_threads + 1)
-		tpool_parallel_for(pool, H, 1, cpu_mla_heads_chunk, &job);
-	else
-		cpu_mla_heads_chunk(0, H, -1, &job);
-
-	return cpu_matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
-}
-
-status_code cpu_ffn_activate_batch(backend *self, const buffer *gate, const buffer *up, buffer *out,
-								   int n, int activation, int m) {
-	cpu_priv			 *p	  = self->priv;
-	cpu_ffn_act_batch_job job = {
-		.g = cpu_f32(gate), .u = cpu_f32(up), .o = cpu_f32(out), .n = n, .activation = activation};
-	cpu_run_batch(p->pool, m, cpu_ffn_act_batch_chunk, &job);
-	return OK;
-}
-
-void cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx) {
-	UNUSED(tid);
-	cpu_mla_krot_job *j = ctx;
-	for (int t = begin; t < end; t++)
-		cpu_mla_krot_one(j, t);
-}
-
-static void cpu_mla_precompute_k_pe_rot(cpu_priv *p, const float *layer_c, float *k_pe_rot_all,
-										const float *rope_cos_base, const float *rope_sin_base,
-										int total_dim, int kv_lora, int qk_rope, int half_rope,
-										int n_pos, int layer) {
-	cpu_mla_krot_job job = {.layer_c	   = layer_c,
-							.k_pe_rot_all  = k_pe_rot_all,
-							.rope_cos_base = rope_cos_base,
-							.rope_sin_base = rope_sin_base,
-							.total_dim	   = total_dim,
-							.kv_lora	   = kv_lora,
-							.qk_rope	   = qk_rope,
-							.half_rope	   = half_rope};
-
-	int cached_n_pos = p->mla_krot.n_pos_cached;
-	int can_incr =
-		(cached_n_pos == n_pos - 1) && (p->mla_krot.layer_cached == layer) &&
-		(p->mla_krot.layer_c_cached == layer_c) && (p->mla_krot.total_dim_cached == total_dim) &&
-		(p->mla_krot.kv_lora_cached == kv_lora) && (p->mla_krot.qk_rope_cached == qk_rope) &&
-		(p->mla_krot.half_rope_cached == half_rope);
-	if (can_incr && n_pos >= 1) {
-		cpu_mla_krot_one(&job, n_pos - 1);
-		p->mla_krot.n_pos_cached = n_pos;
-		return;
-	}
-
-	if (p->pool && n_pos >= MLA_KROT_PARALLEL_MIN_POS) {
-		tpool_parallel_for(p->pool, n_pos, 1, cpu_mla_krot_chunk, &job);
-	} else {
-		cpu_mla_krot_chunk(0, n_pos, 0, &job);
-	}
-	p->mla_krot.layer_c_cached	 = layer_c;
-	p->mla_krot.layer_cached	 = layer;
-	p->mla_krot.total_dim_cached = total_dim;
-	p->mla_krot.kv_lora_cached	 = kv_lora;
-	p->mla_krot.qk_rope_cached	 = qk_rope;
-	p->mla_krot.half_rope_cached = half_rope;
-	p->mla_krot.n_pos_cached	 = n_pos;
-}
-
-status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_cache,
-							  const buffer *k_b_w, const buffer *v_b_w, buffer *out, int layer,
-							  int pos, int n_heads, int qk_head, int qk_rope, int qk_nope,
-							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
-							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
-							  float scale) {
-	UNUSED(k_b_type);
-	UNUSED(v_b_type);
-	cpu_priv	*p			  = self->priv;
-	int			 total_dim	  = kv_lora + qk_rope;
-	const float *qf			  = cpu_cf32(q);
-	float		*outf		  = cpu_f32(out);
-	const float *cache		  = cpu_cf32(kv_cache);
-	const float *k_b		  = cpu_cf32(k_b_w);
-	const float *v_b		  = cpu_cf32(v_b_w);
-	size_t		 layer_stride = (size_t)total_dim * (size_t)n_ctx;
-	const float *layer_c	  = cache + ((size_t)layer * layer_stride);
-
-	int n_pos	  = pos + 1;
-	int half_rope = qk_rope / 2;
-
-	size_t krot_need = (size_t)n_pos * qk_rope * sizeof(float);
-	grow_buf_ensure(&p->mla_krot.buf, krot_need, 1);
-	float *k_pe_rot_all = p->mla_krot.buf.p;
-	cpu_mla_precompute_k_pe_rot(p, layer_c, k_pe_rot_all, rope_cos_base, rope_sin_base, total_dim,
-								kv_lora, qk_rope, half_rope, n_pos, layer);
-
-	for (int i = 0; i < n_heads * v_head; i++)
-		outf[i] = 0.0f;
-
-	cpu_mla_job job = {.qf			  = qf,
-					   .outf		  = outf,
-					   .layer_c		  = layer_c,
-					   .k_b			  = k_b,
-					   .v_b			  = v_b,
-					   .k_pe_rot_all  = k_pe_rot_all,
-					   .rope_cos_base = rope_cos_base,
-					   .rope_sin_base = rope_sin_base,
-					   .qk_head		  = qk_head,
-					   .qk_rope		  = qk_rope,
-					   .qk_nope		  = qk_nope,
-					   .v_head		  = v_head,
-					   .kv_lora		  = kv_lora,
-					   .n_pos		  = n_pos,
-					   .half_rope	  = half_rope,
-					   .pos			  = pos,
-					   .scale		  = scale};
-
-	if (p->pool && n_heads > 1 &&
-		(size_t)n_heads * (size_t)n_pos * (size_t)(qk_head + v_head) >= ATTN_POOL_MIN_WORK) {
-		tpool_parallel_for(p->pool, n_heads, 1, cpu_attention_mla_head, &job);
-	} else {
-		cpu_attention_mla_head(0, n_heads, 0, &job);
-	}
-
-	return OK;
-}
+#include "backend/cpu/mla_attention.h"
+#include "backend/cpu/recurrent_kernels.h"
 
 status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 	const int hc = d->n_hc, dim = d->dim, flat = hc * dim;
@@ -1669,20 +1446,15 @@ static inline float attn_dec_score_c(const float *restrict qh, const uint16_t *r
 	return tlo + thi;
 }
 
+#include "backend/cpu/attention_decode.h"
+
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,
 							  float scale) {
 	int pairs		 = head_dim / 2;
-	int split_groups = pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
-	int chunk		 = (256 + n_heads - 1) / n_heads;
-	if (chunk > 64)
-		chunk = 64;
-	int n_splits = (n_pos + 16 - 1) / 16;
-	if (n_splits > chunk)
-		n_splits = chunk;
-	if (n_splits < 1)
-		n_splits = 1;
-	int chunk_r = (n_pos + n_splits - 1) / n_splits;
+	int split_groups = attn_dec_split_groups(pairs);
+	int n_splits	 = attn_dec_n_splits(n_pos, n_heads);
+	int chunk_r		 = (n_pos + n_splits - 1) / n_splits;
 
 	static _Thread_local float *dec_scratch		= NULL;
 	static _Thread_local size_t dec_scratch_cap = 0;
@@ -1721,18 +1493,7 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 				const uint16_t *kt = k_slice + ((size_t)(t0 + t) * kv_stride);
 				scor[t]			   = attn_dec_score_c(qh, kt, head_dim) * scale;
 			}
-			float mp[ATTN_DEC_WG / 4];
-			for (int b = 0; b < ATTN_DEC_WG / 4; b++) {
-				float x0 = scor[b * 4 + 0];
-				float x1 = scor[b * 4 + 1];
-				float x2 = scor[b * 4 + 2];
-				float x3 = scor[b * 4 + 3];
-				mp[b]	 = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
-			}
-			float m_tile = mp[0];
-			for (int b = 1; b < ATTN_DEC_WG / 4; b++)
-				m_tile = fmaxf(m_tile, mp[b]);
-			float m_new = fmaxf(m_run, m_tile);
+			float m_new = fmaxf(m_run, attn_dec_tile_max(scor));
 			for (int t = 0; t < ATTN_DEC_WG; t++)
 				etl[t] = t < len ? num_expf(scor[t] - m_new) : 0.0f;
 			float alpha = (m_new == m_run) ? 1.0f : num_expf(m_run - m_new);
@@ -1770,57 +1531,10 @@ void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, 
 			}
 		}
 
-		for (int p = 0; p < pairs; p++) {
-			float o0 = o_g[p * 2];
-			float o1 = o_g[p * 2 + 1];
-			for (int g = 1; g < split_groups; g++) {
-				o0 += o_g[((size_t)g * pairs + p) * 2];
-				o1 += o_g[((size_t)g * pairs + p) * 2 + 1];
-			}
-			o_s[((size_t)split * pairs + p) * 2]	 = o0;
-			o_s[((size_t)split * pairs + p) * 2 + 1] = o1;
-		}
-		m_s[split]	 = m_run;
-		float lsplit = l_g[0];
-		for (int g = 1; g < split_groups; g++)
-			lsplit += l_g[(size_t)g * pairs];
-		l_s[split] = lsplit;
+		attn_dec_collapse_groups(o_g, l_g, pairs, split_groups, o_s + (size_t)split * pairs * 2,
+								 l_s + split);
+		m_s[split] = m_run;
 	}
 
-	if (n_splits == 1) {
-		float inv = l_s[0] > 0.0f ? 1.0f / l_s[0] : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			out_h[2 * p]	 = o_s[p * 2] * inv;
-			out_h[2 * p + 1] = o_s[p * 2 + 1] * inv;
-		}
-	} else {
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? m_s[i] : -INFINITY;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] = fmaxf(red[i], red[i + r]);
-		float m_max = red[0];
-		float w[64];
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			w[i] = (i < n_splits && m_s[i] != -INFINITY && m_max != -INFINITY)
-					   ? num_expf(m_s[i] - m_max)
-					   : 0.0f;
-		for (int i = 0; i < ATTN_DEC_WG; i++)
-			red[i] = i < n_splits ? w[i] * l_s[i] : 0.0f;
-		for (int r = ATTN_DEC_WG / 2; r > 0; r >>= 1)
-			for (int i = 0; i < r; i++)
-				red[i] += red[i + r];
-		float l		= red[0];
-		float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
-		for (int p = 0; p < pairs; p++) {
-			float o0 = 0.0f;
-			float o1 = 0.0f;
-			for (int s = 0; s < n_splits; s++) {
-				o0 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2], o0);
-				o1 = fmaf(w[s], o_s[((size_t)s * pairs + p) * 2 + 1], o1);
-			}
-			out_h[2 * p]	 = o0 * inv_l;
-			out_h[2 * p + 1] = o1 * inv_l;
-		}
-	}
+	attn_dec_merge_splits(o_s, l_s, m_s, red, n_splits, pairs, out_h);
 }
