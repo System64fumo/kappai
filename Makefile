@@ -144,12 +144,13 @@ ENGINE_LDFLAGS  := -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)' $(LDFLAGS)
 BACKEND_LDFLAGS := $(SHLIB_LDFLAGS) -L$(OUT_DIR) -lkappai -Wl,-rpath,'$(RPATH_ORIGIN)/..' $(LDFLAGS) $(LTO_FLAGS)
 
 backend_objs = $(addprefix $(BACKEND_OBJ_DIR)/backend/,$(1))
-cpu_objs     = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(1)/core.o cpu/$(1)/quants.o)
+cpu_objs     = $(call backend_objs,cpu/common.o cpu/$(1)/core.o cpu/$(1)/quants.o)
 
 A64_QUANT_VARIANTS := base dotprod i8mm sve
 A64_QUANT_OBJS     := $(foreach v,$(A64_QUANT_VARIANTS),$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(v).o)
-a64_cpu_objs       = $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/aarch64/core.o \
-                                            cpu/aarch64/quants_dispatch.o) $(A64_QUANT_OBJS)
+a64_cpu_objs       = $(call backend_objs,cpu/common.o cpu/aarch64/core.o cpu/aarch64/kernels.o \
+                                            cpu/aarch64/attention.o cpu/aarch64/quants_dispatch.o) \
+                                            $(A64_QUANT_OBJS)
 
 BACKEND_LIBS :=
 BACKEND_OBJS :=
@@ -172,17 +173,13 @@ SCALAR_LIB := $(BACKEND_DIR)/libkappai_cpu_scalar$(SHLIB_SUFFIX)
 
 SCALAR_FLAGS := -ffp-contract=off -fno-fast-math -fno-tree-vectorize
 SCALAR_COMMON_OBJ := $(BACKEND_OBJ_DIR)/backend/cpu/common_scalar.o
-SCALAR_NN_OBJ     := $(BACKEND_OBJ_DIR)/backend/cpu/nn_ops_scalar.o
 $(SCALAR_COMMON_OBJ): $(SRC_DIR)/backend/cpu/common.c $(CONFIG_FILE)
 	@mkdir -p $(@D)
 	@echo "  CC(b)   $< (scalar)"
 	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
-$(SCALAR_NN_OBJ): $(SRC_DIR)/backend/cpu/nn_ops.c $(CONFIG_FILE)
-	@mkdir -p $(@D)
-	@echo "  CC(b)   $< (scalar)"
-	@$(CC) $(BACKEND_CFLAGS) -DCPU_SCALAR_GENERIC -fPIC -I$(SRC_DIR) -c $< -o $@
-SCALAR_OBJS := $(SCALAR_COMMON_OBJ) $(SCALAR_NN_OBJ) \
-               $(call backend_objs,cpu/scalar/core.o cpu/scalar/quants.o)
+SCALAR_OBJS := $(SCALAR_COMMON_OBJ) \
+               $(call backend_objs,cpu/scalar/core.o cpu/scalar/kernels.o \
+                                   cpu/scalar/quants.o cpu/scalar/attention.o)
 $(SCALAR_OBJS): BACKEND_CFLAGS += $(SCALAR_FLAGS)
 
 $(eval $(call add_backend,cpu_scalar,$(SCALAR_OBJS),))
@@ -200,7 +197,8 @@ else
     X86_QUANT_FLAGS_avx512 := $(X86_QUANT_FLAGS_avx2) -mavx512f -mavx512bw -mavx512dq -mavx512vl \
                               -mavx512vnni
     X86_BASE_FLAGS := $(X86_QUANT_FLAGS_avx2)
-    X86_CPU_OBJS := $(call backend_objs,cpu/common.o cpu/nn_ops.o cpu/$(CPU_ARCH)/core.o \
+    X86_CPU_OBJS := $(call backend_objs,cpu/common.o cpu/$(CPU_ARCH)/core.o \
+                                   cpu/$(CPU_ARCH)/kernels.o cpu/$(CPU_ARCH)/attention.o \
                                    cpu/$(CPU_ARCH)/quants_dispatch.o) \
                     $(foreach v,$(X86_QUANT_VARIANTS),\
                       $(BACKEND_OBJ_DIR)/backend/cpu/$(CPU_ARCH)/quants_$(v).o)
@@ -539,27 +537,35 @@ A64_QUANT_FLAGS_sve     := -march=armv8.2-a+sve+dotprod
 
 define a64_quant_rule
 $(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_$(1).o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \
-		$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h $(CONFIG_FILE)
+		$(SRC_DIR)/backend/cpu/aarch64/quants.h $(CONFIG_FILE)
 	@mkdir -p $$(@D)
 	@echo "  CC(b)   $$< ($(1))"
 	@$$(CC) $$(BACKEND_CFLAGS) $$(A64_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
-		-include $$(SRC_DIR)/backend/cpu/aarch64/quants_variant.h \
 		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
 
 endef
+$(BACKEND_OBJ_DIR)/backend/cpu/aarch64/quants_dispatch.o: $(SRC_DIR)/backend/cpu/aarch64/quants.c \
+		$(SRC_DIR)/backend/cpu/aarch64/quants.h $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (dispatch)"
+	@$(CC) $(BACKEND_CFLAGS) -MMD -MP -MF $@.d -fPIC -I$(SRC_DIR) -c $< -o $@
 
 $(foreach v,$(A64_QUANT_VARIANTS),$(eval $(call a64_quant_rule,$(v))))
 
 define x86_quant_rule
 $(BACKEND_OBJ_DIR)/backend/cpu/x86_64/quants_$(1).o: $(SRC_DIR)/backend/cpu/x86_64/quants.c \
-		$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h $(CONFIG_FILE)
+		$(SRC_DIR)/backend/cpu/x86_64/quants.h $(CONFIG_FILE)
 	@mkdir -p $$(@D)
 	@echo "  CC(b)   $$< ($(1))"
 	@$$(CC) $$(BACKEND_CFLAGS) $$(X86_QUANT_FLAGS_$(1)) -DCPU_QUANTS_VARIANT=$(1) \
-		-include $$(SRC_DIR)/backend/cpu/x86_64/quants_variant.h \
 		-MMD -MP -MF $$@.d -fPIC -I$$(SRC_DIR) -c $$< -o $$@
 
 endef
+$(BACKEND_OBJ_DIR)/backend/cpu/x86_64/quants_dispatch.o: $(SRC_DIR)/backend/cpu/x86_64/quants.c \
+		$(SRC_DIR)/backend/cpu/x86_64/quants.h $(CONFIG_FILE)
+	@mkdir -p $(@D)
+	@echo "  CC(b)   $< (dispatch)"
+	@$(CC) $(BACKEND_CFLAGS) -MMD -MP -MF $@.d -fPIC -I$(SRC_DIR) -c $< -o $@
 
 $(foreach v,$(X86_QUANT_VARIANTS),$(eval $(call x86_quant_rule,$(v))))
 

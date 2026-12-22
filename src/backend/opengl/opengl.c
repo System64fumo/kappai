@@ -1,6 +1,6 @@
 #include "backend/backend.h"
-#include "backend/cpu/quants.h"
-#include "backend/cpu/scalar/numeric.h"
+#include "backend/cpu/common.h"
+#include "backend/cpu/common.h"
 #include "common.h"
 #include "gl_context.h"
 #include "loader/repack.h"
