@@ -638,6 +638,8 @@ static int row_needs_logits(const row_desc *rows, int row) {
 	return !rows->needs_logits || rows->needs_logits[row];
 }
 
+static status_code x_rows_write(buffer *x, const float *src, int n_floats);
+
 static int rows_n_logit_rows(const row_desc *rows) {
 	if (rows->last_only)
 		return 1;
@@ -774,17 +776,6 @@ static status_code part_run(model *m, compute_scratch *s, const row_desc *rows,
 	return OK;
 }
 
-static status_code x_rows_write(buffer *x, const float *src, int n_floats) {
-	if (buffer_is_host_resident(x)) {
-		memcpy(buffer_f32(x), src, (size_t)n_floats * sizeof(float));
-		return OK;
-	}
-	backend *owner = x->owner;
-	if (!owner || !owner->buffer_write_f32)
-		return ERR_UNSUPPORTED;
-	return owner->buffer_write_f32(owner, x, src, n_floats);
-}
-
 static status_code compute_forward_rows(struct model *m, const row_desc *rows,
 										struct compute_scratch *s, const int32_t *tokens,
 										int flash_attn, float *logits_out, float *hidden_out) {
@@ -845,6 +836,40 @@ done:
 	return st;
 }
 
+static status_code x_rows_write(buffer *x, const float *src, int n_floats) {
+	if (buffer_is_host_resident(x)) {
+		memcpy(buffer_f32(x), src, (size_t)n_floats * sizeof(float));
+		return OK;
+	}
+	backend *owner = x->owner;
+	if (!owner || !owner->buffer_write_f32)
+		return ERR_UNSUPPORTED;
+	return owner->buffer_write_f32(owner, x, src, n_floats);
+}
+
+static int pipe_stage_count(const part_plan *p) {
+	return (p->n_nodes - 1) / 2;
+}
+
+static const part_node *pipe_stage(const part_plan *p, int stage) {
+	return &p->nodes[2 * stage];
+}
+
+static bool pipe_has_posted_reads(const backend *be) {
+	return backend_has_cap(be, BCAP_REMOTE) && be->buffer_read_f32_post &&
+		   be->buffer_read_f32_wait;
+}
+
+static bool pipe_stage_usable(const part_plan *p, int stage) {
+	const part_node *node = pipe_stage(p, stage);
+	if (node->kind != PART_COMPUTE)
+		return false;
+	for (int other = 0; other < stage; other++)
+		if (pipe_stage(p, other)->be == node->be)
+			return false;
+	return backend_has_cap(node->be, BCAP_IS_HOST) || node->be->buffer_read_f32;
+}
+
 int recipe_prefill_pipelinable(const model *m) {
 	const part_plan *p = m->recipe ? m->recipe->part : NULL;
 	if (!p || !model_mixed_backend_mode(m) || m->full_sequence || !recipe_is_decode_batchable(m))
@@ -852,16 +877,17 @@ int recipe_prefill_pipelinable(const model *m) {
 	const arch_info *ai = m->arch_info;
 	if (ai->is_moe || ai->hybrid_shortconv || ai->is_hybrid_recurrent || ai->is_kda || ai->is_mla)
 		return 0;
-	if (p->n_nodes != 5 || p->n_carry < 1 || p->n_carry > PART_CARRY_MAX)
+	int n_stages = pipe_stage_count(p);
+	if (n_stages < 2 || n_stages > PIPE_STAGES_MAX || p->n_nodes != 2 * n_stages + 1 ||
+		p->n_carry < 1 || p->n_carry > PART_CARRY_MAX || pipe_stage(p, 0)->be != m->backend)
 		return 0;
-	const part_node *c0 = &p->nodes[0], *t = &p->nodes[1], *c1 = &p->nodes[2];
-	if (c0->kind != PART_COMPUTE || t->kind != PART_TRANSFER || c1->kind != PART_COMPUTE ||
-		p->nodes[3].kind != PART_TRANSFER || p->nodes[4].kind != PART_GATHER)
-		return 0;
-	backend *remote = c0->be;
-	return remote == m->backend && t->src == remote && t->be == c1->be &&
-		   backend_has_cap(remote, BCAP_REMOTE) && remote->buffer_read_f32_post &&
-		   remote->buffer_read_f32_wait && backend_has_cap(c1->be, BCAP_IS_HOST);
+	bool remote = false;
+	for (int stage = 0; stage < n_stages; stage++) {
+		if (!pipe_stage_usable(p, stage))
+			return 0;
+		remote |= pipe_has_posted_reads(pipe_stage(p, stage)->be);
+	}
+	return remote;
 }
 
 typedef struct {
@@ -873,6 +899,7 @@ typedef struct {
 	int				 chunk;
 	int				 n_tokens;
 	int				 flash_attn;
+	float			*carry[PIPE_STAGES_MAX][PART_CARRY_MAX];
 } pipe_job;
 
 typedef struct {
@@ -892,77 +919,132 @@ static pipe_chunk pipe_chunk_of(const pipe_job *j, int k) {
 	return c;
 }
 
-static batch_scratch *pipe_bind(const pipe_job *j, int k, int n) {
-	batch_scratch *bs = batch_scratch_prepare(j->m, j->s, n);
-	bs->ple_cur		  = k & 1;
+static batch_scratch *pipe_bind(const pipe_job *j, int k) {
+	batch_scratch *bs  = batch_scratch_prepare(j->m, j->s, pipe_chunk_of(j, k).n);
+	bs->ple_cur		   = k % pipe_stage_count(j->m->recipe->part);
+	bs->ple_force_host = 1;
 	return bs;
 }
 
-static status_code pipe_head(const pipe_job *j, int k) {
+static status_code pipe_embed(const pipe_job *j, int k) {
 	pipe_chunk			c  = pipe_chunk_of(j, k);
 	model			   *m  = j->m;
 	const model_recipe *r  = m->recipe;
-	batch_scratch	   *bs = pipe_bind(j, k, c.n);
+	batch_scratch	   *bs = pipe_bind(j, k);
 	bs->tokens			   = c.tokens;
 	status_code st = embd_fill_rows(m->backend, &m->tok_embd.buf, m->tok_embd.type, c.tokens,
 									&bs->pair[r->embd_slot].b, c.n, m->dim,
 									m->arch_info->has_scale_embeddings ? m->dim_sqrt : 1.0f);
 	if (st != OK)
 		return st;
-	st = exec_outer_schedule(r->exec, &r->exec->pre, OP_EMBD_LOOKUP, OP_SCALE_EMBEDDINGS, m,
-							 j->cache, j->s, bs, c.rows.pos_start, c.n, j->flash_attn, NULL);
-	if (st != OK)
-		return st;
-	return part_run_layers(m, j->s, &c.rows, &r->part->nodes[0], c.tokens, j->flash_attn);
+	return exec_outer_schedule(r->exec, &r->exec->pre, OP_EMBD_LOOKUP, OP_SCALE_EMBEDDINGS, m,
+							   j->cache, j->s, bs, c.rows.pos_start, c.n, j->flash_attn, NULL);
 }
 
-static status_code pipe_post(const pipe_job *j, int k) {
-	pipe_chunk		 c = pipe_chunk_of(j, k);
-	const part_plan *p = j->m->recipe->part;
-	const part_node *t = &p->nodes[1];
-	pipe_bind(j, k, c.n);
-	batch_scratch *from = part_scratch(j->m, j->s, t->src);
+static status_code pipe_capture(const pipe_job *j, int stage, int k) {
+	pipe_chunk		 c	= pipe_chunk_of(j, k);
+	const part_plan *p	= j->m->recipe->part;
+	backend			*be = pipe_stage(p, stage)->be;
+	pipe_bind(j, k);
+	batch_scratch *from = part_scratch(j->m, j->s, be);
 	if (!from)
 		return ERR_UNSUPPORTED;
-	const buffer *a = batch_slot(from, p->carry[0].slot);
-	const buffer *b = p->n_carry > 1 ? batch_slot(from, p->carry[1].slot) : NULL;
-	return t->src->buffer_read_f32_post(t->src, a, c.n * p->carry[0].row_elems, b,
-										b ? c.n * p->carry[1].row_elems : 0);
+	const buffer *slots[PART_CARRY_MAX] = {NULL};
+	int			  floats[PART_CARRY_MAX] = {0};
+	for (int i = 0; i < p->n_carry; i++) {
+		slots[i]  = batch_slot(from, p->carry[i].slot);
+		floats[i] = c.n * p->carry[i].row_elems;
+	}
+	if (pipe_has_posted_reads(be))
+		return be->buffer_read_f32_post(be, slots[0], floats[0], slots[1], floats[1]);
+	if (!backend_has_cap(be, BCAP_IS_HOST))
+		ensure_sync(be);
+	for (int i = 0; i < p->n_carry; i++) {
+		if (buffer_is_host_resident(slots[i])) {
+			memcpy(j->carry[stage][i], buffer_f32(slots[i]), (size_t)floats[i] * sizeof(float));
+			continue;
+		}
+		status_code st = be->buffer_read_f32(be, slots[i], j->carry[stage][i], floats[i]);
+		if (st != OK)
+			return st;
+	}
+	return OK;
 }
 
-static status_code pipe_wait(const pipe_job *j, int k) {
+static status_code pipe_collect(const pipe_job *j, int stage) {
+	const part_plan *p	= j->m->recipe->part;
+	backend			*be = pipe_stage(p, stage)->be;
+	if (!pipe_has_posted_reads(be))
+		return OK;
+	return be->buffer_read_f32_wait(be, j->carry[stage][0],
+									p->n_carry > 1 ? j->carry[stage][1] : NULL);
+}
+
+static status_code pipe_deliver(const pipe_job *j, int stage, const backend *to_be, int k) {
 	pipe_chunk		 c = pipe_chunk_of(j, k);
 	const part_plan *p = j->m->recipe->part;
-	const part_node *t = &p->nodes[1];
-	pipe_bind(j, k, c.n);
-	batch_scratch *to = part_scratch(j->m, j->s, t->be);
-	float		  *da = NULL, *db = NULL;
-	if (to) {
-		da = buffer_f32(batch_slot(to, p->carry[0].slot));
-		db = p->n_carry > 1 ? buffer_f32(batch_slot(to, p->carry[1].slot)) : NULL;
-	}
-	status_code st = t->src->buffer_read_f32_wait(t->src, da, db);
+	status_code		 st = pipe_collect(j, stage);
 	if (st != OK)
 		return st;
+	pipe_bind(j, k);
+	batch_scratch *to = part_scratch(j->m, j->s, to_be);
 	if (!to)
 		return ERR_UNSUPPORTED;
+	for (int i = 0; i < p->n_carry; i++) {
+		st = x_rows_write(batch_slot(to, p->carry[i].slot), j->carry[stage][i],
+						  c.n * p->carry[i].row_elems);
+		if (st != OK)
+			return st;
+	}
 	to->tokens = c.tokens;
 	return OK;
 }
 
-static status_code pipe_tail(const pipe_job *j, int k, bool last, float *logits_out) {
-	pipe_chunk		 c	= pipe_chunk_of(j, k);
-	model			*m	= j->m;
-	const part_plan *p	= m->recipe->part;
-	status_code		 st = part_run_layers(m, j->s, &c.rows, &p->nodes[2], c.tokens, j->flash_attn);
-	if (st != OK || !last)
-		return st;
-	st = part_run_transfer(m, j->s, p, &p->nodes[3], c.n, c.tokens);
+static status_code pipe_compute(const pipe_job *j, int stage, int k) {
+	pipe_chunk		 c = pipe_chunk_of(j, k);
+	const part_plan *p = j->m->recipe->part;
+	status_code		 st = OK;
+	if (stage == 0)
+		st = pipe_embed(j, k);
+	else
+		pipe_bind(j, k);
 	if (st == OK)
-		st = part_run_gather(m, j->s, p, &p->nodes[4], &c.rows);
+		st = part_run_layers(j->m, j->s, &c.rows, pipe_stage(p, stage), c.tokens, j->flash_attn);
+	if (st == OK)
+		st = pipe_capture(j, stage, k);
+	return st;
+}
+
+static status_code pipe_logits(const pipe_job *j, int k, float *logits_out) {
+	pipe_chunk		 c = pipe_chunk_of(j, k);
+	model			*m = j->m;
+	const part_plan *p = m->recipe->part;
+	status_code		 st =
+		pipe_deliver(j, pipe_stage_count(p) - 1, m->backend, k);
+	if (st == OK)
+		st = part_run_gather(m, j->s, p, &p->nodes[p->n_nodes - 1], &c.rows);
 	if (st == OK)
 		st = batch_run_post_ops(m, j->cache, j->s, j->s->bs, rows_n_logit_rows(&c.rows),
 								j->flash_attn, logits_out);
+	return st;
+}
+
+static status_code pipe_tick(const pipe_job *j, int tick, int n_chunks) {
+	const part_plan *p		  = j->m->recipe->part;
+	int				 n_stages = pipe_stage_count(p);
+	status_code		 st		  = OK;
+	int				 previous = tick - n_stages;
+	if (previous >= 0 && previous < n_chunks)
+		st = pipe_collect(j, n_stages - 1);
+	for (int stage = n_stages - 1; st == OK && stage > 0; stage--)
+		if (tick >= stage && tick - stage < n_chunks)
+			st = pipe_deliver(j, stage - 1, pipe_stage(p, stage)->be, tick - stage);
+	for (int on_host = 0; on_host <= 1; on_host++)
+		for (int stage = 0; st == OK && stage < n_stages; stage++) {
+			bool is_host = backend_has_cap(pipe_stage(p, stage)->be, BCAP_IS_HOST);
+			if (is_host == on_host && tick >= stage && tick - stage < n_chunks)
+				st = pipe_compute(j, stage, tick - stage);
+		}
 	return st;
 }
 
@@ -977,30 +1059,40 @@ status_code compute_prefill_pipelined_recipe(struct model *m, struct kvcache *ca
 	status_code st = compute_scratch_ensure_mirror(s, m);
 	if (st != OK)
 		return st;
-	pipe_job j		  = {.m			 = m,
-						 .s			 = s,
-						 .cache		 = cache,
-						 .tokens	 = tokens,
-						 .pos_start	 = pos_start,
-						 .chunk		 = chunk,
-						 .n_tokens	 = n_tokens,
-						 .flash_attn = flash_attn};
-	int		 n_chunks = (n_tokens + chunk - 1) / chunk;
-	st				  = pipe_head(&j, 0);
-	for (int k = 0; st == OK && k < n_chunks; k++) {
-		st = pipe_post(&j, k);
-		if (st != OK)
-			break;
-		status_code ahead = k + 1 < n_chunks ? pipe_head(&j, k + 1) : OK;
-		status_code got	  = pipe_wait(&j, k);
-		st				  = ahead != OK ? ahead : got;
-		if (st == OK)
-			st = pipe_tail(&j, k, k + 1 == n_chunks, logits_out);
+	const part_plan *p = m->recipe->part;
+	pipe_job		 j = {.m		  = m,
+						  .s		  = s,
+						  .cache	  = cache,
+						  .tokens	  = tokens,
+						  .pos_start  = pos_start,
+						  .chunk	  = chunk,
+						  .n_tokens	  = n_tokens,
+						  .flash_attn = flash_attn};
+	int n_stages = pipe_stage_count(p);
+	int n_chunks = (n_tokens + chunk - 1) / chunk;
+	for (int stage = 0; stage < n_stages; stage++)
+		for (int i = 0; i < p->n_carry; i++)
+			j.carry[stage][i] =
+				xnew(float, (size_t)MIN(chunk, n_tokens) * (size_t)p->carry[i].row_elems);
+
+	for (int tick = 0; st == OK && tick < n_chunks + n_stages - 1; tick++) {
+		st	  = pipe_tick(&j, tick, n_chunks);
+		int k = tick - (n_stages - 1);
+		if (st != OK || k < 0)
+			continue;
+		if (k + 1 == n_chunks)
+			st = pipe_logits(&j, k, logits_out);
 		if (st == OK && done) {
 			pipe_chunk c = pipe_chunk_of(&j, k);
 			st			 = done(ud, c.off, c.n);
 		}
 	}
+
+	batch_scratch_prepare(m, s, 1)->ple_force_host = 0;
+
+	for (int stage = 0; stage < n_stages; stage++)
+		for (int i = 0; i < p->n_carry; i++)
+			xfree(j.carry[stage][i]);
 	if (st != OK && logits_out)
 		memset(logits_out, 0, (size_t)model_output_size(m) * sizeof(float));
 	return st;

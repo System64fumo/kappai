@@ -131,6 +131,7 @@ DIFFUSION_OBJS := $(call objs,$(wildcard $(SRC_DIR)/diffusion/cli/*.c))
 TTS_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tts/cli/*.c))
 RPC_SERVER_OBJS := $(call objs,$(wildcard $(SRC_DIR)/rpc/server/*.c))
 TUI_OBJS       := $(call objs,$(wildcard $(SRC_DIR)/tui/*.c)) $(SERVER_SHARED)
+BENCH_OBJS     := $(call objs,$(wildcard $(SRC_DIR)/bench/*.c))
 TEST_OBJS      := $(call objs,$(wildcard $(SRC_DIR)/test/*.c)) $(OBJ_DIR)/server/task.o \
                   $(OBJ_DIR)/server/toolcall.o
 
@@ -475,7 +476,7 @@ $(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 
 endif
 
-.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-monitor
+.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-bench kappai-monitor
 .PHONY: config help clean format tidy shader-check spill-check
 
 shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
@@ -507,6 +508,7 @@ $(eval $(call link_binary,kappai-server,$(SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-diffusion,$(DIFFUSION_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-tts,$(TTS_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
+$(eval $(call link_binary,kappai-bench,$(BENCH_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
 
 kappai-monitor: $(OUT_DIR)/kappai-monitor
@@ -570,7 +572,7 @@ $(BACKEND_OBJ_DIR)/backend/cpu/x86_64/quants_dispatch.o: $(SRC_DIR)/backend/cpu/
 $(foreach v,$(X86_QUANT_VARIANTS),$(eval $(call x86_quant_rule,$(v))))
 
 -include $(sort $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(SERVER_OBJS:.o=.d) $(DIFFUSION_OBJS:.o=.d) $(TTS_OBJS:.o=.d) $(RPC_SERVER_OBJS:.o=.d) \
-                $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d) $(BACKEND_OBJS:.o=.o.d)) $(OUT_DIR)/kappai-monitor.d
+                $(TUI_OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(BENCH_OBJS:.o=.d) $(BACKEND_OBJS:.o=.d) $(BACKEND_OBJS:.o=.o.d)) $(OUT_DIR)/kappai-monitor.d
 
 config:
 	@mkdir -p $(OUT_DIR)
@@ -584,6 +586,7 @@ help:
 	@echo "make config [BUILD=debug|release] [BACKENDS=$(subst $(space),$(comma),$(AVAILABLE_BACKENDS))]"
 	@echo "            [CPU_ARCH_OPT=0|1] [TSAN=0|1] [TASK_BACKEND=auto|ucontext|pthread]"
 	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-tts, kappai-rpc-server"
+	@echo "make kappai-bench     sharded compute benchmark"
 	@echo "make kappai-test      backend regression tests"
 	@echo "make kappai-monitor   monitor viewer"
 	@echo "make clean | format | tidy | spill-check"

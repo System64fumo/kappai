@@ -497,7 +497,8 @@ static status_code ple_build_run(exec_ctx *ctx, int mode) {
 		return st;
 
 	int dev_path_ok =
-		mode == PLE_BUILD_AUTO ? ple_build_dev_path_cached(m, a, 1) : mode == PLE_BUILD_DEVICE;
+		!ctx->bs->ple_force_host &&
+		(mode == PLE_BUILD_AUTO ? ple_build_dev_path_cached(m, a, 1) : mode == PLE_BUILD_DEVICE);
 	ctx->bs->ple_host_valid[ctx->bs->ple_cur] = 0;
 
 	if (dev_path_ok) {
@@ -670,7 +671,8 @@ status_code ple_proj_inject_batch(exec_ctx *ctx) {
 									: NULL;
 	int			 use_host_src = !slice_in_place && ple_host_src && backend_has_cap(a, BCAP_IS_HOST);
 
-	if (!slice_in_place && !use_host_src && ple_src_bs->ple_all.handle) {
+	if (!slice_in_place && !use_host_src && ple_src_bs->ple_all.handle &&
+		(!ple_host_src || ple_src_bs->ple_all.owner == a)) {
 		for (int row = 0; row < n_rows; row++) {
 			buffer ple_src = ple_src_bs->ple_all;
 			ple_src.offset +=

@@ -419,6 +419,8 @@ void kvcache_free(kvcache *c) {
 	XFREE(c->slot_devices);
 	c->n_slot_devices = 0;
 	XFREE(c->kv_transfer_buf);
+	for (int dev = 0; dev <= KV_MAX_MIRRORS; dev++)
+		buffer_release(&c->remote_stage[dev]);
 	c->kv_transfer_cap = 0;
 	XFREE(c->kv_native_buf);
 	c->kv_native_cap = 0;
@@ -737,6 +739,38 @@ static buffer kvcache_row_view(const buffer *in, int row, int row_stride) {
 	return view;
 }
 
+static status_code kvcache_put_remote(kvcache *c, const model *m, int dev, int layer,
+									  int pos_start, const buffer *k_in, const buffer *v_in,
+									  int row_stride, int n_rows, backend *k_owner,
+									  backend *v_owner) {
+	buffer *kb, *vb;
+	int		slot;
+	kvcache_device_view(c, dev, layer, &kb, &vb, &slot);
+	backend *remote = kb->owner ? kb->owner : kvcache_device_backend(c, dev);
+	int		 stride = row_stride ? row_stride
+								 : model_layer_kv_heads(m, layer) * model_layer_head_dim(m, layer);
+	int		 floats = n_rows * stride;
+
+	kv_staged_pair host = {0};
+	status_code	   st =
+		kvcache_stage_host(c, floats, k_owner, v_owner, k_in, v_in, &host);
+	if (st != OK)
+		return st;
+	buffer *stage = &c->remote_stage[dev];
+	st = buffer_ensure_scratch(remote, stage, (size_t)floats * 2 * sizeof(float));
+	if (st != OK)
+		return st;
+	st = remote->buffer_write_f32(remote, stage, c->kv_transfer_buf, floats * 2);
+	if (st != OK)
+		return st;
+	buffer v_stage = *stage;
+	v_stage.offset += (size_t)floats * sizeof(float);
+	return remote->kv_put_batch(remote, kb, vb, slot, pos_start, stage, &v_stage, stride,
+								kvcache_kv_heads_stride(c, m, layer, remote),
+								model_layer_head_dim(m, layer), c->n_ctx,
+								model_layer_kv_heads(m, layer), n_rows);
+}
+
 static status_code kvcache_put_device_range(kvcache *c, const model *m, int dev, int layer,
 											int pos_start, const buffer *k_in, const buffer *v_in,
 											int row_stride, int n_rows, kv_staged_pair *staged) {
@@ -744,6 +778,12 @@ static status_code kvcache_put_device_range(kvcache *c, const model *m, int dev,
 	int		slot;
 	kvcache_device_view(c, dev, layer, &kb, &vb, &slot);
 	backend *kv_backend = kb->owner ? kb->owner : (dev > 0 ? c->mirror[dev - 1].be : c->backend);
+	backend *k_owner	= k_in->owner ? k_in->owner : kv_backend;
+	backend *v_owner	= v_in->owner ? v_in->owner : kv_backend;
+	if (backend_has_cap(kv_backend, BCAP_REMOTE) && kv_backend->kv_put_batch &&
+		(k_owner != kv_backend || v_owner != kv_backend))
+		return kvcache_put_remote(c, m, dev, layer, pos_start, k_in, v_in, row_stride, n_rows,
+								  k_owner, v_owner);
 	bool	 batchable	= n_rows > 1 && kv_backend->kv_put_batch &&
 						  (k_in->owner ? k_in->owner : kv_backend) == kv_backend &&
 						  (v_in->owner ? v_in->owner : kv_backend) == kv_backend;

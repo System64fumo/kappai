@@ -24,6 +24,8 @@
 
 #define OP_BACKEND(be, field) op_backend_pick((be), ((be)->field != NULL))
 
+#define PIPE_STAGES_MAX 8
+
 typedef struct {
 	int		   n_calls;
 	int		   rows;
@@ -120,8 +122,9 @@ struct batch_scratch {
 
 	const int32_t *tokens;
 
-	float_buf ple_buf[2];
-	int		  ple_host_valid[2];
+	float_buf ple_buf[PIPE_STAGES_MAX];
+	int		  ple_host_valid[PIPE_STAGES_MAX];
+	int		  ple_force_host;
 	int		  ple_cur;
 	buffer	  ple_all;
 	float_buf ple_inp;

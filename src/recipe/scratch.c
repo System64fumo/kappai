@@ -155,8 +155,8 @@ void batch_scratch_free(batch_scratch *bs) {
 	xfree(bs->moe_zeros.p);
 	xfree(bs->moe_per_token_slots.p);
 	xfree(bs->moe_union_slots.p);
-	xfree(bs->ple_buf[0].p);
-	xfree(bs->ple_buf[1].p);
+	for (int i = 0; i < PIPE_STAGES_MAX; i++)
+		xfree(bs->ple_buf[i].p);
 	buffer_release(&bs->ple_all);
 	xfree(bs->ple_inp.p);
 	xfree(bs->ple_proj.p);

@@ -1410,16 +1410,6 @@ static inline float *cpu_grow_scores(cpu_priv *p, int tid, int need) {
 	return buf->p;
 }
 
-static inline size_t cpu_kv_uniform_rows(const cpu_priv *p, const kv_desc *desc) {
-	if (!p->kv_pos_cap || !desc->n_kv_layers)
-		return (size_t)desc->n_ctx;
-	size_t r = p->kv_pos_cap[0];
-	for (int i = 1; i < desc->n_kv_layers; i++)
-		if (p->kv_pos_cap[i] < r)
-			r = p->kv_pos_cap[i];
-	return r;
-}
-
 static inline void cpu_kv_layer_check(const cpu_priv *p, int layer) {
 	if (p->kv_n_layers > 0 && (layer < 0 || layer >= p->kv_n_layers)) {
 		ERROR("kv: layer %d is outside the %d allocated KV layers (shared-KV layers must be "

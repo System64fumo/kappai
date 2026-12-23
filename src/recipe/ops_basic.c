@@ -1353,9 +1353,9 @@ status_code matmul_multi_batch_body(exec_ctx *ctx) {
 
 static status_code batch_copy_k_to_v(model *m, batch_scratch *bs, int n_tokens, uint8_t k_slot,
 									 uint8_t v_slot, int kv_row_stride) {
-	backend *a	= m->backend;
 	buffer	*kb = &bs->pair[k_slot].b;
 	buffer	*vb = &bs->pair[v_slot].b;
+	backend *a	= kb->owner ? kb->owner : m->backend;
 
 	return copy_k_to_v_buffers(a, kb, vb, kv_row_stride, kv_row_stride, n_tokens, &bs->copy_tmp);
 }

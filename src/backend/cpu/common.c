@@ -1211,19 +1211,15 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	p->kv_n_layers = n;
 
 	size_t total_bytes = 0;
-	if (has_layer_dims) {
-		p->kv_layer_off = xnew0(size_t, (size_t)n + 1);
-		for (int i = 0; i < n; i++) {
-			p->kv_layer_off[i] = total_bytes;
-			total_bytes += cpu_kv_layer_bytes(desc->kv_quant, (size_t)desc->layer_n_kv_heads[i],
-											  p->kv_pos_cap[i], (size_t)desc->layer_head_dim[i]);
-		}
-		p->kv_layer_off[n] = total_bytes;
-	} else {
-		total_bytes = cpu_kv_layer_bytes(desc->kv_quant, (size_t)desc->n_kv_heads,
-										 cpu_kv_uniform_rows(p, desc), (size_t)desc->head_dim) *
-					  (size_t)n;
+	p->kv_layer_off	   = xnew0(size_t, (size_t)n + 1);
+	for (int i = 0; i < n; i++) {
+		int kvh				= has_layer_dims ? desc->layer_n_kv_heads[i] : desc->n_kv_heads;
+		int head_dim		= has_layer_dims ? desc->layer_head_dim[i] : desc->head_dim;
+		p->kv_layer_off[i] = total_bytes;
+		total_bytes += cpu_kv_layer_bytes(desc->kv_quant, (size_t)kvh, p->kv_pos_cap[i],
+										  (size_t)head_dim);
 	}
+	p->kv_layer_off[n] = total_bytes;
 
 	p->kv_k_bytes	= total_bytes;
 	k_out->handle	= xmalloc_huge(total_bytes);
@@ -2210,10 +2206,10 @@ typedef struct {
 static void cpu_rmsnorm_add_norm_chunk(int begin, int end, int tid, void *ctx) {
 	cpu_rmsnorm_add_norm_job *j = ctx;
 	for (int row = begin; row < end; row++) {
-		cpu_rmsnorm_add_batch_job add = {.x			= j->x + (size_t)row * j->n,
+		cpu_rmsnorm_add_batch_job add = {.x			= j->x,
 										 .w			= j->w_add,
-										 .residual	= j->residual + (size_t)row * j->n,
-										 .y			= j->y_add + (size_t)row * j->n,
+										 .residual	= j->residual,
+										 .y			= j->y_add,
 										 .n			= j->n,
 										 .eps		= j->eps,
 										 .out_scale = j->out_scale};

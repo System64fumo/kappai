@@ -66,6 +66,7 @@ typedef struct kvcache {
 	unsigned	 *slot_devices;
 	int			  n_slot_devices;
 	float		 *kv_transfer_buf;
+	buffer		  remote_stage[KV_MAX_MIRRORS + 1];
 	size_t		  kv_transfer_cap;
 	void		 *kv_native_buf;
 	size_t		  kv_native_cap;
