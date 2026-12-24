@@ -4,6 +4,7 @@
 #include "backend/cpu/topology.h"
 #include "log.h"
 #include "model.h"
+#include "rpc/rpc.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <limits.h>
@@ -585,14 +586,31 @@ status_code backend_device_name(const char *spec, char *out, size_t cap) {
 	return probe.device_name(device_index, out, cap);
 }
 
-void backend_device_label(const char *spec, char *out, size_t cap) {
+static bool rpc_device_address(int index, char *out, size_t cap) {
+	rpc_endpoint endpoints[RPC_MAX_ENDPOINTS];
+	if (index < 0 || index >= rpc_endpoints_load(endpoints, RPC_MAX_ENDPOINTS))
+		return false;
+	rpc_endpoint_format(&endpoints[index], out, cap);
+	return true;
+}
+
+static bool device_detail(const char *spec, char *out, size_t cap) {
 	char name[BACKEND_DEVICE_NAME_MAX];
 	int	 index = 0;
-	if (backend_parse_device(spec, name, sizeof(name), &index) == 0 && strcmp(name, "cpu") == 0 &&
-		index < cpu_topology_get()->n_clusters && cpu_topology_get()->n_clusters > 1) {
-		char desc[48];
-		cpu_cluster_describe(index, desc, sizeof(desc));
-		snprintf(out, cap, "%s (%s)", spec, desc);
+	if (backend_parse_device(spec, name, sizeof(name), &index) != 0)
+		return false;
+	if (strcmp(name, "rpc") == 0)
+		return rpc_device_address(index, out, cap);
+	if (strcmp(name, "cpu") != 0 || index >= cpu_topology_get()->n_clusters)
+		return false;
+	cpu_cluster_describe(index, out, cap);
+	return true;
+}
+
+void backend_device_label(const char *spec, char *out, size_t cap) {
+	char detail[RPC_HOST_MAX + 16];
+	if (device_detail(spec, detail, sizeof(detail))) {
+		snprintf(out, cap, "%s (%s)", spec, detail);
 		return;
 	}
 	char device_name[128];

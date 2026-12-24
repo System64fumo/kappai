@@ -94,7 +94,7 @@ static void test_layer_map(void) {
 	int probe_rc = model_probe_shape(synth_chat_model_path, &n_layers, &n_experts, &n_kv_layers);
 
 	if (!hcs_device_available("opengl0") || !hcs_device_available("vulkan0")) {
-		record_result(OPFAM_HCS, "map.host_listed_first_runs_last", V_SKIP,
+		record_result(OPFAM_HCS, "map.host_listed_first_runs_first", V_SKIP,
 					  "opengl0/vulkan0 unavailable");
 		record_result(OPFAM_HCS, "map.host_listed_last_runs_last", V_SKIP,
 					  "opengl0/vulkan0 unavailable");
@@ -118,11 +118,10 @@ static void test_layer_map(void) {
 		ok = cfg.n_layer_devices == 1 && strcmp(cfg.layer_devices[0], "cpu_scalar0") == 0 &&
 			 cfg.layer_counts[0] == n_layers && strcmp(cfg.device, "cpu_scalar0") == 0;
 	else
-		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "opengl0") == 0 &&
-			 strcmp(cfg.layer_devices[1], "cpu_scalar0") == 0 &&
-			 cfg.layer_counts[0] == n_layers - 1 && cfg.layer_counts[1] == 1 &&
-			 strcmp(cfg.device, "opengl0") == 0;
-	record_hcs("map.host_listed_first_runs_last", ok, "n=%d device=%s uma=%d", cfg.n_layer_devices,
+		ok = cfg.n_layer_devices == 2 && strcmp(cfg.layer_devices[0], "cpu_scalar0") == 0 &&
+			 strcmp(cfg.layer_devices[1], "opengl0") == 0 && cfg.layer_counts[0] == 1 &&
+			 cfg.layer_counts[1] == n_layers - 1 && strcmp(cfg.device, "cpu_scalar0") == 0;
+	record_hcs("map.host_listed_first_runs_first", ok, "n=%d device=%s uma=%d", cfg.n_layer_devices,
 			   cfg.device, uma_gl);
 
 	h	= two_devices("opengl0", HCS_COUNT_ALL, "cpu_scalar0", 1);

@@ -53,6 +53,7 @@ typedef struct {
 	int				  head_dim;
 	int				  max_ctx;
 	size_t			  dense_bytes;
+	size_t			  table_bytes;
 	size_t			  expert_bytes;
 	size_t			  mtp_bytes;
 	int				  pool_of[HCS_MAX_DEVICES];
@@ -60,6 +61,9 @@ typedef struct {
 	int				  pool_n[HCS_MAX_DEVICES];
 	int				  pool_devices[HCS_MAX_DEVICES][HCS_MAX_DEVICES];
 	int				  n_pools;
+	size_t			  pool_mem[HCS_MAX_DEVICES];
+	size_t			  device_mem[HCS_MAX_DEVICES];
+	char			  device_mem_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
 	char			  device_ident[HCS_MAX_DEVICES][64];
 	char			  device_ident_name[HCS_MAX_DEVICES][BACKEND_DEVICE_NAME_MAX];
 	bool			  ident_got[HCS_MAX_DEVICES];
@@ -211,6 +215,7 @@ typedef struct {
 	bool stream;
 	bool preload;
 	bool pools;
+	bool priority;
 } editor_hcs_caps;
 
 static editor_hcs_caps editor_hcs_main_caps(const editor_state *st) {
@@ -224,7 +229,8 @@ static editor_hcs_caps editor_hcs_main_caps(const editor_state *st) {
 							 .add_devices = llm,
 							 .stream	  = moe,
 							 .preload	  = moe,
-							 .pools		  = moe || diffusion};
+							 .pools		  = llm || diffusion,
+							 .priority	  = moe};
 }
 
 static bool editor_field_visible(const editor_state *st, const schema_tab *tab,
@@ -333,11 +339,43 @@ static int editor_hcs_ctx_rows(const editor_state *st) {
 
 static int editor_hcs_pool_rows(const editor_state *st) {
 	editor_hcs_caps caps = editor_hcs_main_caps(st);
-	return 3 + (caps.layers ? 1 : 0) + (caps.experts ? 1 : 0) + (caps.pins ? 1 : 0);
+	return 2 + (caps.priority ? 1 : 0) + (caps.layers ? 1 : 0) + (caps.experts ? 1 : 0) + (caps.pins ? 1 : 0);
 }
 
 static bool editor_hcs_can_add(const editor_state *st) {
 	return editor_hcs_main_caps(st).add_devices && st->sc.hcs.n_devices < HCS_MAX_DEVICES;
+}
+
+static size_t editor_rpc_mem_available(const char *spec) {
+	char name[BACKEND_DEVICE_NAME_MAX];
+	int	 index = 0;
+	if (backend_parse_device(spec, name, sizeof(name), &index) != 0 || strcmp(name, "rpc") != 0)
+		return 0;
+	log_level saved = log_get_level();
+	log_set_level((log_level)(LOG_ERROR + 1));
+	backend *be		   = NULL;
+	size_t	 available = 0;
+	if (backend_create(name, index, &be) == OK) {
+		available = backend_mem_available(be);
+		backend_destroy(be);
+	}
+	log_set_level(saved);
+	return available;
+}
+
+static void editor_pools_read_memory(editor_state *st) {
+	for (int p = 0; p < st->n_pools; p++) {
+		st->pool_mem[p] = 0;
+		if (st->pool_is_host[p])
+			continue;
+		int			i	 = st->pool_devices[p][0];
+		const char *name = st->sc.hcs.devices[i].name;
+		if (strcmp(st->device_mem_name[i], name) != 0) {
+			st->device_mem[i] = editor_rpc_mem_available(name);
+			snprintf(st->device_mem_name[i], sizeof(st->device_mem_name[i]), "%s", name);
+		}
+		st->pool_mem[p] = st->device_mem[i];
+	}
 }
 
 static void editor_pools_build(editor_state *st) {
@@ -432,10 +470,12 @@ static void editor_pools_build(editor_state *st) {
 				st->pool_devices[p][st->pool_n[p]++] = i;
 	}
 	st->n_pools = next;
+	if (caps.layers)
+		editor_pools_read_memory(st);
 }
 
 static bool editor_pools_visible(const editor_state *st) {
-	return st->sc.hcs.enabled && editor_hcs_main_caps(st).experts && st->n_pools >= 1;
+	return st->sc.hcs.enabled && editor_hcs_main_caps(st).layers && st->n_pools >= 1;
 }
 
 static int editor_hcs_tail_rows(const editor_state *st) {
@@ -529,7 +569,7 @@ static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
 		int k = 0;
 		if (r == k++)
 			return (hcs_ref){HCS_REF_POOL_TITLE, p};
-		if (r == k++)
+		if (caps.priority && r == k++)
 			return (hcs_ref){HCS_REF_POOL_PRIORITY, p};
 		if (caps.layers && r == k++)
 			return (hcs_ref){HCS_REF_POOL_LAYERS, p};
@@ -752,6 +792,7 @@ typedef struct {
 	int				  head_dim;
 	int				  max_ctx;
 	size_t			  dense_bytes;
+	size_t			  table_bytes;
 	size_t			  expert_bytes;
 	size_t			  mtp_bytes;
 	char			  path[SC_PATH_MAX];
@@ -860,6 +901,7 @@ static void editor_probe_metadata(editor_state *st, const char *model) {
 	st->probe_mtp		= false;
 	st->probe_ngram		= false;
 	st->dense_bytes		= 0;
+	st->table_bytes		= 0;
 	st->expert_bytes	= 0;
 	st->mtp_bytes		= 0;
 	st->n_kv_heads		= 0;
@@ -906,6 +948,8 @@ static void editor_probe_metadata(editor_state *st, const char *model) {
 				st->dense_bytes += t->byte_size;
 			if (strstr(t->name, ".nextn.") || strncmp(t->name, "mtp.", 4) == 0)
 				st->mtp_bytes += t->byte_size;
+			else if (strncmp(t->name, "blk.", 4) != 0)
+				st->table_bytes += t->byte_size;
 		}
 		gguf_free(&g);
 	}
@@ -937,6 +981,7 @@ static void editor_refresh_probe(editor_state *st) {
 		st->head_dim		= g_probe_cache.head_dim;
 		st->max_ctx			= g_probe_cache.max_ctx;
 		st->dense_bytes		= g_probe_cache.dense_bytes;
+		st->table_bytes		= g_probe_cache.table_bytes;
 		st->expert_bytes	= g_probe_cache.expert_bytes;
 		st->mtp_bytes		= g_probe_cache.mtp_bytes;
 	} else {
@@ -956,6 +1001,7 @@ static void editor_refresh_probe(editor_state *st) {
 												 .head_dim	   = st->head_dim,
 												 .max_ctx	   = st->max_ctx,
 												 .dense_bytes  = st->dense_bytes,
+												 .table_bytes  = st->table_bytes,
 												 .expert_bytes = st->expert_bytes,
 												 .mtp_bytes	   = st->mtp_bytes,
 												 .size		   = sb.st_size,
@@ -1205,6 +1251,20 @@ static void editor_draw_bar(int y, int x, int width, float frac, float fit, chty
 	mvaddch(y, x + 1 + width, ']' | ui_attr(UI_DIM));
 }
 
+static void editor_draw_span(int y, int x, int width, int begin, int count, int total,
+							 chtype fill_attr) {
+	if (width < 3 || total <= 0)
+		return;
+	int from = MIN(begin, total) * width / total;
+	int to	 = MIN(begin + count, total) * width / total;
+	mvaddch(y, x, '[' | ui_attr(UI_DIM));
+	for (int i = 0; i < width; i++) {
+		bool held = i >= from && i < to;
+		mvaddch(y, x + 1 + i, held ? (chtype)'=' | fill_attr : (chtype)'.' | ui_attr(UI_DIM));
+	}
+	mvaddch(y, x + 1 + width, ']' | ui_attr(UI_DIM));
+}
+
 static void editor_draw_hcs_metric(int y, int px, int pw, const char *label, const char *value,
 								   const char *part1, chtype attr1, const char *part2,
 								   chtype attr2) {
@@ -1291,6 +1351,20 @@ static void editor_draw_tts_panel(const editor_state *st, int px, int pw, int la
 	editor_draw_component_panel(st, px, pw, last, "TTS", comps, n);
 }
 
+static void editor_draw_hcs_total(const editor_state *st, int y, int px, int pw,
+								  const char *label, hcs_field field, int total) {
+	int	 held[HCS_MAX_DEVICES];
+	int	 assigned = hcs_resolve_counts(&st->sc.hcs, field, total, held);
+	bool stream	  = field == HCS_FIELD_EXPERTS && st->sc.moe_stream;
+	char value[48];
+	if (assigned == total)
+		snprintf(value, sizeof(value), "%d/%d assigned", assigned, total);
+	else
+		editor_hcs_summary(total, assigned, stream, value, sizeof(value));
+	editor_draw_hcs_metric(y, px, pw, label, value, value,
+						   editor_hcs_summary_attr(assigned, total, stream), NULL, 0);
+}
+
 static void editor_draw_hcs_panel(const editor_state *st) {
 	int px	 = COLS - EDITOR_HCS_PANEL_W;
 	int pw	 = EDITOR_HCS_PANEL_W - 2;
@@ -1354,7 +1428,21 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		st->sc.mtp_model[0] ? editor_mtp_external_bytes(st->sc.mtp_model) : st->mtp_bytes;
 	bool mtp_error = st->sc.mtp && (mtp_dev < 0 || mtp_size == 0);
 
+	int begin[HCS_MAX_DEVICES] = {0};
+	int lead_pool			   = -1;
+	for (int device = 0, next = 0; device < st->sc.hcs.n_devices; device++) {
+		begin[device] = next;
+		next += held[device];
+		if (lead_pool < 0 && held[device] > 0)
+			lead_pool = st->pool_of[device];
+	}
+	size_t layer_bytes = st->dense_bytes - st->table_bytes;
+
 	int y = 2;
+	editor_draw_hcs_total(st, y++, px, pw, "Total layers", HCS_FIELD_LAYERS, st->n_layers);
+	if (st->n_experts > 0)
+		editor_draw_hcs_total(st, y++, px, pw, "Total experts", HCS_FIELD_EXPERTS, st->n_experts);
+	y++;
 	for (int p = 0; p < st->n_pools && y <= last; p++) {
 		int rep = st->pool_devices[p][0];
 		if (rep < 0 || rep >= st->sc.hcs.n_devices)
@@ -1362,13 +1450,16 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		int	   layers  = MIN(held[rep], st->n_layers);
 		int	   experts = st->n_experts > 0 ? MIN(expert_held[rep], st->n_experts) : 0;
 		size_t dense =
-			st->n_layers > 0 ? st->dense_bytes * (size_t)layers / (size_t)st->n_layers : 0;
+			st->n_layers > 0 ? layer_bytes * (size_t)layers / (size_t)st->n_layers : 0;
+		size_t tables  = p == lead_pool ? st->table_bytes : 0;
+		size_t weights = tables + dense;
 		size_t expert_cache =
 			st->n_experts > 0 ? st->expert_bytes * (size_t)experts / (size_t)st->n_experts : 0;
 		size_t kv_pool	  = st->n_layers > 0 ? kv_total * (size_t)layers / (size_t)st->n_layers : 0;
-		size_t assigned	  = dense + expert_cache + kv_pool;
-		bool   base_known = st->pool_is_host[p];
-		size_t base		  = base_known ? backend_mem_available(backend_host()) : 0;
+		size_t assigned	  = weights + expert_cache + kv_pool;
+		bool   base_known = st->pool_is_host[p] || st->pool_mem[p] > 0;
+		size_t base =
+			st->pool_is_host[p] ? backend_mem_available(backend_host()) : st->pool_mem[p];
 		bool   over		  = base_known && assigned > base;
 		size_t avail	  = over ? 0 : (base_known ? base - assigned : 0);
 
@@ -1390,21 +1481,25 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 		}
 		y++;
 
-		snprintf(frac, sizeof(frac), "%d/%d", layers, st->n_layers);
-		snprintf(line, sizeof(line), "%s | %s", frac, format_size(dense, sz, sizeof(sz)));
-		bool layers_bad = layers < st->n_layers || (base_known && dense > base);
-		editor_draw_hcs_metric(y++, px, pw, "Layers", line, frac, layers_bad ? ui_attr(UI_ERR) : 0,
-							   base_known && dense > base ? sz : NULL, ui_attr(UI_ERR));
-		float layers_fit = 1.0f;
-		if (base_known && dense > base && dense > 0)
-			layers_fit = (float)base / (float)dense;
-		editor_draw_bar(y++, px, pw - 2,
-						st->n_layers > 0 ? (float)layers / (float)st->n_layers : 0.0f, layers_fit,
-						0);
+		bool weights_over = base_known && weights > base;
+		if (tables) {
+			snprintf(line, sizeof(line), "%s", format_size(tables, sz, sizeof(sz)));
+			editor_draw_hcs_metric(y++, px, pw, "Embeddings", line, weights_over ? line : NULL,
+								   ui_attr(UI_ERR), NULL, 0);
+		}
+		if (layers > 0)
+			snprintf(line, sizeof(line), "%d-%d (%d) | %s", begin[rep], begin[rep] + layers - 1,
+					 layers, format_size(dense, sz, sizeof(sz)));
+		else
+			snprintf(line, sizeof(line), "none");
+		editor_draw_hcs_metric(y++, px, pw, "Layers", line, weights_over && layers ? sz : NULL,
+							   ui_attr(UI_ERR), NULL, 0);
+		editor_draw_span(y++, px, pw - 2, begin[rep], layers, st->n_layers,
+						 weights_over ? ui_attr(UI_ERR) : ui_attr(UI_DIM));
 		y++;
 
 		if (st->n_experts > 0) {
-			size_t avail_exp = base_known ? (dense < base ? base - dense : 0) : 0;
+			size_t avail_exp = base_known ? (weights < base ? base - weights : 0) : 0;
 			bool   over_exp	 = base_known && expert_cache > avail_exp;
 			float  exp_fit	 = 1.0f;
 			if (over_exp && expert_cache > 0)
@@ -1412,18 +1507,14 @@ static void editor_draw_hcs_panel(const editor_state *st) {
 			snprintf(frac, sizeof(frac), "%d/%d", experts, st->n_experts);
 			snprintf(line, sizeof(line), "%s | %s", frac,
 					 format_size(expert_cache, sz, sizeof(sz)));
-			chtype exp_attr = over_exp ? ui_attr(UI_ERR)
-							  : experts < st->n_experts
-								  ? (st->sc.moe_stream ? ui_attr(UI_WARN) : ui_attr(UI_ERR))
-								  : 0;
-			editor_draw_hcs_metric(y++, px, pw, "Experts", line, frac, exp_attr,
-								   over_exp ? sz : NULL, ui_attr(UI_ERR));
+			editor_draw_hcs_metric(y++, px, pw, "Experts", line, NULL, 0, over_exp ? sz : NULL,
+								   ui_attr(UI_ERR));
 			editor_draw_bar(y++, px, pw - 2, (float)experts / (float)st->n_experts, exp_fit, 0);
 			y++;
 		}
 
 		size_t avail_kv =
-			base_known ? (dense + expert_cache < base ? base - dense - expert_cache : 0) : 0;
+			base_known ? (weights + expert_cache < base ? base - weights - expert_cache : 0) : 0;
 		bool  over_kv = base_known && kv_pool > avail_kv;
 		float kv_fit  = 1.0f;
 		if (over_kv && kv_pool > 0)
@@ -1664,6 +1755,16 @@ static int editor_count_of(const hcs_device *d, size_t field_offset) {
 	return *(const int *)((const char *)d + field_offset);
 }
 
+static int editor_layers_left(const count_validate_ud *u) {
+	int left = u->total;
+	for (int i = 0; i < u->h->n_devices; i++) {
+		int count = editor_count_of(&u->h->devices[i], u->field_offset);
+		if (i != u->self && count > 0)
+			left -= count;
+	}
+	return MAX(left, 0);
+}
+
 static int editor_validate_count(const char *value, char *err, size_t errlen, void *ud) {
 	const count_validate_ud *u = ud;
 	int						 parsed;
@@ -1675,6 +1776,12 @@ static int editor_validate_count(const char *value, char *err, size_t errlen, vo
 		return -1;
 	}
 	if (parsed != HCS_COUNT_ALL) {
+		int left = editor_layers_left(u);
+		if (u->field_offset == offsetof(hcs_device, layers) && u->total > 0 && parsed > left) {
+			snprintf(err, errlen, "only %d of %d layers left; lower another pool first", left,
+					 u->total);
+			return -1;
+		}
 		if (u->total > 0 && parsed > u->total) {
 			snprintf(err, errlen, "%d is over the %d total %s; a device holds at most %d", parsed,
 					 u->total, u->unit, u->total);
@@ -1701,7 +1808,12 @@ static void editor_edit_count(editor_state *st, const char *title, int device, s
 	snprintf(initial, sizeof(initial), "%s", hcs_format_count(*value, count, sizeof(count)));
 
 	count_validate_ud ud = {allow_unset, &st->sc.hcs, device, field_offset, total, unit};
-	int r		  = ui_input(title, initial, buf, sizeof(buf), editor_validate_count, &ud, NULL);
+	char prompt[64];
+	if (field_offset == offsetof(hcs_device, layers) && total > 0)
+		snprintf(prompt, sizeof(prompt), "%s (max %d)", title, editor_layers_left(&ud));
+	else
+		snprintf(prompt, sizeof(prompt), "%s", title);
+	int r		  = ui_input(prompt, initial, buf, sizeof(buf), editor_validate_count, &ud, NULL);
 	st->status[0] = '\0';
 	if (r <= 0)
 		return;

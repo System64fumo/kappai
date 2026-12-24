@@ -864,23 +864,11 @@ int hcs_validate(const hcs_config *config, const char *model_path, bool moe_stre
 	return err[0] ? -1 : 0;
 }
 
-int hcs_layout_order(const hcs_config *h, int *order) {
-	int n = 0;
-	for (int pass = 0; pass < 2; pass++)
-		for (int d = 0; d < h->n_devices; d++)
-			if (backend_device_is_host(h->devices[d].name) == (pass == 1))
-				order[n++] = d;
-	return n;
-}
-
 static void materialize_layer_map(const hcs_config *h, const hcs_config *names, int n_layers,
 								  config *cfg) {
 	int held[HCS_MAX_DEVICES];
-	int order[HCS_MAX_DEVICES];
 	hcs_resolve_counts(h, HCS_FIELD_LAYERS, n_layers, held);
-	int n = hcs_layout_order(h, order);
-	for (int i = 0; i < n && cfg->n_layer_devices < CONFIG_MAX_LAYER_DEVICES; i++) {
-		int d = order[i];
+	for (int d = 0; d < h->n_devices && cfg->n_layer_devices < CONFIG_MAX_LAYER_DEVICES; d++) {
 		if (held[d] == 0)
 			continue;
 		cfg->layer_devices[cfg->n_layer_devices] = names->devices[d].name;

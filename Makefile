@@ -476,7 +476,7 @@ $(GL_HEADER): $(GL_SHADERS) $(GL_SHADER_STAMP)
 
 endif
 
-.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-bench kappai-monitor
+.PHONY: all backends libkappai kappai kappai-cli kappai-server kappai-diffusion kappai-tts kappai-rpc-server kappai-test kappai-bench kappai-bench-master kappai-monitor
 .PHONY: config help clean format tidy shader-check spill-check
 
 shader-check: $(GL_SHADER_STAMP) $(VK_SPVS)
@@ -510,6 +510,12 @@ $(eval $(call link_binary,kappai-tts,$(TTS_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-rpc-server,$(RPC_SERVER_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-bench,$(BENCH_OBJS),$(PKG_LIBS)))
 $(eval $(call link_binary,kappai-test,$(TEST_OBJS),$(PKG_LIBS)))
+
+kappai-bench-master: $(OUT_DIR)/kappai-bench-master
+$(OUT_DIR)/kappai-bench-master: $(addprefix $(SRC_DIR)/bench/,main.c master.c net.c) $(wildcard $(SRC_DIR)/bench/*.h)
+	@mkdir -p $(OUT_DIR)
+	@echo "  CC      $@"
+	@$(CC) -std=c11 -D_DEFAULT_SOURCE -O2 -Wall -Wextra -DBENCH_MASTER_ONLY $(filter %.c,$^) -o $@
 
 kappai-monitor: $(OUT_DIR)/kappai-monitor
 $(OUT_DIR)/kappai-monitor: $(SRC_DIR)/monitor/viewer.c $(SRC_DIR)/tui/ui.c $(SRC_DIR)/tui/ui.h $(CONFIG_FILE) | $(ENGINE)
@@ -586,7 +592,8 @@ help:
 	@echo "make config [BUILD=debug|release] [BACKENDS=$(subst $(space),$(comma),$(AVAILABLE_BACKENDS))]"
 	@echo "            [CPU_ARCH_OPT=0|1] [TSAN=0|1] [TASK_BACKEND=auto|ucontext|pthread]"
 	@echo "make                  kappai, kappai-cli, kappai-server, kappai-diffusion, kappai-tts, kappai-rpc-server"
-	@echo "make kappai-bench     sharded compute benchmark"
+	@echo "make kappai-bench     cluster strategy benchmark"
+	@echo "make kappai-bench-master   coordinator only, no engine"
 	@echo "make kappai-test      backend regression tests"
 	@echo "make kappai-monitor   monitor viewer"
 	@echo "make clean | format | tidy | spill-check"
