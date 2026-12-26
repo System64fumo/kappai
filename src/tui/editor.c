@@ -82,6 +82,7 @@ typedef enum {
 	HCS_REF_LAYERS,
 	HCS_REF_EXPERTS,
 	HCS_REF_PINLIST,
+	HCS_REF_COMPUTE_SHARE,
 	HCS_REF_SEP,
 	HCS_REF_POOL_TITLE,
 	HCS_REF_POOL_PRIORITY,
@@ -317,11 +318,17 @@ static int editor_header_lines(const editor_state *st, int tab) {
 	return editor_hcs_main_caps(st).layers ? (editor_model_is_moe(st) ? 2 : 1) : 0;
 }
 
-static int editor_hcs_fields_per_device(const editor_state *st) {
+static int editor_hcs_split_rows(const editor_state *st);
+
+static int editor_hcs_base_fields(const editor_state *st) {
 	editor_hcs_caps caps = editor_hcs_main_caps(st);
 	if (caps.pools)
 		return 1 + caps.tasks;
 	return 1 + caps.tasks + caps.layers + caps.experts + caps.pins;
+}
+
+static int editor_hcs_fields_per_device(const editor_state *st) {
+	return editor_hcs_base_fields(st) + editor_hcs_split_rows(st);
 }
 
 static int editor_hcs_stream_rows(const editor_state *st) {
@@ -335,6 +342,12 @@ static int editor_hcs_ngram_rows(const editor_state *st) {
 
 static int editor_hcs_ctx_rows(const editor_state *st) {
 	return editor_hcs_main_caps(st).layers ? 1 : 0;
+}
+
+static int editor_hcs_split_rows(const editor_state *st) {
+	if (!editor_hcs_main_caps(st).layers || st->probe_diffusion || st->sc.hcs.n_devices < 2)
+		return 0;
+	return 1;
 }
 
 static int editor_hcs_pool_rows(const editor_state *st) {
@@ -546,6 +559,9 @@ static hcs_ref editor_hcs_ref(const editor_state *st, int row) {
 		int k = r % stride;
 		if (k == per)
 			return (hcs_ref){HCS_REF_SPACER, -1};
+		int base = editor_hcs_base_fields(st);
+		if (k >= base)
+			return (hcs_ref){(hcs_ref_kind)(HCS_REF_COMPUTE_SHARE + k - base), r / stride};
 		return (hcs_ref){(hcs_ref_kind)(HCS_REF_DEVICE + k), r / stride};
 	}
 	r -= device_rows;
@@ -624,6 +640,16 @@ static bool editor_row_is_spacer(const editor_state *st, int tab, int row) {
 }
 
 static void editor_pools_build(editor_state *st);
+
+static void editor_format_share(const editor_state *st, int share, char *val, size_t val_cap) {
+	int total = 0;
+	for (int i = 0; i < st->sc.hcs.n_devices; i++)
+		total += st->sc.hcs.devices[i].compute_share;
+	if (!total)
+		snprintf(val, val_cap, "off");
+	else
+		snprintf(val, val_cap, "%.0f%%", 100.0 * share / total);
+}
 
 static void editor_hcs_row_text(const editor_state *st, int row, char *label, size_t label_cap,
 								char *val, size_t val_cap) {
@@ -708,6 +734,10 @@ static void editor_hcs_row_text(const editor_state *st, int row, char *label, si
 		snprintf(val, val_cap, "%s",
 				 d->layers == HCS_COUNT_UNSET ? "(not set)"
 											  : hcs_format_count(d->layers, count, sizeof(count)));
+		break;
+	case HCS_REF_COMPUTE_SHARE:
+		snprintf(label, label_cap, "  Compute share");
+		editor_format_share(st, d->compute_share, val, val_cap);
 		break;
 	case HCS_REF_PINLIST:
 		snprintf(label, label_cap, "  Pins");
@@ -2054,6 +2084,20 @@ static void editor_edit_optional_device(editor_state *st, const char *title, cha
 	editor_edit_device(st, title, buf, cap);
 }
 
+static void editor_edit_share(editor_state *st, int device) {
+	field_desc field = {
+		.key	= "compute_share",
+		.label	= "Compute share",
+		.hint	= "relative to the other devices; all 0 = off",
+		.type	= FLD_INT,
+		.offset = offsetof(saved_config, hcs) + offsetof(hcs_config, devices) +
+				  (size_t)device * sizeof(hcs_device) + offsetof(hcs_device, compute_share),
+		.lo = 0,
+		.hi = 1000,
+	};
+	editor_edit_field(st, &field);
+}
+
 static void editor_edit_hcs_row(editor_state *st, int row) {
 	hcs_ref ref = editor_hcs_ref(st, row);
 	switch (ref.kind) {
@@ -2119,6 +2163,9 @@ static void editor_edit_hcs_row(editor_state *st, int row) {
 		return;
 	case HCS_REF_POOL_PINS:
 		editor_edit_pool_pins(st, ref.device);
+		return;
+	case HCS_REF_COMPUTE_SHARE:
+		editor_edit_share(st, ref.device);
 		return;
 	default:
 		return;
@@ -2211,6 +2258,8 @@ static const char *editor_row_hint(const editor_state *st, char *label_buf, size
 		case HCS_REF_EXPERTS:
 		case HCS_REF_PINLIST:
 			return HCS_FIELD_HINTS[ref.kind - HCS_REF_DEVICE];
+		case HCS_REF_COMPUTE_SHARE:
+			return "relative to the other devices; all 0 = off";
 		default:
 			return "";
 		}

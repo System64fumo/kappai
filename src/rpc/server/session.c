@@ -20,6 +20,7 @@ static bool op_is_sync(uint32_t op) {
 	switch (op) {
 	case RPC_CTL_INFO:
 	case RPC_CTL_HELLO:
+	case RPC_CTL_FFN_PART:
 	case RPC_OP_buffer_read_f32:
 	case RPC_OP_argmax:
 	case RPC_OP_read_token_reg:
@@ -824,16 +825,29 @@ static status_code exec_frame(srv_session *s, uint32_t op, const uint8_t *p, siz
 		return upload_begin(s, &rd);
 	case RPC_CTL_UPLOAD_DATA:
 		return upload_data(s, p, len);
+	case RPC_CTL_FFN_PUBLISH:
+	case RPC_CTL_FFN_RUN:
+		if (!s->be)
+			return ERR_INVALID_ARG;
+		rpc_msg_init(s->msg, resolve_buffer, s, p, len);
+		return op == RPC_CTL_FFN_RUN ? direct_run(s, s->msg) : direct_publish(s, s->msg);
+	case RPC_CTL_FFN_PEER:
+		return direct_add_peer(s, &rd);
+	case RPC_CTL_FFN_PART:
+		return direct_part(&rd, out);
 	default:
 		break;
 	}
-	if (!s->be || op <= RPC_CTL_UPLOAD_DATA || op >= (uint32_t)RPC_OP_COUNT)
+	if (!s->be || op <= RPC_CTL_BATCH || op >= (uint32_t)RPC_OP_COUNT)
 		return ERR_INVALID_ARG;
 	rpc_msg_init(s->msg, resolve_buffer, s, p, len);
+	if (op == RPC_OP_kv_put || op == RPC_OP_kv_put_batch)
+		ensure_sync(s->be);
 	return exec_special(s, s->msg, op, out);
 }
 
 static void session_close(srv_session *s) {
+	direct_session_close(s);
 	for (uint32_t i = 0; i < s->n_bufs; i++)
 		buf_release(s, i + 1);
 	release_backend(s);
@@ -844,8 +858,58 @@ static void session_close(srv_session *s) {
 	xfree(s->ws.p);
 	xfree(s->moe_scratch.p);
 	xfree(s->msg);
+	rpc_records_free(s->records);
 	close(s->fd);
 	xfree(s);
+}
+
+static bool run_frame(srv_session *s, uint32_t op, const uint8_t *payload, size_t len) {
+	rpc_wr out;
+	rpc_wr_init(&out);
+	bool locks_itself = op == RPC_CTL_FFN_RUN || op == RPC_CTL_FFN_PART;
+	if (!locks_itself)
+		direct_lock();
+	status_code st = exec_frame(s, op, payload, len, &out);
+	if (!locks_itself)
+		direct_unlock();
+	if (!op_is_sync(op)) {
+		if (st != OK && s->sticky == OK) {
+			s->sticky = st;
+			WARN("rpc: async op %u failed (%s)", op, status_str(st));
+		}
+		rpc_wr_free(&out);
+		return true;
+	}
+	int32_t status = st != OK ? st : s->sticky;
+	if (op != RPC_OP_synchronize)
+		s->sticky = OK;
+	bool sent = rpc_write_reply(s->fd, status, status == OK ? out.p : NULL,
+								status == OK ? out.len : 0) == OK;
+	rpc_wr_free(&out);
+	return sent;
+}
+
+static bool run_batch(srv_session *s, const uint8_t *delta, size_t len) {
+	const rpc_record *batch = rpc_record_apply(s->records, delta, len);
+	if (!batch)
+		return false;
+	for (size_t at = 0; at < batch->len;) {
+		uint32_t header[2];
+		if (batch->len - at < sizeof(header))
+			return false;
+		memcpy(header, batch->data + at, sizeof(header));
+		at += sizeof(header);
+		if (header[1] > batch->len - at)
+			return false;
+		uint8_t *payload = xmalloc(header[1] + 1);
+		memcpy(payload, batch->data + at, header[1]);
+		bool ok = run_frame(s, header[0], payload, header[1]);
+		xfree(payload);
+		if (!ok)
+			return false;
+		at += header[1];
+	}
+	return true;
 }
 
 void session_run(int fd, const char *device) {
@@ -859,26 +923,10 @@ void session_run(int fd, const char *device) {
 		size_t	 len;
 		if (rpc_read_frame(fd, &op, &payload, &len) != OK)
 			break;
-		rpc_wr out;
-		rpc_wr_init(&out);
-		status_code st = exec_frame(s, op, payload, len, &out);
+		bool ok = op == RPC_CTL_BATCH ? run_batch(s, payload, len) : run_frame(s, op, payload, len);
 		xfree(payload);
-		if (op_is_sync(op)) {
-			int32_t status = st != OK ? st : s->sticky;
-			if (op != RPC_OP_synchronize)
-				s->sticky = OK;
-			bool fail = rpc_write_reply(fd, status, status == OK ? out.p : NULL,
-										status == OK ? out.len : 0) != OK;
-			rpc_wr_free(&out);
-			if (fail)
-				break;
-			continue;
-		}
-		if (st != OK && s->sticky == OK) {
-			s->sticky = st;
-			WARN("rpc: async op %u failed (%s)", op, status_str(st));
-		}
-		rpc_wr_free(&out);
+		if (!ok)
+			break;
 	}
 	INFO("rpc: session closed");
 	session_close(s);

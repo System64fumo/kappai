@@ -1,4 +1,6 @@
+#include "recipe/ffn_shard.h"
 #include "recipe/internal.h"
+#include "recipe/split_head.h"
 
 typedef struct {
 	const float *cos;
@@ -455,12 +457,15 @@ status_code op_matmul_plain(exec_ctx *ctx) {
 	backend	   *a	= exec_layer_backend(ctx);
 	float		cap = op->u.matmul.softcap;
 	status_code st	= ERR_UNSUPPORTED;
-	if (cap > 0.0f && a->matmul_softcap_batch)
+	bool		split = op->w_idx == WIDX_OUTPUT_W && ctx->m->split_head;
+	if (!split && cap > 0.0f && a->matmul_softcap_batch)
 		st = a->matmul_softcap_batch(a, &wref->buf, wref->type, exec_slot(ctx, op->in[0]),
 									 exec_slot(ctx, op->out), n, k, ctx->rows.n_rows, cap);
 	if (st == ERR_UNSUPPORTED) {
-		st = a->matmul_batch(a, &wref->buf, wref->type, exec_slot(ctx, op->in[0]),
-							 exec_slot(ctx, op->out), n, k, ctx->rows.n_rows);
+		st = split ? split_head_matmul(ctx->m->split_head, exec_slot(ctx, op->in[0]),
+									   exec_slot(ctx, op->out), ctx->rows.n_rows)
+				   : a->matmul_batch(a, &wref->buf, wref->type, exec_slot(ctx, op->in[0]),
+									 exec_slot(ctx, op->out), n, k, ctx->rows.n_rows);
 		if (st == OK && cap > 0.0f)
 			st = matmul_softcap_apply(ctx, a, cap, n);
 	}
@@ -524,7 +529,20 @@ static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 	return g;
 }
 
+static status_code ffn_down_sharded(exec_ctx *ctx, backend *a) {
+	ffn_request request = {.li	  = ctx->li,
+						   .rows  = ctx->rows.n_rows,
+						   .owner = a,
+						   .x	  = *exec_slot(ctx, ctx->op->in[0]),
+						   .y	  = *exec_slot(ctx, ctx->op->out)};
+	bool		direct;
+	status_code st = ffn_shard_start(ctx->m->ffn_shard, &request, &direct);
+	return st != OK || direct ? st : ffn_shard_forward(ctx->m->ffn_shard, &request, 1);
+}
+
 static status_code ffn_down_fused(exec_ctx *ctx, backend *a) {
+	if (ctx->m->ffn_shard)
+		return ffn_down_sharded(ctx, a);
 	ffn_down_args g = ffn_down_args_of(ctx);
 	if (g.fused_gate_up && a->matmul_ffn_down_fused_batch)
 		return a->matmul_ffn_down_fused_batch(a, g.w, g.wt, exec_slot(ctx, ctx->op->in[0]),
@@ -536,6 +554,8 @@ static status_code ffn_down_fused(exec_ctx *ctx, backend *a) {
 }
 
 static status_code ffn_down_composed(exec_ctx *ctx, backend *a) {
+	if (ctx->m->ffn_shard)
+		return ffn_down_sharded(ctx, a);
 	ffn_down_args g		 = ffn_down_args_of(ctx);
 	buffer		 *act	 = batch_slot(ctx->bs, RECIPE_SLOT_FFN_ACT);
 	backend		 *act_be = a;

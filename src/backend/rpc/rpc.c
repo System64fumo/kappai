@@ -33,6 +33,7 @@ typedef struct {
 
 typedef struct {
 	rpc_conn		conn;
+	rpc_endpoint	endpoint;
 	pthread_mutex_t table_mtx;
 	char			desc[RPC_IDENT_MAX];
 	char			device[BACKEND_DEVICE_NAME_MAX];
@@ -831,6 +832,54 @@ static size_t stub_mem_total(backend *self) {
 	return p->mem_total;
 }
 
+static status_code send_message(backend *self, uint32_t op, rpc_wr *w) {
+	status_code st = w->bad ? ERR_INVALID_ARG : rpc_send(&priv_of(self)->conn, op, w->p, w->len);
+	rpc_wr_free(w);
+	return st;
+}
+
+static status_code rpc_ffn_publish(backend *self, const ffn_publication *publication) {
+	rpc_wr w;
+	rpc_wr_init(&w);
+	rpc_wr_u32(&w, publication->group);
+	rpc_wr_u32(&w, (uint32_t)publication->li);
+	rpc_wr_i32(&w, publication->dim);
+	rpc_wr_i32(&w, publication->columns);
+	for (int i = 0; i < 3; i++)
+		rpc_wr_u32(&w, publication->types[i]);
+	for (int i = 0; i < 3; i++)
+		rpc_wr_buf(&w, self, publication->weights[i]);
+	return send_message(self, RPC_CTL_FFN_PUBLISH, &w);
+}
+
+static status_code rpc_ffn_add_peer(backend *self, uint32_t index, backend *peer) {
+	const rpc_endpoint *ep = &priv_of(peer)->endpoint;
+	rpc_wr				w;
+	rpc_wr_init(&w);
+	rpc_wr_u32(&w, index);
+	rpc_wr_str(&w, ep->host);
+	rpc_wr_i32(&w, ep->port);
+	return send_message(self, RPC_CTL_FFN_PEER, &w);
+}
+
+static status_code rpc_ffn_run(backend *self, int li, const buffer *x, const buffer *y, int dim,
+							   int rows, const ffn_member *members, int n_members) {
+	rpc_wr w;
+	rpc_wr_init(&w);
+	rpc_wr_u32(&w, (uint32_t)li);
+	rpc_wr_i32(&w, dim);
+	rpc_wr_i32(&w, rows);
+	rpc_wr_buf(&w, self, x);
+	rpc_wr_buf(&w, self, y);
+	rpc_wr_u32(&w, (uint32_t)n_members);
+	for (int i = 0; i < n_members; i++) {
+		rpc_wr_u32(&w, members[i].peer);
+		rpc_wr_u32(&w, members[i].group);
+	}
+	status_code st = send_message(self, RPC_CTL_FFN_RUN, &w);
+	return st == OK ? rpc_flush(&priv_of(self)->conn) : st;
+}
+
 static status_code query_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 									 uint32_t *re_type) {
 	rpc_wr w;
@@ -975,6 +1024,7 @@ static status_code rpc_backend_init(backend *self, int device_index) {
 		xfree(p);
 		return ERR_IO;
 	}
+	p->endpoint						  = eps[device_index];
 	self->priv						  = p;
 	bool		present[RPC_OP_COUNT] = {false};
 	status_code s					  = hello(self, p, present);
@@ -987,7 +1037,10 @@ static status_code rpc_backend_init(backend *self, int device_index) {
 		return s;
 	}
 	install_ops(self, present);
-	self->desc = p->desc;
+	self->ffn_publish  = rpc_ffn_publish;
+	self->ffn_add_peer = rpc_ffn_add_peer;
+	self->ffn_run	   = rpc_ffn_run;
+	self->desc		  = p->desc;
 	log_tag("RPC", "Worker: %s (%s)", addr, p->device);
 	return OK;
 }

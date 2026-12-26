@@ -285,6 +285,16 @@ typedef enum {
 typedef void (*host_matmul_generic_fn)(const void *w, uint32_t w_type, const float *x, float *y,
 									   int n, int k);
 
+typedef struct {
+	uint32_t	  group, types[3];
+	int			  li, dim, columns;
+	const buffer *weights[3];
+} ffn_publication;
+
+typedef struct {
+	uint32_t peer, group;
+} ffn_member;
+
 struct backend {
 	const char		*name;
 	int				 priority;
@@ -533,6 +543,10 @@ struct backend {
 								   int norm_topk, float routed_scale, int n_group, int topk_group);
 	size_t (*mem_available)(backend *self);
 	size_t (*mem_total)(backend *self);
+	status_code (*ffn_publish)(backend *self, const ffn_publication *publication);
+	status_code (*ffn_add_peer)(backend *self, uint32_t index, backend *peer);
+	status_code (*ffn_run)(backend *self, int li, const buffer *x, const buffer *y, int dim,
+						   int rows, const ffn_member *members, int n_members);
 	cpu_cache_info (*cpu_info)(void);
 	void (*release_thread)(backend *self);
 	void (*bind_phase)(backend *self, unsigned phase);

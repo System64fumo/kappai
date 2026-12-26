@@ -9,7 +9,9 @@
 #include "moe/moe_stream.h"
 #include "mtp.h"
 #include "recipe.h"
+#include "recipe/ffn_shard.h"
 #include "recipe/plan.h"
+#include "recipe/split_head.h"
 
 #include <json-c/json.h>
 #include <stdio.h>
@@ -21,6 +23,9 @@
 #define KV_SHIFT_MIN_CHUNK 32
 #define KV_SHIFT_MAX_CHUNKS 64
 #define PREFILL_CHUNK_WS_TARGET_BYTES (8ull << 20)
+
+#define PIPELINE_TARGET_CHUNKS 16
+#define PIPELINE_MIN_CHUNK	   16
 
 typedef struct {
 	progress		 *prog;
@@ -380,6 +385,30 @@ static status_code apply_layer_split(context *c, const config *cfg) {
 	return OK;
 }
 
+static status_code context_assign_shares(context *c, const config *cfg) {
+	for (int i = 0; i < cfg->n_hcs_devices; i++) {
+		const config_hcs_device *d = &cfg->hcs_devices[i];
+		if (!d->compute_share)
+			continue;
+		backend	   *be = NULL;
+		status_code s  = context_open_device(c, d->name, &be);
+		if (s != OK)
+			return s;
+		c->m.shares[c->m.n_shares++] =
+			(shard_share){.be = be, .weight = d->compute_share};
+	}
+	return OK;
+}
+
+static bool shards_ffn(const model *m) {
+	return m->n_shares && m->arch == ARCH_GEMMA4 && !m->arch_info->is_moe;
+}
+
+static bool splits_head(const model *m) {
+	return m->n_shares && m->tie_embeddings && backend_has_cap(m->backend, BCAP_IS_HOST) &&
+		   model_output_size(m) == m->vocab_size;
+}
+
 static void context_log_assignment(context *c, const config *cfg) {
 	int n_layers = c->m.n_layers;
 	if (cfg->n_layer_devices > 1) {
@@ -627,11 +656,25 @@ status_code context_init(context *c, const config *cfg) {
 		}
 	}
 
+	s = context_assign_shares(c, cfg);
+	if (s == OK && shards_ffn(&c->m))
+		s = ffn_shard_create(&c->m);
+	if (s != OK) {
+		monitor_emit_load_phase_model_failed(c->monitor, s);
+		goto fail_model;
+	}
 	s = model_upload_weights(&c->m);
 	if (s != OK) {
 		ERROR("failed to upload weights for '%s'", cfg->model);
 		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
+	}
+	if (splits_head(&c->m)) {
+		s = split_head_create(&c->m);
+		if (s != OK) {
+			monitor_emit_load_phase_model_failed(c->monitor, s);
+			goto fail_model;
+		}
 	}
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
@@ -1254,6 +1297,11 @@ static size_t context_slot_bytes_per_token(const context *c) {
 	return c->m.recipe ? mem_plan_row_bytes(c->m.recipe->mem) : 0;
 }
 
+static int pipelined_chunk_size(int chunk, int n_tokens) {
+	int spread = (n_tokens / PIPELINE_TARGET_CHUNKS) & ~3;
+	return MAX(PIPELINE_MIN_CHUNK, MIN(chunk, spread));
+}
+
 static int context_prefill_chunk_size(const context *c, int n_threads) {
 	if (n_threads < 1)
 		n_threads = 1;
@@ -1354,9 +1402,10 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 		goto fail;
 	}
 	if (coop_st != OK && n > chunk && compute_prefill_pipelinable(&c->m)) {
+		chunk = pipelined_chunk_size(chunk, n);
 		pipelined_prefill pf = {.c = c, .prog = show_progress ? &prog : NULL, .n = n};
 		compute_set_layer_progress_cb(&c->scratch, NULL, NULL);
-		status_code pst = compute_forward_prefill_pipelined(
+		status_code pst		  = compute_forward_prefill_pipelined(
 			&c->m, &c->kv, &c->scratch, tokens, n, pos, chunk, c->flash_attn,
 			c->scratch.logits_host, pipelined_prefill_done, &pf);
 		compute_set_layer_progress_cb(&c->scratch, saved_cb, saved_cb_ud);

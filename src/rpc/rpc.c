@@ -560,6 +560,7 @@ void rpc_conn_close(rpc_conn *c) {
 	close(c->fd);
 	c->fd = -1;
 	XFREE(c->out);
+	rpc_records_free(c->records);
 	c->out_len = c->out_cap = 0;
 	pthread_mutex_destroy(&c->mtx);
 }
@@ -569,11 +570,74 @@ static status_code conn_fail(rpc_conn *c) {
 	return ERR_IO;
 }
 
+void rpc_records_free(rpc_record *records) {
+	for (int i = 0; i < RPC_RECORD_SLOTS; i++)
+		XFREE(records[i].data);
+}
+
+static void record_resize(rpc_record *record, size_t len) {
+	if (record->len == len)
+		return;
+	record->data = xrealloc(record->data, len);
+	record->len	 = len;
+}
+
+static size_t next_difference(const uint8_t *a, const uint8_t *b, size_t at, size_t len) {
+	while (at < len && a[at] == b[at])
+		at++;
+	return at;
+}
+
+static void write_run(rpc_wr *w, const uint8_t *data, size_t start, size_t end) {
+	rpc_wr_u32(w, (uint32_t)start);
+	rpc_wr_u32(w, (uint32_t)(end - start));
+	rpc_wr_bytes(w, data + start, end - start);
+}
+
+static void write_changed_runs(rpc_wr *w, const uint8_t *recorded, const uint8_t *data,
+							   size_t len) {
+	for (size_t start = next_difference(recorded, data, 0, len); start < len;) {
+		size_t end	= start + 1;
+		size_t next = next_difference(recorded, data, end, len);
+		while (next < len && next - end <= RPC_RUN_HEADER) {
+			end	 = next + 1;
+			next = next_difference(recorded, data, end, len);
+		}
+		write_run(w, data, start, end);
+		start = next;
+	}
+}
+
+static void write_batch_delta(rpc_conn *c, rpc_wr *w) {
+	uint32_t slot = 0;
+	while (slot < RPC_RECORD_SLOTS && c->records[slot].len != c->out_len)
+		slot++;
+	bool recorded = slot < RPC_RECORD_SLOTS;
+	if (!recorded)
+		slot = c->next_record++ % RPC_RECORD_SLOTS;
+	rpc_record *record = &c->records[slot];
+	rpc_wr_u32(w, slot);
+	rpc_wr_u32(w, (uint32_t)c->out_len);
+	if (recorded)
+		write_changed_runs(w, record->data, c->out, c->out_len);
+	else
+		write_run(w, c->out, 0, c->out_len);
+	record_resize(record, c->out_len);
+	memcpy(record->data, c->out, c->out_len);
+}
+
 static status_code conn_flush_locked(rpc_conn *c) {
 	if (c->out_len == 0)
 		return OK;
-	status_code s = write_all(c->fd, c->out, c->out_len);
-	c->out_len	  = 0;
+	rpc_wr delta;
+	rpc_wr_init(&delta);
+	write_batch_delta(c, &delta);
+	uint32_t	header[2] = {RPC_CTL_BATCH, (uint32_t)delta.len};
+	status_code s		  = delta.bad ? ERR_IO : write_all(c->fd, header, sizeof(header));
+	if (s == OK)
+		s = write_all(c->fd, delta.p, delta.len);
+	rpc_wr_free(&delta);
+	c->out_len = 0;
 	return s == OK ? OK : conn_fail(c);
 }
 
@@ -670,6 +734,26 @@ void rpc_reply_free(rpc_reply *r) {
 	memset(r, 0, sizeof(*r));
 }
 
+const rpc_record *rpc_record_apply(rpc_record *records, const void *delta, size_t len) {
+	rpc_rd r;
+	rpc_rd_init(&r, delta, len);
+	uint32_t slot		= rpc_rd_u32(&r);
+	uint32_t record_len = rpc_rd_u32(&r);
+	if (r.bad || slot >= RPC_RECORD_SLOTS || !record_len || record_len > RPC_MAX_FRAME)
+		return NULL;
+	rpc_record *record = &records[slot];
+	record_resize(record, record_len);
+	while (r.pos < r.len) {
+		uint32_t	offset = rpc_rd_u32(&r);
+		uint32_t	n	   = rpc_rd_u32(&r);
+		const void *bytes  = rpc_rd_bytes(&r, n);
+		if (r.bad || offset > record_len || n > record_len - offset)
+			return NULL;
+		memcpy(record->data + offset, bytes, n);
+	}
+	return record;
+}
+
 status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len) {
 	uint32_t header[2];
 	if (read_all(fd, header, sizeof(header)) != OK)
@@ -686,7 +770,8 @@ status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len)
 	return OK;
 }
 
-status_code rpc_write_reply(int fd, int32_t status, const void *payload, size_t len) {
+status_code rpc_write_reply(int fd, int32_t status, const void *payload,
+							size_t len) {
 	int32_t header[2] = {status, (int32_t)len};
 	if (write_all(fd, header, sizeof(header)) != OK)
 		return ERR_IO;

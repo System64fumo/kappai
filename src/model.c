@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "model.h"
+#include "recipe/ffn_shard.h"
+#include "recipe/split_head.h"
 #include "config.h"
 #include "decision.h"
 #include "loader/loader.h"
@@ -2102,6 +2104,10 @@ static status_code ensure_tensor_loaded(model *m, const void *host_ptr) {
 
 static void release_original_weight_data(model *m, const void *host_ptr, size_t bytes);
 
+status_code model_ensure_loaded(model *m, const void *host_ptr) {
+	return ensure_tensor_loaded(m, host_ptr);
+}
+
 static status_code upload_shared_desc(model *m, const tensor_desc *desc, size_t bytes,
 									  backend *target, buffer *out) {
 	mem_alloc  *a	 = NULL;
@@ -2992,7 +2998,7 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 												(size_t)sh_inter * srow_bytes);
 			L->shexp_fused		 = 1;
 		}
-	} else if (!m->mem_store && L->gate_w.type == L->up_w.type &&
+	} else if (!m->mem_store && !m->ffn_shard && L->gate_w.type == L->up_w.type &&
 			   !m->arch_info->has_variable_layer_dims) {
 		uint32_t	fused_type = L->gate_w.type;
 		status_code fs		   = upload_fused_gate_up_repack(
@@ -3037,6 +3043,9 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 		if ((sp->flags & LAYER_SPEC_SKIP_IF_QKV_FUSED) && L->qkv_fused)
 			continue;
 		if ((sp->flags & LAYER_SPEC_SKIP_IF_GATE_UP_FUSED) && L->gate_up_fused)
+			continue;
+		if (m->ffn_shard && sp->applies == pred_dense_ffn &&
+			(sp->widx == WIDX_GATE || sp->widx == WIDX_UP || sp->widx == WIDX_DOWN))
 			continue;
 		if ((sp->flags & LAYER_SPEC_SKIP_IF_SHEXP_FUSED) && L->shexp_fused)
 			continue;
@@ -4780,6 +4789,7 @@ status_code model_attach_weights(model *dst, const model *src, mem_role role) {
 		}
 	}
 
+	dst->ffn_shard = src->ffn_shard;
 	return OK;
 }
 
@@ -4805,6 +4815,10 @@ static bool widx_is_model_global(weight_idx w) {
 void model_free(model *m) {
 	if (!m)
 		return;
+
+	ffn_shard_free(m);
+	split_head_free(m->split_head);
+	m->split_head = NULL;
 
 	if (m->moe_cache) {
 		moe_stream_cache_free(m->moe_cache);

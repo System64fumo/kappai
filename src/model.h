@@ -4,6 +4,7 @@
 #include "arch.h"
 #include "backend/backend.h"
 #include "common.h"
+#include "config.h"
 #include "loader/gguf.h"
 #include "memory.h"
 
@@ -233,6 +234,14 @@ typedef struct model_tensor_slot {
 	size_t		tensor_idx;
 } model_tensor_slot;
 
+typedef struct split_head split_head;
+typedef struct ffn_shard  ffn_shard;
+
+typedef struct {
+	backend *be;
+	int		 weight;
+} shard_share;
+
 typedef struct model {
 	const arch_info			*arch_info;
 	const float				*rope_freqs;
@@ -243,6 +252,10 @@ typedef struct model {
 	struct moe_stream_cache *moe_cache;
 	backend					*backend;
 	mem_store				*mem_store;
+	split_head				*split_head;
+	ffn_shard				*ffn_shard;
+	shard_share				 shares[CONFIG_MAX_HCS_DEVICES];
+	int						 n_shares;
 	char					*model_path;
 	const char				*repack_config;
 	const char				*fuse_config;
@@ -319,6 +332,7 @@ bool		model_probe_ngram(const char *path);
 status_code model_upload_weights(model *m);
 status_code model_attach_weights(model *dst, const model *src, mem_role role);
 status_code model_build_recipe(model *m);
+status_code model_ensure_loaded(model *m, const void *host_ptr);
 void		model_free(model *m);
 
 int	 model_should_repack(uint32_t type, const char *repack_config);

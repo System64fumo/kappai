@@ -694,6 +694,11 @@ static status_code kvcache_stage_host(kvcache *c, int k_floats, backend *k_owner
 	return OK;
 }
 
+static void sync_before_put(const kvcache *c, backend *kv_backend) {
+	if (kv_backend != c->backend && !backend_has_cap(kv_backend, BCAP_REMOTE))
+		ensure_sync(kv_backend);
+}
+
 static status_code kvcache_put_device(kvcache *c, const model *m, int dev, int layer, int pos,
 									  const buffer *k_in, const buffer *v_in,
 									  kv_staged_pair *staged) {
@@ -718,8 +723,7 @@ static status_code kvcache_put_device(kvcache *c, const model *m, int dev, int l
 								  hd, c->n_ctx, kvh_active);
 	}
 
-	if (kv_backend != c->backend)
-		ensure_sync(kv_backend);
+	sync_before_put(c, kv_backend);
 	return kv_backend->kv_put(kv_backend, kb, vb, slot, pos, k_in, v_in, kvh_stride, hd, c->n_ctx,
 							  kvh_active);
 }
@@ -788,8 +792,7 @@ static status_code kvcache_put_device_range(kvcache *c, const model *m, int dev,
 						  (k_in->owner ? k_in->owner : kv_backend) == kv_backend &&
 						  (v_in->owner ? v_in->owner : kv_backend) == kv_backend;
 	if (batchable) {
-		if (kv_backend != c->backend)
-			ensure_sync(kv_backend);
+		sync_before_put(c, kv_backend);
 		return kv_backend->kv_put_batch(kv_backend, kb, vb, slot, pos_start, k_in, v_in, row_stride,
 										kvcache_kv_heads_stride(c, m, layer, kv_backend),
 										model_layer_head_dim(m, layer), c->n_ctx,

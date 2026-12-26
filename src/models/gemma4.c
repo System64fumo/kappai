@@ -79,6 +79,11 @@ static void gemma4_append_ffn_prefix(op_emitter *e, const model *m, int li, int 
 	const float eps			 = m->norm_eps;
 
 	OP_EMIT(e, mk_rmsnorm(RECIPE_SLOT_ATTN_OUT, RECIPE_SLOT_XB, WIDX_FFN_NORM, eps, STAGE_RMSNORM));
+	if (m->ffn_shard) {
+		OP_EMIT(e, mk_matmul_ffn_down(RECIPE_SLOT_XB, RECIPE_SLOT_NONE, RECIPE_SLOT_XB2,
+									  WIDX_DOWN, dim, intermediate, ACTIVATION_GELU));
+		return;
+	}
 	if (has_matmul_multi) {
 		OP_EMIT(e, mk_matmul_multi2(RECIPE_SLOT_XB, RECIPE_SLOT_FFN_GATE, RECIPE_SLOT_FFN_UP,
 									WIDX_GATE, intermediate, intermediate, dim));

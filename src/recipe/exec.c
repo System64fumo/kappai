@@ -1,3 +1,5 @@
+#include "recipe/ffn_shard.h"
+#include "recipe/shard.h"
 #include "recipe/exec.h"
 #include "profile.h"
 #include "recipe/internal.h"
@@ -256,15 +258,27 @@ static inline void exec_step_account(exec_step *step, uint64_t t0) {
 	atomic_fetch_add_explicit(&step->calls, 1, memory_order_relaxed);
 }
 
-static status_code layer_run_schedule(layer_run *w) {
+typedef struct {
+	int				 step, next_op;
+	const recipe_op *paused_at;
+} layer_cursor;
+
+static status_code layer_run_resume(layer_run *w, layer_cursor *cursor, bool pause_at_ffn) {
 	const exec_schedule *sch	 = &w->plan->layer[w->graphs->layer_graph[w->li]];
 	exec_ctx			 ctx	 = layer_run_ctx(w);
 	const int			 prof_on = w->s->prof.enabled;
-	int					 next	 = 0;
-	for (int k = 0; k < sch->n_steps; k++) {
+	int					 next	 = cursor->next_op;
+	cursor->paused_at			 = NULL;
+	for (int k = cursor->step; k < sch->n_steps; k++) {
 		exec_step *step = &sch->steps[k];
 		if (step->op_index < next)
 			continue;
+		if (pause_at_ffn && sch->ops[step->op_index].kind == OP_MATMUL_FFN_DOWN) {
+			*cursor = (layer_cursor){.step		= k + 1,
+									 .next_op	= step->op_index + 1,
+									 .paused_at = &sch->ops[step->op_index]};
+			return OK;
+		}
 		int		 advance;
 		uint64_t t0		 = prof_on ? time_ns() : 0;
 		backend *busy_be = step->fn == op_host_dispatch ? backend_host() : ctx.layer_be;
@@ -292,6 +306,11 @@ static status_code layer_run_schedule(layer_run *w) {
 		next = step->op_index + advance;
 	}
 	return layer_run_finish(w);
+}
+
+static status_code layer_run_schedule(layer_run *w) {
+	layer_cursor cursor = {0};
+	return layer_run_resume(w, &cursor, false);
 }
 
 static status_code exec_outer_schedule(const struct exec_plan *plan, const exec_schedule *sch,
@@ -920,7 +939,7 @@ static pipe_chunk pipe_chunk_of(const pipe_job *j, int k) {
 }
 
 static batch_scratch *pipe_bind(const pipe_job *j, int k) {
-	batch_scratch *bs  = batch_scratch_prepare(j->m, j->s, pipe_chunk_of(j, k).n);
+	batch_scratch *bs  = batch_scratch_prepare(j->m, j->s, j->chunk);
 	bs->ple_cur		   = k % pipe_stage_count(j->m->recipe->part);
 	bs->ple_force_host = 1;
 	return bs;
@@ -1029,6 +1048,112 @@ static status_code pipe_logits(const pipe_job *j, int k, float *logits_out) {
 	return st;
 }
 
+typedef struct {
+	const part_node *node;
+	int				 stage, k;
+	pipe_chunk		 chunk;
+	layer_run		 run;
+	layer_cursor	 cursor;
+} pipe_lane;
+
+static batch_scratch *pipe_lane_bind(const pipe_job *j, const pipe_lane *lane) {
+	pipe_bind(j, lane->k);
+	batch_scratch *bs = part_scratch(j->m, j->s, lane->node->be);
+	if (bs)
+		bs->tokens = lane->chunk.tokens;
+	return bs;
+}
+
+static status_code pipe_lane_open(const pipe_job *j, pipe_lane *lane) {
+	if (lane->stage == 0) {
+		status_code st = pipe_embed(j, lane->k);
+		if (st != OK)
+			return st;
+	}
+	batch_scratch *bs = pipe_lane_bind(j, lane);
+	if (!bs)
+		return ERR_UNSUPPORTED;
+	lane->run = (layer_run){.m			= j->m,
+							.rows		= lane->chunk.rows,
+							.s			= j->s,
+							.bs			= bs,
+							.flash_attn = j->flash_attn,
+							.graphs		= j->m->recipe->graphs,
+							.plan		= j->m->recipe->exec};
+	if (lane->node->be->begin_batch)
+		lane->node->be->begin_batch(lane->node->be);
+	return OK;
+}
+
+static status_code pipe_lanes_layer(const pipe_job *j, pipe_lane *lanes, int n_lanes, int depth) {
+	ffn_request requests[SHARD_MAX_DEVICES];
+	pipe_lane  *paused[SHARD_MAX_DEVICES];
+	int			n_paused = 0;
+	for (int i = 0; i < n_lanes; i++) {
+		pipe_lane *lane = &lanes[i];
+		if (depth >= lane->node->n_layers)
+			continue;
+		pipe_lane_bind(j, lane);
+		lane->run.li   = lane->node->first_layer + depth;
+		lane->cursor   = (layer_cursor){0};
+		status_code st = layer_run_resume(&lane->run, &lane->cursor, true);
+		if (st != OK)
+			return st;
+		if (!lane->cursor.paused_at)
+			continue;
+		requests[n_paused] =
+			(ffn_request){.li	 = lane->run.li,
+						  .rows	 = lane->chunk.n,
+						  .owner = lane->node->be,
+						  .x	 = *batch_slot(lane->run.bs, lane->cursor.paused_at->in[0]),
+						  .y	 = *batch_slot(lane->run.bs, lane->cursor.paused_at->out)};
+		bool direct;
+		st = ffn_shard_start(j->m->ffn_shard, &requests[n_paused], &direct);
+		if (st == OK && direct)
+			st = layer_run_resume(&lane->run, &lane->cursor, false);
+		if (st != OK)
+			return st;
+		if (!direct)
+			paused[n_paused++] = lane;
+	}
+	if (!n_paused)
+		return OK;
+	status_code st = ffn_shard_forward(j->m->ffn_shard, requests, n_paused);
+	for (int i = 0; st == OK && i < n_paused; i++) {
+		pipe_lane_bind(j, paused[i]);
+		st = layer_run_resume(&paused[i]->run, &paused[i]->cursor, false);
+	}
+	return st;
+}
+
+static status_code pipe_compute_lockstep(const pipe_job *j, int tick, int n_chunks) {
+	const part_plan *p		  = j->m->recipe->part;
+	int				 n_stages = pipe_stage_count(p);
+	pipe_lane		 lanes[SHARD_MAX_DEVICES];
+	int				 n_lanes = 0, depth = 0;
+	for (int on_host = 0; on_host <= 1; on_host++)
+		for (int stage = 0; stage < n_stages && n_lanes < SHARD_MAX_DEVICES; stage++) {
+			const part_node *node	 = pipe_stage(p, stage);
+			bool			 is_host = backend_has_cap(node->be, BCAP_IS_HOST);
+			if (is_host != on_host || tick < stage || tick - stage >= n_chunks)
+				continue;
+			lanes[n_lanes++] = (pipe_lane){
+				.node = node, .stage = stage, .k = tick - stage, .chunk = pipe_chunk_of(j, tick - stage)};
+			depth = MAX(depth, node->n_layers);
+		}
+	status_code st = OK;
+	for (int i = 0; st == OK && i < n_lanes; i++)
+		st = pipe_lane_open(j, &lanes[i]);
+	for (int layer = 0; st == OK && layer < depth; layer++)
+		st = pipe_lanes_layer(j, lanes, n_lanes, layer);
+	for (int i = 0; st == OK && i < n_lanes; i++) {
+		if (lanes[i].node->be->end_batch)
+			lanes[i].node->be->end_batch(lanes[i].node->be);
+		st = pipe_capture(j, lanes[i].stage, lanes[i].k);
+	}
+	return st;
+}
+
 static status_code pipe_tick(const pipe_job *j, int tick, int n_chunks) {
 	const part_plan *p		  = j->m->recipe->part;
 	int				 n_stages = pipe_stage_count(p);
@@ -1039,6 +1164,8 @@ static status_code pipe_tick(const pipe_job *j, int tick, int n_chunks) {
 	for (int stage = n_stages - 1; st == OK && stage > 0; stage--)
 		if (tick >= stage && tick - stage < n_chunks)
 			st = pipe_deliver(j, stage - 1, pipe_stage(p, stage)->be, tick - stage);
+	if (st == OK && j->m->ffn_shard)
+		return pipe_compute_lockstep(j, tick, n_chunks);
 	for (int on_host = 0; on_host <= 1; on_host++)
 		for (int stage = 0; st == OK && stage < n_stages; stage++) {
 			bool is_host = backend_has_cap(pipe_stage(p, stage)->be, BCAP_IS_HOST);

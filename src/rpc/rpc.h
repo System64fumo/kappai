@@ -8,7 +8,7 @@
 #define RPC_DEFAULT_PORT 50052
 #define RPC_DEFAULT_BIND "0.0.0.0"
 #define RPC_MAGIC 0x4b505250u
-#define RPC_VERSION 1u
+#define RPC_VERSION 7u
 #define RPC_MAX_ENDPOINTS 16
 #define RPC_HOST_MAX 128
 #define RPC_IDENT_MAX 192
@@ -26,6 +26,9 @@
 #define RPC_KEEPALIVE_COUNT 3
 #define RPC_MEM_CACHE_US 1000000
 #define RPC_PLAN_CACHE 64
+#define RPC_RECORD_SLOTS 16
+#define RPC_FFN_SELF UINT32_MAX
+#define RPC_RUN_HEADER (2 * sizeof(uint32_t))
 
 #include "ops.h"
 
@@ -41,6 +44,11 @@ typedef enum {
 	RPC_CTL_TABLE,
 	RPC_CTL_UPLOAD_BEGIN,
 	RPC_CTL_UPLOAD_DATA,
+	RPC_CTL_FFN_PUBLISH,
+	RPC_CTL_FFN_PEER,
+	RPC_CTL_FFN_RUN,
+	RPC_CTL_FFN_PART,
+	RPC_CTL_BATCH,
 	RPC_ALL_OPS(RPC_FIELD_ENUM_ENTRY, RPC_ENUM_ENTRY) RPC_OP_END,
 } rpc_op;
 
@@ -75,12 +83,19 @@ typedef enum {
 } rpc_desc_kind;
 
 typedef struct {
+	uint8_t *data;
+	size_t	 len;
+} rpc_record;
+
+typedef struct {
 	int				fd;
 	pthread_mutex_t mtx;
 	uint8_t		   *out;
 	size_t			out_len;
 	size_t			out_cap;
 	bool			dead;
+	rpc_record		records[RPC_RECORD_SLOTS];
+	uint32_t		next_record;
 } rpc_conn;
 
 typedef struct {
@@ -199,9 +214,13 @@ status_code rpc_call_begin(rpc_conn *c, uint32_t op, const void *payload, size_t
 status_code rpc_call_end(rpc_conn *c, rpc_reply *out);
 void		rpc_reply_free(rpc_reply *r);
 
+const rpc_record *rpc_record_apply(rpc_record *records, const void *delta, size_t len);
+void			  rpc_records_free(rpc_record *records);
+
 int			rpc_listen(const char *host, int port, char *err, size_t errlen);
 status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len);
-status_code rpc_write_reply(int fd, int32_t status, const void *payload, size_t len);
+status_code rpc_write_reply(int fd, int32_t status, const void *payload,
+							size_t len);
 
 int			rpc_endpoint_parse(const char *text, rpc_endpoint *out, char *err, size_t errlen);
 void		rpc_endpoint_format(const rpc_endpoint *ep, char *out, size_t cap);

@@ -30,6 +30,7 @@ typedef struct {
 	bool	 has_pins;
 	char	 pins[CONFIG_PIN_LIST_MAX];
 	int		 pool;
+	int		 compute_share;
 } config_hcs_device;
 
 #define CONFIG_DEFAULT_TEMPERATURE 0.80f

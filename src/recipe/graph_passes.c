@@ -516,6 +516,8 @@ static int try_fuse_rmsnorm_matmul(cg_graph *g, const pass_index *pi, const cg_p
 		return 0;
 	if (in_coalesced_run(pi, mm_index))
 		return 0;
+	if (mm->w_idx == WIDX_OUTPUT_W && ctx && ctx->m && ctx->m->split_head)
+		return 0;
 	int k = mm->kind == OP_MATMUL ? mm->params.matmul.k : mm->params.matmul_multi.k;
 	if (k <= 0 || (ctx && ctx->m && ctx->m->dim != k))
 		return 0;

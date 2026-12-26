@@ -29,9 +29,19 @@ typedef struct {
 	float_buf	ws;
 	float_buf	moe_scratch;
 	rpc_msg	   *msg;
+	rpc_record	records[RPC_RECORD_SLOTS];
+	rpc_conn   *peers[RPC_MAX_ENDPOINTS];
 } srv_session;
 
 void session_run(int fd, const char *device);
+
+status_code direct_publish(srv_session *s, rpc_msg *msg);
+status_code direct_add_peer(srv_session *s, rpc_rd *rd);
+status_code direct_run(srv_session *s, rpc_msg *msg);
+status_code direct_part(rpc_rd *rd, rpc_wr *reply);
+void		direct_session_close(srv_session *s);
+void		direct_lock(void);
+void		direct_unlock(void);
 
 status_code resident_expert_ffn(srv_session *s, const buffer *x, buffer *out,
 								const moe_resident_expert *e, int dim, int inter);

@@ -34,6 +34,7 @@ typedef struct {
 	char	 pins[HCS_PINLIST_MAX];
 	bool	 has_priority;
 	int		 priority;
+	int		 compute_share;
 } hcs_device;
 
 typedef struct {

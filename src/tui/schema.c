@@ -936,6 +936,8 @@ static void write_hcs(FILE *fp, const hcs_config *h) {
 			fprintf(fp, "pins = %s\n", d->pins);
 		if (d->has_priority)
 			fprintf(fp, "priority = %d\n", d->priority);
+		if (d->compute_share > 0)
+			fprintf(fp, "compute_share = %d\n", d->compute_share);
 		fputc('\n', fp);
 	}
 }
