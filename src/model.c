@@ -2720,6 +2720,30 @@ static int tied_output_shares_buffer(const model *m) {
 	return m->tie_embeddings && m->tok_embd.buf.owner != NULL;
 }
 
+static int tied_output_repacks(model *m) {
+	if (!m->tie_embeddings || m->skip_output_head ||
+		!model_should_repack_cached(m, m->tok_embd.type))
+		return 0;
+	backend *home = backend_weight_home(m->backend, WCLASS_MATMUL);
+	if (home != backend_weight_home(m->backend, WCLASS_EMBEDDING) || !home->embd_type_native ||
+		!home->repack_plan || !home->repack_weight)
+		return 0;
+	uint32_t re_type = 0;
+	home->repack_plan(home, m->tok_embd.type, m->dim, m->vocab_size, &re_type);
+	return re_type && home->embd_type_native(home, re_type);
+}
+
+static status_code upload_tok_embd(model *m) {
+	if (!tied_output_repacks(m))
+		return upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
+							 WCLASS_EMBEDDING, m->backend);
+	status_code s = upload_one_repack_to(m, &m->tok_embd, 2, m->dim, m->vocab_size, WCLASS_MATMUL,
+										 m->backend);
+	if (s == OK)
+		m->output_w.type = m->tok_embd.type;
+	return s;
+}
+
 static uint64_t embedding_upload_steps(const model *m) {
 	return 3 + (m->has_per_layer_embeddings ? 3 : 0) + (m->rope_freqs_count > 0 ? 1 : 0);
 }
@@ -2731,8 +2755,7 @@ static void progress_step(progress *prog) {
 static status_code upload_embeddings(model *m, progress *prog) {
 	status_code s;
 
-	s = upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
-					  WCLASS_EMBEDDING, m->backend);
+	s = upload_tok_embd(m);
 	if (s != OK) {
 		ERROR("model_upload: token_embd upload failed (%d)", s);
 		return s;

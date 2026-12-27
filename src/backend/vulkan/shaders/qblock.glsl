@@ -18,6 +18,7 @@
 #define XQ_BLOCK_WORDS 12u
 #define XQ_D_WORD 8u
 #define XQ_S_WORD 9u
+#define XQ_SUM_WORD 10u
 
 #if defined(Q5_0) || defined(Q5_1)
 shared uint s_spread4[16];
@@ -71,13 +72,16 @@ uint wq32(uint i) {
 #endif
 
 #ifdef REPACKED
+layout(set = 0, binding = 0) readonly buffer W32 {
+	uint w32[];
+};
+
 uint rp_w16(uint byte_off) {
 	return uint(W16[byte_off >> 1u]);
 }
 
 uint rp_w32(uint byte_off) {
-	uint i = byte_off >> 1u;
-	return uint(W16[i]) | (uint(W16[i + 1u]) << 16u);
+	return w32[byte_off >> 2u];
 }
 
 void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
@@ -118,8 +122,8 @@ void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out flo
 #endif
 #elif defined(IQ4_NL)
 	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
-	wa	   = kv4(q, 0u);
-	wb	   = kv4(q, 4u);
+	wa = kv4(q, 0u);
+	wb = kv4(q, 4u);
 #else
 	uint q = rp_w32(g + 16u + r * 16u + p * 4u);
 	wa	   = sub_bytes(q & 0x0F0F0F0Fu, 0x08080808u);
@@ -127,8 +131,14 @@ void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out flo
 #endif
 }
 
-#if defined(Q4_0) || defined(Q5_0)
-void load_wpart_row_u(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+#if defined(Q4_0)
+#define WEIGHT_BIAS 8
+#elif defined(Q5_0)
+#define WEIGHT_BIAS 16
+#endif
+
+#ifdef WEIGHT_BIAS
+void load_wpart_block(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
 					  out float mn) {
 	uint g = (row >> 3u) * uint(pc.kb) * RP_GROUP_BYTES + bi * RP_GROUP_BYTES;
 	uint r = row & 7u;
@@ -191,6 +201,13 @@ void load_wpart(uint b, uint p, out uint wa, out uint wb, out float d, out float
 void load_wpart_row(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
 					out float mn) {
 	load_wpart((row * uint(pc.kb) + bi) * BLOCK_U16, p, wa, wb, d, mn);
+}
+#endif
+
+#ifndef WEIGHT_BIAS
+void load_wpart_block(uint row, uint bi, uint p, out uint wa, out uint wb, out float d,
+					  out float mn) {
+	load_wpart_row(row, bi, p, wa, wb, d, mn);
 }
 #endif
 

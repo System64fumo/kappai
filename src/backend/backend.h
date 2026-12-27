@@ -323,6 +323,7 @@ struct backend {
 	status_code (*matmul)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 						  buffer *y, int n, int k);
 	int (*matmul_type_native)(backend *self, uint32_t w_type);
+	int (*embd_type_native)(backend *self, uint32_t type);
 	status_code (*matmul_residual)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								   const buffer *residual, buffer *y, int n, int k);
 	status_code (*matmul_multi)(backend *self, const buffer **w, const uint32_t *w_types,
