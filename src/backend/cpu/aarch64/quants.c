@@ -8570,7 +8570,7 @@ static _Thread_local int	   g_native_x_busy;
 
 static uint16_t *native_x_acquire(size_t elems, int *owned) {
 	if (!g_native_x_busy) {
-		if (g_native_x_cap < elems) {
+		if (!g_native_x || g_native_x_cap < elems) {
 			uint16_t *p = xrealloc(g_native_x, elems * sizeof(*p));
 			if (p) {
 				g_native_x	   = p;
@@ -9303,7 +9303,7 @@ static _Thread_local int	g_dense_xt_busy;
 
 static float *dense_xt_acquire(size_t elems, int *owned) {
 	if (!g_dense_xt_busy) {
-		if (g_dense_xt_cap < elems) {
+		if (!g_dense_xt || g_dense_xt_cap < elems) {
 			if (!tls_realloc((void **)&g_dense_xt, sizeof(float), (int)elems))
 				return NULL;
 			g_dense_xt_cap = elems;
@@ -9742,7 +9742,7 @@ static const float *f16_convert_rows(const uint16_t *restrict w, int k, int rows
 	static _Thread_local float *converted;
 	static _Thread_local size_t capacity;
 	const size_t				need = (size_t)rows * k;
-	if (capacity < need) {
+	if (!converted || capacity < need) {
 		if (!converted)
 			tlocal_register((void **)&converted);
 		converted = xrealloc(converted, need * sizeof(float));

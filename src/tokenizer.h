@@ -86,7 +86,6 @@ typedef struct {
 	uint32_t			   hash_capacity;
 	uint32_t			   merge_hash_capacity;
 	uint32_t			   ac_n_nodes;
-	uint32_t			   ac_n_edges;
 	uint32_t			   ac_max_len;
 	uint32_t			   bpe_work_cap;
 	uint32_t			   bpe_arena_cap;
