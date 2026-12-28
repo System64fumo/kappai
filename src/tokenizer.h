@@ -40,14 +40,27 @@ typedef struct {
 } tok_cache_entry;
 
 typedef struct {
+	int32_t first;
+	int32_t count;
+	int32_t fail;
+	int32_t match_id;
+	int32_t out_link;
+} tok_ac_node;
+
+typedef struct {
+	int32_t target;
+	uint8_t ch;
+} tok_ac_edge;
+
+typedef struct {
 	vocab_token			  *tokens;
 	struct tok_hash_entry *hash;
 	struct tok_hash_entry *merge_hash;
 	int32_t				  *merge_token_ids;
-	int32_t				  *token_decoded_len;
-	int32_t				  *token_char_len;
-	int32_t				  *special_ids;
-	int32_t				  *special_by_first_byte;
+	uint16_t			  *token_decoded_len;
+	uint16_t			  *token_char_len;
+	tok_ac_node			  *ac_nodes;
+	tok_ac_edge			  *ac_edges;
 	int32_t				  *decoded_off;
 	char				  *decoded_pool;
 	void				  *bpe_work;
@@ -56,9 +69,15 @@ typedef struct {
 	str_builder			   gpt2_scratch;
 	void				  *bpe_pcs_cache;
 	tok_cache_entry		  *chunk_cache;
+	uint32_t			  *chunk_cache_gen;
 	str_arena			   chunk_cache_pool;
 	uint32_t			   chunk_cache_cap;
 	uint32_t			   chunk_cache_used;
+	uint32_t			   chunk_cache_gen_id;
+	int32_t				  *bpe_bucket_head;
+	int32_t				  *bpe_bucket_tail;
+	uint64_t			  *bpe_bucket_bits;
+	uint32_t			   bpe_rank_cap;
 	uint32_t			   n_tokens;
 	int32_t				   bos_id, eos_id, eot_id, pad_id, unk_id;
 	int32_t				   eog_ids[8];
@@ -66,22 +85,21 @@ typedef struct {
 	uint32_t			   n_byte_fallback;
 	uint32_t			   hash_capacity;
 	uint32_t			   merge_hash_capacity;
-	uint32_t			   n_special_ids;
-	uint32_t			   n_special_first_bytes;
+	uint32_t			   ac_n_nodes;
+	uint32_t			   ac_n_edges;
+	uint32_t			   ac_max_len;
 	uint32_t			   bpe_work_cap;
 	uint32_t			   bpe_arena_cap;
 	uint32_t			   bpe_pcs_cache_cap;
 	int32_t				   byte_fallback_ids[256];
 	int32_t				   byte_vocab_ids[256];
 	int16_t				  *token_id_to_byte;
-	uint32_t			   special_by_first_byte_off[257];
 	bool				   add_bos, add_eos;
 	bool				   is_sentencepiece;
 	bool				   add_space_prefix;
 	uint8_t				   pre_type;
 	bool				   has_merges;
-	uint8_t				   special_first_byte_bitmap[32];
-	uint8_t				   special_first_bytes[256];
+	uint8_t				   joins_word_start[32];
 } tokenizer;
 
 status_code tokenizer_init(tokenizer *t, const gguf_ctx *g);

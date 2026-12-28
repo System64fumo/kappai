@@ -888,15 +888,24 @@ status_code context_slot_init(context *s, const context *e) {
 	s->scratch.prof		 = e->scratch.prof;
 	s->scratch.interrupt = &s->interrupt;
 
-	s->tok.bpe_work			 = NULL;
-	s->tok.bpe_work_cap		 = 0;
-	s->tok.bpe_arena		 = NULL;
-	s->tok.bpe_arena_cap	 = 0;
-	s->tok.bpe_pcs_cache	 = NULL;
-	s->tok.bpe_pcs_cache_cap = 0;
-	s->tok.chunk_cache		 = xnew0(tok_cache_entry, (size_t)e->tok.chunk_cache_cap);
-	s->tok.chunk_cache_used	 = 0;
-	memset(&s->tok.chunk_cache_pool, 0, sizeof(s->tok.chunk_cache_pool));
+	s->tok.bpe_work			  = NULL;
+	s->tok.bpe_work_cap		  = 0;
+	s->tok.bpe_arena		  = NULL;
+	s->tok.bpe_arena_cap	  = 0;
+	s->tok.bpe_pcs_cache	  = NULL;
+	s->tok.bpe_pcs_cache_cap  = 0;
+	s->tok.chunk_cache		  = xnew0(tok_cache_entry, (size_t)e->tok.chunk_cache_cap);
+	s->tok.chunk_cache_gen	  = xnew0(uint32_t, (size_t)e->tok.chunk_cache_cap);
+	s->tok.chunk_cache_used	  = 0;
+	s->tok.chunk_cache_gen_id = 1;
+	str_arena_init(&s->tok.chunk_cache_pool);
+	s->tok.bpe_bucket_head = xnew(int32_t, (size_t)e->tok.bpe_rank_cap);
+	s->tok.bpe_bucket_tail = xnew(int32_t, (size_t)e->tok.bpe_rank_cap);
+	memset(s->tok.bpe_bucket_head, 0xff, (size_t)e->tok.bpe_rank_cap * sizeof(int32_t));
+	memset(s->tok.bpe_bucket_tail, 0xff, (size_t)e->tok.bpe_rank_cap * sizeof(int32_t));
+	uint32_t n0			   = (e->tok.bpe_rank_cap + 63u) / 64u;
+	uint32_t n1			   = (n0 + 63u) / 64u;
+	s->tok.bpe_bucket_bits = xnew0(uint64_t, (size_t)n0 + n1);
 	memset(&s->tok.bpe_sp, 0, sizeof(s->tok.bpe_sp));
 	memset(&s->tok.gpt2_scratch, 0, sizeof(s->tok.gpt2_scratch));
 
@@ -929,6 +938,10 @@ void context_slot_free(context *s) {
 	compute_scratch_free(&s->scratch);
 	str_arena_free(&s->tok.chunk_cache_pool);
 	xfree(s->tok.chunk_cache);
+	xfree(s->tok.chunk_cache_gen);
+	xfree(s->tok.bpe_bucket_head);
+	xfree(s->tok.bpe_bucket_tail);
+	xfree(s->tok.bpe_bucket_bits);
 	xfree(s->tok.bpe_work);
 	xfree(s->tok.bpe_arena);
 	xfree(s->tok.bpe_pcs_cache);
