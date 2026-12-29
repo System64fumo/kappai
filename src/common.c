@@ -690,19 +690,34 @@ void str_arena_init(str_arena *a) {
 	a->next_size = 1u << 16;
 }
 
+static void str_arena_add_chunk(str_arena *a, size_t sz) {
+	a->chunks			   = (char **)xrealloc(a->chunks, (a->n_chunks + 1) * sizeof(char *));
+	a->chunk_sizes		   = (size_t *)xrealloc(a->chunk_sizes, (a->n_chunks + 1) * sizeof(size_t));
+	a->chunks[a->n_chunks] = (char *)xmalloc(sz);
+	a->chunk_sizes[a->n_chunks] = sz;
+	a->n_chunks++;
+	a->next_chunk = a->n_chunks;
+	a->cur		  = a->chunks[a->n_chunks - 1];
+	a->end		  = a->cur + sz;
+	a->next_size  = sz < (1u << 24) ? sz * 2 : sz;
+}
+
 char *str_arena_alloc(str_arena *a, size_t n) {
 	if (n == 0)
 		n = 1;
 	if (!a->cur || (size_t)(a->end - a->cur) < n) {
-		size_t sz = a->next_size;
-		if (sz < n)
-			sz = (n + 63u) & ~(size_t)63u;
-		a->chunks			   = (char **)xrealloc(a->chunks, (a->n_chunks + 1) * sizeof(char *));
-		a->chunks[a->n_chunks] = (char *)xmalloc(sz);
-		a->n_chunks++;
-		a->cur		 = a->chunks[a->n_chunks - 1];
-		a->end		 = a->cur + sz;
-		a->next_size = sz < (1u << 24) ? sz * 2 : sz;
+		if (a->next_chunk < a->n_chunks && a->chunk_sizes[a->next_chunk] >= n) {
+			size_t idx	 = a->next_chunk++;
+			size_t sz	 = a->chunk_sizes[idx];
+			a->cur		 = a->chunks[idx];
+			a->end		 = a->cur + sz;
+			a->next_size = sz < (1u << 24) ? sz * 2 : sz;
+		} else {
+			size_t sz = a->next_size;
+			if (sz < n)
+				sz = (n + 63u) & ~(size_t)63u;
+			str_arena_add_chunk(a, sz);
+		}
 	}
 	char *p = a->cur;
 	a->cur += n;
@@ -714,11 +729,8 @@ void str_arena_reserve(str_arena *a, size_t n) {
 		return;
 	if (a->cur && (size_t)(a->end - a->cur) >= n)
 		return;
-	a->chunks			   = (char **)xrealloc(a->chunks, (a->n_chunks + 1) * sizeof(char *));
-	a->chunks[a->n_chunks] = (char *)xmalloc(n);
-	a->n_chunks++;
-	a->cur = a->chunks[a->n_chunks - 1];
-	a->end = a->cur + n;
+	a->next_size = n < (1u << 24) ? n * 2 : n;
+	str_arena_add_chunk(a, n);
 }
 
 char *str_arena_dup(str_arena *a, const char *s, size_t len) {
@@ -728,10 +740,18 @@ char *str_arena_dup(str_arena *a, const char *s, size_t len) {
 	return p;
 }
 
+void str_arena_reset(str_arena *a) {
+	a->next_chunk = 0;
+	a->cur		  = NULL;
+	a->end		  = NULL;
+	a->next_size  = 1u << 16;
+}
+
 void str_arena_free(str_arena *a) {
 	for (size_t i = 0; i < a->n_chunks; i++)
 		xfree(a->chunks[i]);
 	xfree(a->chunks);
+	xfree(a->chunk_sizes);
 	memset(a, 0, sizeof(*a));
 }
 

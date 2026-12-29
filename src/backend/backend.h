@@ -243,6 +243,7 @@ typedef struct {
 	const buffer  *x;
 	backend_weight q_a, q_b, kv_a, wo;
 	const buffer  *q_a_norm, *kv_a_norm, *k_b, *v_b;
+	uint32_t	   k_b_type, v_b_type;
 	buffer		  *latent_cache;
 	buffer		  *out;
 	float		  *ws;
@@ -285,6 +286,14 @@ typedef enum {
 typedef void (*host_matmul_generic_fn)(const void *w, uint32_t w_type, const float *x, float *y,
 									   int n, int k);
 
+typedef struct {
+	const void	*w;
+	uint32_t	 w_type;
+	const float *x;
+	float		*y;
+	int			 n;
+} backend_matmul_task;
+
 struct backend {
 	const char		*name;
 	int				 priority;
@@ -323,8 +332,11 @@ struct backend {
 	status_code (*matmul)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 						  buffer *y, int n, int k);
 	int (*matmul_type_native)(backend *self, uint32_t w_type);
+	int (*embd_type_native)(backend *self, uint32_t type);
 	status_code (*matmul_residual)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								   const buffer *residual, buffer *y, int n, int k);
+	status_code (*matmul_independent)(backend *self, const backend_matmul_task *tasks, int n_tasks,
+									  int k);
 	status_code (*matmul_multi)(backend *self, const buffer **w, const uint32_t *w_types,
 								const buffer *x, buffer **y, const int *n_list, int k,
 								int n_matmuls);
@@ -463,9 +475,9 @@ struct backend {
 										const buffer *v, buffer *out, int n_heads, int n_kv_heads,
 										int head_dim, int n_rows, int flash_attn, float scale);
 	status_code (*attention_selected_batch)(backend *self, const buffer *q, const buffer *k,
-											const buffer *v, buffer *out, int n_heads,
-											int n_kv_heads, int head_dim, int n_keys, int n_q,
-											int flash_attn, float scale);
+											const buffer *v, const int *key_pos, buffer *out,
+											int n_heads, int n_kv_heads, int head_dim, int n_keys,
+											int n_q, int flash_attn, float scale);
 	status_code (*attention_batch)(backend *self, const buffer *q, const buffer *k_cache,
 								   const buffer *v_cache, buffer *out, int layer, int pos_start,
 								   int n_heads, int n_kv_heads, int head_dim, int n_ctx,
@@ -632,8 +644,10 @@ static inline size_t kda_ws_floats(const kda_desc *d) {
 	return 6 * inner + 2 * (size_t)d->head_dim + d->n_heads;
 }
 
+enum { MLA_ABS_HEAD_BLOCK = 8 };
+
 static inline size_t mla_absorbed_ws_floats(const mla_absorbed_desc *d) {
-	size_t stride = (size_t)d->pos + 1 + d->kv_lora;
+	size_t stride = MLA_ABS_HEAD_BLOCK * ((size_t)d->pos + 1 + d->kv_lora);
 	return (size_t)d->q_lora + (size_t)d->n_heads * d->qk_head + (size_t)d->n_heads * d->kv_lora +
 		   d->kv_lora + (size_t)d->n_heads * d->v_head + (size_t)(d->n_threads + 1) * stride;
 }

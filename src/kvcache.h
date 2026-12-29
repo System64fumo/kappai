@@ -37,8 +37,6 @@ typedef struct kvcache_qsa {
 	float **acc;
 	int		max_sel;
 	int		top_blocks;
-	float  *sel_k;
-	float  *sel_v;
 	int	   *sel_pos;
 	float  *heap_score;
 	int	   *heap_idx;

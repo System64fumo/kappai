@@ -25,132 +25,6 @@ pc;
 
 uint word_at(uint bo);
 
-#ifdef REPACKED
-#ifndef RP_BLOCK_BYTES
-#error "REPACKED matmul shader has no layout for this type"
-#endif
-
-uint rp_bpr;
-uint rp_row_stride;
-uint rp_group_stride;
-
-void rp_init() {
-	uint k			= uint(pc.kb) * 32u;
-	rp_bpr			= k / RP_BLOCK_ELEMS;
-	rp_row_stride	= rp_bpr * RP_BLOCK_BYTES;
-	rp_group_stride = rp_bpr * RP_GROUP_BYTES;
-}
-
-uint rp_off(uint r, uint f) {
-	uint off;
-#if defined(Q8_0)
-	off = f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
-#elif defined(Q4_0) || defined(IQ4_NL)
-	off = f < 2u ? r * 2u + f : 16u + r * 16u + f - 2u;
-#elif defined(Q4_1)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 4u)
-		off = 16u + r * 2u + f - 2u;
-	else
-		off = 32u + r * 16u + f - 4u;
-#elif defined(Q5_0)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 6u)
-		off = 16u + r * 4u + f - 2u;
-	else
-		off = 48u + r * 16u + f - 6u;
-#elif defined(Q5_1)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 4u)
-		off = 16u + r * 2u + f - 2u;
-	else if (f < 8u)
-		off = 32u + r * 4u + f - 4u;
-	else
-		off = 64u + r * 16u + f - 8u;
-#elif defined(Q4_K)
-	if (f < 2u)
-		off = r * 2u + f;
-	else if (f < 4u)
-		off = 16u + r * 2u + f - 2u;
-	else if (f < 16u)
-		off = 32u + r * 12u + f - 4u;
-	else
-		off = 128u + r * 128u + f - 16u;
-#elif defined(Q6_K)
-	if (f < 128u)
-		off = r * 128u + f;
-	else if (f < 192u)
-		off = 1024u + r * 64u + f - 128u;
-	else if (f < 208u)
-		off = 1536u + r * 16u + f - 192u;
-	else
-		off = 1664u + r * 2u + f - 208u;
-#endif
-	return off;
-}
-
-uint rp_addr_raw(uint row, uint bi, uint f) {
-	uint g = (row >> 3u) * rp_group_stride + bi * RP_GROUP_BYTES;
-	return g + rp_off(row & 7u, f);
-}
-
-uint rp_addr(uint bo) {
-	uint row = bo / rp_row_stride;
-	uint rem = bo - row * rp_row_stride;
-	uint bi	 = rem / RP_BLOCK_BYTES;
-	uint f	 = rem - bi * RP_BLOCK_BYTES;
-	return rp_addr_raw(row, bi, f);
-}
-
-uint rp_u32_rb(uint row, uint bi, uint f) {
-	uint a	= rp_addr_raw(row, bi, f);
-	uint wi = a >> 2u;
-	uint sh = (a & 3u) * 8u;
-	uint v	= w[wi];
-	if (sh == 0u)
-		return v;
-	return (v >> sh) | (w[wi + 1u] << (32u - sh));
-}
-
-uint rp_byte(uint bo) {
-	uint a = rp_addr(bo);
-	return (w[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu;
-}
-
-uint rp_u16(uint bo) {
-	uint a	= rp_addr(bo);
-	uint wi = a >> 2u;
-	uint sh = (a & 3u) * 8u;
-	uint v	= w[wi];
-	if (sh == 0u)
-		return v & 0xFFFFu;
-	if (sh == 16u)
-		return v >> 16u;
-	return ((v >> sh) | (w[wi + 1u] << (32u - sh))) & 0xFFFFu;
-}
-
-uint rp_u32(uint bo) {
-	uint a	= rp_addr(bo);
-	uint wi = a >> 2u;
-	uint sh = (a & 3u) * 8u;
-	uint v	= w[wi];
-	if (sh == 0u)
-		return v;
-	return (v >> sh) | (w[wi + 1u] << (32u - sh));
-}
-#else
-uint rp_u16(uint bo) {
-	return word_at(bo);
-}
-
-uint rp_u32(uint bo) {
-	return word_at(bo);
-}
-#endif
-
 #if defined(IQ2_XXS) || defined(IQ2_S) || defined(IQ3_XXS)
 #define IQX_GRID_BINDING 4
 #include "iqx_grids.glsl"
@@ -172,11 +46,6 @@ uint elem_base(uint qd) {
 #endif
 }
 
-#ifdef REPACKED
-uint word_at(uint bo) {
-	return rp_u32(bo);
-}
-#else
 #if defined(Q8_0) || defined(Q4_0) || defined(IQ4_NL) || defined(Q4_1) || defined(Q5_0) ||         \
 	defined(Q5_1) || defined(BLOCK256)
 uint word_at(uint bo) {
@@ -186,15 +55,10 @@ uint word_at(uint bo) {
 	return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
 }
 #endif
-#endif
 
 #ifdef BLOCK256
 uint byte_at(uint addr) {
-#ifdef REPACKED
-	return rp_byte(addr);
-#else
 	return (word_at(addr & ~1u) >> ((addr & 1u) * 8u)) & 0xFFu;
-#endif
 }
 #endif
 
@@ -208,11 +72,7 @@ uint row_base(uint row, uint kb) {
 
 #ifndef BLOCK256
 uint sub_word(uint row, uint rbase, uint sb, uint f) {
-#ifdef REPACKED
-	return rp_u32_rb(row, sb, f);
-#else
 	return word_at(rbase + sb * SUB_BYTES + f);
-#endif
 }
 #endif
 
@@ -220,17 +80,10 @@ void fetch_raw(uint rbase, uint row, uint sb, uint qd, out uint raw[NRAW]) {
 #if defined(Q4_K)
 	uint wi = (rbase + (sb >> 3u) * 144u) >> 2u;
 	uint qo = wi + 4u + ((sb & 6u) << 2u) + qd * 2u;
-#ifdef REPACKED
-	for (uint i = 0u; i < 4u; i++)
-		raw[i] = rp_u32((wi + i) * 4u);
-	raw[4] = rp_u32(qo * 4u);
-	raw[5] = rp_u32((qo + 1u) * 4u);
-#else
 	for (uint i = 0u; i < 4u; i++)
 		raw[i] = w[wi + i];
 	raw[4] = w[qo];
 	raw[5] = w[qo + 1u];
-#endif
 #elif defined(Q6_K)
 	uint bo	 = rbase + (sb >> 3u) * BLOCK256;
 	uint sub = sb & 7u;

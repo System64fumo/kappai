@@ -224,6 +224,7 @@ typedef struct model_ngram_params {
 	int32_t	  history_cap;
 	uint32_t *cache_keys;
 	float	 *cache_rows;
+	uint8_t	 *table;
 	uint32_t  cache_cap;
 	int		  cache_ready;
 } model_ngram_params;

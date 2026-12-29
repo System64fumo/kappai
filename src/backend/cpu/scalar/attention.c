@@ -1,6 +1,6 @@
+#include "backend/cpu/scalar/attention.h"
 #include "backend/backend.h"
 #include "backend/cpu/common.h"
-#include "backend/cpu/scalar/attention.h"
 #include "model.h"
 #include "moe/moe_stream.h"
 #include <math.h>
@@ -17,6 +17,7 @@ typedef struct {
 	float		*outf;
 	const float *k_b;
 	const float *v_b;
+	uint32_t	 k_b_type, v_b_type;
 	const float *layer_c;
 	const float *k_pe_rot_all;
 	const float *rope_cos_base;
@@ -450,8 +451,8 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 			const float *v_slice =
 				j->vlf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim,
-											 n_pos, j->scale, j->flash_attn, scores);
+			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, j->key_pos, qh, out_h,
+											 j->head_dim, n_pos, j->scale, j->flash_attn, scores);
 			continue;
 		}
 		if (j->decode_order && j->p->kv_quant == KV_QUANT_F16) {
@@ -538,15 +539,14 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 	return OK;
 }
 
-
 static void cpu_attn_mla_head_compute(const cpu_attn_mla_job *j, int h) {
 	int				  half_rope = j->qk_rope / 2;
 	cpu_mla_head_args args		= {
 		.q_src		  = j->qf + ((size_t)h * j->qk_head),
 		.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * half_rope),
 		.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * half_rope),
-		.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
-		.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
+		.k_b_h		  = cpu_mla_head_weight(j->k_b, j->k_b_type, h, j->qk_nope * j->kv_lora, 0),
+		.v_b_h		  = cpu_mla_head_weight(j->v_b, j->v_b_type, h, j->kv_lora * j->v_head, 1),
 		.layer_c	  = j->layer_c,
 		.k_pe_rot_all = j->k_pe_rot_all,
 		.qk_head	  = j->qk_head,
@@ -574,8 +574,6 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
 							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
 							  float scale) {
-	UNUSED(k_b_type);
-	UNUSED(v_b_type);
 	cpu_priv	*p			  = self->priv;
 	int			 total_dim	  = kv_lora + qk_rope;
 	const float *qf			  = cpu_cf32(q);
@@ -649,6 +647,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 		.outf		   = outf,
 		.k_b		   = k_b,
 		.v_b		   = v_b,
+		.k_b_type	   = k_b_type,
+		.v_b_type	   = v_b_type,
 		.layer_c	   = layer_c,
 		.k_pe_rot_all  = k_pe_rot_all,
 		.rope_cos_base = rope_cos_base,
@@ -695,8 +695,6 @@ static inline float attn_dec_score_c(const float *restrict qh, const uint16_t *r
 	float thi = (hi[0] + hi[1]) + (hi[2] + hi[3]);
 	return tlo + thi;
 }
-
-
 
 static inline int attn_dec_split_groups(int pairs) {
 	return pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
@@ -780,7 +778,6 @@ static inline void attn_dec_merge_splits(const float *o_s, const float *l_s, con
 		out_h[2 * p + 1] = o1 * inv_l;
 	}
 }
-
 
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,

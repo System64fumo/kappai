@@ -195,21 +195,14 @@ status_code op_qsa_attention(exec_ctx *ctx) {
 		for (int p = tail; p <= pos && n_sel < s->max_sel; p++)
 			s->sel_pos[n_sel++] = p;
 
-		for (int i = 0; i < n_sel; i++) {
-			int p = s->sel_pos[i];
-			memcpy(s->sel_k + (size_t)i * kv_row, s->k[ctx->li] + (size_t)p * kv_row,
-				   (size_t)kv_row * sizeof(float));
-			memcpy(s->sel_v + (size_t)i * kv_row, s->v[ctx->li] + (size_t)p * kv_row,
-				   (size_t)kv_row * sizeof(float));
-		}
 		backend *be = backend_host();
 		buffer	 qb = buffer_host_view(be, (void *)(q_all + (size_t)r * nh * hd),
 									   (size_t)nh * hd * sizeof(float));
-		buffer	 kb = buffer_host_view(be, s->sel_k, (size_t)n_sel * kv_row * sizeof(float));
-		buffer	 vb = buffer_host_view(be, s->sel_v, (size_t)n_sel * kv_row * sizeof(float));
-		buffer	 ob =
+		buffer kb = buffer_host_view(be, s->k[ctx->li], (size_t)(pos + 1) * kv_row * sizeof(float));
+		buffer vb = buffer_host_view(be, s->v[ctx->li], (size_t)(pos + 1) * kv_row * sizeof(float));
+		buffer ob =
 			buffer_host_view(be, out + (size_t)r * nh * hd, (size_t)nh * hd * sizeof(float));
-		st = be->attention_selected_batch(be, &qb, &kb, &vb, &ob, nh, nkv, hd, n_sel, 1,
+		st = be->attention_selected_batch(be, &qb, &kb, &vb, s->sel_pos, &ob, nh, nkv, hd, n_sel, 1,
 										  ctx->flash_attn, 1.0f / sqrtf((float)hd));
 
 		if (st == OK && block_off == kpool - 1) {

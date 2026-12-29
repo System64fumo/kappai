@@ -799,7 +799,7 @@ static const layer_tensor_spec layer_specs[] = {
 	 .ndims		= 2,
 	 .wclass	= WCLASS_MATMUL,
 	 .load_mode = LAYER_LOAD_REQUIRED,
-	 SPEC_UPLOAD(REPACK, MLA),
+	 SPEC_UPLOAD(TYPED, MLA),
 	 .validate_dims = LAYER_VD_REQUIRED,
 	 .fmt			= "blk.%d.attn_k_b.weight",
 	 .d0			= d_mla_kb_rows,
@@ -810,7 +810,7 @@ static const layer_tensor_spec layer_specs[] = {
 	 .ndims		= 2,
 	 .wclass	= WCLASS_MATMUL,
 	 .load_mode = LAYER_LOAD_REQUIRED,
-	 SPEC_UPLOAD(REPACK, MLA),
+	 SPEC_UPLOAD(TYPED, MLA),
 	 .validate_dims = LAYER_VD_REQUIRED,
 	 .fmt			= "blk.%d.attn_v_b.weight",
 	 .d0			= d_mla_vb_rows,
@@ -2720,6 +2720,30 @@ static int tied_output_shares_buffer(const model *m) {
 	return m->tie_embeddings && m->tok_embd.buf.owner != NULL;
 }
 
+static int tied_output_repacks(model *m) {
+	if (!m->tie_embeddings || m->skip_output_head ||
+		!model_should_repack_cached(m, m->tok_embd.type))
+		return 0;
+	backend *home = backend_weight_home(m->backend, WCLASS_MATMUL);
+	if (home != backend_weight_home(m->backend, WCLASS_EMBEDDING) || !home->embd_type_native ||
+		!home->repack_plan || !home->repack_weight)
+		return 0;
+	uint32_t re_type = 0;
+	home->repack_plan(home, m->tok_embd.type, m->dim, m->vocab_size, &re_type);
+	return re_type && home->embd_type_native(home, re_type);
+}
+
+static status_code upload_tok_embd(model *m) {
+	if (!tied_output_repacks(m))
+		return upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
+							 WCLASS_EMBEDDING, m->backend);
+	status_code s =
+		upload_one_repack_to(m, &m->tok_embd, 2, m->dim, m->vocab_size, WCLASS_MATMUL, m->backend);
+	if (s == OK)
+		m->output_w.type = m->tok_embd.type;
+	return s;
+}
+
 static uint64_t embedding_upload_steps(const model *m) {
 	return 3 + (m->has_per_layer_embeddings ? 3 : 0) + (m->rope_freqs_count > 0 ? 1 : 0);
 }
@@ -2731,8 +2755,7 @@ static void progress_step(progress *prog) {
 static status_code upload_embeddings(model *m, progress *prog) {
 	status_code s;
 
-	s = upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
-					  WCLASS_EMBEDDING, m->backend);
+	s = upload_tok_embd(m);
 	if (s != OK) {
 		ERROR("model_upload: token_embd upload failed (%d)", s);
 		return s;
@@ -3113,41 +3136,74 @@ static void prefetch_layer_pages(model *m, int layer) {
 }
 
 typedef struct {
-	gguf_ctx   *ctx;
-	int			layer;
-	status_code status;
-	bool		active;
-	pthread_t	thread;
+	gguf_ctx	   *ctx;
+	int				layer;
+	status_code		status;
+	bool			active, pending, quit;
+	pthread_t		thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t	changed;
 } layer_reader;
 
 static void *layer_reader_main(void *ud) {
 	layer_reader *r = ud;
-	r->status		= gguf_sparse_read_tensors(r->ctx, r->layer);
+	pthread_mutex_lock(&r->mutex);
+	for (;;) {
+		while (!r->pending && !r->quit)
+			pthread_cond_wait(&r->changed, &r->mutex);
+		if (!r->pending)
+			break;
+		pthread_mutex_unlock(&r->mutex);
+		status_code status = gguf_sparse_read_tensors(r->ctx, r->layer);
+		pthread_mutex_lock(&r->mutex);
+		r->status  = status;
+		r->pending = false;
+		pthread_cond_signal(&r->changed);
+	}
+	pthread_mutex_unlock(&r->mutex);
 	return NULL;
 }
 
-static void layer_reader_start(layer_reader *r, gguf_ctx *ctx, int layer) {
-	r->ctx	  = ctx;
-	r->layer  = layer;
-	r->status = OK;
+static void layer_reader_open(layer_reader *r, gguf_ctx *ctx) {
+	r->ctx = ctx;
+	pthread_mutex_init(&r->mutex, NULL);
+	pthread_cond_init(&r->changed, NULL);
 	r->active = pthread_create(&r->thread, NULL, layer_reader_main, r) == 0;
-	if (!r->active)
-		r->status = gguf_sparse_read_tensors(ctx, layer);
+}
+
+static void layer_reader_start(layer_reader *r, int layer) {
+	if (!r->active) {
+		r->status = gguf_sparse_read_tensors(r->ctx, layer);
+		return;
+	}
+	pthread_mutex_lock(&r->mutex);
+	r->layer   = layer;
+	r->pending = true;
+	pthread_cond_signal(&r->changed);
+	pthread_mutex_unlock(&r->mutex);
 }
 
 static status_code layer_reader_wait(layer_reader *r) {
 	if (!r->active)
 		return r->status;
-	pthread_join(r->thread, NULL);
-	r->active = false;
+	pthread_mutex_lock(&r->mutex);
+	while (r->pending)
+		pthread_cond_wait(&r->changed, &r->mutex);
+	pthread_mutex_unlock(&r->mutex);
 	return r->status;
 }
 
-static void layer_reader_stop(layer_reader *r) {
-	if (r->active) {
-		pthread_join(r->thread, NULL);
-		r->active = false;
-	}
+static void layer_reader_close(layer_reader *r) {
+	if (!r->active)
+		return;
+	pthread_mutex_lock(&r->mutex);
+	r->quit = true;
+	pthread_cond_signal(&r->changed);
+	pthread_mutex_unlock(&r->mutex);
+	pthread_join(r->thread, NULL);
+	pthread_mutex_destroy(&r->mutex);
+	pthread_cond_destroy(&r->changed);
+	r->active = false;
 }
 
 static bool global_tensor_loadable(const gguf_tensor *t) {
@@ -3196,15 +3252,17 @@ static status_code upload_all_weights(model *m) {
 	if (g_monitor && g_monitor->fd >= 0)
 		monitor_emit_load_readahead_done(g_monitor, (time_us() - ra_t0) / 1000);
 
-	if (bulk_read)
-		layer_reader_start(&reader, &m->gctx, 0);
+	if (bulk_read) {
+		layer_reader_open(&reader, &m->gctx);
+		layer_reader_start(&reader, 0);
+	}
 
 	progress_set_label(&prog, "Preparing embeddings");
 	s = upload_bound_tensors(m, -1);
 	if (s == OK)
 		s = upload_embeddings(m, &prog);
 	if (s != OK) {
-		layer_reader_stop(&reader);
+		layer_reader_close(&reader);
 		progress_finish(&prog);
 		return s;
 	}
@@ -3222,8 +3280,9 @@ static status_code upload_all_weights(model *m) {
 		if (bulk_read) {
 			s = layer_reader_wait(&reader);
 			if (s == OK && i + 1 < m->n_layers)
-				layer_reader_start(&reader, &m->gctx, i + 1);
+				layer_reader_start(&reader, i + 1);
 			if (s != OK) {
+				layer_reader_close(&reader);
 				progress_finish(&prog);
 				return s;
 			}
@@ -3238,12 +3297,13 @@ static status_code upload_all_weights(model *m) {
 		} else
 			s = upload_layer_weights(m, i, &prog);
 		if (s != OK) {
-			layer_reader_stop(&reader);
+			layer_reader_close(&reader);
 			progress_finish(&prog);
 			return s;
 		}
 	}
 
+	layer_reader_close(&reader);
 	progress_finish(&prog);
 
 	return OK;
@@ -4327,8 +4387,8 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 		} else if (pred_kda_rec(m, i)) {
 			L->has_own_v = 0;
 		} else if (pred_mla(m, i)) {
-			if (m->backend && (m->arch_info->has_hyper_connections ||
-							   backend_has_cap(m->backend, BCAP_IS_HOST))) {
+			if (m->backend && m->arch_info->has_hyper_connections &&
+				!backend_has_cap(m->backend, BCAP_IS_HOST)) {
 				if (L->k_b_w.type != GGML_TYPE_F32) {
 					dequant_ref_to_f32(m, &L->k_b_w, (size_t)m->mla.qk_nope * m->mla.kv_lora,
 									   (size_t)m->n_heads);
@@ -4908,6 +4968,7 @@ void model_free(model *m) {
 	xfree(m->ngram.history);
 	xfree(m->ngram.cache_keys);
 	xfree(m->ngram.cache_rows);
+	xfree(m->ngram.table);
 	memset(&m->ngram, 0, sizeof(m->ngram));
 	gguf_free(&m->gctx);
 	XFREE(m->model_path);

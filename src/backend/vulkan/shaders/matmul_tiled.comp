@@ -6,13 +6,10 @@
 #define BM 64u
 #define BN 64u
 
-shared float s_w[2][32u * BM];
-shared float s_x[2][32u * BN];
+shared vec4 s_w[2][8u * BM];
+shared vec4 s_x[2][8u * BN];
 
 void main() {
-#ifdef REPACKED
-	rp_init();
-#endif
 	uint tid  = gl_LocalInvocationID.x;
 	uint n	  = uint(pc.n);
 	uint m	  = uint(pc.m);
@@ -29,9 +26,9 @@ void main() {
 	uint rbase	  = row_base(row_load, kb);
 	uint xbase	  = min(col0 + lr, m - 1u) * kb * 32u + qd * 8u;
 
-	float acc[16];
-	for (uint i = 0u; i < 16u; i++)
-		acc[i] = 0.0;
+	vec4 acc[4];
+	for (uint i = 0u; i < 4u; i++)
+		acc[i] = vec4(0.0);
 
 	uint raw[NRAW];
 	fetch_raw(rbase, row_load, 0u, qd, raw);
@@ -42,8 +39,8 @@ void main() {
 	float o0[8];
 	dequant8(raw, 0u, qd, o0);
 	for (uint j = 0u; j < 8u; j++) {
-		s_w[0][(eb + j) * BM + lr]		= o0[j];
-		s_x[0][(qd * 8u + j) * BN + lr] = xv[j];
+		s_w[0][(eb + j) * (BM / 4u) + (lr >> 2u)][lr & 3u]		 = o0[j];
+		s_x[0][(qd * 8u + j) * (BN / 4u) + (lr >> 2u)][lr & 3u] = xv[j];
 	}
 	barrier();
 
@@ -56,14 +53,18 @@ void main() {
 				xv[j] = x[xbase + j];
 		}
 
-		for (uint kk = 0u; kk < 32u; kk++) {
-			uint ab = kk * BM + tr * 4u;
-			uint bb = kk * BN + tc * 4u;
-			vec4 a	= vec4(s_w[cur][ab], s_w[cur][ab + 1u], s_w[cur][ab + 2u], s_w[cur][ab + 3u]);
-			vec4 b	= vec4(s_x[cur][bb], s_x[cur][bb + 1u], s_x[cur][bb + 2u], s_x[cur][bb + 3u]);
+		if (tc * 4u < m - col0) {
+			vec4 part[4];
 			for (uint i = 0u; i < 4u; i++)
-				for (uint j = 0u; j < 4u; j++)
-					acc[i * 4u + j] = fma(a[i], b[j], acc[i * 4u + j]);
+				part[i] = vec4(0.0);
+			for (uint kk = 0u; kk < 32u; kk++) {
+				vec4 a = s_w[cur][kk * (BM / 4u) + tr];
+				vec4 b = s_x[cur][kk * (BN / 4u) + tc];
+				for (uint i = 0u; i < 4u; i++)
+					part[i] = fma(vec4(a[i]), b, part[i]);
+			}
+			for (uint i = 0u; i < 4u; i++)
+				acc[i] += part[i];
 		}
 
 		if (bi + 1u < kb) {
@@ -71,8 +72,8 @@ void main() {
 			dequant8(raw, bi + 1u, qd, o);
 			uint nxt = cur ^ 1u;
 			for (uint j = 0u; j < 8u; j++) {
-				s_w[nxt][(eb + j) * BM + lr]	  = o[j];
-				s_x[nxt][(qd * 8u + j) * BN + lr] = xv[j];
+				s_w[nxt][(eb + j) * (BM / 4u) + (lr >> 2u)][lr & 3u]	   = o[j];
+				s_x[nxt][(qd * 8u + j) * (BN / 4u) + (lr >> 2u)][lr & 3u] = xv[j];
 			}
 			barrier();
 			cur = nxt;
@@ -84,7 +85,7 @@ void main() {
 		for (uint j = 0u; j < 4u; j++) {
 			uint col = col0 + tc * 4u + j;
 			if (row < n && col < m) {
-				float v = acc[i * 4u + j];
+				float v = acc[i][j];
 				if (pc.res_mode == 1)
 					v += res[row];
 				else if (pc.res_mode == 2)

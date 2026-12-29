@@ -4,9 +4,11 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-#define TOK_CHUNK_CACHE_SLOTS (1u << 14)
-#define TOK_CHUNK_CACHE_MAX_ENTRIES 4096
-#define TOK_CHUNK_CACHE_MAX_KEY 64
+#define TOK_CHUNK_CACHE_SLOTS (1u << 17)
+#define TOK_CHUNK_CACHE_MAX_ENTRIES (1u << 15)
+#define TOK_CHUNK_CACHE_MAX_KEY 512
+#define SP_SPACE "\xe2\x96\x81"
+#define SP_SPACE_LEN 3
 
 typedef struct {
 	const char *p;
@@ -22,12 +24,16 @@ typedef struct {
 	int		  head;
 	int		 *prev;
 	int		 *next;
-	uint8_t	 *alive;
-	uint32_t *ver;
-	int32_t	 *hrank;
-	int32_t	 *hnode;
-	uint32_t *hver;
-	int		  hn;
+	int		 *qprev;
+	int		 *qnext;
+	int32_t	 *qrank;
+	int32_t	 *bucket_head;
+	int32_t	 *bucket_tail;
+	uint64_t *bits;
+	uint32_t  n0;
+	uint32_t  n1;
+	uint32_t  min_rank;
+	uint32_t  qcount;
 } bpe_state;
 
 static const int g_byte_to_cp[256] = {
@@ -47,53 +53,20 @@ static const int g_byte_to_cp[256] = {
 	247, 248, 249, 250, 251, 252, 253, 254, 255,
 };
 
-static const int g_cp_to_byte[512] = {
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  33,  34,	35,	 36,  37,
-	38,	 39,  40,  41,	42,	 43,  44,  45,	46,	 47,  48,  49,	50,	 51,  52,  53,	54,	 55,  56,
-	57,	 58,  59,  60,	61,	 62,  63,  64,	65,	 66,  67,  68,	69,	 70,  71,  72,	73,	 74,  75,
-	76,	 77,  78,  79,	80,	 81,  82,  83,	84,	 85,  86,  87,	88,	 89,  90,  91,	92,	 93,  94,
-	95,	 96,  97,  98,	99,	 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
-	114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
-	171, 172, -1,  174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189,
-	190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208,
-	209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227,
-	228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246,
-	247, 248, 249, 250, 251, 252, 253, 254, 255, 0,	  1,   2,	3,	 4,	  5,   6,	7,	 8,	  9,
-	10,	 11,  12,  13,	14,	 15,  16,  17,	18,	 19,  20,  21,	22,	 23,  24,  25,	26,	 27,  28,
-	29,	 30,  31,  32,	127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-	142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
-	173, -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,
-	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,  -1,  -1,	-1,	 -1,
-};
+static int g_cp_to_byte[512];
 
-static uint64_t	   g_byte_hash[256];
-static uint8_t	   g_is_letter_tab[256];
-static uint8_t	   g_is_digit_tab[256];
-static uint8_t	   g_is_space_tab[256];
-static uint8_t	   g_is_newline_tab[256];
-static uint8_t	   g_utf8_len_tab[256];
-static _Atomic int g_tables_ready = 0;
-
-static pthread_once_t g_tables_once = PTHREAD_ONCE_INIT;
-
-static _Atomic int g_byte_utf8_ready = 0;
-
+static uint64_t		  g_byte_hash[256];
+static uint8_t		  g_is_letter_tab[256];
+static uint8_t		  g_is_digit_tab[256];
+static uint8_t		  g_is_space_tab[256];
+static uint8_t		  g_is_newline_tab[256];
+static uint8_t		  g_utf8_len_tab[256];
+static uint8_t		  g_cp_letter_latin1[256];
+static uint8_t		  g_cp_nonletter_blocks[0x1100 / 8];
+static pthread_once_t g_tables_once	   = PTHREAD_ONCE_INIT;
 static pthread_once_t g_byte_utf8_once = PTHREAD_ONCE_INIT;
 
 static void tokenizer_tables_ensure_impl(void) {
-	if (atomic_load(&g_tables_ready))
-		return;
 	for (int i = 0; i < 256; i++) {
 		unsigned char c = (unsigned char)i;
 		char		  b = (char)c;
@@ -106,7 +79,29 @@ static void tokenizer_tables_ensure_impl(void) {
 		g_is_newline_tab[i] = (uint8_t)(c == '\n' || c == '\r');
 		g_utf8_len_tab[i]	= (uint8_t)(c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1);
 	}
-	atomic_store(&g_tables_ready, 1);
+	for (int i = 0; i < 512; i++)
+		g_cp_to_byte[i] = -1;
+	for (int i = 0; i < 256; i++) {
+		int cp = g_byte_to_cp[i];
+		if (cp >= 0 && cp < 512)
+			g_cp_to_byte[cp] = i;
+	}
+	for (int cp = 0; cp < 256; cp++) {
+		bool letter;
+		if (cp < 0x80)
+			letter = (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+		else if ((cp >= 0x80 && cp <= 0xA9) || (cp >= 0xAB && cp <= 0xB4) ||
+				 (cp >= 0xB6 && cp <= 0xB9) || (cp >= 0xBB && cp <= 0xBF) || cp == 0xD7 ||
+				 cp == 0xF7)
+			letter = false;
+		else
+			letter = true;
+		g_cp_letter_latin1[cp] = (uint8_t)letter;
+	}
+	for (int blk = 0x20; blk <= 0x2B; blk++)
+		g_cp_nonletter_blocks[blk >> 3] |= (uint8_t)(1u << (blk & 7));
+	for (int blk = 0x1F0; blk <= 0x1FF; blk++)
+		g_cp_nonletter_blocks[blk >> 3] |= (uint8_t)(1u << (blk & 7));
 }
 
 static void tokenizer_tables_ensure(void) {
@@ -169,8 +164,6 @@ static uint8_t g_byte_utf8_len[256];
 static uint8_t g_byte_encode_passthrough[256];
 static uint8_t g_byte_decode_passthrough[256];
 static void	   gpt2_byte_table_ensure_impl(void) {
-	if (atomic_load(&g_byte_utf8_ready))
-		return;
 	for (int i = 0; i < 256; i++) {
 		g_byte_utf8_len[i] = (uint8_t)cp_to_utf8(g_byte_to_cp[i], g_byte_utf8[i]);
 		g_byte_encode_passthrough[i] =
@@ -179,7 +172,6 @@ static void	   gpt2_byte_table_ensure_impl(void) {
 	}
 	for (int i = 0; i < 256; i++)
 		g_byte_decode_passthrough[i] = (uint8_t)(i < 0x80 && g_cp_to_byte[i] == i);
-	atomic_store(&g_byte_utf8_ready, 1);
 }
 
 static void gpt2_byte_table_ensure(void) {
@@ -197,7 +189,7 @@ static const char *gpt2_encode_bytes(tokenizer *t, const char *in, size_t in_len
 		return in;
 	}
 	sb_reset(&t->gpt2_scratch);
-	sb_reserve(&t->gpt2_scratch, in_len * 2 + 1);
+	sb_reserve(&t->gpt2_scratch, in_len * 2 + 4);
 	char *dst = t->gpt2_scratch.p;
 	memcpy(dst, src, i);
 	size_t at = i;
@@ -213,7 +205,7 @@ static const char *gpt2_encode_bytes(tokenizer *t, const char *in, size_t in_len
 			break;
 		unsigned b = src[i];
 		size_t	 n = g_byte_utf8_len[b];
-		memcpy(dst + at, g_byte_utf8[b], n);
+		memcpy(dst + at, g_byte_utf8[b], 4);
 		at += n;
 		i++;
 	}
@@ -224,20 +216,20 @@ static const char *gpt2_encode_bytes(tokenizer *t, const char *in, size_t in_len
 }
 
 static int cp_is_letter(int cp) {
-	if (cp < 0x80)
-		return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
-	if (cp >= 0x2000 && cp <= 0x2BFF)
-		return 0;
-	if (cp >= 0x1F000 && cp <= 0x1FFFF)
-		return 0;
-	if ((cp >= 0x80 && cp <= 0xA9) || (cp >= 0xAB && cp <= 0xB4) || (cp >= 0xB6 && cp <= 0xB9) ||
-		(cp >= 0xBB && cp <= 0xBF) || cp == 0xD7 || cp == 0xF7)
+	if ((unsigned)cp < 256)
+		return g_cp_letter_latin1[(unsigned)cp];
+	unsigned blk = (unsigned)cp >> 8;
+	if (blk < 0x1100u && (g_cp_nonletter_blocks[blk >> 3] & (1u << (blk & 7))))
 		return 0;
 	return 1;
 }
 
 static int cp_is_digit(int cp) {
 	return cp >= '0' && cp <= '9';
+}
+
+static int cp_is_ascii_space(int cp) {
+	return (unsigned)cp < 128 && g_is_space_tab[(unsigned)cp];
 }
 
 static int hex_nibble(unsigned char c) {
@@ -278,15 +270,19 @@ static void hash_insert(tok_hash_entry *ht, size_t cap, const char *key, size_t 
 	hash_insert_h(ht, cap, fnv1a(key, klen), key, klen, id);
 }
 
+static bool merge_hash_key_eq(const tok_hash_entry *e, const char *a, size_t an, const char *b,
+							  size_t bn) {
+	return e->key_len == an && memcmp(e->key, a, an) == 0 && e->key[an] == ' ' &&
+		   strlen(e->key + an + 1) == bn && memcmp(e->key + an + 1, b, bn) == 0;
+}
+
 static void merge_hash_insert(tok_hash_entry *ht, size_t cap, const char *entry, size_t left_len,
 							  int32_t id) {
-	uint64_t h =
-		fnv1a_update(fnv1a(entry, left_len), entry + left_len + 1, strlen(entry + left_len + 1)) &
-		(cap - 1);
+	const char *b  = entry + left_len + 1;
+	size_t		bn = strlen(b);
+	uint64_t	h  = fnv1a_update(fnv1a(entry, left_len), b, bn) & (cap - 1);
 	while (ht[h].key) {
-		if (ht[h].key_len == left_len && memcmp(ht[h].key, entry, left_len) == 0 &&
-			ht[h].key[ht[h].key_len] == ' ' &&
-			strcmp(ht[h].key + ht[h].key_len + 1, entry + left_len + 1) == 0)
+		if (merge_hash_key_eq(&ht[h], entry, left_len, b, bn))
 			return;
 		h = (h + 1) & (cap - 1);
 	}
@@ -299,8 +295,7 @@ static int32_t merge_hash_lookup_h(const tok_hash_entry *ht, size_t cap, uint64_
 								   size_t an, const char *b, size_t bn) {
 	h &= (cap - 1);
 	while (ht[h].key) {
-		if (ht[h].key_len == an && memcmp(ht[h].key, a, an) == 0 && ht[h].key[an] == ' ' &&
-			memcmp(ht[h].key + an + 1, b, bn) == 0)
+		if (merge_hash_key_eq(&ht[h], a, an, b, bn))
 			return ht[h].id;
 		h = (h + 1) & (cap - 1);
 	}
@@ -337,29 +332,18 @@ static int32_t hash_lookup_pair_h(const tok_hash_entry *ht, size_t cap, uint64_t
 	return -1;
 }
 
+static size_t match_contraction(const char *s, size_t len, size_t i, bool case_insensitive);
+
 static size_t next_pretoken(const char *s, size_t len, size_t *pos) {
 	size_t i = *pos;
 	if (i >= len)
 		return 0;
 
-	unsigned char c = (unsigned char)s[i];
-
-	if (c == '\'') {
-		if (i + 1 < len) {
-			unsigned char c1 = (unsigned char)s[i + 1];
-			if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-				*pos = i + 2;
-				return 2;
-			}
-			if (i + 2 < len) {
-				unsigned char c2 = (unsigned char)s[i + 2];
-				if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') ||
-					(c1 == 'l' && c2 == 'l')) {
-					*pos = i + 3;
-					return 3;
-				}
-			}
-		}
+	unsigned char c	   = (unsigned char)s[i];
+	size_t		  clen = match_contraction(s, len, i, false);
+	if (clen) {
+		*pos = i + clen;
+		return clen;
 	}
 
 	if (c == ' ' && i + 1 < len && g_is_digit_tab[(unsigned char)s[i + 1]]) {
@@ -445,11 +429,20 @@ static size_t next_pretoken(const char *s, size_t len, size_t *pos) {
 	}
 }
 
-static int contains_newline_before_non_newline_run(const char *s, size_t len, size_t i) {
-	while (i < len && g_is_space_tab[(unsigned char)s[i]]) {
-		if (g_is_newline_tab[(unsigned char)s[i]])
-			return 1;
-		i++;
+static size_t match_contraction(const char *s, size_t len, size_t i, bool case_insensitive) {
+	if (i >= len || s[i] != '\'' || i + 1 >= len)
+		return 0;
+	unsigned char c1 = (unsigned char)s[i + 1];
+	if (case_insensitive)
+		c1 = (unsigned char)tolower(c1);
+	if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd')
+		return 2;
+	if (i + 2 < len) {
+		unsigned char c2 = (unsigned char)s[i + 2];
+		if (case_insensitive)
+			c2 = (unsigned char)tolower(c2);
+		if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l'))
+			return 3;
 	}
 	return 0;
 }
@@ -466,41 +459,36 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 	if (i >= len)
 		return 0;
 
-	unsigned char c = (unsigned char)s[i];
-
-	if (c == '\'' && i + 1 < len) {
-		unsigned char c1 = (unsigned char)tolower((unsigned char)s[i + 1]);
-		if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-			*pos = i + 2;
-			return 2;
-		}
-		if (i + 2 < len) {
-			unsigned char c2 = (unsigned char)tolower((unsigned char)s[i + 2]);
-			if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-				*pos = i + 3;
-				return 3;
-			}
-		}
+	unsigned char c	   = (unsigned char)s[i];
+	size_t		  clen = match_contraction(s, len, i, true);
+	if (clen) {
+		*pos = i + clen;
+		return clen;
 	}
 
 	{
-		size_t start   = i;
-		size_t j	   = i;
-		int	   cp_len0 = 1;
-		int	   cp0	   = cp_at(s, len, j, &cp_len0);
+		size_t start = i;
+		size_t j	 = i;
+		int	   cp_len0;
+		int	   cp0 = cp_at(s, len, j, &cp_len0);
 		if (!g_is_newline_tab[c] && !cp_is_letter(cp0) && !cp_is_digit(cp0))
 			j = i + (size_t)cp_len0;
-		int j_cp_len = 1;
-		if (j < len && cp_is_letter(cp_at(s, len, j, &j_cp_len))) {
-			while (j < len) {
-				int cl;
-				int cp = cp_at(s, len, j, &cl);
-				if (!cp_is_letter(cp))
-					break;
-				j += (size_t)cl;
+		if (j < len) {
+			int j_cp_len;
+			if (cp_is_letter(cp_at(s, len, j, &j_cp_len))) {
+				int cl = j_cp_len;
+				for (;;) {
+					j += (size_t)cl;
+					if (j >= len)
+						break;
+					int next_cl;
+					if (!cp_is_letter(cp_at(s, len, j, &next_cl)))
+						break;
+					cl = next_cl;
+				}
+				*pos = j;
+				return j - start;
 			}
-			*pos = j;
-			return j - start;
 		}
 	}
 
@@ -524,13 +512,16 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 			int cl;
 			int cp0 = cp_at(s, len, j, &cl);
 			if (!g_is_space_tab[(unsigned char)s[j]] && !cp_is_letter(cp0) && !cp_is_digit(cp0)) {
-				while (j < len) {
+				for (;;) {
+					j += (size_t)cl;
+					if (j >= len)
+						break;
 					int			  cl2;
 					int			  cpn = cp_at(s, len, j, &cl2);
 					unsigned char cj  = (unsigned char)s[j];
 					if (g_is_space_tab[cj] || cp_is_letter(cpn) || cp_is_digit(cpn))
 						break;
-					j += (size_t)cl2;
+					cl = cl2;
 				}
 				while (j < len && g_is_newline_tab[(unsigned char)s[j]])
 					j++;
@@ -541,41 +532,23 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 	}
 
 	if (g_is_space_tab[c]) {
-		size_t start = i;
-
-		if (contains_newline_before_non_newline_run(s, len, i)) {
-			size_t j		   = i;
-			size_t last_nl_end = i;
-			while (j < len && g_is_space_tab[(unsigned char)s[j]]) {
-				if (g_is_newline_tab[(unsigned char)s[j]]) {
-					j++;
-					last_nl_end = j;
-				} else {
-					size_t k = j;
-					while (k < len && g_is_space_tab[(unsigned char)s[k]] &&
-						   !g_is_newline_tab[(unsigned char)s[k]])
-						k++;
-					if (k < len && g_is_newline_tab[(unsigned char)s[k]]) {
-						j = k;
-					} else {
-						break;
-					}
-				}
-			}
+		size_t start	   = i;
+		size_t j		   = i;
+		size_t last_nl_end = i;
+		while (j < len && g_is_space_tab[(unsigned char)s[j]]) {
+			if (g_is_newline_tab[(unsigned char)s[j]])
+				last_nl_end = j + 1;
+			j++;
+		}
+		if (last_nl_end > i) {
 			*pos = last_nl_end;
 			return last_nl_end - start;
 		}
-
-		{
-			size_t j = i;
-			while (j < len && g_is_space_tab[(unsigned char)s[j]])
-				j++;
-			if (j < len && j > i + 1) {
-				j--;
-			}
-			*pos = j;
-			return j - start;
+		if (j < len && j > i + 1) {
+			j--;
 		}
+		*pos = j;
+		return j - start;
 	}
 
 	*pos = i + 1;
@@ -594,12 +567,12 @@ static size_t next_pretoken_soprano(const char *s, size_t len, size_t *pos) {
 	int cp_len = 1;
 	int cp	   = cp_at(s, len, i, &cp_len);
 
-	if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') {
+	if (cp_is_ascii_space(cp)) {
 		size_t j = i + (size_t)cp_len;
 		while (j < len) {
 			int l;
 			int c = cp_at(s, len, j, &l);
-			if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v')
+			if (!cp_is_ascii_space(c))
 				break;
 			j += (size_t)l;
 		}
@@ -612,8 +585,7 @@ static size_t next_pretoken_soprano(const char *s, size_t len, size_t *pos) {
 	while (j < len) {
 		int l;
 		int c = cp_at(s, len, j, &l);
-		if ((c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') ||
-			(soprano_class(c) != cls))
+		if (cp_is_ascii_space(c) || soprano_class(c) != cls)
 			break;
 		j += (size_t)l;
 	}
@@ -632,7 +604,7 @@ static char *soprano_normalize(const char *text, size_t len) {
 			n  = 1;
 			cp = (unsigned char)text[i];
 		}
-		if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') {
+		if (cp_is_ascii_space(cp)) {
 			if (!space)
 				out[written++] = ' ';
 			space = true;
@@ -649,6 +621,17 @@ static char *soprano_normalize(const char *text, size_t len) {
 	}
 	out[written] = '\0';
 	return out;
+}
+
+static size_t next_pow2_at_least(size_t x) {
+	size_t c = 1;
+	while (c < x)
+		c <<= 1;
+	return c;
+}
+
+static size_t bpe_layout_add(size_t off, size_t align, size_t bytes) {
+	return ((off + align - 1) & ~(align - 1)) + bytes;
 }
 
 static void *bpe_take(uintptr_t *cursor, size_t align, size_t count, size_t elem_size) {
@@ -670,90 +653,134 @@ static int32_t bpe_pair_rank(tokenizer *t, bpe_state *bs, int i) {
 	return hash_lookup_pair_h(t->hash, t->hash_capacity, h, a->p, a->n, b->p, b->n);
 }
 
-static void bpe_heap_swap(bpe_state *bs, int i, int j) {
-	int32_t tr	 = bs->hrank[i];
-	bs->hrank[i] = bs->hrank[j];
-	bs->hrank[j] = tr;
-	int32_t tn	 = bs->hnode[i];
-	bs->hnode[i] = bs->hnode[j];
-	bs->hnode[j] = tn;
-	uint32_t tv	 = bs->hver[i];
-	bs->hver[i]	 = bs->hver[j];
-	bs->hver[j]	 = tv;
+static void bpe_queue_bit_set(bpe_state *bs, uint32_t r) {
+	uint32_t w = r >> 6;
+	bs->bits[w] |= 1ull << (r & 63);
+	bs->bits[bs->n0 + (w >> 6)] |= 1ull << (w & 63);
 }
 
-static void bpe_heap_push(bpe_state *bs, int32_t rank, int node, uint32_t ver) {
-	int i		 = ++bs->hn;
-	bs->hrank[i] = rank;
-	bs->hnode[i] = node;
-	bs->hver[i]	 = ver;
-	while (i > 1) {
-		int par = i / 2;
-		if (bs->hrank[par] < bs->hrank[i] ||
-			(bs->hrank[par] == bs->hrank[i] && bs->hnode[par] <= bs->hnode[i]))
-			break;
-		bpe_heap_swap(bs, i, par);
-		i = par;
+static void bpe_queue_bit_clear(bpe_state *bs, uint32_t r) {
+	uint32_t w = r >> 6;
+	bs->bits[w] &= ~(1ull << (r & 63));
+	if (bs->bits[w] == 0)
+		bs->bits[bs->n0 + (w >> 6)] &= ~(1ull << (w & 63));
+}
+
+static void bpe_queue_insert(bpe_state *bs, int node, int32_t rank) {
+	bs->qrank[node] = rank;
+	if (bs->qcount == 0 || (uint32_t)rank < bs->min_rank)
+		bs->min_rank = (uint32_t)rank;
+	int h = bs->bucket_head[rank];
+	if (h < 0) {
+		bs->bucket_head[rank] = node;
+		bs->bucket_tail[rank] = node;
+		bs->qprev[node]		  = -1;
+		bs->qnext[node]		  = -1;
+		bpe_queue_bit_set(bs, (uint32_t)rank);
+	} else if (node < h) {
+		bs->qnext[node]		  = h;
+		bs->qprev[node]		  = -1;
+		bs->qprev[h]		  = node;
+		bs->bucket_head[rank] = node;
+	} else {
+		int cur = bs->bucket_tail[rank];
+		while (cur >= 0 && cur > node)
+			cur = bs->qprev[cur];
+		int nxt = cur >= 0 ? bs->qnext[cur] : bs->bucket_head[rank];
+		if (cur >= 0)
+			bs->qnext[cur] = node;
+		else
+			bs->bucket_head[rank] = node;
+		bs->qprev[node] = cur;
+		bs->qnext[node] = nxt;
+		if (nxt >= 0)
+			bs->qprev[nxt] = node;
+		else
+			bs->bucket_tail[rank] = node;
 	}
+	bs->qcount++;
 }
 
-static void bpe_heap_pop(bpe_state *bs, int32_t *rank, int *node, uint32_t *ver) {
-	*rank = bs->hrank[1];
-	*node = bs->hnode[1];
-	*ver  = bs->hver[1];
-	int n = bs->hn--;
-	if (n <= 1)
+static void bpe_queue_remove(bpe_state *bs, int node) {
+	int32_t rank = bs->qrank[node];
+	if (rank < 0)
 		return;
-	bpe_heap_swap(bs, 1, n);
-	int i = 1;
+	int p = bs->qprev[node];
+	int n = bs->qnext[node];
+	if (p >= 0)
+		bs->qnext[p] = n;
+	else
+		bs->bucket_head[rank] = n;
+	if (n >= 0)
+		bs->qprev[n] = p;
+	else
+		bs->bucket_tail[rank] = p;
+	if (bs->bucket_head[rank] < 0)
+		bpe_queue_bit_clear(bs, (uint32_t)rank);
+	bs->qrank[node] = -1;
+	bs->qprev[node] = -1;
+	bs->qnext[node] = -1;
+	bs->qcount--;
+}
+
+static void bpe_queue_set(bpe_state *bs, int node, int32_t rank) {
+	if (bs->qrank[node] == rank)
+		return;
+	if (bs->qrank[node] >= 0)
+		bpe_queue_remove(bs, node);
+	if (rank >= 0)
+		bpe_queue_insert(bs, node, rank);
+}
+
+static uint32_t bpe_queue_min_rank(const bpe_state *bs) {
+	uint32_t w = bs->min_rank >> 6;
+	uint64_t m = bs->bits[w] & (~0ull << (bs->min_rank & 63));
+	if (m)
+		return (w << 6) + (uint32_t)__builtin_ctzll(m);
+	if (w + 1 >= bs->n0)
+		return 0;
+	uint32_t w0 = w + 1;
+	uint32_t g	= w0 >> 6;
+	uint64_t gm = bs->bits[bs->n0 + g] & (~0ull << (w0 & 63));
 	for (;;) {
-		int l = 2 * i, r = l + 1, best = i;
-		if (l <= bs->hn && (bs->hrank[l] < bs->hrank[best] ||
-							(bs->hrank[l] == bs->hrank[best] && bs->hnode[l] < bs->hnode[best])))
-			best = l;
-		if (r <= bs->hn && (bs->hrank[r] < bs->hrank[best] ||
-							(bs->hrank[r] == bs->hrank[best] && bs->hnode[r] < bs->hnode[best])))
-			best = r;
-		if (best == i)
-			return;
-		bpe_heap_swap(bs, i, best);
-		i = best;
+		if (gm) {
+			uint32_t ww = (g << 6) + (uint32_t)__builtin_ctzll(gm);
+			return (ww << 6) + (uint32_t)__builtin_ctzll(bs->bits[ww]);
+		}
+		g++;
+		if (g >= bs->n1)
+			return 0;
+		gm = bs->bits[bs->n0 + g];
 	}
 }
 
-static int bpe_work_reserve(tokenizer *t, size_t need) {
+static int bpe_queue_pop(bpe_state *bs, int32_t *rank) {
+	uint32_t r	  = bpe_queue_min_rank(bs);
+	int		 node = bs->bucket_head[r];
+	*rank		  = (int32_t)r;
+	bpe_queue_remove(bs, node);
+	return node;
+}
+
+static void bpe_work_reserve(tokenizer *t, size_t need) {
 	if (need <= t->bpe_work_cap)
-		return 0;
+		return;
 	size_t new_cap = t->bpe_work_cap ? (size_t)t->bpe_work_cap : 4096;
 	while (new_cap < need)
 		new_cap *= 2;
 	t->bpe_work		= xrealloc(t->bpe_work, new_cap);
 	t->bpe_work_cap = (uint32_t)new_cap;
-	return 0;
 }
 
-static const tok_cache_entry *chunk_cache_find(const tok_cache_entry *tab, uint32_t cap,
-											   const char *key, size_t klen) {
-	uint32_t mask = cap - 1;
-	uint32_t i	  = (uint32_t)(fnv1a(key, klen) & mask);
+static tok_cache_entry *chunk_cache_find_mut(tokenizer *t, const char *key, size_t klen,
+											 uint64_t hash, int want_empty) {
+	uint32_t mask = t->chunk_cache_cap - 1;
+	uint32_t i	  = (uint32_t)(hash & mask);
 	for (uint32_t probe = 0; probe <= mask; probe++) {
-		const tok_cache_entry *e = &tab[i];
-		if (e->key == NULL)
-			return NULL;
+		tok_cache_entry *e = &t->chunk_cache[i];
+		if (t->chunk_cache_gen[i] != t->chunk_cache_gen_id)
+			return want_empty ? e : NULL;
 		if (e->key_len == klen && memcmp(e->key, key, klen) == 0)
-			return e;
-		i = (i + 1) & mask;
-	}
-	return NULL;
-}
-
-static tok_cache_entry *chunk_cache_slot_for_insert(tok_cache_entry *tab, uint32_t cap,
-													const char *key, size_t klen) {
-	uint32_t mask = cap - 1;
-	uint32_t i	  = (uint32_t)(fnv1a(key, klen) & mask);
-	for (uint32_t probe = 0; probe <= mask; probe++) {
-		tok_cache_entry *e = &tab[i];
-		if (e->key == NULL || (e->key_len == klen && memcmp(e->key, key, klen) == 0))
 			return e;
 		i = (i + 1) & mask;
 	}
@@ -842,10 +869,9 @@ static int bpe_encode_uncached(tokenizer *t, const char *text, size_t len, int32
 		char_idx += char_len;
 	}
 
-	size_t heap_cap	 = (size_t)(3 * npcs + 8);
-	size_t work_need = ((size_t)npcs * sizeof(int)) * 2 +
-					   ((size_t)npcs * (sizeof(uint8_t) + sizeof(uint32_t))) +
-					   (heap_cap * (sizeof(int32_t) + sizeof(int) + sizeof(uint32_t))) + 8 * 8;
+	size_t work_need = 0;
+	for (int i = 0; i < 5; i++)
+		work_need = bpe_layout_add(work_need, _Alignof(int), (size_t)npcs * sizeof(int));
 	bpe_work_reserve(t, work_need);
 
 	bpe_state bs;
@@ -854,26 +880,30 @@ static int bpe_encode_uncached(tokenizer *t, const char *text, size_t len, int32
 		uintptr_t cursor = (uintptr_t)t->bpe_work;
 		bs.prev			 = bpe_take(&cursor, _Alignof(int), (size_t)npcs, sizeof(int));
 		bs.next			 = bpe_take(&cursor, _Alignof(int), (size_t)npcs, sizeof(int));
-		bs.alive		 = bpe_take(&cursor, _Alignof(uint8_t), (size_t)npcs, sizeof(uint8_t));
-		bs.ver			 = bpe_take(&cursor, _Alignof(uint32_t), (size_t)npcs, sizeof(uint32_t));
-		bs.hrank		 = bpe_take(&cursor, _Alignof(int32_t), heap_cap, sizeof(int32_t));
-		bs.hnode		 = bpe_take(&cursor, _Alignof(int), heap_cap, sizeof(int));
-		bs.hver			 = bpe_take(&cursor, _Alignof(uint32_t), heap_cap, sizeof(uint32_t));
+		bs.qprev		 = bpe_take(&cursor, _Alignof(int), (size_t)npcs, sizeof(int));
+		bs.qnext		 = bpe_take(&cursor, _Alignof(int), (size_t)npcs, sizeof(int));
+		bs.qrank		 = bpe_take(&cursor, _Alignof(int), (size_t)npcs, sizeof(int));
 		bs.pcs			 = pcs;
 		bs.npcs			 = npcs;
 		bs.head			 = 0;
+		bs.bucket_head	 = t->bpe_bucket_head;
+		bs.bucket_tail	 = t->bpe_bucket_tail;
+		bs.bits			 = t->bpe_bucket_bits;
+		bs.n0			 = (t->bpe_rank_cap + 63u) / 64u;
+		bs.n1			 = (bs.n0 + 63u) / 64u;
+		bs.min_rank		 = 0;
 	}
-
 	for (int i = 0; i < npcs; i++) {
 		bs.prev[i]	= i - 1;
 		bs.next[i]	= (i + 1 < npcs) ? i + 1 : -1;
-		bs.alive[i] = 1;
-		bs.ver[i]	= 0;
+		bs.qprev[i] = -1;
+		bs.qnext[i] = -1;
+		bs.qrank[i] = -1;
 	}
 	for (int i = 0; i + 1 < npcs; i++) {
 		int32_t r = bpe_pair_rank(t, &bs, i);
 		if (r >= 0)
-			bpe_heap_push(&bs, r, i, 0);
+			bpe_queue_set(&bs, i, r);
 	}
 
 	arr_ensure((void **)&(t->bpe_arena), (len), &(t->bpe_arena_cap), sizeof(*(t->bpe_arena)));
@@ -881,21 +911,11 @@ static int bpe_encode_uncached(tokenizer *t, const char *text, size_t len, int32
 	char  *arena	  = t->bpe_arena;
 	size_t arena_used = 0;
 
-	while (bs.hn > 0) {
-		int32_t	 top_rank;
-		int		 nd;
-		uint32_t top_ver;
-		bpe_heap_pop(&bs, &top_rank, &nd, &top_ver);
-		if (!bs.alive[nd] || bs.ver[nd] != top_ver || bs.next[nd] < 0)
-			continue;
-		int32_t cur = bpe_pair_rank(t, &bs, nd);
-		if (cur != top_rank) {
-			if (cur >= 0)
-				bpe_heap_push(&bs, cur, nd, bs.ver[nd]);
-			continue;
-		}
-		int nx		  = bs.next[nd];
-		int best_klen = (int)(bs.pcs[nd].n + bs.pcs[nx].n);
+	while (bs.qcount > 0) {
+		int32_t rank;
+		int		nd		  = bpe_queue_pop(&bs, &rank);
+		int		nx		  = bs.next[nd];
+		int		best_klen = (int)(pcs[nd].n + pcs[nx].n);
 		if (arena_used + (size_t)best_klen > arena_cap) {
 			uintptr_t old_base = (uintptr_t)arena;
 			size_t	  old_used = arena_used;
@@ -922,26 +942,18 @@ static int bpe_encode_uncached(tokenizer *t, const char *text, size_t len, int32
 		pcs[nd].p	   = merged;
 		pcs[nd].n	   = (size_t)best_klen;
 		pcs[nd].h	   = fnv1a_update(pcs[nd].h, pcs[nx].p, pcs[nx].n);
-		int32_t new_id = t->has_merges ? t->merge_token_ids[cur] : cur;
+		int32_t new_id = t->has_merges ? t->merge_token_ids[rank] : rank;
 		pcs[nd].id	   = (new_id >= 0) ? new_id : ((t->unk_id >= 0) ? t->unk_id : 0);
 
-		bs.alive[nx] = 0;
-		bs.ver[nx]++;
-		bs.ver[nd]++;
+		bpe_queue_set(&bs, nx, -1);
 		bs.next[nd] = bs.next[nx];
 		if (bs.next[nx] >= 0)
 			bs.prev[bs.next[nx]] = nd;
 
-		if (bs.prev[nd] >= 0) {
-			int32_t r = bpe_pair_rank(t, &bs, bs.prev[nd]);
-			if (r >= 0)
-				bpe_heap_push(&bs, r, bs.prev[nd], bs.ver[bs.prev[nd]]);
-		}
-		if (bs.next[nd] >= 0) {
-			int32_t r = bpe_pair_rank(t, &bs, nd);
-			if (r >= 0)
-				bpe_heap_push(&bs, r, nd, bs.ver[nd]);
-		}
+		if (bs.prev[nd] >= 0)
+			bpe_queue_set(&bs, bs.prev[nd], bpe_pair_rank(t, &bs, bs.prev[nd]));
+		if (bs.next[nd] >= 0)
+			bpe_queue_set(&bs, nd, bpe_pair_rank(t, &bs, nd));
 	}
 
 	int written = 0;
@@ -957,16 +969,21 @@ fail:
 	return -1;
 }
 
-int tokenizer_bpe_encode(tokenizer *t, const char *text, size_t len, int32_t *out_ids, int max_out,
-						 int *n_out) {
-	if (len == 0) {
+static int bpe_cache_encode(tokenizer *t, const char *raw, size_t raw_len, int gpt2_encode,
+							int32_t *out_ids, int max_out, int *n_out) {
+	if (raw_len == 0) {
 		*n_out = 0;
 		return 0;
 	}
-	if (len > TOK_CHUNK_CACHE_MAX_KEY)
-		return bpe_encode_uncached(t, text, len, out_ids, max_out, n_out);
-
-	const tok_cache_entry *hit = chunk_cache_find(t->chunk_cache, t->chunk_cache_cap, text, len);
+	if (raw_len > TOK_CHUNK_CACHE_MAX_KEY) {
+		size_t		enc_len = raw_len;
+		const char *enc		= raw;
+		if (gpt2_encode)
+			enc = gpt2_encode_bytes(t, raw, raw_len, &enc_len);
+		return bpe_encode_uncached(t, enc, enc_len, out_ids, max_out, n_out);
+	}
+	uint64_t		 hash = fnv1a(raw, raw_len);
+	tok_cache_entry *hit  = chunk_cache_find_mut(t, raw, raw_len, hash, 0);
 	if (hit) {
 		if ((int)hit->n_ids > max_out)
 			return -1;
@@ -975,30 +992,38 @@ int tokenizer_bpe_encode(tokenizer *t, const char *text, size_t len, int32_t *ou
 		return 0;
 	}
 
+	size_t		enc_len = raw_len;
+	const char *enc		= raw;
+	if (gpt2_encode)
+		enc = gpt2_encode_bytes(t, raw, raw_len, &enc_len);
 	int32_t tmp[TOK_CHUNK_CACHE_MAX_KEY + 1];
 	int		n = 0;
-	if (bpe_encode_uncached(t, text, len, tmp, TOK_CHUNK_CACHE_MAX_KEY + 1, &n) != 0)
-		return bpe_encode_uncached(t, text, len, out_ids, max_out, n_out);
+	if (bpe_encode_uncached(t, enc, enc_len, tmp, (int)ARRAY_LEN(tmp), &n) != 0)
+		return bpe_encode_uncached(t, enc, enc_len, out_ids, max_out, n_out);
 
-	if (n <= (int)ARRAY_LEN(tmp)) {
-		if (t->chunk_cache_used >= TOK_CHUNK_CACHE_MAX_ENTRIES) {
-			memset(t->chunk_cache, 0, (size_t)t->chunk_cache_cap * sizeof(tok_cache_entry));
-			str_arena_free(&t->chunk_cache_pool);
-			str_arena_init(&t->chunk_cache_pool);
-			t->chunk_cache_used = 0;
+	if (t->chunk_cache_used >= TOK_CHUNK_CACHE_MAX_ENTRIES) {
+		t->chunk_cache_gen_id++;
+		if (t->chunk_cache_gen_id == 0) {
+			memset(t->chunk_cache_gen, 0, (size_t)t->chunk_cache_cap * sizeof(uint32_t));
+			t->chunk_cache_gen_id = 1;
 		}
-		tok_cache_entry *slot =
-			chunk_cache_slot_for_insert(t->chunk_cache, t->chunk_cache_cap, text, len);
-		if (slot && slot->key == NULL) {
-			char *key = str_arena_alloc(&t->chunk_cache_pool, len);
-			memcpy(key, text, len);
+		str_arena_reset(&t->chunk_cache_pool);
+		t->chunk_cache_used = 0;
+	}
+	tok_cache_entry *slot = chunk_cache_find_mut(t, raw, raw_len, hash, 1);
+	if (slot) {
+		uint32_t idx = (uint32_t)(slot - t->chunk_cache);
+		if (t->chunk_cache_gen[idx] != t->chunk_cache_gen_id) {
+			char *key = str_arena_alloc(&t->chunk_cache_pool, raw_len);
+			memcpy(key, raw, raw_len);
 			int32_t *ids =
 				chunk_cache_arena_alloc(&t->chunk_cache_pool, (size_t)n * sizeof(int32_t));
 			memcpy(ids, tmp, (size_t)n * sizeof(int32_t));
-			slot->key	  = key;
-			slot->ids	  = ids;
-			slot->key_len = (uint32_t)len;
-			slot->n_ids	  = (uint32_t)n;
+			slot->key				= key;
+			slot->ids				= ids;
+			slot->key_len			= (uint32_t)raw_len;
+			slot->n_ids				= (uint32_t)n;
+			t->chunk_cache_gen[idx] = t->chunk_cache_gen_id;
 			t->chunk_cache_used++;
 		}
 	}
@@ -1010,51 +1035,109 @@ int tokenizer_bpe_encode(tokenizer *t, const char *text, size_t len, int32_t *ou
 	return 0;
 }
 
-static int encode_sp_chunk(tokenizer *t, const char *text, size_t start, size_t end,
-						   int32_t *out_ids, int max_out, int *written) {
-	size_t sub_len	= end - start;
-	int	   need_buf = t->add_space_prefix;
-	if (!need_buf) {
-		for (size_t i = start; i < end; i++) {
-			if (text[i] == ' ') {
-				need_buf = 1;
-				break;
-			}
-		}
+int tokenizer_bpe_encode(tokenizer *t, const char *text, size_t len, int32_t *out_ids, int max_out,
+						 int *n_out) {
+	return bpe_cache_encode(t, text, len, 0, out_ids, max_out, n_out);
+}
+
+static int starts_with_sp_space(const char *s, size_t len) {
+	return len >= SP_SPACE_LEN && memcmp(s, SP_SPACE, SP_SPACE_LEN) == 0;
+}
+
+static void record_word_start_join(tokenizer *t, const char *merge, size_t left_len,
+								   size_t right_len) {
+	const char *right = merge + left_len + 1;
+	if (left_len == 0 || !starts_with_sp_space(right, right_len))
+		return;
+	unsigned char last = (unsigned char)merge[left_len - 1];
+	t->joins_word_start[last >> 3] |= (uint8_t)(1u << (last & 7));
+}
+
+static size_t next_word_boundary(const tokenizer *t, const char *s, size_t len, size_t from) {
+	if (!t->has_merges)
+		return len;
+	for (size_t at = from + 1; at < len; at++) {
+		const char *lead = memchr(s + at, SP_SPACE[0], len - at);
+		if (!lead)
+			break;
+		at = (size_t)(lead - s);
+		if (!starts_with_sp_space(s + at, len - at))
+			continue;
+		unsigned char previous = (unsigned char)s[at - 1];
+		if (!(t->joins_word_start[previous >> 3] & (1u << (previous & 7))))
+			return at;
 	}
-	if (!need_buf) {
-		int n;
-		if (tokenizer_bpe_encode(t, text + start, sub_len, out_ids + *written, max_out - *written,
+	return len;
+}
+
+static int encode_sp_words(tokenizer *t, const char *s, size_t len, int32_t *out_ids, int max_out,
+						   int *written) {
+	for (size_t start = 0; start < len;) {
+		size_t end = next_word_boundary(t, s, len, start);
+		int	   n;
+		if (tokenizer_bpe_encode(t, s + start, end - start, out_ids + *written, max_out - *written,
 								 &n) < 0)
 			return -1;
 		*written += n;
+		start = end;
+	}
+	return 0;
+}
+
+static int encode_sp_segment(tokenizer *t, int32_t *out_ids, int max_out, int *written) {
+	if (t->bpe_sp.len == 0)
 		return 0;
-	}
-	sb_reset(&t->bpe_sp);
-	sb_reserve(&t->bpe_sp, (sub_len + 1) * 3 + 1);
-	if (t->add_space_prefix)
-		sb_putb(&t->bpe_sp, "\xe2\x96\x81", 3);
-	{
-		size_t i = start;
-		while (i < end) {
-			if (text[i] == ' ') {
-				sb_putb(&t->bpe_sp, "\xe2\x96\x81", 3);
-				i++;
-			} else {
-				size_t j = i;
-				while (j < end && text[j] != ' ')
-					j++;
-				sb_putb(&t->bpe_sp, text + i, j - i);
-				i = j;
-			}
-		}
-	}
 	int n;
 	if (tokenizer_bpe_encode(t, t->bpe_sp.p, t->bpe_sp.len, out_ids + *written, max_out - *written,
 							 &n) < 0)
 		return -1;
 	*written += n;
+	sb_reset(&t->bpe_sp);
 	return 0;
+}
+
+static bool sp_boundary_splits(const tokenizer *t) {
+	if (!t->has_merges || t->bpe_sp.len == 0)
+		return false;
+	unsigned char prev = (unsigned char)t->bpe_sp.p[t->bpe_sp.len - 1];
+	return (t->joins_word_start[prev >> 3] & (1u << (prev & 7))) == 0;
+}
+
+static int encode_sp_chunk(tokenizer *t, const char *text, size_t start, size_t end,
+						   int32_t *out_ids, int max_out, int *written) {
+	size_t sub_len	= end - start;
+	size_t n_spaces = 0;
+	for (size_t i = start; i < end; i++) {
+		if (text[i] == ' ')
+			n_spaces++;
+	}
+	if (!t->add_space_prefix && n_spaces == 0)
+		return encode_sp_words(t, text + start, sub_len, out_ids, max_out, written);
+	sb_reset(&t->bpe_sp);
+	sb_reserve(&t->bpe_sp, sub_len + (n_spaces + (t->add_space_prefix ? 1 : 0)) * 3 + 1);
+	if (t->add_space_prefix)
+		sb_putb(&t->bpe_sp, SP_SPACE, SP_SPACE_LEN);
+	size_t i = start;
+	while (i < end) {
+		size_t j = i;
+		while (j < end && text[j] != ' ' &&
+			   !((unsigned char)text[j] == (unsigned char)SP_SPACE[0] &&
+				 starts_with_sp_space(text + j, end - j)))
+			j++;
+		if (j > i) {
+			sb_putb(&t->bpe_sp, text + i, j - i);
+			i = j;
+			continue;
+		}
+		bool literal = text[i] != ' ';
+		if (sp_boundary_splits(t)) {
+			if (encode_sp_segment(t, out_ids, max_out, written) < 0)
+				return -1;
+		}
+		sb_putb(&t->bpe_sp, SP_SPACE, SP_SPACE_LEN);
+		i += literal ? SP_SPACE_LEN : 1;
+	}
+	return encode_sp_segment(t, out_ids, max_out, written);
 }
 
 static int encode_gpt2_chunk(tokenizer *t, const char *text, size_t start, size_t end,
@@ -1073,14 +1156,9 @@ static int encode_gpt2_chunk(tokenizer *t, const char *text, size_t start, size_
 			plen = next_pretoken(text, end, &sub_pos);
 		if (plen == 0)
 			break;
-		size_t		enc_len;
-		const char *enc = text + pstart;
-		if (t->pre_type != TOK_PRE_SOPRANO)
-			enc = gpt2_encode_bytes(t, text + pstart, plen, &enc_len);
-		else
-			enc_len = plen;
 		int n;
-		if (tokenizer_bpe_encode(t, enc, enc_len, out_ids + *written, max_out - *written, &n) < 0) {
+		if (bpe_cache_encode(t, text + pstart, plen, t->pre_type != TOK_PRE_SOPRANO,
+							 out_ids + *written, max_out - *written, &n) < 0) {
 			return -1;
 		}
 		*written += n;
@@ -1102,42 +1180,62 @@ static int emit_special_token(int32_t *out_ids, int max_out, int *written, int32
 	return 0;
 }
 
-static int32_t find_next_special(const tokenizer *t, const char *text, size_t len, size_t from,
-								 size_t *out_at) {
-	const unsigned char *bitmap = t->special_first_byte_bitmap;
-	size_t				 p		= from;
-	while (p < len) {
-		unsigned char c = (unsigned char)text[p];
-		if ((bitmap[c >> 3] & (unsigned char)(1u << (c & 7))) == 0) {
-			size_t next = len;
-			for (size_t i = 0; i < t->n_special_first_bytes; i++) {
-				const char *hit = memchr(text + p, t->special_first_bytes[i], len - p);
-				if (hit) {
-					size_t at = (size_t)(hit - text);
-					if (at < next)
-						next = at;
-				}
-			}
-			if (next >= len)
-				return -1;
-			p = next;
-			continue;
-		}
-		size_t b0 = t->special_by_first_byte_off[c];
-		size_t b1 = t->special_by_first_byte_off[(size_t)c + 1];
-		for (size_t bi = b0; bi < b1; bi++) {
-			int32_t sid	 = t->special_by_first_byte[bi];
-			size_t	nlen = t->tokens[sid].text_len;
-			if (p + nlen > len)
-				continue;
-			if (memcmp(text + p, t->tokens[sid].text, nlen) == 0) {
-				*out_at = p;
-				return sid;
-			}
-		}
-		p++;
+static int32_t ac_find_child(const tokenizer *t, int32_t node, unsigned char c) {
+	const tok_ac_node *n  = &t->ac_nodes[node];
+	int32_t			   lo = n->first;
+	int32_t			   hi = n->first + n->count - 1;
+	while (lo <= hi) {
+		int32_t		  mid = (lo + hi) >> 1;
+		unsigned char mc  = t->ac_edges[mid].ch;
+		if (mc == c)
+			return t->ac_edges[mid].target;
+		if (mc < c)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
 	}
 	return -1;
+}
+
+static int32_t ac_step(const tokenizer *t, int32_t state, unsigned char c) {
+	for (;;) {
+		int32_t nx = ac_find_child(t, state, c);
+		if (nx >= 0)
+			return nx;
+		if (state == 0)
+			return 0;
+		state = t->ac_nodes[state].fail;
+	}
+}
+
+static int32_t find_next_special(const tokenizer *t, const char *text, size_t len, size_t from,
+								 size_t *out_at) {
+	if (t->ac_n_nodes <= 1)
+		return -1;
+	int32_t state	   = 0;
+	size_t	best_start = SIZE_MAX;
+	size_t	best_len   = 0;
+	int32_t best_id	   = -1;
+	for (size_t p = from; p < len; p++) {
+		state	  = ac_step(t, state, (unsigned char)text[p]);
+		int32_t m = t->ac_nodes[state].match_id >= 0 ? state : t->ac_nodes[state].out_link;
+		for (; m >= 0; m = t->ac_nodes[m].out_link) {
+			int32_t id	  = t->ac_nodes[m].match_id;
+			size_t	plen  = t->tokens[id].text_len;
+			size_t	start = p + 1 - plen;
+			if (start < best_start || (start == best_start && plen > best_len)) {
+				best_start = start;
+				best_len   = plen;
+				best_id	   = id;
+			}
+		}
+		if (best_id >= 0 && p + 1 >= best_start + t->ac_max_len)
+			break;
+	}
+	if (best_id < 0)
+		return -1;
+	*out_at = best_start;
+	return best_id;
 }
 
 static size_t decode_token_text_into(const tokenizer *t, int32_t id, char *out) {
@@ -1182,13 +1280,159 @@ static size_t decode_token_text_into(const tokenizer *t, int32_t id, char *out) 
 	return written;
 }
 
-static bool g_warned_no_merges;
+static _Atomic bool g_warned_no_merges;
+
+static int32_t lookup_first(const tokenizer *t, const char *const *strs, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		int32_t id = hash_lookup((const tok_hash_entry *)t->hash, t->hash_capacity, strs[i],
+								 strlen(strs[i]));
+		if (id >= 0)
+			return id;
+	}
+	return -1;
+}
+
+typedef struct {
+	int32_t next;
+	int32_t target;
+	uint8_t ch;
+} ac_tmp_edge;
+
+static void ac_build(tokenizer *t) {
+	tok_ac_node		 *nodes		 = xnew(tok_ac_node, 64);
+	size_t			  n_nodes	 = 1;
+	size_t			  cap_nodes	 = 64;
+	ac_tmp_edge		 *tmp_edges	 = xnew(ac_tmp_edge, 64);
+	size_t			  n_edges	 = 0;
+	size_t			  cap_edges	 = 64;
+	const tok_ac_node empty_node = {
+		.first	  = -1,
+		.count	  = 0,
+		.fail	  = 0,
+		.match_id = -1,
+		.out_link = -1,
+	};
+	t->ac_max_len = 0;
+	nodes[0]	  = empty_node;
+
+	for (size_t i = 0; i < t->n_tokens; i++) {
+		const vocab_token *tok = &t->tokens[i];
+		if (tok->type != TOK_TYPE_CONTROL && tok->type != TOK_TYPE_USER_DEFINED)
+			continue;
+		if (tok->text_len == 0)
+			continue;
+		if (tok->text_len > t->ac_max_len)
+			t->ac_max_len = tok->text_len;
+		int32_t node = 0;
+		for (size_t k = 0; k < tok->text_len; k++) {
+			unsigned char c	  = (unsigned char)tok->text[k];
+			int32_t		  nxt = -1;
+			for (int32_t e = nodes[node].first; e >= 0; e = tmp_edges[e].next) {
+				if (tmp_edges[e].ch == c) {
+					nxt = tmp_edges[e].target;
+					break;
+				}
+			}
+			if (nxt < 0) {
+				if (n_nodes == cap_nodes) {
+					cap_nodes *= 2;
+					nodes = xrealloc(nodes, cap_nodes * sizeof(tok_ac_node));
+				}
+				nxt		   = (int32_t)n_nodes++;
+				nodes[nxt] = empty_node;
+				if (n_edges == cap_edges) {
+					cap_edges *= 2;
+					tmp_edges = xrealloc(tmp_edges, cap_edges * sizeof(ac_tmp_edge));
+				}
+				tmp_edges[n_edges] = (ac_tmp_edge){
+					.next	= nodes[node].first,
+					.target = nxt,
+					.ch		= c,
+				};
+				nodes[node].first = (int32_t)n_edges++;
+			}
+			node = nxt;
+		}
+		if (nodes[node].match_id < 0)
+			nodes[node].match_id = (int32_t)i;
+	}
+
+	int32_t *offsets = xnew(int32_t, n_nodes + 1);
+	offsets[0]		 = 0;
+	for (size_t i = 0; i < n_nodes; i++) {
+		int32_t cnt = 0;
+		for (int32_t e = nodes[i].first; e >= 0; e = tmp_edges[e].next)
+			cnt++;
+		offsets[i + 1] = offsets[i] + cnt;
+	}
+	t->ac_nodes		= xnew(tok_ac_node, n_nodes);
+	t->ac_edges		= offsets[n_nodes] ? xnew(tok_ac_edge, offsets[n_nodes]) : NULL;
+	t->ac_n_nodes	= (uint32_t)n_nodes;
+	int32_t *cursor = xnew(int32_t, n_nodes);
+	for (size_t i = 0; i < n_nodes; i++) {
+		cursor[i]				= offsets[i];
+		t->ac_nodes[i].first	= offsets[i];
+		t->ac_nodes[i].count	= offsets[i + 1] - offsets[i];
+		t->ac_nodes[i].fail		= 0;
+		t->ac_nodes[i].match_id = nodes[i].match_id;
+		t->ac_nodes[i].out_link = -1;
+		for (int32_t e = nodes[i].first; e >= 0; e = tmp_edges[e].next) {
+			int32_t idx				= cursor[i]++;
+			t->ac_edges[idx].target = tmp_edges[e].target;
+			t->ac_edges[idx].ch		= tmp_edges[e].ch;
+		}
+		for (int32_t a = offsets[i] + 1; a < offsets[i + 1]; a++) {
+			tok_ac_edge key = t->ac_edges[a];
+			int32_t		b	= a;
+			while (b > offsets[i] && t->ac_edges[b - 1].ch > key.ch) {
+				t->ac_edges[b] = t->ac_edges[b - 1];
+				b--;
+			}
+			t->ac_edges[b] = key;
+		}
+	}
+	xfree(cursor);
+	xfree(offsets);
+	xfree(nodes);
+	xfree(tmp_edges);
+
+	int32_t *queue = xnew(int32_t, n_nodes);
+	size_t	 qh = 0, qt = 0;
+	for (int32_t e = t->ac_nodes[0].first; e < t->ac_nodes[0].first + t->ac_nodes[0].count; e++) {
+		int32_t child			= t->ac_edges[e].target;
+		t->ac_nodes[child].fail = 0;
+		queue[qt++]				= child;
+	}
+	while (qh < qt) {
+		int32_t v = queue[qh++];
+		for (int32_t e = t->ac_nodes[v].first; e < t->ac_nodes[v].first + t->ac_nodes[v].count;
+			 e++) {
+			int32_t		  u	 = t->ac_edges[e].target;
+			unsigned char ch = t->ac_edges[e].ch;
+			int32_t		  f	 = t->ac_nodes[v].fail;
+			int32_t		  nx;
+			while (f != 0 && (nx = ac_find_child(t, f, ch)) < 0)
+				f = t->ac_nodes[f].fail;
+			nx = ac_find_child(t, f, ch);
+			if (nx >= 0 && nx != u)
+				t->ac_nodes[u].fail = nx;
+			else
+				t->ac_nodes[u].fail = 0;
+			int32_t fu				= t->ac_nodes[u].fail;
+			t->ac_nodes[u].out_link = t->ac_nodes[fu].match_id >= 0 ? fu : t->ac_nodes[fu].out_link;
+			queue[qt++]				= u;
+		}
+	}
+	xfree(queue);
+}
 
 status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	memset(t, 0, sizeof(*t));
 	str_arena_init(&t->chunk_cache_pool);
-	t->chunk_cache_cap = TOK_CHUNK_CACHE_SLOTS;
-	t->chunk_cache	   = xnew0(tok_cache_entry, t->chunk_cache_cap);
+	t->chunk_cache_cap	  = TOK_CHUNK_CACHE_SLOTS;
+	t->chunk_cache		  = xnew0(tok_cache_entry, t->chunk_cache_cap);
+	t->chunk_cache_gen	  = xnew0(uint32_t, t->chunk_cache_cap);
+	t->chunk_cache_gen_id = 1;
 
 	tokenizer_tables_ensure();
 	gpt2_byte_table_ensure();
@@ -1225,9 +1469,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		t->tokens[i].type	  = types[i];
 	}
 
-	size_t cap = 1;
-	while (cap < n_toks * 2)
-		cap <<= 1;
+	size_t cap		 = next_pow2_at_least(n_toks * 2);
 	t->hash_capacity = cap;
 	t->hash			 = xnew0(tok_hash_entry, cap);
 	for (size_t i = 0; i < n_toks; i++) {
@@ -1239,18 +1481,16 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		t->byte_fallback_ids[bi] = -1;
 		t->byte_vocab_ids[bi]	 = -1;
 	}
+	t->token_id_to_byte = xnew(int16_t, n_toks);
+	t->n_byte_fallback	= 0;
 	for (size_t i = 0; i < n_toks; i++) {
-		if (t->tokens[i].text_len != 1)
-			continue;
-		unsigned char b = (unsigned char)t->tokens[i].text[0];
-		if (t->byte_vocab_ids[b] < 0)
-			t->byte_vocab_ids[b] = (int32_t)i;
-	}
-	t->n_byte_fallback = 0;
-	for (size_t i = 0; i < n_toks; i++) {
-		if (t->tokens[i].type != TOK_TYPE_BYTE)
-			continue;
-		int bv = byte_token_value(&t->tokens[i]);
+		if (t->tokens[i].text_len == 1) {
+			unsigned char b = (unsigned char)t->tokens[i].text[0];
+			if (t->byte_vocab_ids[b] < 0)
+				t->byte_vocab_ids[b] = (int32_t)i;
+		}
+		int bv = t->tokens[i].type == TOK_TYPE_BYTE ? byte_token_value(&t->tokens[i]) : -1;
+		t->token_id_to_byte[i] = (int16_t)bv;
 		if (bv >= 0 && t->byte_fallback_ids[bv] < 0) {
 			t->byte_fallback_ids[bv] = (int32_t)i;
 			t->n_byte_fallback++;
@@ -1259,12 +1499,9 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	if (t->n_byte_fallback > 0)
 		DEBUG("tokenizer: %u byte-fallback pieces registered", t->n_byte_fallback);
 
-	t->token_id_to_byte = xnew(int16_t, n_toks);
-	t->token_char_len	= xnew(int32_t, n_toks);
+	t->token_char_len = xnew(uint16_t, n_toks);
 	for (size_t i = 0; i < n_toks; i++) {
-		t->token_id_to_byte[i] =
-			(t->tokens[i].type == TOK_TYPE_BYTE) ? (int16_t)byte_token_value(&t->tokens[i]) : -1;
-		if (t->tokens[i].type == TOK_TYPE_BYTE && t->token_id_to_byte[i] >= 0) {
+		if (t->token_id_to_byte[i] >= 0) {
 			t->token_char_len[i] = 1;
 			continue;
 		}
@@ -1279,17 +1516,15 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 			n_chars++;
 			k += (size_t)kl;
 		}
-		t->token_char_len[i] = n_chars;
+		t->token_char_len[i] = (uint16_t)n_chars;
 	}
 
-	t->token_decoded_len = xnew(int32_t, n_toks);
+	t->token_decoded_len = xnew(uint16_t, n_toks);
 
 	const char *const *merges	= NULL;
 	size_t			   n_merges = 0;
 	if (gguf_get_arr_str(g, "tokenizer.ggml.merges", &merges, &n_merges) == OK && n_merges > 0) {
-		size_t mcap = 1;
-		while (mcap < n_merges * 2)
-			mcap <<= 1;
+		size_t mcap			   = next_pow2_at_least(n_merges * 2);
 		t->merge_hash_capacity = mcap;
 		t->merge_hash		   = xnew0(tok_hash_entry, mcap);
 		t->merge_token_ids	   = xnew(int32_t, n_merges);
@@ -1303,6 +1538,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 			size_t left_len	 = (size_t)(sp - entry);
 			size_t right_len = strlen(sp + 1);
 			merge_hash_insert((tok_hash_entry *)t->merge_hash, mcap, entry, left_len, (int32_t)i);
+			record_word_start_join(t, entry, left_len, right_len);
 			t->merge_token_ids[i] =
 				hash_lookup_pair_h((const tok_hash_entry *)t->hash, t->hash_capacity,
 								   fnv1a_update(fnv1a(entry, left_len), sp + 1, right_len), entry,
@@ -1315,10 +1551,23 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 		t->merge_hash_capacity = 0;
 		t->merge_token_ids	   = NULL;
 		t->has_merges		   = 0;
-		if (!g_warned_no_merges) {
-			g_warned_no_merges = true;
+		if (!atomic_exchange(&g_warned_no_merges, true))
 			WARN("tokenizer: no merge rules in GGUF, using vocab-ID heuristic instead");
-		}
+	}
+
+	t->bpe_rank_cap = (uint32_t)(t->has_merges ? n_merges : n_toks);
+	if (t->bpe_rank_cap == 0)
+		t->bpe_rank_cap = 1;
+	t->bpe_bucket_head = xnew(int32_t, t->bpe_rank_cap);
+	t->bpe_bucket_tail = xnew(int32_t, t->bpe_rank_cap);
+	for (uint32_t i = 0; i < t->bpe_rank_cap; i++) {
+		t->bpe_bucket_head[i] = -1;
+		t->bpe_bucket_tail[i] = -1;
+	}
+	{
+		uint32_t n0		   = (t->bpe_rank_cap + 63u) / 64u;
+		uint32_t n1		   = (n0 + 63u) / 64u;
+		t->bpe_bucket_bits = xnew0(uint64_t, (size_t)n0 + n1);
 	}
 
 	int32_t v;
@@ -1347,13 +1596,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 			"<end_of_utterance>",
 			"<turn|>",
 		};
-		t->eot_id = -1;
-		for (size_t ei = 0; ei < ARRAY_LEN(eot_strs) && t->eot_id < 0; ei++) {
-			int32_t id = hash_lookup((const tok_hash_entry *)t->hash, cap, eot_strs[ei],
-									 strlen(eot_strs[ei]));
-			if (id >= 0)
-				t->eot_id = id;
-		}
+		t->eot_id = lookup_first(t, eot_strs, ARRAY_LEN(eot_strs));
 	}
 	t->n_eog_ids = 0;
 	if (t->eos_id >= 0 && t->n_eog_ids < (uint32_t)ARRAY_LEN(t->eog_ids))
@@ -1363,8 +1606,8 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	{
 		static const char *eog_strs[] = {"<eos>", "<|tool_response>"};
 		for (size_t ei = 0; ei < ARRAY_LEN(eog_strs); ei++) {
-			int32_t id = hash_lookup((const tok_hash_entry *)t->hash, cap, eog_strs[ei],
-									 strlen(eog_strs[ei]));
+			int32_t id = hash_lookup((const tok_hash_entry *)t->hash, t->hash_capacity,
+									 eog_strs[ei], strlen(eog_strs[ei]));
 			if (id < 0)
 				continue;
 			bool seen = false;
@@ -1398,23 +1641,26 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	}
 
 	{
-		size_t cap = 0, off = 0;
-		char  *pool	   = NULL;
+		size_t max_text = 1;
+		for (size_t i = 0; i < n_toks; i++) {
+			if (t->tokens[i].text_len > max_text)
+				max_text = t->tokens[i].text_len;
+		}
+		char  *tmp	   = xmalloc(max_text);
+		size_t off	   = 0;
 		t->decoded_off = xnew(int32_t, n_toks);
 		for (size_t i = 0; i < n_toks; i++) {
-			t->decoded_off[i] = (int32_t)off;
-			size_t bound	  = t->tokens[i].text_len + 1;
-			if (!pool || off + bound > cap) {
-				do {
-					cap = cap ? cap * 2 : 1024;
-				} while (cap < off + bound);
-				pool = xrealloc(pool, cap);
-			}
-			size_t dlen				= decode_token_text_into(t, (int32_t)i, pool + off);
-			t->token_decoded_len[i] = (int32_t)dlen;
+			t->decoded_off[i]		= (int32_t)off;
+			size_t dlen				= decode_token_text_into(t, (int32_t)i, tmp);
+			t->token_decoded_len[i] = (uint16_t)dlen;
 			off += dlen;
 		}
-		t->decoded_pool = pool ? xrealloc(pool, off ? off : 1) : xmalloc(1);
+		t->decoded_pool = xmalloc(off ? off : 1);
+		for (size_t i = 0; i < n_toks; i++) {
+			if (t->token_decoded_len[i] > 0)
+				decode_token_text_into(t, (int32_t)i, t->decoded_pool + t->decoded_off[i]);
+		}
+		xfree(tmp);
 	}
 
 	t->add_space_prefix = 0;
@@ -1445,63 +1691,7 @@ status_code tokenizer_init(tokenizer *t, const gguf_ctx *g) {
 	else
 		t->add_eos = 0;
 
-	t->n_special_ids = 0;
-	t->special_ids	 = xnew(int32_t, n_toks);
-	for (size_t i = 0; i < n_toks; i++) {
-		if (t->tokens[i].type == TOK_TYPE_CONTROL || t->tokens[i].type == TOK_TYPE_USER_DEFINED) {
-			t->special_ids[t->n_special_ids++] = (int32_t)i;
-		}
-	}
-
-	{
-		size_t counts[256] = {0};
-		for (size_t i = 0; i < t->n_special_ids; i++) {
-			int32_t sid = t->special_ids[i];
-			if (t->tokens[sid].text_len == 0)
-				continue;
-			unsigned char fb = (unsigned char)t->tokens[sid].text[0];
-			counts[fb]++;
-			t->special_first_byte_bitmap[fb >> 3] |= (unsigned char)(1u << (fb & 7));
-		}
-		for (int b2 = 0; b2 < 256; b2++) {
-			if (counts[b2])
-				t->special_first_bytes[t->n_special_first_bytes++] = (unsigned char)b2;
-		}
-		t->special_by_first_byte_off[0] = 0;
-		for (int b2 = 0; b2 < 256; b2++) {
-			t->special_by_first_byte_off[b2 + 1] = t->special_by_first_byte_off[b2] + counts[b2];
-		}
-		size_t total			 = t->special_by_first_byte_off[256];
-		t->special_by_first_byte = total ? xnew(int32_t, total) : NULL;
-		size_t cursor[256];
-		for (int b2 = 0; b2 < 256; b2++)
-			cursor[b2] = t->special_by_first_byte_off[b2];
-		for (size_t i = 0; i < t->n_special_ids; i++) {
-			int32_t sid = t->special_ids[i];
-			if (t->tokens[sid].text_len == 0)
-				continue;
-			unsigned char fb					   = (unsigned char)t->tokens[sid].text[0];
-			t->special_by_first_byte[cursor[fb]++] = sid;
-		}
-		for (int b2 = 0; b2 < 256; b2++) {
-			size_t start = t->special_by_first_byte_off[b2];
-			size_t end	 = t->special_by_first_byte_off[b2 + 1];
-			size_t cnt	 = end - start;
-			if (cnt <= 1)
-				continue;
-			int32_t *arr = t->special_by_first_byte + start;
-			for (size_t i = 1; i < cnt; i++) {
-				int32_t key		= arr[i];
-				size_t	key_len = t->tokens[key].text_len;
-				size_t	j		= i;
-				while (j > 0 && t->tokens[arr[j - 1]].text_len < key_len) {
-					arr[j] = arr[j - 1];
-					j--;
-				}
-				arr[j] = key;
-			}
-		}
-	}
+	ac_build(t);
 
 	return OK;
 }
@@ -1518,8 +1708,12 @@ void tokenizer_free(tokenizer *t) {
 	xfree(t->merge_token_ids);
 	str_arena_free(&t->chunk_cache_pool);
 	xfree(t->chunk_cache);
-	xfree(t->special_ids);
-	xfree(t->special_by_first_byte);
+	xfree(t->chunk_cache_gen);
+	xfree(t->bpe_bucket_head);
+	xfree(t->bpe_bucket_tail);
+	xfree(t->bpe_bucket_bits);
+	xfree(t->ac_nodes);
+	xfree(t->ac_edges);
 	xfree(t->bpe_pcs_cache);
 	xfree(t->bpe_work);
 	xfree(t->bpe_arena);
@@ -1551,8 +1745,6 @@ int tokenizer_token_count_for_bytes(const tokenizer *t, const int32_t *ids, int 
 		int32_t id = ids[i];
 		if (id < 0 || (size_t)id >= t->n_tokens)
 			break;
-		if (out >= max_bytes)
-			break;
 		size_t c	   = (size_t)t->token_char_len[id];
 		size_t can_add = max_bytes - out;
 		size_t add	   = c < can_add ? c : can_add;
@@ -1579,12 +1771,11 @@ int tokenizer_encode_with_specials(tokenizer *t, const char *text, int add_speci
 								   int32_t *out_ids, int max_out, profile *prof) {
 	profile_scope ps	  = profile_begin(prof, STAGE_TOKENIZE_ENCODE);
 	int			  written = 0;
+	int			  ret	  = -1;
 
 	if (add_specials && t->add_bos && t->bos_id >= 0 &&
-		emit_special_token(out_ids, max_out, &written, t->bos_id) < 0) {
-		profile_end(prof, &ps);
-		return -1;
-	}
+		emit_special_token(out_ids, max_out, &written, t->bos_id) < 0)
+		goto done;
 
 	size_t len = strlen(text);
 	if (t->pre_type == TOK_PRE_SOPRANO) {
@@ -1592,67 +1783,65 @@ int tokenizer_encode_with_specials(tokenizer *t, const char *text, int add_speci
 		size_t nlen		  = strlen(normalized);
 		int	   rc		  = encode_text_chunk(t, normalized, 0, nlen, out_ids, max_out, &written);
 		xfree(normalized);
-		profile_end(prof, &ps);
-		return rc < 0 ? -1 : written;
+		if (rc >= 0)
+			ret = written;
+		goto done;
 	}
-	size_t pos = 0;
-	while (pos < len) {
-		size_t	best_at;
-		int32_t best_id = find_next_special(t, text, len, pos, &best_at);
+	if (t->ac_n_nodes <= 1) {
+		if (len > 0 && encode_text_chunk(t, text, 0, len, out_ids, max_out, &written) < 0)
+			goto done;
+	} else {
+		size_t pos = 0;
+		while (pos < len) {
+			size_t	best_at;
+			int32_t best_id = find_next_special(t, text, len, pos, &best_at);
 
-		if (best_id < 0) {
-			if (encode_text_chunk(t, text, pos, len, out_ids, max_out, &written) < 0) {
-				profile_end(prof, &ps);
-				return -1;
+			if (best_id < 0) {
+				if (encode_text_chunk(t, text, pos, len, out_ids, max_out, &written) < 0)
+					goto done;
+				break;
 			}
-			break;
-		}
 
-		if (best_at > pos) {
-			if (encode_text_chunk(t, text, pos, best_at, out_ids, max_out, &written) < 0) {
-				profile_end(prof, &ps);
-				return -1;
-			}
-		}
+			if (best_at > pos &&
+				encode_text_chunk(t, text, pos, best_at, out_ids, max_out, &written) < 0)
+				goto done;
 
-		if (emit_special_token(out_ids, max_out, &written, best_id) < 0) {
-			profile_end(prof, &ps);
-			return -1;
+			if (emit_special_token(out_ids, max_out, &written, best_id) < 0)
+				goto done;
+			pos = best_at + t->tokens[best_id].text_len;
 		}
-		pos = best_at + t->tokens[best_id].text_len;
 	}
 
 	if (add_specials && t->add_eos && t->eos_id >= 0 &&
-		emit_special_token(out_ids, max_out, &written, t->eos_id) < 0) {
-		profile_end(prof, &ps);
-		return -1;
-	}
-
+		emit_special_token(out_ids, max_out, &written, t->eos_id) < 0)
+		goto done;
+	ret = written;
+done:
 	profile_end(prof, &ps);
-	return written;
+	return ret;
 }
 
 int tokenizer_decode(tokenizer *t, const int32_t *ids, int n_ids, char *out, int max_out,
 					 profile *prof) {
-	profile_scope ps = profile_begin(prof, STAGE_TOKENIZE_DECODE);
+	profile_scope ps  = profile_begin(prof, STAGE_TOKENIZE_DECODE);
+	int			  ret = -1;
 	if (max_out <= 0)
-		goto fail;
-	size_t pos = 0;
+		goto done;
+	size_t limit = (size_t)max_out - 1;
+	size_t pos	 = 0;
 	for (int i = 0; i < n_ids; i++) {
 		int32_t id = ids[i];
 		if (id < 0 || (size_t)id >= t->n_tokens)
 			continue;
 		size_t dlen = (size_t)t->token_decoded_len[id];
-		if (pos + dlen >= (size_t)max_out)
-			goto fail;
+		if (pos + dlen > limit)
+			goto done;
 		memcpy(out + pos, t->decoded_pool + t->decoded_off[id], dlen);
 		pos += dlen;
 	}
 	out[pos] = '\0';
+	ret		 = (int)pos;
+done:
 	profile_end(prof, &ps);
-	return (int)pos;
-
-fail:
-	profile_end(prof, &ps);
-	return -1;
+	return ret;
 }

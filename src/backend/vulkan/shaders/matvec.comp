@@ -377,9 +377,12 @@ uint sub_bytes(uint v, uint k) {
 }
 
 #ifdef REPACKED
+layout(set = 0, binding = 0) readonly buffer W32 {
+	uint w32[];
+};
+
 uint q6_rp_w32(uint byte_off) {
-	uint i = byte_off >> 1u;
-	return uint(w16[i]) | (uint(w16[i + 1u]) << 16u);
+	return w32[byte_off >> 2u];
 }
 
 uint q6_rp_u8(uint byte_off) {
@@ -528,11 +531,10 @@ void main() {
 				uint b	  = (row * kb + bi) * BLOCK_U16;
 				int	 part = block_sum(b, xbase, pp);
 #endif
-				part += subgroupShuffleXor(part, 1u);
-				part += subgroupShuffleXor(part, 2u);
-				part += subgroupShuffleXor(part, 4u);
-				part += subgroupShuffleXor(part, 8u);
-				if (pp != 0u)
+				uint lanes = min(PARTS, gl_SubgroupSize);
+				for (uint h = 1u; h < lanes; h <<= 1u)
+					part += subgroupShuffleXor(part, h);
+				if ((pp & (lanes - 1u)) != 0u)
 					continue;
 #ifdef REPACKED
 				float d = unpackHalf2x16(uint(w16[(base + 1664u + (row & 7u) * 2u) >> 1u])).x;
@@ -696,9 +698,6 @@ void main() {
 shared float red[256];
 
 void main() {
-#ifdef REPACKED
-	rp_init();
-#endif
 	uint tid	 = gl_LocalInvocationID.x;
 	uint t		 = tid & 31u;
 	uint row	 = gl_WorkGroupID.x * 8u + (tid >> 5u);

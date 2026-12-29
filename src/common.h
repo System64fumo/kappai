@@ -217,17 +217,20 @@ void  sb_free(str_builder *b);
 void  str_replace_all(str_builder *out, const char *s, const char *from, const char *to);
 
 typedef struct {
-	char **chunks;
-	size_t n_chunks;
-	char  *cur;
-	char  *end;
-	size_t next_size;
+	char  **chunks;
+	size_t *chunk_sizes;
+	size_t	n_chunks;
+	size_t	next_chunk;
+	char   *cur;
+	char   *end;
+	size_t	next_size;
 } str_arena;
 
 void  str_arena_init(str_arena *a);
 char *str_arena_alloc(str_arena *a, size_t n);
 void  str_arena_reserve(str_arena *a, size_t n);
 char *str_arena_dup(str_arena *a, const char *s, size_t len);
+void  str_arena_reset(str_arena *a);
 void  str_arena_free(str_arena *a);
 
 static inline void topk_heap_sift_down(float *score, int *idx, int n, int pos) {
