@@ -447,6 +447,13 @@ static size_t match_contraction(const char *s, size_t len, size_t i, bool case_i
 	return 0;
 }
 
+static int cp_at(const char *s, size_t len, size_t j, int *cp_len) {
+	int cp;
+	int k	= utf8_to_cp(s + j, (int)(len - j), &cp);
+	*cp_len = k > 0 ? k : 1;
+	return k > 0 ? cp : (unsigned char)s[j];
+}
+
 static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int digit_run) {
 	size_t i = *pos;
 	if (i >= len)
@@ -463,24 +470,21 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 		size_t start = i;
 		size_t j	 = i;
 		int	   cp_len0;
-		int	   cp0 = utf8_to_cp(s + j, (int)(len - j), &cp_len0);
-		cp_len0	   = cp_len0 > 0 ? cp_len0 : 1;
+		int	   cp0 = cp_at(s, len, j, &cp_len0);
 		if (!g_is_newline_tab[c] && !cp_is_letter(cp0) && !cp_is_digit(cp0))
 			j = i + (size_t)cp_len0;
 		if (j < len) {
 			int j_cp_len;
-			int jcp = utf8_to_cp(s + j, (int)(len - j), &j_cp_len);
-			if (j_cp_len > 0 && cp_is_letter(jcp)) {
+			if (cp_is_letter(cp_at(s, len, j, &j_cp_len))) {
 				int cl = j_cp_len;
 				for (;;) {
 					j += (size_t)cl;
 					if (j >= len)
 						break;
 					int next_cl;
-					int cp = utf8_to_cp(s + j, (int)(len - j), &next_cl);
-					if (!cp_is_letter(cp))
+					if (!cp_is_letter(cp_at(s, len, j, &next_cl)))
 						break;
-					cl = next_cl > 0 ? next_cl : 1;
+					cl = next_cl;
 				}
 				*pos = j;
 				return j - start;
@@ -506,19 +510,18 @@ static size_t next_pretoken_unicode(const char *s, size_t len, size_t *pos, int 
 			j++;
 		if (j < len) {
 			int cl;
-			int cp0 = utf8_to_cp(s + j, (int)(len - j), &cl);
+			int cp0 = cp_at(s, len, j, &cl);
 			if (!g_is_space_tab[(unsigned char)s[j]] && !cp_is_letter(cp0) && !cp_is_digit(cp0)) {
-				int cl1 = cl > 0 ? cl : 1;
 				for (;;) {
-					j += (size_t)cl1;
+					j += (size_t)cl;
 					if (j >= len)
 						break;
 					int			  cl2;
-					int			  cpn = utf8_to_cp(s + j, (int)(len - j), &cl2);
+					int			  cpn = cp_at(s, len, j, &cl2);
 					unsigned char cj  = (unsigned char)s[j];
 					if (g_is_space_tab[cj] || cp_is_letter(cpn) || cp_is_digit(cpn))
 						break;
-					cl1 = cl2 > 0 ? cl2 : 1;
+					cl = cl2;
 				}
 				while (j < len && g_is_newline_tab[(unsigned char)s[j]])
 					j++;
@@ -561,16 +564,14 @@ static size_t next_pretoken_soprano(const char *s, size_t len, size_t *pos) {
 	if (i >= len)
 		return 0;
 
-	int cp_len = 0;
-	int cp	   = utf8_to_cp(s + i, (int)(len - i), &cp_len);
-	cp_len	   = cp_len > 0 ? cp_len : 1;
+	int cp_len = 1;
+	int cp	   = cp_at(s, len, i, &cp_len);
 
 	if (cp_is_ascii_space(cp)) {
 		size_t j = i + (size_t)cp_len;
 		while (j < len) {
 			int l;
-			int c = utf8_to_cp(s + j, (int)(len - j), &l);
-			l	  = l > 0 ? l : 1;
+			int c = cp_at(s, len, j, &l);
 			if (!cp_is_ascii_space(c))
 				break;
 			j += (size_t)l;
@@ -583,8 +584,7 @@ static size_t next_pretoken_soprano(const char *s, size_t len, size_t *pos) {
 	size_t j   = i + (size_t)cp_len;
 	while (j < len) {
 		int l;
-		int c = utf8_to_cp(s + j, (int)(len - j), &l);
-		l	  = l > 0 ? l : 1;
+		int c = cp_at(s, len, j, &l);
 		if (cp_is_ascii_space(c) || soprano_class(c) != cls)
 			break;
 		j += (size_t)l;

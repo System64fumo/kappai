@@ -246,8 +246,6 @@ status_code kvcache_init(kvcache *c, const model *m, int n_ctx, kv_quant_type kv
 			s->kpool	   = m->qsa.kpool;
 			s->top_blocks  = m->qsa.top_k / m->qsa.kpool;
 			s->max_sel	   = m->qsa.top_k + m->qsa.kpool;
-			s->sel_k	   = xnew0(float, (size_t)s->max_sel * s->n_kv_heads * s->head_dim);
-			s->sel_v	   = xnew0(float, (size_t)s->max_sel * s->n_kv_heads * s->head_dim);
 			s->sel_pos	   = xnew0(int, (size_t)s->max_sel);
 			s->heap_score  = xnew0(float, (size_t)s->top_blocks);
 			s->heap_idx	   = xnew0(int, (size_t)s->top_blocks);
@@ -383,8 +381,6 @@ static void kvcache_qsa_free(kvcache_qsa *s) {
 	xfree(s->v);
 	xfree(s->pool);
 	xfree(s->acc);
-	xfree(s->sel_k);
-	xfree(s->sel_v);
 	xfree(s->sel_pos);
 	xfree(s->heap_score);
 	xfree(s->heap_idx);

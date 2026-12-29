@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -151,9 +150,6 @@ static inline uint16_t num_f32_to_f16(float f) {
 	uint32_t r = a + 0xFFFu + ((a >> 13) & 1u);
 	return (uint16_t)(sign | ((r - 0x38000000u) >> 13));
 }
-
-
-
 
 #define MATMUL_MR 8
 #define Q8_0_REPACKED_ROWS 8
@@ -949,9 +945,6 @@ static inline uint8_t iq2_repacked_code(int v) {
 	return (uint8_t)(((a == 8) ? 0 : (a == 25) ? 1 : 2) | ((v < 0) ? 4 : 0));
 }
 
-
-
-
 struct cpu_cache_info {
 	int	   line_bytes;
 	size_t l1d_bytes;
@@ -1145,6 +1138,7 @@ typedef struct {
 typedef struct {
 	const uint16_t *kl_base, *vl_base;
 	const float	   *klf_base, *vlf_base;
+	const int	   *key_pos;
 	const float	   *qf;
 	float		   *outf;
 	uint16_t		n_groups, head_dim, hd_stride;
@@ -1161,6 +1155,10 @@ typedef struct {
 	size_t			kv_rows, kv_base;
 } cpu_attn_batch_job;
 
+static inline size_t cpu_kv_row_offset(const int *key_pos, int t, int kv_stride) {
+	return (size_t)(key_pos ? key_pos[t] : t) * kv_stride;
+}
+
 typedef struct {
 	const float *g, *u;
 	float		*o;
@@ -1170,8 +1168,9 @@ typedef struct {
 	const float *qf;
 	float		*outf;
 	const float *layer_c;
-	const float *k_b;
-	const float *v_b;
+	const void	*k_b;
+	const void	*v_b;
+	uint32_t	 k_b_type, v_b_type;
 	const float *k_pe_rot_all;
 	const float *rope_cos_base;
 	const float *rope_sin_base;
@@ -1192,16 +1191,6 @@ typedef struct {
 	uint32_t	 n_pos;
 	float		 scale;
 } cpu_mla_head_args;
-
-typedef struct {
-	const float *q_abs;
-	const float *cache;
-	const float *v_b;
-	float		*out;
-	uint16_t	 kv_lora, v_head;
-	uint32_t	 n_pos;
-	float		 scale;
-} cpu_mla_abs_args;
 
 typedef struct {
 	const float *layer_c;
@@ -1338,7 +1327,9 @@ typedef struct {
 	float		   norm_eps;
 	const float	  *x;
 	backend_weight q_a, q_b, kv_a, wo;
-	const float	  *q_a_norm, *kv_a_norm, *k_b, *v_b;
+	const float	  *q_a_norm, *kv_a_norm;
+	const void	  *k_b, *v_b;
+	uint32_t	   k_b_type, v_b_type;
 	float		  *latent_cache;
 	float		  *out;
 	float		  *ws;
@@ -1603,9 +1594,11 @@ static inline uint32_t *cpu_bitrev_perm_get(cpu_priv *p, int m_pow2) {
 
 void cpu_mla_head_canonical(const cpu_mla_head_args *a, float *out_h);
 
-void cpu_mla_abs_head(const cpu_mla_abs_args *a, int h, float *sc, float *lat);
-void cpu_l2_normalize_heads(float *x, int n_heads, int head_dim);
-void cpu_causal_conv_silu(float *state, const float *w, float *x, int channels, int kernel);
+const float *cpu_mla_head_weight(const void *weights, uint32_t type, int h, int len, int slot);
+void		 cpu_mla_absorbed_heads(tpool *pool, const mla_absorbed_host_desc *d, const float *q,
+									float *q_abs, float *out, float *scratch);
+void		 cpu_l2_normalize_heads(float *x, int n_heads, int head_dim);
+void		 cpu_causal_conv_silu(float *state, const float *w, float *x, int channels, int kernel);
 void cpu_kda_gates(float *g, float *beta, const float *dt_bias, const float *ssm_a, int n_heads,
 				   int head_dim, float lower_bound);
 void cpu_kda_heads_range(float *state, const float *q, const float *k, const float *v,
@@ -1822,15 +1815,11 @@ typedef struct {
 } kda_job;
 
 typedef struct {
-	const float *q_abs;
-	const float *cache;
-	const float *v_b;
-	float		*out;
-	float		*scratch;
-	int			 n_pos, kv_lora, v_head, scratch_stride;
-	float		 scale;
+	const mla_absorbed_host_desc *d;
+	const float					 *q;
+	float						 *q_abs, *out, *scratch;
+	int							  width;
 } mla_job;
-void		cpu_mla_heads_chunk(int begin, int end, int tid, void *arg);
 void		cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float eps);
 void		cpu_attention_mla_head(int begin, int end, int tid, void *ctx);
 void		cpu_mla_krot_one(const cpu_mla_krot_job *j, int t);
@@ -1853,16 +1842,17 @@ void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_sl
 								   float scale);
 
 void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
-									  const float *qh, float *out_h, int head_dim, int n_pos,
-									  float scale, int flash_attn, float *scores);
+									  const int *key_pos, const float *qh, float *out_h,
+									  int head_dim, int n_pos, float scale, int flash_attn,
+									  float *scores);
 
 cpu_attn_batch_job cpu_full_attn_job(backend *self, const buffer *q, const buffer *k,
 									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
 									 int head_dim, int n_rows, int flash_attn, float scale);
 status_code cpu_attention_selected_batch(backend *self, const buffer *q, const buffer *k,
-										 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
-										 int head_dim, int n_keys, int n_q, int flash_attn,
-										 float scale);
+										 const buffer *v, const int *key_pos, buffer *out,
+										 int n_heads, int n_kv_heads, int head_dim, int n_keys,
+										 int n_q, int flash_attn, float scale);
 status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffer *k,
 									 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
 									 int head_dim, int n_rows, int flash_attn, float scale);

@@ -560,7 +560,7 @@ static void matmul_4bit_repacked_q8_rows_range(const void *w, const q8_0_block *
 				float d = f16_to_f32(d_w[r]) * d_xq;
 				if (unfused) {
 					float pr = d * (float)sumi;
-					sumf[r] = sumf[r] + pr;
+					sumf[r]	 = sumf[r] + pr;
 				} else {
 					sumf[r] = fmaf(d, (float)sumi, sumf[r]);
 				}
@@ -665,7 +665,7 @@ void matmul_q4_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 					is += 2;
 				}
 				float prod = (float)summ * dmin;
-				sumf[r] = acc - prod;
+				sumf[r]	   = acc - prod;
 			}
 		}
 		for (int r = 0; r < Q4_K_REPACKED_ROWS; r++) {
@@ -727,7 +727,7 @@ void matmul_q5_k_repacked_q8_k_qonly_f32_rows_range(const void *w, const q8_k_bl
 					u2 <<= 2;
 				}
 				float prod = (float)summ * dmin;
-				sumf[r] = acc - prod;
+				sumf[r]	   = acc - prod;
 			}
 		}
 		for (int r = 0; r < Q5_K_REPACKED_ROWS; r++) {
@@ -1708,6 +1708,8 @@ static status_code cpu_mla_absorbed_buf(backend *self, const mla_absorbed_desc *
 								 .kv_a_norm	   = buffer_f32(d->kv_a_norm),
 								 .k_b		   = buffer_f32(d->k_b),
 								 .v_b		   = buffer_f32(d->v_b),
+								 .k_b_type	   = d->k_b_type,
+								 .v_b_type	   = d->v_b_type,
 								 .latent_cache = buffer_f32(d->latent_cache),
 								 .out		   = buffer_f32(d->out),
 								 .ws		   = ws};
@@ -2019,30 +2021,72 @@ void cpu_kda_heads_range(float *state, const float *q, const float *k, const flo
 	}
 }
 
-void cpu_mla_abs_head(const cpu_mla_abs_args *a, int h, float *sc, float *lat) {
-	const int	 R	= a->kv_lora;
-	const float *qa = a->q_abs + (size_t)h * R;
-	float		 mx = -INFINITY;
-	for (uint32_t t = 0; t < a->n_pos; t++) {
-		sc[t] = dot_f32(qa, a->cache + (size_t)t * R, R) * a->scale;
-		mx	  = fmaxf(mx, sc[t]);
+const float *cpu_mla_head_weight(const void *weights, uint32_t type, int h, int len, int slot) {
+	if (type == GGML_TYPE_F32)
+		return (const float *)weights + (size_t)h * len;
+	static _Thread_local float *rows[2];
+	static _Thread_local int	caps[2];
+	if (!rows[slot] || caps[slot] < len) {
+		float *grown = xrealloc(rows[slot], (size_t)len * sizeof(float));
+		if (!rows[slot])
+			tlocal_register((void **)&rows[slot]);
+		rows[slot] = grown;
+		caps[slot] = len;
 	}
-	float sum = 0.0f;
-	for (uint32_t t = 0; t < a->n_pos; t++) {
-		sc[t] = num_expf(sc[t] - mx);
-		sum += sc[t];
+	dequant_row_dispatch(type, (const uint8_t *)weights + (size_t)h * ggml_row_size(type, len), len,
+						 rows[slot]);
+	return rows[slot];
+}
+
+static void mla_absorb_query(const mla_job *j, int h) {
+	const mla_absorbed_host_desc *d = j->d;
+	const int					  R = d->kv_lora, qk = d->qk_head;
+	const float					 *kb = cpu_mla_head_weight(d->k_b, d->k_b_type, h, R * qk, 0);
+	const float					 *qh = j->q + (size_t)h * qk;
+	for (int r = 0; r < R; r++)
+		j->q_abs[(size_t)h * R + r] = dot_f32(kb + (size_t)r * qk, qh, qk);
+}
+
+static void mla_abs_block(const mla_job *j, int h0, int n, float *sc, float *lat) {
+	const mla_absorbed_host_desc *d = j->d;
+	const int					  R = d->kv_lora, vh = d->v_head;
+	const int					  n_pos = d->pos + 1;
+	const float					  scale = 1.0f / sqrtf((float)d->qk_head);
+	float						  mx[MLA_ABS_HEAD_BLOCK], sum[MLA_ABS_HEAD_BLOCK];
+	for (int i = 0; i < n; i++)
+		mx[i] = -INFINITY;
+	for (int t = 0; t < n_pos; t++) {
+		const float *kv = d->latent_cache + (size_t)t * R;
+		for (int i = 0; i < n; i++) {
+			const float score		  = dot_f32(j->q_abs + (size_t)(h0 + i) * R, kv, R) * scale;
+			sc[(size_t)i * n_pos + t] = score;
+			mx[i]					  = fmaxf(mx[i], score);
+		}
 	}
-	memset(lat, 0, (size_t)R * sizeof(float));
-	for (uint32_t t = 0; t < a->n_pos; t++) {
-		const float *kv = a->cache + (size_t)t * R;
-		float		 p	= sc[t] / sum;
-		for (int r = 0; r < R; r++)
-			lat[r] = fmaf(kv[r], p, lat[r]);
+	for (int i = 0; i < n; i++) {
+		float *weights = sc + (size_t)i * n_pos;
+		sum[i]		   = 0.0f;
+		for (int t = 0; t < n_pos; t++) {
+			weights[t] = num_expf(weights[t] - mx[i]);
+			sum[i] += weights[t];
+		}
 	}
-	const float *vb = a->v_b + (size_t)h * a->v_head * R;
-	float		*o	= a->out + (size_t)h * a->v_head;
-	for (int d = 0; d < a->v_head; d++)
-		o[d] = dot_f32(vb + (size_t)d * R, lat, R);
+	memset(lat, 0, (size_t)n * R * sizeof(float));
+	for (int t = 0; t < n_pos; t++) {
+		const float *kv = d->latent_cache + (size_t)t * R;
+		for (int i = 0; i < n; i++) {
+			float	   *head_lat = lat + (size_t)i * R;
+			const float p		 = sc[(size_t)i * n_pos + t] / sum[i];
+			for (int r = 0; r < R; r++)
+				head_lat[r] = fmaf(kv[r], p, head_lat[r]);
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		const float *vb = cpu_mla_head_weight(d->v_b, d->v_b_type, h0 + i, vh * R, 1);
+		float		*o	= j->out + (size_t)(h0 + i) * vh;
+		for (int v = 0; v < vh; v++)
+			o[v] = dot_f32(vb + (size_t)v * R, lat + (size_t)i * R, R);
+	}
 }
 
 double rmsnorm_sum_sq(const float *x, int n) {
@@ -3777,22 +3821,24 @@ void cpu_attention_flash_f16_llama(const uint16_t *k_slice, const uint16_t *v_sl
 #endif
 
 void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice, int kv_stride,
-									  const float *qh, float *out_h, int head_dim, int n_pos,
-									  float scale, int flash_attn, float *scores) {
+									  const int *key_pos, const float *qh, float *out_h,
+									  int head_dim, int n_pos, float scale, int flash_attn,
+									  float *scores) {
 	if (flash_attn || scores == NULL) {
 		float M = -INFINITY;
 		float S = 0.0f;
 		float VKQ[HEAD_DIM_MAX];
 		memset(VKQ, 0, (size_t)head_dim * sizeof(float));
 		for (int t = 0; t < n_pos; t++) {
-			float ss	= dot_f32(qh, k_slice + ((size_t)t * kv_stride), head_dim) * scale;
+			float ss =
+				dot_f32(qh, k_slice + cpu_kv_row_offset(key_pos, t, kv_stride), head_dim) * scale;
 			float M_new = fmaxf(ss, M);
 			float alpha = (S > 0.0f) ? num_expf(M - M_new) : 1.0f;
 			float vs	= num_expf(ss - M_new);
 			if (alpha != 1.0f)
 				for (int d = 0; d < head_dim; d++)
 					VKQ[d] *= alpha;
-			const float *vt = v_slice + ((size_t)t * kv_stride);
+			const float *vt = v_slice + cpu_kv_row_offset(key_pos, t, kv_stride);
 			for (int d = 0; d < head_dim; d++)
 				VKQ[d] = fmaf(vs, vt[d], VKQ[d]);
 			M = M_new;
@@ -3805,11 +3851,12 @@ void cpu_attention_inner_f32_fallback(const float *k_slice, const float *v_slice
 	}
 
 	for (int t = 0; t < n_pos; t++)
-		scores[t] = dot_f32(qh, k_slice + ((size_t)t * kv_stride), head_dim) * scale;
+		scores[t] =
+			dot_f32(qh, k_slice + cpu_kv_row_offset(key_pos, t, kv_stride), head_dim) * scale;
 	float inv = softmax_masked(scores, n_pos);
 	memset(out_h, 0, (size_t)head_dim * sizeof(float));
 	for (int t = 0; t < n_pos; t++) {
-		const float *vt = v_slice + ((size_t)t * kv_stride);
+		const float *vt = v_slice + cpu_kv_row_offset(key_pos, t, kv_stride);
 		for (int d = 0; d < head_dim; d++)
 			out_h[d] = fmaf(scores[t], vt[d], out_h[d]);
 	}
@@ -3894,9 +3941,9 @@ status_code cpu_attention_full_batch(backend *self, const buffer *q, const buffe
 }
 
 status_code cpu_attention_selected_batch(backend *self, const buffer *q, const buffer *k,
-										 const buffer *v, buffer *out, int n_heads, int n_kv_heads,
-										 int head_dim, int n_keys, int n_q, int flash_attn,
-										 float scale) {
+										 const buffer *v, const int *key_pos, buffer *out,
+										 int n_heads, int n_kv_heads, int head_dim, int n_keys,
+										 int n_q, int flash_attn, float scale) {
 	if (n_keys < 1 || n_q < 1 || n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 ||
 		head_dim < 1 || head_dim > HEAD_DIM_MAX)
 		return ERR_INVALID_ARG;
@@ -3904,6 +3951,7 @@ status_code cpu_attention_selected_batch(backend *self, const buffer *q, const b
 	const float		  *kf = cpu_f32(k), *vf = cpu_f32(v);
 	cpu_attn_batch_job job		   = {.klf_base		= kf,
 									  .vlf_base		= vf,
+									  .key_pos		= key_pos,
 									  .qf			= cpu_f32(q),
 									  .outf			= cpu_f32(out),
 									  .n_groups		= n_heads / n_kv_heads,
@@ -4385,20 +4433,33 @@ void cpu_hc_sinkhorn(float comb[HC_SUPPORTED * HC_SUPPORTED], int iters, float e
 	}
 }
 
-void cpu_mla_heads_chunk(int begin, int end, int tid, void *arg) {
-	mla_job			*j	  = arg;
-	float			*sc	  = j->scratch + (size_t)(tid < 0 ? 0 : tid) * j->scratch_stride;
-	float			*lat  = sc + j->n_pos;
-	cpu_mla_abs_args args = {.q_abs	  = j->q_abs,
-							 .cache	  = j->cache,
-							 .v_b	  = j->v_b,
-							 .out	  = j->out,
-							 .kv_lora = (uint16_t)j->kv_lora,
-							 .v_head  = (uint16_t)j->v_head,
-							 .n_pos	  = (uint32_t)j->n_pos,
-							 .scale	  = j->scale};
-	for (int h = begin; h < end; h++)
-		cpu_mla_abs_head(&args, h, sc, lat);
+static void mla_heads_chunk(int begin, int end, int tid, void *arg) {
+	const mla_job *j	  = arg;
+	const int	   n_pos  = j->d->pos + 1;
+	const size_t   stride = (size_t)MLA_ABS_HEAD_BLOCK * (n_pos + j->d->kv_lora);
+	float		  *sc	  = j->scratch + (size_t)(tid < 0 ? 0 : tid) * stride;
+	float		  *lat	  = sc + (size_t)j->width * n_pos;
+	for (int block = begin; block < end; block++) {
+		const int h0 = block * j->width;
+		const int n	 = MIN(j->width, j->d->n_heads - h0);
+		for (int h = h0; h < h0 + n; h++)
+			mla_absorb_query(j, h);
+		mla_abs_block(j, h0, n, sc, lat);
+	}
+}
+
+void cpu_mla_absorbed_heads(tpool *pool, const mla_absorbed_host_desc *d, const float *q,
+							float *q_abs, float *out, float *scratch) {
+	const bool parallel =
+		pool && tpool_current_tid() < 0 && tpool_n_threads(pool) <= d->n_threads + 1;
+	const int n_threads = parallel ? tpool_n_threads(pool) : 1;
+	const int width		= MIN(MLA_ABS_HEAD_BLOCK, (d->n_heads + n_threads - 1) / n_threads);
+	const int n_blocks	= (d->n_heads + width - 1) / width;
+	mla_job job = {.d = d, .q = q, .q_abs = q_abs, .out = out, .scratch = scratch, .width = width};
+	if (parallel)
+		tpool_parallel_for(pool, n_blocks, 1, mla_heads_chunk, &job);
+	else
+		mla_heads_chunk(0, n_blocks, -1, &job);
 }
 
 void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
@@ -4409,8 +4470,8 @@ void cpu_attention_mla_head(int begin, int end, int tid, void *ctx) {
 			.q_src		  = j->qf + ((size_t)h * j->qk_head),
 			.rope_cos	  = j->rope_cos_base + ((size_t)j->pos * j->half_rope),
 			.rope_sin	  = j->rope_sin_base + ((size_t)j->pos * j->half_rope),
-			.k_b_h		  = j->k_b + ((size_t)h * j->qk_nope * j->kv_lora),
-			.v_b_h		  = j->v_b + ((size_t)h * j->kv_lora * j->v_head),
+			.k_b_h		  = cpu_mla_head_weight(j->k_b, j->k_b_type, h, j->qk_nope * j->kv_lora, 0),
+			.v_b_h		  = cpu_mla_head_weight(j->v_b, j->v_b_type, h, j->kv_lora * j->v_head, 1),
 			.layer_c	  = j->layer_c,
 			.k_pe_rot_all = j->k_pe_rot_all,
 			.qk_head	  = j->qk_head,
@@ -4437,7 +4498,6 @@ void cpu_add_batch_chunk(int begin, int end, int tid, void *ctx) {
 		cpu_add_inplace_chunk(0, n, 0, args);
 	}
 }
-
 
 #define ACT_GELU 1
 

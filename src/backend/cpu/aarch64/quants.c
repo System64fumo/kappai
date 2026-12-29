@@ -93,8 +93,6 @@
 #define scale_f32 CPU_QUANTS_RENAME(scale_f32)
 #define softmax_masked CPU_QUANTS_RENAME(softmax_masked)
 
-
-
 #include "backend/cpu/aarch64/quants.h"
 #include "common.h"
 #include "threadpool.h"
@@ -106,8 +104,6 @@
 #if defined(__ARM_FEATURE_SVE)
 #include <arm_sve.h>
 #endif
-
-
 
 static inline int32x4_t dotprod2_s8(int8x16_t a_lo, int8x16_t b_lo, int8x16_t a_hi,
 									int8x16_t b_hi) {
@@ -127,7 +123,7 @@ static inline int32x4_t dotprod2_s8(int8x16_t a_lo, int8x16_t b_lo, int8x16_t a_
 }
 
 static inline int32x4_t widening_dot32_s8(int8x16_t lo, int8x16_t hi, int8x16_t xlo,
-											int8x16_t xhi) {
+										  int8x16_t xhi) {
 	int16x8_t p0 = vmull_s8(vget_low_s8(lo), vget_low_s8(xlo));
 	p0			 = vmlal_s8(p0, vget_high_s8(lo), vget_high_s8(xlo));
 	int16x8_t p1 = vmull_s8(vget_low_s8(hi), vget_low_s8(xhi));
@@ -674,9 +670,9 @@ static inline void q4_0_repacked_block_accum(const uint8_t *blk, float d_xq, con
 	const int8x16_t xl	   = vld1q_s8(xq_qs);
 	const int8x16_t xh	   = vld1q_s8(xq_qs + 16);
 	const uint8_t  *qs_ptr = blk + Q4_0_REPACKED_ROWS * sizeof(uint16_t);
-	const int32_t corr = 8 * ((int32_t)vaddlvq_s8(xl) + (int32_t)vaddlvq_s8(xh));
+	const int32_t	corr   = 8 * ((int32_t)vaddlvq_s8(xl) + (int32_t)vaddlvq_s8(xh));
 #if defined(__ARM_FEATURE_DOTPROD)
-	int8x16_t		lo[8], hi[8];
+	int8x16_t lo[8], hi[8];
 	for (int r = 0; r < 8; r++) {
 		const uint8x16_t q = vld1q_u8(qs_ptr + (size_t)r * 16);
 		lo[r]			   = vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0F)));
@@ -687,8 +683,8 @@ static inline void q4_0_repacked_block_accum(const uint8_t *blk, float d_xq, con
 #else
 	const int32x4_t corr_v = vdupq_n_s32(corr);
 	mk_a64_repacked_fma(vsubq_s32(q4_0_four_row_sums(qs_ptr, xl, xh), corr_v),
-						vsubq_s32(q4_0_four_row_sums(qs_ptr + 64, xl, xh), corr_v), (const uint16_t *)blk,
-						d_xq, acc_lo, acc_hi);
+						vsubq_s32(q4_0_four_row_sums(qs_ptr + 64, xl, xh), corr_v),
+						(const uint16_t *)blk, d_xq, acc_lo, acc_hi);
 #endif
 }
 
@@ -1039,7 +1035,6 @@ static inline int cpu_has_llc(void) {
 			y[i] = acc;                                                                            \
 		}                                                                                          \
 	}
-
 
 static inline int8x16_t load_s8x16_ldr(const int8_t *p) {
 	int8x16_t v;
@@ -2495,10 +2490,10 @@ rp_panel_group4_impl(const rp_panel_desc *d, const rp_panel_cache *c, const uint
 		}
 #else
 		for (int r = 0; r < 8; r++) {
-			const int8x16_t lo	  = c->lo[(size_t)bi * 8 + r];
-			const int8x16_t hi	  = c->hi[(size_t)bi * 8 + r];
-			int32x4_t		sumi4 = narrow ? narrow_dot_x4_sumi4(lo, hi, xql, xqh)
-								   : q4_dot_x4_sumi4(lo, hi, xql, xqh);
+			const int8x16_t lo = c->lo[(size_t)bi * 8 + r];
+			const int8x16_t hi = c->hi[(size_t)bi * 8 + r];
+			int32x4_t		sumi4 =
+				narrow ? narrow_dot_x4_sumi4(lo, hi, xql, xqh) : q4_dot_x4_sumi4(lo, hi, xql, xqh);
 			if (corr_scale)
 				sumi4 = vsubq_s32(sumi4, corr4);
 			if (has_m)
@@ -2552,20 +2547,15 @@ static void rp_panel_group4_affine_narrow(const rp_panel_desc *d, const rp_panel
 #if !defined(__ARM_FEATURE_DOTPROD)
 
 #define RP_ASM_COLUMN_PRODUCTS(op, lanes)                                                          \
-	op " v8.8h, v27." lanes ", v0." lanes "\n\t"                                                   \
-	op " v12.8h, v28." lanes ", v1." lanes "\n\t"                                                  \
-	op " v9.8h, v27." lanes ", v2." lanes "\n\t"                                                   \
-	op " v13.8h, v28." lanes ", v3." lanes "\n\t"                                                  \
-	op " v10.8h, v27." lanes ", v4." lanes "\n\t"                                                  \
-	op " v14.8h, v28." lanes ", v5." lanes "\n\t"                                                  \
-	op " v11.8h, v27." lanes ", v6." lanes "\n\t"                                                  \
-	op " v15.8h, v28." lanes ", v7." lanes "\n\t"
+	op " v8.8h, v27." lanes ", v0." lanes "\n\t" op " v12.8h, v28." lanes ", v1." lanes "\n\t" op  \
+	   " v9.8h, v27." lanes ", v2." lanes "\n\t" op " v13.8h, v28." lanes ", v3." lanes "\n\t" op  \
+	   " v10.8h, v27." lanes ", v4." lanes "\n\t" op " v14.8h, v28." lanes ", v5." lanes "\n\t" op \
+	   " v11.8h, v27." lanes ", v6." lanes "\n\t" op " v15.8h, v28." lanes ", v7." lanes "\n\t"
 
 #define RP_ASM_ROW_PRODUCTS                                                                        \
 	"ldr q27, [%[lo]], #16\n\t"                                                                    \
-	"ldr q28, [%[hi]], #16\n\t"                                                                    \
-	RP_ASM_COLUMN_PRODUCTS("smull", "8b")                                                          \
-	RP_ASM_COLUMN_PRODUCTS("smlal2", "16b")
+	"ldr q28, [%[hi]], #16\n\t" RP_ASM_COLUMN_PRODUCTS("smull", "8b")                              \
+		RP_ASM_COLUMN_PRODUCTS("smlal2", "16b")
 
 #define RP_ASM_UNFUSED_ROW(acc, scale)                                                             \
 	RP_ASM_ROW_PRODUCTS                                                                            \
@@ -2606,59 +2596,52 @@ static void rp_panel_group4_affine_narrow(const rp_panel_desc *d, const rp_panel
 _Static_assert(sizeof(q8_0_block) == 34 && offsetof(q8_0_block, qs) == 2,
 			   "rp_panel_group4_unfused_asm assumes a packed q8_0_block");
 
-#define DEFINE_RP_GROUP4_ASM(name, ROW) \
-static void name(const rp_panel_desc *d, const rp_panel_cache *c, const uint8_t *xq, \
-				 size_t xq_stride_bytes, float *restrict y, int y_stride, int bpr, bool add) { \
-	(void)d; \
-	float32x4_t		acc_row[8]; \
-	const int8x16_t *lo		   = c->lo; \
-	const int8x16_t *hi		   = c->hi; \
-	const float		*d_w	   = c->d_w; \
-	const uint8_t	*x0		   = xq; \
-	const uint8_t	*x1		   = x0 + xq_stride_bytes; \
-	const uint8_t	*x2		   = x1 + xq_stride_bytes; \
-	const uint8_t	*x3		   = x2 + xq_stride_bytes; \
-	long			remaining = bpr; \
-	__asm__ volatile( \
-		"movi v16.4s, #0\n\t" \
-		"movi v17.4s, #0\n\t" \
-		"movi v18.4s, #0\n\t" \
-		"movi v19.4s, #0\n\t" \
-		"movi v20.4s, #0\n\t" \
-		"movi v21.4s, #0\n\t" \
-		"movi v22.4s, #0\n\t" \
-		"movi v23.4s, #0\n\t" \
-		"1:\n\t" \
-		RP_ASM_LOAD_COLUMN("0", "x0", "q0", "q1") \
-		RP_ASM_LOAD_COLUMN("1", "x1", "q2", "q3") \
-		RP_ASM_LOAD_COLUMN("2", "x2", "q4", "q5") \
-		RP_ASM_LOAD_COLUMN("3", "x3", "q6", "q7") \
-		"ldp q25, q26, [%[d_w]], #32\n\t" \
-		"fcvtl v24.4s, v24.4h\n\t" \
-		"prfm pldl1keep, [%[lo], #128]\n\t" \
-		"prfm pldl1keep, [%[hi], #128]\n\t" \
-		ROW("v16", "v25.s[0]") \
-		ROW("v17", "v25.s[1]") \
-		ROW("v18", "v25.s[2]") \
-		ROW("v19", "v25.s[3]") \
-		ROW("v20", "v26.s[0]") \
-		ROW("v21", "v26.s[1]") \
-		ROW("v22", "v26.s[2]") \
-		ROW("v23", "v26.s[3]") \
-		"subs %[remaining], %[remaining], #1\n\t" \
-		"b.ne 1b\n\t" \
-		"stp q16, q17, [%[acc_row]]\n\t" \
-		"stp q18, q19, [%[acc_row], #32]\n\t" \
-		"stp q20, q21, [%[acc_row], #64]\n\t" \
-		"stp q22, q23, [%[acc_row], #96]\n\t" \
-		: [lo] "+r"(lo), [hi] "+r"(hi), [d_w] "+r"(d_w), [x0] "+r"(x0), [x1] "+r"(x1), \
-		  [x2] "+r"(x2), [x3] "+r"(x3), [remaining] "+r"(remaining) \
-		: [acc_row] "r"(acc_row) \
-		: "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", \
-		  "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", \
-		  "v25", "v26", "v27", "v28", "v29"); \
-	store_acc_row_mr_nr(acc_row, y, y_stride, 0, 0, 4, add); \
-}
+#define DEFINE_RP_GROUP4_ASM(name, ROW)                                                            \
+	static void name(const rp_panel_desc *d, const rp_panel_cache *c, const uint8_t *xq,           \
+					 size_t xq_stride_bytes, float *restrict y, int y_stride, int bpr, bool add) { \
+		(void)d;                                                                                   \
+		float32x4_t		 acc_row[8];                                                               \
+		const int8x16_t *lo		   = c->lo;                                                        \
+		const int8x16_t *hi		   = c->hi;                                                        \
+		const float		*d_w	   = c->d_w;                                                       \
+		const uint8_t	*x0		   = xq;                                                           \
+		const uint8_t	*x1		   = x0 + xq_stride_bytes;                                         \
+		const uint8_t	*x2		   = x1 + xq_stride_bytes;                                         \
+		const uint8_t	*x3		   = x2 + xq_stride_bytes;                                         \
+		long			 remaining = bpr;                                                          \
+		__asm__ volatile(                                                                          \
+			"movi v16.4s, #0\n\t"                                                                  \
+			"movi v17.4s, #0\n\t"                                                                  \
+			"movi v18.4s, #0\n\t"                                                                  \
+			"movi v19.4s, #0\n\t"                                                                  \
+			"movi v20.4s, #0\n\t"                                                                  \
+			"movi v21.4s, #0\n\t"                                                                  \
+			"movi v22.4s, #0\n\t"                                                                  \
+			"movi v23.4s, #0\n\t"                                                                  \
+			"1:\n\t" RP_ASM_LOAD_COLUMN("0", "x0", "q0", "q1") RP_ASM_LOAD_COLUMN("1", "x1", "q2", \
+																				  "q3")            \
+				RP_ASM_LOAD_COLUMN("2", "x2", "q4", "q5") RP_ASM_LOAD_COLUMN(                      \
+					"3", "x3", "q6",                                                               \
+					"q7") "ldp q25, q26, [%[d_w]], #32\n\t"                                        \
+						  "fcvtl v24.4s, v24.4h\n\t"                                               \
+						  "prfm pldl1keep, [%[lo], #128]\n\t"                                      \
+						  "prfm pldl1keep, [%[hi], #128]\n\t" ROW("v16", "v25.s[0]") ROW(          \
+							  "v17", "v25.s[1]") ROW("v18", "v25.s[2]") ROW("v19", "v25.s[3]")     \
+							  ROW("v20", "v26.s[0]") ROW("v21", "v26.s[1]") ROW("v22", "v26.s[2]") \
+								  ROW("v23", "v26.s[3]") "subs %[remaining], %[remaining], #1\n\t" \
+														 "b.ne 1b\n\t"                             \
+														 "stp q16, q17, [%[acc_row]]\n\t"          \
+														 "stp q18, q19, [%[acc_row], #32]\n\t"     \
+														 "stp q20, q21, [%[acc_row], #64]\n\t"     \
+														 "stp q22, q23, [%[acc_row], #96]\n\t"     \
+			: [lo] "+r"(lo), [hi] "+r"(hi), [d_w] "+r"(d_w), [x0] "+r"(x0), [x1] "+r"(x1),         \
+			  [x2] "+r"(x2), [x3] "+r"(x3), [remaining] "+r"(remaining)                            \
+			: [acc_row] "r"(acc_row)                                                               \
+			: "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",   \
+			  "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22",  \
+			  "v23", "v24", "v25", "v26", "v27", "v28", "v29");                                    \
+		store_acc_row_mr_nr(acc_row, y, y_stride, 0, 0, 4, add);                                   \
+	}
 
 DEFINE_RP_GROUP4_ASM(rp_panel_group4_unfused_asm, RP_ASM_UNFUSED_ROW)
 DEFINE_RP_GROUP4_ASM(rp_panel_group4_narrow_fused_asm, RP_ASM_NARROW_FUSED_ROW)
@@ -2837,12 +2820,12 @@ static void rp_panel_group4_plain_prepacked(const rp_panel_cache *c, const q8_x4
 static void matmul_plain_repacked_q8_prepacked(const rp_panel_desc *desc, const void *w,
 											   const q8_x4_input *input, float *restrict y,
 											   int y_stride, int n, int k, int m, int col_begin) {
-	const int							bpr		   = k / 32;
-	const size_t						row_stride = (size_t)bpr * desc->native_bytes;
-	static _Thread_local rp_panel_cache cache	   = {0};
-	const uint8_t	  *Wb		   = w;
-	const q8_x4_panel *panels_base = input->panels + (size_t)(col_begin / 4) * bpr;
-	int				   i		   = 0;
+	const int							bpr			= k / 32;
+	const size_t						row_stride	= (size_t)bpr * desc->native_bytes;
+	static _Thread_local rp_panel_cache cache		= {0};
+	const uint8_t					   *Wb			= w;
+	const q8_x4_panel				   *panels_base = input->panels + (size_t)(col_begin / 4) * bpr;
+	int									i			= 0;
 	if (rp_panel_cache_reserve(&cache, bpr)) {
 		for (; i + 8 <= n; i += 8) {
 			const uint8_t *group = Wb + (size_t)i * row_stride;
@@ -3088,9 +3071,8 @@ void matmul_q5_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 		return;
 	}
 #endif
-	rp_panel_batch(&q5_0_rp_desc, w, xq, xq_row_stride_blocks, sizeof(q8_0_block), y,
-				   y_row_stride, n, k, m,
-				   (rp_rows_fn)matmul_q5_0_repacked_q8_qonly_f32_rows_range);
+	rp_panel_batch(&q5_0_rp_desc, w, xq, xq_row_stride_blocks, sizeof(q8_0_block), y, y_row_stride,
+				   n, k, m, (rp_rows_fn)matmul_q5_0_repacked_q8_qonly_f32_rows_range);
 }
 
 void matmul_q5_1_repacked_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
@@ -5767,7 +5749,7 @@ void matmul_iq3_s_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 
 static __attribute__((noinline, aligned(64))) void
 matmul_q4_0_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
-												  float *restrict y, int n, int k) {
+									  float *restrict y, int n, int k) {
 	const int	   blocks_per_row = k / 32;
 	const size_t   row_stride	  = (size_t)blocks_per_row * sizeof(q4_0_block);
 	const uint8_t *Wb			  = w;
@@ -6966,11 +6948,6 @@ static void q8_matmul_x4(const void *w, const void *packed, float *y, int y_row_
 										   col_begin);
 		return;
 	}
-	if (w_type == GGML_TYPE_IQ4_NL_REPACKED) {
-		matmul_plain_repacked_q8_prepacked(&iq4_nl_rp_desc, w, input, y, y_row_stride, n, k, m,
-										   col_begin);
-		return;
-	}
 	if (w_type == GGML_TYPE_Q4_K_REPACKED) {
 		matmul_q4_k_repacked_q8_prepacked(w, input, y, y_row_stride, n, k, m, col_begin);
 		return;
@@ -6997,7 +6974,7 @@ static void q8_matmul_x4(const void *w, const void *packed, float *y, int y_row_
 static const uint32_t q8_x4_w_types[] = {
 	GGML_TYPE_Q8_0_REPACKED, GGML_TYPE_Q4_0_REPACKED, GGML_TYPE_Q4_K_REPACKED,
 	GGML_TYPE_Q5_K_REPACKED, GGML_TYPE_Q6_K_REPACKED, GGML_TYPE_Q3_K_REPACKED,
-	GGML_TYPE_IQ4_NL_REPACKED,	 GGML_TYPE_Q5_0_REPACKED,
+	GGML_TYPE_Q5_0_REPACKED,
 };
 
 const cpu_matmul_packing cpu_q8_x4_packing = {
@@ -7013,7 +6990,7 @@ const cpu_matmul_packing cpu_q8_x4_packing = {
 
 static __attribute__((noinline, aligned(64))) void
 matmul_iq4_nl_repacked_q8_qonly_f32_row(const void *w, const q8_0_block *restrict xq,
-													float *restrict y, int n, int k) {
+										float *restrict y, int n, int k) {
 	const int		 blocks_per_row = k / 32;
 	const size_t	 row_stride		= (size_t)blocks_per_row * sizeof(iq4_nl_block);
 	const uint8_t	*Wb				= w;
@@ -7273,8 +7250,8 @@ iq4b_rp_group4_impl(const iq4_xs_rp_cache *c, const q8_k_block *xq, size_t xq_st
 					iacc[r] = vmlaq_n_s32(iacc[r], dhi, (int32_t)sc[2 * g + 1]);
 				} else {
 #if defined(__ARM_FEATURE_DOTPROD)
-					const int32x4_t dot4 = q4_k_dot4_lane(
-						q4_k_dot4_lane(vdupq_n_s32(0), lanes, lo), lanes + 4, hi);
+					const int32x4_t dot4 =
+						q4_k_dot4_lane(q4_k_dot4_lane(vdupq_n_s32(0), lanes, lo), lanes + 4, hi);
 #else
 					const int32x4_t dot4 = q4_dot_x4_sumi4(lo, hi, xql, xqh);
 #endif
@@ -7887,7 +7864,7 @@ void matmul_q3_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restri
 	}
 	for (int t = 0; t < m; t++)
 		matmul_q3_k_repacked_neon_stream(w, xq + (size_t)t * xq_row_stride_blocks,
-											y + (size_t)t * y_row_stride, n, k);
+										 y + (size_t)t * y_row_stride, n, k);
 	return;
 #endif
 	matmul_q3_k_repacked_q8_k_qonly_f32_generic(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k,
@@ -7928,7 +7905,7 @@ void matmul_iq4_nl_repacked_q8_qonly_f32(const void *w, const q8_0_block *restri
 
 static __attribute__((noinline, aligned(64))) void
 matmul_iq3_s_repacked_q8_k_qonly_f32_row(const void *w, const q8_k_block *restrict xq,
-													 float *restrict y, int n, int k) {
+										 float *restrict y, int n, int k) {
 	const int	   blocks_per_row = k / 256;
 	const size_t   row_stride	  = (size_t)blocks_per_row * IQ3_S_REPACKED_GROUP_BYTES;
 	const uint8_t *Wb			  = w;
@@ -9677,108 +9654,142 @@ void matmul_f32_f32(const float *restrict w, const float *restrict x, float *res
 		y[i] = dot_f32(w + ((size_t)i * k), x, k);
 }
 
-enum {
-	F16_TILE_ROWS	= 4,
-	F16_TILE_COLS	= 4,
-	F16_LANE_GROUPS = NUM_DOT_LANES / 4,
-	F16_TILE_K		= 512,
-};
-
-typedef float32x4_t f16_tile_acc[F16_LANE_GROUPS][F16_TILE_ROWS][F16_TILE_COLS];
-
-static inline __attribute__((always_inline)) void
-f16_lane_group_accum(const float *restrict wf, const float *restrict x, int k, int x_row_stride,
-					 int rows, int begin, int end, float32x4_t acc[F16_TILE_ROWS][F16_TILE_COLS]) {
-	float32x4_t sum[F16_TILE_ROWS][F16_TILE_COLS];
-#pragma GCC unroll 4
-	for (int r = 0; r < rows; r++)
-#pragma GCC unroll 4
-		for (int t = 0; t < F16_TILE_COLS; t++)
-			sum[r][t] = acc[r][t];
-	for (int j = begin; j < end; j += NUM_DOT_LANES) {
-		float32x4_t xv[F16_TILE_COLS];
-#pragma GCC unroll 4
-		for (int t = 0; t < F16_TILE_COLS; t++)
-			xv[t] = vld1q_f32(x + (size_t)t * x_row_stride + j);
-#pragma GCC unroll 4
-		for (int r = 0; r < rows; r++) {
-			const float32x4_t wv = vld1q_f32(wf + (size_t)r * k + j);
-#pragma GCC unroll 4
-			for (int t = 0; t < F16_TILE_COLS; t++)
-				sum[r][t] = vfmaq_f32(sum[r][t], wv, xv[t]);
-		}
-	}
-#pragma GCC unroll 4
-	for (int r = 0; r < rows; r++)
-#pragma GCC unroll 4
-		for (int t = 0; t < F16_TILE_COLS; t++)
-			acc[r][t] = sum[r][t];
-}
-
-static inline __attribute__((always_inline)) void f16_tile(const uint16_t *restrict w,
-														   const float *restrict wf,
-														   const float *restrict x,
-														   float *restrict y, int k, int rows,
-														   int x_row_stride, int y_row_stride) {
-	const int	 kfull = k & ~(NUM_DOT_LANES - 1);
-	f16_tile_acc acc;
-	for (int g = 0; g < F16_LANE_GROUPS; g++)
-		for (int r = 0; r < rows; r++)
-			for (int t = 0; t < F16_TILE_COLS; t++)
-				acc[g][r][t] = vdupq_n_f32(0.0f);
-	for (int kb = 0; kb < kfull; kb += F16_TILE_K) {
-		const int end = MIN(kb + F16_TILE_K, kfull);
-		for (int g = 0; g < F16_LANE_GROUPS; g++)
-			f16_lane_group_accum(wf, x, k, x_row_stride, rows, kb + g * 4, end, acc[g]);
-	}
-	for (int r = 0; r < rows; r++)
-		for (int t = 0; t < F16_TILE_COLS; t++)
-			y[(size_t)t * y_row_stride + r] =
-				neon_dot16_finish_f16(acc[0][r][t], acc[1][r][t], acc[2][r][t], acc[3][r][t],
-									  x + (size_t)t * x_row_stride, w + (size_t)r * k, kfull, k);
-}
-
-static const float *f16_convert_rows(const uint16_t *restrict w, int k, int rows) {
-	static _Thread_local float *converted;
-	static _Thread_local size_t capacity;
-	const size_t				need = (size_t)rows * k;
-	if (!converted || capacity < need) {
-		if (!converted)
-			tlocal_register((void **)&converted);
-		converted = xrealloc(converted, need * sizeof(float));
-		capacity  = need;
-	}
-	const int kfull = k & ~(NUM_DOT_LANES - 1);
-	for (int r = 0; r < rows; r++)
-		for (int j = 0; j < kfull; j += 4)
-			vst1q_f32(converted + (size_t)r * k + j, load4_f16(w + (size_t)r * k + j));
-	return converted;
-}
-
-static inline __attribute__((always_inline)) void
-f16_row_tiles(const uint16_t *restrict w, const float *restrict x, float *restrict y, int k,
-			  int rows, int cols, int x_row_stride, int y_row_stride) {
-	const float *wf = f16_convert_rows(w, k, rows);
-	for (int t = 0; t < cols; t += F16_TILE_COLS)
-		f16_tile(w, wf, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, k, rows,
-				 x_row_stride, y_row_stride);
-}
-
 void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
 								   float *restrict y, int n, int k, int m, int x_row_stride,
 								   int y_row_stride) {
-	const uint16_t *Wb		= w;
-	const int		batched = m - m % F16_TILE_COLS;
-	if (batched) {
-		int i = 0;
-		for (; i + F16_TILE_ROWS <= n; i += F16_TILE_ROWS)
-			f16_row_tiles(Wb + (size_t)i * k, x, y + i, k, F16_TILE_ROWS, batched, x_row_stride,
-						  y_row_stride);
-		for (; i < n; i++)
-			f16_row_tiles(Wb + (size_t)i * k, x, y + i, k, 1, batched, x_row_stride, y_row_stride);
+	const int TB = 4;
+	if (m < TB) {
+		for (int t = 0; t < m; t++)
+			matmul_f16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
+		return;
 	}
-	for (int t = batched; t < m; t++)
-		matmul_f16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
+	static _Thread_local float		 *xt   = NULL;
+	static _Thread_local int		  xcap = 0;
+	static _Thread_local float32x4_t *part = NULL;
+	static _Thread_local size_t		  pcap = 0;
+	size_t							  l1   = L1D_SIZE_BYTES ? L1D_SIZE_BYTES : 32768;
+	int								  kt   = (int)((l1 / 2) / (TB * sizeof(float)));
+	if (kt < 64)
+		kt = 64;
+	if (kt > 1024)
+		kt = 1024;
+	kt &= ~15;
+	if (kt > k)
+		kt = k & ~15;
+	if (kt < 16)
+		kt = 16;
+	size_t xneed = (size_t)TB * (size_t)kt;
+	if (!xt || (size_t)xcap < xneed) {
+		float *grown = xrealloc(xt, xneed * sizeof(float));
+		if (!xt)
+			tlocal_register((void **)&xt);
+		xt	 = grown;
+		xcap = (int)xneed;
+	}
+	size_t pneed = (size_t)n * TB * 4;
+	if (!part || pcap < pneed) {
+		float32x4_t *grown = xrealloc(part, pneed * sizeof(float32x4_t));
+		if (!part)
+			tlocal_register((void **)&part);
+		part = grown;
+		pcap = pneed;
+	}
+	const uint16_t *Wb	  = w;
+	const int		kfull = k & ~15;
+	int				tb	  = 0;
+	for (; tb + TB <= m; tb += TB) {
+		const float *xp[TB];
+		for (int t = 0; t < TB; t++)
+			xp[t] = x + (size_t)(tb + t) * x_row_stride;
+		memset(part, 0, pneed * sizeof(float32x4_t));
+		for (int kb = 0; kb < kfull; kb += kt) {
+			int kc = MIN(kt, kfull - kb);
+			for (int j = 0; j < kc; j += 16)
+				for (int t = 0; t < TB; t++)
+					for (int q = 0; q < 4; q++)
+						vst1q_f32(xt + ((((size_t)(j / 16) * TB) + t) * 16) + q * 4,
+								  vld1q_f32(xp[t] + kb + j + q * 4));
+			for (int i = 0; i < n; i++) {
+				float32x4_t	   *p	= part + (((size_t)i * TB) * 4);
+				float32x4_t		a00 = p[0], a01 = p[1], a02 = p[2], a03 = p[3];
+				float32x4_t		a10 = p[4], a11 = p[5], a12 = p[6], a13 = p[7];
+				float32x4_t		a20 = p[8], a21 = p[9], a22 = p[10], a23 = p[11];
+				float32x4_t		a30 = p[12], a31 = p[13], a32 = p[14], a33 = p[15];
+				const uint16_t *row = Wb + ((size_t)i * k) + kb;
+				int				j	= 0;
+				for (; j + 16 <= kc; j += 16) {
+					if ((j & 31) == 0)
+						PREFETCH(row + j + 128);
+					const uint16x8_t  hb0 = vld1q_u16(row + j);
+					const uint16x8_t  hb1 = vld1q_u16(row + j + 8);
+					const float32x4_t w0  = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hb0)));
+					const float32x4_t w1  = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hb0)));
+					const float32x4_t w2  = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hb1)));
+					const float32x4_t w3  = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hb1)));
+					const float		 *xbase = xt + (size_t)(j / 16) * TB * 16;
+					const float32x4_t x00	= vld1q_f32(xbase + 0);
+					const float32x4_t x01	= vld1q_f32(xbase + 4);
+					const float32x4_t x02	= vld1q_f32(xbase + 8);
+					const float32x4_t x03	= vld1q_f32(xbase + 12);
+					const float32x4_t x10	= vld1q_f32(xbase + 16);
+					const float32x4_t x11	= vld1q_f32(xbase + 20);
+					const float32x4_t x12	= vld1q_f32(xbase + 24);
+					const float32x4_t x13	= vld1q_f32(xbase + 28);
+					const float32x4_t x20	= vld1q_f32(xbase + 32);
+					const float32x4_t x21	= vld1q_f32(xbase + 36);
+					const float32x4_t x22	= vld1q_f32(xbase + 40);
+					const float32x4_t x23	= vld1q_f32(xbase + 44);
+					const float32x4_t x30	= vld1q_f32(xbase + 48);
+					const float32x4_t x31	= vld1q_f32(xbase + 52);
+					const float32x4_t x32	= vld1q_f32(xbase + 56);
+					const float32x4_t x33	= vld1q_f32(xbase + 60);
+					a00						= vfmaq_f32(a00, w0, x00);
+					a01						= vfmaq_f32(a01, w1, x01);
+					a02						= vfmaq_f32(a02, w2, x02);
+					a03						= vfmaq_f32(a03, w3, x03);
+					a10						= vfmaq_f32(a10, w0, x10);
+					a11						= vfmaq_f32(a11, w1, x11);
+					a12						= vfmaq_f32(a12, w2, x12);
+					a13						= vfmaq_f32(a13, w3, x13);
+					a20						= vfmaq_f32(a20, w0, x20);
+					a21						= vfmaq_f32(a21, w1, x21);
+					a22						= vfmaq_f32(a22, w2, x22);
+					a23						= vfmaq_f32(a23, w3, x23);
+					a30						= vfmaq_f32(a30, w0, x30);
+					a31						= vfmaq_f32(a31, w1, x31);
+					a32						= vfmaq_f32(a32, w2, x32);
+					a33						= vfmaq_f32(a33, w3, x33);
+				}
+				p[0]  = a00;
+				p[1]  = a01;
+				p[2]  = a02;
+				p[3]  = a03;
+				p[4]  = a10;
+				p[5]  = a11;
+				p[6]  = a12;
+				p[7]  = a13;
+				p[8]  = a20;
+				p[9]  = a21;
+				p[10] = a22;
+				p[11] = a23;
+				p[12] = a30;
+				p[13] = a31;
+				p[14] = a32;
+				p[15] = a33;
+			}
+		}
+		for (int i = 0; i < n; i++) {
+			const float32x4_t *p   = part + (((size_t)i * TB) * 4);
+			const uint16_t	  *row = Wb + ((size_t)i * k);
+			for (int t = 0; t < TB; t++) {
+				const int q0						   = t * 4;
+				y[(size_t)(tb + t) * y_row_stride + i] = neon_dot16_finish_f16(
+					p[q0 + 0], p[q0 + 1], p[q0 + 2], p[q0 + 3], xp[t], row, kfull, k);
+			}
+		}
+	}
+	for (; tb < m; tb++)
+		matmul_f16_f32(w, x + (size_t)tb * x_row_stride, y + (size_t)tb * y_row_stride, n, k);
 }
 
 void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
@@ -12609,7 +12620,6 @@ typedef struct {
 #define CPU_DISPATCH_JOIN(a, b) CPU_DISPATCH_JOIN2(a, b)
 #define CPU_DISPATCH_SYMBOL(name) CPU_DISPATCH_JOIN(name, CPU_VARIANT_SUFFIX)
 
-
 #define CPU_EXTERN_VOID(name, params, args) extern void CPU_DISPATCH_SYMBOL(name) params;
 #define CPU_EXTERN_FLOAT(name, params, args) extern float CPU_DISPATCH_SYMBOL(name) params;
 #define CPU_IMPL_ENTRY(name, params, args) .name = CPU_DISPATCH_SYMBOL(name),
@@ -12628,7 +12638,6 @@ typedef struct {
 	float name params {                                                                            \
 		return g_impl->name args;                                                                  \
 	}
-
 
 #define CPU_VARIANT_SUFFIX __base
 CPU_DECLARE_VARIANT()
@@ -12668,7 +12677,6 @@ static const cpu_quants_impl *impl_for(cpu_variant variant) {
 	}
 }
 
-
 static bool variant_parse(const char *text, cpu_variant *out) {
 	for (int v = 0; v < CPU_VARIANT_COUNT; v++) {
 		if (strcmp(text, cpu_variant_name((cpu_variant)v)) == 0) {
@@ -12701,7 +12709,6 @@ static void __attribute__((constructor)) cpu_quants_dispatch_init(void) {
 	g_variant = select_variant();
 	g_impl	  = impl_for(g_variant);
 }
-
 
 const cpu_matmul_packing *cpu_q8_x4_packing_get(void) {
 	return g_variant == CPU_VARIANT_DOTPROD ? &cpu_q8_x4_packing__dotprod : NULL;

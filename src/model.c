@@ -799,7 +799,7 @@ static const layer_tensor_spec layer_specs[] = {
 	 .ndims		= 2,
 	 .wclass	= WCLASS_MATMUL,
 	 .load_mode = LAYER_LOAD_REQUIRED,
-	 SPEC_UPLOAD(REPACK, MLA),
+	 SPEC_UPLOAD(TYPED, MLA),
 	 .validate_dims = LAYER_VD_REQUIRED,
 	 .fmt			= "blk.%d.attn_k_b.weight",
 	 .d0			= d_mla_kb_rows,
@@ -810,7 +810,7 @@ static const layer_tensor_spec layer_specs[] = {
 	 .ndims		= 2,
 	 .wclass	= WCLASS_MATMUL,
 	 .load_mode = LAYER_LOAD_REQUIRED,
-	 SPEC_UPLOAD(REPACK, MLA),
+	 SPEC_UPLOAD(TYPED, MLA),
 	 .validate_dims = LAYER_VD_REQUIRED,
 	 .fmt			= "blk.%d.attn_v_b.weight",
 	 .d0			= d_mla_vb_rows,
@@ -2737,8 +2737,8 @@ static status_code upload_tok_embd(model *m) {
 	if (!tied_output_repacks(m))
 		return upload_one_to(m, NULL, &m->tok_embd, m->tok_embd.type, 2, m->dim, m->vocab_size,
 							 WCLASS_EMBEDDING, m->backend);
-	status_code s = upload_one_repack_to(m, &m->tok_embd, 2, m->dim, m->vocab_size, WCLASS_MATMUL,
-										 m->backend);
+	status_code s =
+		upload_one_repack_to(m, &m->tok_embd, 2, m->dim, m->vocab_size, WCLASS_MATMUL, m->backend);
 	if (s == OK)
 		m->output_w.type = m->tok_embd.type;
 	return s;
@@ -4350,8 +4350,8 @@ static status_code model_load_tensor_layout(model *m, const gguf_ctx *g) {
 		} else if (pred_kda_rec(m, i)) {
 			L->has_own_v = 0;
 		} else if (pred_mla(m, i)) {
-			if (m->backend && (m->arch_info->has_hyper_connections ||
-							   backend_has_cap(m->backend, BCAP_IS_HOST))) {
+			if (m->backend && m->arch_info->has_hyper_connections &&
+				!backend_has_cap(m->backend, BCAP_IS_HOST)) {
 				if (L->k_b_w.type != GGML_TYPE_F32) {
 					dequant_ref_to_f32(m, &L->k_b_w, (size_t)m->mla.qk_nope * m->mla.kv_lora,
 									   (size_t)m->n_heads);
