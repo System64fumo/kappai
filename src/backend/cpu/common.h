@@ -1079,6 +1079,8 @@ static inline bool cpu_packing_accepts(const cpu_matmul_packing *plan, uint32_t 
 	return false;
 }
 
+#define CPU_MATMUL_MULTI_MAX 8
+
 typedef struct {
 	quant_scratch			  qscratch;
 	kv_quant_type			  kv_quant;
@@ -1110,6 +1112,7 @@ typedef struct {
 	cpu_thread_scratch *thread_scratch;
 
 	quant_scratch matmul_multi_scratch[4];
+	quant_scratch matmul_task_scratch[CPU_MATMUL_MULTI_MAX];
 } cpu_priv;
 
 typedef struct {
@@ -1659,6 +1662,8 @@ status_code cpu_matmul_residual(backend *self, const buffer *w, uint32_t w_type,
 								const buffer *residual, buffer *y, int n, int k);
 status_code cpu_matmul_batch(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 							 buffer *y, int n, int k, int m);
+status_code cpu_matmul_independent(backend *self, const backend_matmul_task *tasks, int n_tasks,
+								   int k);
 status_code cpu_matmul_multi(backend *self, const buffer **w, const uint32_t *w_types,
 							 const buffer *x, buffer **y, const int *n_list, int k, int n_matmuls);
 status_code cpu_matmul_multi_batch(backend *self, const buffer **w, const uint32_t *w_types,

@@ -286,6 +286,14 @@ typedef enum {
 typedef void (*host_matmul_generic_fn)(const void *w, uint32_t w_type, const float *x, float *y,
 									   int n, int k);
 
+typedef struct {
+	const void	*w;
+	uint32_t	 w_type;
+	const float *x;
+	float		*y;
+	int			 n;
+} backend_matmul_task;
+
 struct backend {
 	const char		*name;
 	int				 priority;
@@ -327,6 +335,8 @@ struct backend {
 	int (*embd_type_native)(backend *self, uint32_t type);
 	status_code (*matmul_residual)(backend *self, const buffer *w, uint32_t w_type, const buffer *x,
 								   const buffer *residual, buffer *y, int n, int k);
+	status_code (*matmul_independent)(backend *self, const backend_matmul_task *tasks, int n_tasks,
+									  int k);
 	status_code (*matmul_multi)(backend *self, const buffer **w, const uint32_t *w_types,
 								const buffer *x, buffer **y, const int *n_list, int k,
 								int n_matmuls);

@@ -32,7 +32,6 @@
 #define KDA_L2_EPS_CANON 1e-6f
 
 #define CPU_MATMUL_MIN_ROWS_PER_THREAD 32
-#define CPU_MATMUL_MULTI_MAX 8
 #define CPU_QUANTIZE_MIN_ROWS_PER_THREAD 8
 
 enum { FFN_ACTQ_TILE = 256 };
@@ -1097,6 +1096,8 @@ void cpu_free(backend *self) {
 	xfree(p->xq8_buf.p);
 	xfree(p->scores.p);
 
+	for (int i = 0; i < CPU_MATMUL_MULTI_MAX; i++)
+		xfree(p->matmul_task_scratch[i].q8_buf.p);
 	for (int i = 0; i < 4; i++)
 		xfree(p->matmul_multi_scratch[i].q8_buf.p);
 
@@ -1819,6 +1820,7 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->matmul_residual				 = cpu_matmul_residual;
 	out->matmul_batch					 = cpu_matmul_batch;
 	out->matmul_multi					 = cpu_matmul_multi;
+	out->matmul_independent				 = cpu_matmul_independent;
 	out->matmul_multi_batch				 = cpu_matmul_multi_batch;
 	out->matmul_qonly					 = cpu_matmul_qonly;
 	out->prequantize_x					 = cpu_prequantize_x;
@@ -3438,6 +3440,32 @@ static status_code cpu_matmul_multi_run(backend *self, cpu_matmul_multi_job *mj,
 		return OK;
 	tpool_parallel_for(p->pool, total_rows, CPU_MATMUL_MIN_ROWS_PER_THREAD, cpu_matmul_multi_worker,
 					   mj);
+	return OK;
+}
+
+status_code cpu_matmul_independent(backend *self, const backend_matmul_task *tasks, int n_tasks,
+								   int k) {
+	cpu_priv *p = self->priv;
+	for (int first = 0; first < n_tasks; first += CPU_MATMUL_MULTI_MAX) {
+		const int			 count = MIN(CPU_MATMUL_MULTI_MAX, n_tasks - first);
+		cpu_matmul_multi_job mj	   = {.n_matmuls = count};
+		uint32_t			 w_types[CPU_MATMUL_MULTI_MAX];
+		int					 n_list[CPU_MATMUL_MULTI_MAX];
+		for (int i = 0; i < count; i++) {
+			const backend_matmul_task *task = &tasks[first + i];
+			cpu_matmul_job			  *job	= &mj.jobs[i];
+			w_types[i]						= task->w_type;
+			n_list[i]						= task->n;
+			mj.row_offset[i + 1]			= mj.row_offset[i] + task->n;
+			cpu_matmul_job_init(job, task->w, task->w_type, task->x, task->y, task->n, k, 1);
+			const int q8_class = matmul_kernel_q8_class(job->kernel);
+			if (q8_class)
+				job->xq = cpu_matmul_quantize_x(&p->matmul_task_scratch[i], q8_class, task->x, k);
+		}
+		status_code st = cpu_matmul_multi_run(self, &mj, w_types, n_list, count);
+		if (st != OK)
+			return st;
+	}
 	return OK;
 }
 

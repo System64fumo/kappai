@@ -72,6 +72,7 @@ typedef struct {
 	bool moe_stream;
 	bool moe_preload;
 	bool warmup;
+	bool profile_time;
 	bool mtp;
 	bool monitoring;
 } saved_config;

@@ -119,7 +119,7 @@ void config_usage(FILE *fp, bool is_server) {
 			"  --fuse LIST              load-time weight fusion, comma list: qkv\n"
 			"  --moe-stream [bool]      streaming expert cache for MoE models (default: off)\n"
 			"  --moe-cache <n>          per-layer LRU capacity for expert cache\n"
-			"  --ngram-cache <mb>       RAM cap for on-disk n-gram rows (0 = auto)\n"
+			"  --ngram-cache <mb>       RAM cap for on-disk n-gram rows (0 = all in RAM)\n"
 			"  --moe-preload            preload all expert weights even with streaming on\n"
 			"  --moe-pin <n>            pin first n experts per layer (never evicted)\n"
 			"  --moe-pin-list <ids>     pin specific expert ids, e.g. \"3,17,42\"\n"

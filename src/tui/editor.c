@@ -114,7 +114,7 @@ static const field_desc HCS_CTX_FIELD = {
 static const field_desc HCS_NGRAM_FIELD = {
 	.key	= "ngram_cache_mb",
 	.label	= "N-gram cache (MB)",
-	.hint	= "RAM cap for on-disk n-gram rows, 0 = auto",
+	.hint	= "RAM cap for on-disk n-gram rows, 0 = all in RAM",
 	.type	= FLD_INT,
 	.offset = offsetof(saved_config, ngram_cache_mb),
 	.lo		= 0,
@@ -2060,7 +2060,7 @@ static const char *editor_row_hint(const editor_state *st, char *label_buf, size
 		case HCS_REF_CTX_SIZE:
 			return "context size used by the model; 0 = maximum trained limit";
 		case HCS_REF_NGRAM_CACHE:
-			return "RAM cap for on-disk n-gram rows; 0 = auto";
+			return "RAM cap for on-disk n-gram rows; 0 = all in RAM";
 		case HCS_REF_ADD:
 			return "add another device; it starts with no layers";
 		case HCS_REF_STREAM:

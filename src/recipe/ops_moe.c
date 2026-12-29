@@ -881,6 +881,77 @@ static void moe_exec_plan_fill(moe_exec_plan *p, struct model *m) {
 	p->use_gelu = m->arch_info->uses_gelu_activation;
 }
 
+static status_code moe_experts_single_row(exec_ctx *ctx, backend *a, int dim, int K, int I,
+										  int use_gelu) {
+	float	   *x  = float_buf_ensure(&ctx->bs->moe_xb_f, (size_t)dim);
+	status_code st = a->buffer_read_f32(a, batch_slot(ctx->bs, ctx->op->in[0]), x, dim);
+	if (st != OK)
+		return st;
+
+	const size_t		stride	= (size_t)I * 3 + (size_t)dim;
+	float			   *scratch = float_buf_ensure(&ctx->s->moe.all_scratch, (size_t)K * stride);
+	moe_expert_slot	   *slots	= (moe_expert_slot *)ctx->bs->moe_per_token_slots.p;
+	backend_matmul_task tasks[2 * MOE_MAX_TOPK];
+	int					active[MOE_MAX_TOPK];
+	int					n_active = 0;
+	int					n_tasks	 = 0;
+
+	for (int k = 0; k < K; k++) {
+		moe_expert_slot *es = &slots[k];
+		if (es->eid < 0 || !es->gate_w)
+			continue;
+		moe_stream_wait_slot(es);
+		if (es->eid < 0 || !es->gate_w)
+			continue;
+		float *gate		   = scratch + (size_t)k * stride;
+		active[n_active++] = k;
+		if (es->gate_up_fused) {
+			tasks[n_tasks++] = (backend_matmul_task){es->gate_w, es->gate_type, x, gate, 2 * I};
+			continue;
+		}
+		tasks[n_tasks++] = (backend_matmul_task){es->gate_w, es->gate_type, x, gate, I};
+		tasks[n_tasks++] = (backend_matmul_task){es->up_w, es->up_type, x, gate + I, I};
+	}
+	st = a->matmul_independent(a, tasks, n_tasks, dim);
+	if (st != OK)
+		return st;
+
+	for (int i = 0; i < n_active; i++) {
+		const moe_expert_slot *es	= &slots[active[i]];
+		float				  *gate = scratch + (size_t)active[i] * stride;
+		float				  *act	= gate + 2 * (size_t)I;
+		st = moe_activate(backend_host(), act, gate, gate + I, I, es->gate_scale, es->up_scale,
+						  use_gelu);
+		if (st != OK)
+			return st;
+		tasks[i] = (backend_matmul_task){es->down_w, es->down_type, act, act + I, dim};
+	}
+	st = a->matmul_independent(a, tasks, n_active, I);
+	if (st != OK)
+		return st;
+
+	for (int i = 0; i < n_active; i++) {
+		const float down_scale = slots[active[i]].down_scale;
+		const float weight	   = ((float *)ctx->bs->moe_router_w.p)[active[i]];
+		float	   *y		   = tasks[i].y;
+		if (down_scale != 1.0f)
+			for (int d = 0; d < dim; d++)
+				y[d] *= down_scale;
+		for (int d = 0; d < dim; d++)
+			y[d] *= weight;
+		for (int d = 0; d < dim; d++)
+			ctx->bs->moe_out.p[d] += y[d];
+	}
+	return OK;
+}
+
+static bool moe_has_device_experts(const batch_scratch *bs, int n_union) {
+	for (int i = 0; i < n_union; i++)
+		if (((const moe_expert_slot *)bs->moe_union_slots.p)[i].dev_ready)
+			return true;
+	return false;
+}
+
 status_code moe_experts_batch(exec_ctx *ctx) {
 
 	backend	 *a	  = exec_layer_backend(ctx);
@@ -949,11 +1020,19 @@ status_code moe_experts_batch(exec_ctx *ctx) {
 			if (st != ERR_UNSUPPORTED)
 				WARN("moe resident expert batch failed (st=%d) -- falling back to cpu", (int)st);
 		}
-		if (ctx->rows.n_rows > 1) {
+		if (ctx->rows.n_rows > 1 &&
+			(!a->matmul_independent || moe_has_device_experts(ctx->bs, n_union))) {
 			moe_experts_batch_split(ctx, a, dim, K, I, use_gelu);
 			moe_experts_grouped(ctx, a, dim, K, I, use_gelu);
 			goto finish;
 		}
+	}
+
+	if (ctx->rows.n_rows == 1 && a->matmul_independent && K <= MOE_MAX_TOPK) {
+		st = moe_experts_single_row(ctx, a, dim, K, I, use_gelu);
+		if (st != OK)
+			return st;
+		goto finish;
 	}
 
 	tpool *pool			  = model_get_pool(ctx->m);

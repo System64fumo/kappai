@@ -571,12 +571,10 @@ uint32_t model_ngram_cache_cap(const model *m, const config *cfg) {
 	size_t row_len = (size_t)m->ngram.head_dim * sizeof(float);
 	if (row_len == 0)
 		return 0;
-	int	   cache_mb = cfg ? cfg->ngram_cache_mb : 0;
-	size_t cap;
-	if (cache_mb > 0)
-		cap = ((size_t)cache_mb << 20) / row_len;
-	else
-		cap = (backend_mem_available(backend_host()) / 32) / row_len;
+	int cache_mb = cfg ? cfg->ngram_cache_mb : 0;
+	if (cache_mb <= 0)
+		return 0;
+	size_t cap = ((size_t)cache_mb << 20) / row_len;
 	if (cap < 1024)
 		cap = 1024;
 	if (cap > (size_t)1 << 20)
@@ -586,9 +584,34 @@ uint32_t model_ngram_cache_cap(const model *m, const config *cfg) {
 	return (uint32_t)cap;
 }
 
+static const gguf_tensor *ngram_table_tensor(const model *m) {
+	return gguf_find_tensor(&m->gctx, "per_layer_token_embd.weight");
+}
+
+static status_code ngram_table_load(model *m) {
+	const gguf_tensor *t = ngram_table_tensor(m);
+	if (!t)
+		return ERR_FORMAT;
+	uint8_t *table = xmalloc(t->byte_size);
+	if (!table)
+		return ERR_OUT_OF_MEMORY;
+	status_code st = gguf_tensor_read_rows(&m->gctx, t, 0, t->byte_size, 1, table);
+	if (st != OK) {
+		xfree(table);
+		return st;
+	}
+	m->ngram.table		 = table;
+	m->ngram.cache_ready = 1;
+	return OK;
+}
+
 size_t model_ngram_cache_bytes(const model *m, const config *cfg) {
 	if (!m || m->ngram.n_heads <= 0 || m->ngram.head_dim <= 0)
 		return 0;
+	if (!cfg || cfg->ngram_cache_mb <= 0) {
+		const gguf_tensor *t = ngram_table_tensor(m);
+		return t ? t->byte_size : 0;
+	}
 	uint32_t cap;
 	if (m->ngram.cache_ready) {
 		if (!m->ngram.cache_keys || !m->ngram.cache_rows)
@@ -606,6 +629,8 @@ size_t model_ngram_cache_bytes(const model *m, const config *cfg) {
 status_code model_ngram_cache_init(model *m) {
 	if (!m || m->ngram.n_heads <= 0 || m->ngram.cache_ready)
 		return OK;
+	if (config_get()->ngram_cache_mb <= 0)
+		return ngram_table_load(m);
 	size_t	 row_len = (size_t)m->ngram.head_dim * sizeof(float);
 	uint32_t cap	 = model_ngram_cache_cap(m, config_get());
 	if (cap == 0 || row_len == 0) {

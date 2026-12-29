@@ -554,6 +554,56 @@ void qwen4_group_rms(float *dst, const float *src, const float *w, int hc, int d
 	}
 }
 
+typedef struct {
+	const float *stream, *norm;
+	const void	*down, *up;
+	uint32_t	 down_type, up_type;
+	float		*x, *coef, *scratch;
+	size_t		 scratch_stride;
+	int			 hc, dim, hclr;
+	float		 eps;
+	void (*matmul)(const void *w, uint32_t type, const float *x, float *y, int n, int k);
+} qwen4_hc_mix_job;
+
+static void qwen4_hc_mix_batched_matmul(const void *w, uint32_t type, const float *x, float *y,
+										int n, int k) {
+	qwen4_host_matmul(w, type, x, y, n, k, 1);
+}
+
+static void qwen4_hc_mix_rows(int begin, int end, int tid, void *arg) {
+	const qwen4_hc_mix_job *j  = arg;
+	const int				hc = j->hc, dim = j->dim, hclr = j->hclr;
+	const int				hcd	  = hc * dim;
+	const int				csz	  = hc * (hc + 1);
+	float				   *xn	  = j->scratch + (size_t)tid * j->scratch_stride;
+	float				   *lo	  = xn + hcd;
+	float				   *gate  = lo + hclr + hc;
+	float				   *mixed = gate + hcd;
+	for (int r = begin; r < end; r++) {
+		qwen4_group_rms(xn, j->stream + (size_t)r * hcd, j->norm, hc, dim, j->eps);
+		j->matmul(j->down, j->down_type, xn, lo, hclr + hc, hcd);
+		for (int i = 0; i < hclr + hc; i++)
+			lo[i] = lo[i] / (float)hc;
+		for (int i = 0; i < hclr; i++)
+			lo[i] = lo[i] / (1.0f + expf(-lo[i]));
+		j->matmul(j->up, j->up_type, lo, gate, hcd, hclr);
+		for (int i = 0; i < dim; i++)
+			mixed[i] = 0.0f;
+		for (int s = 0; s < hc; s++) {
+			for (int i = 0; i < dim; i++) {
+				float v =
+					xn[(size_t)s * dim + i] * (1.0f / (1.0f + expf(-gate[(size_t)s * dim + i])));
+				mixed[i] += v;
+			}
+		}
+		for (int i = 0; i < dim; i++)
+			j->x[(size_t)r * dim + i] = mixed[i] / (float)hc;
+		if (j->coef)
+			for (int s = 0; s < hc; s++)
+				j->coef[(size_t)r * csz + s] = 2.0f / (1.0f + expf(-lo[hclr + s]));
+	}
+}
+
 static status_code qwen4_hc_mix(exec_ctx *ctx, const weight_ref *norm, const weight_ref *down,
 								const weight_ref *up, int with_inject) {
 	model		*m	  = ctx->m;
@@ -577,44 +627,36 @@ static status_code qwen4_hc_mix(exec_ctx *ctx, const weight_ref *norm, const wei
 	if (!stream || !x || !wn || !wd || !wu || (with_inject && !coef))
 		return ERR_INVALID_ARG;
 
-	float	   *xn	  = xnew(float, (size_t)hcd);
-	float	   *lo	  = xnew(float, (size_t)(hclr + hc));
-	float	   *gate  = xnew(float, (size_t)hcd);
-	float	   *mixed = xnew(float, (size_t)dim);
-	status_code st	  = OK;
-	if (!xn || !lo || !gate || !mixed)
-		st = ERR_OUT_OF_MEMORY;
-	for (int r = 0; r < n && st == OK; r++) {
-		const float *srow = stream + (size_t)r * hcd;
-		qwen4_group_rms(xn, srow, wn, hc, dim, m->norm_eps);
-		qwen4_host_matmul(wd, down->type, xn, lo, hclr + hc, hcd, 1);
-		for (int i = 0; i < hclr + hc; i++)
-			lo[i] = lo[i] / (float)hc;
-		for (int i = 0; i < hclr; i++)
-			lo[i] = lo[i] / (1.0f + expf(-lo[i]));
-		qwen4_host_matmul(wu, up->type, lo, gate, hcd, hclr, 1);
-		for (int i = 0; i < dim; i++)
-			mixed[i] = 0.0f;
-		for (int s = 0; s < hc; s++) {
-			for (int i = 0; i < dim; i++) {
-				float v =
-					xn[(size_t)s * dim + i] * (1.0f / (1.0f + expf(-gate[(size_t)s * dim + i])));
-				mixed[i] += v;
-			}
-		}
-		for (int i = 0; i < dim; i++)
-			x[(size_t)r * dim + i] = mixed[i] / (float)hc;
-		if (with_inject)
-			for (int s = 0; s < hc; s++)
-				coef[(size_t)r * csz + s] = 2.0f / (1.0f + expf(-lo[hclr + s]));
-	}
-	xfree(xn);
-	xfree(lo);
-	xfree(gate);
-	xfree(mixed);
-	if (st != OK)
-		return st;
-	st = recipe_slot_write_commit(ctx, ctx->op->out, x, (size_t)n * dim);
+	tpool		*pool	   = model_get_pool(m);
+	const int	 n_threads = pool ? tpool_n_threads(pool) : 1;
+	const bool	 by_row	   = n_threads > 1 && n >= n_threads;
+	const size_t stride	   = (size_t)hcd * 2 + (size_t)(hclr + hc) + (size_t)dim;
+	float		*scratch   = xnew(float, (by_row ? (size_t)n_threads : 1) * stride);
+	if (!scratch)
+		return ERR_OUT_OF_MEMORY;
+	qwen4_hc_mix_job job = {
+		.stream			= stream,
+		.norm			= wn,
+		.down			= wd,
+		.up				= wu,
+		.down_type		= down->type,
+		.up_type		= up->type,
+		.x				= x,
+		.coef			= coef,
+		.scratch		= scratch,
+		.scratch_stride = stride,
+		.hc				= hc,
+		.dim			= dim,
+		.hclr			= hclr,
+		.eps			= m->norm_eps,
+		.matmul			= by_row ? host_matmul_generic : qwen4_hc_mix_batched_matmul,
+	};
+	if (by_row)
+		tpool_parallel_for(pool, n, 1, qwen4_hc_mix_rows, &job);
+	else
+		qwen4_hc_mix_rows(0, n, 0, &job);
+	xfree(scratch);
+	status_code st = recipe_slot_write_commit(ctx, ctx->op->out, x, (size_t)n * dim);
 	if (st == OK && with_inject)
 		st = recipe_slot_write_commit(ctx, ctx->op->out1, coef, (size_t)n * csz);
 	return st;

@@ -3136,41 +3136,74 @@ static void prefetch_layer_pages(model *m, int layer) {
 }
 
 typedef struct {
-	gguf_ctx   *ctx;
-	int			layer;
-	status_code status;
-	bool		active;
-	pthread_t	thread;
+	gguf_ctx	   *ctx;
+	int				layer;
+	status_code		status;
+	bool			active, pending, quit;
+	pthread_t		thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t	changed;
 } layer_reader;
 
 static void *layer_reader_main(void *ud) {
 	layer_reader *r = ud;
-	r->status		= gguf_sparse_read_tensors(r->ctx, r->layer);
+	pthread_mutex_lock(&r->mutex);
+	for (;;) {
+		while (!r->pending && !r->quit)
+			pthread_cond_wait(&r->changed, &r->mutex);
+		if (!r->pending)
+			break;
+		pthread_mutex_unlock(&r->mutex);
+		status_code status = gguf_sparse_read_tensors(r->ctx, r->layer);
+		pthread_mutex_lock(&r->mutex);
+		r->status  = status;
+		r->pending = false;
+		pthread_cond_signal(&r->changed);
+	}
+	pthread_mutex_unlock(&r->mutex);
 	return NULL;
 }
 
-static void layer_reader_start(layer_reader *r, gguf_ctx *ctx, int layer) {
-	r->ctx	  = ctx;
-	r->layer  = layer;
-	r->status = OK;
+static void layer_reader_open(layer_reader *r, gguf_ctx *ctx) {
+	r->ctx = ctx;
+	pthread_mutex_init(&r->mutex, NULL);
+	pthread_cond_init(&r->changed, NULL);
 	r->active = pthread_create(&r->thread, NULL, layer_reader_main, r) == 0;
-	if (!r->active)
-		r->status = gguf_sparse_read_tensors(ctx, layer);
+}
+
+static void layer_reader_start(layer_reader *r, int layer) {
+	if (!r->active) {
+		r->status = gguf_sparse_read_tensors(r->ctx, layer);
+		return;
+	}
+	pthread_mutex_lock(&r->mutex);
+	r->layer   = layer;
+	r->pending = true;
+	pthread_cond_signal(&r->changed);
+	pthread_mutex_unlock(&r->mutex);
 }
 
 static status_code layer_reader_wait(layer_reader *r) {
 	if (!r->active)
 		return r->status;
-	pthread_join(r->thread, NULL);
-	r->active = false;
+	pthread_mutex_lock(&r->mutex);
+	while (r->pending)
+		pthread_cond_wait(&r->changed, &r->mutex);
+	pthread_mutex_unlock(&r->mutex);
 	return r->status;
 }
 
-static void layer_reader_stop(layer_reader *r) {
-	if (r->active) {
-		pthread_join(r->thread, NULL);
-		r->active = false;
-	}
+static void layer_reader_close(layer_reader *r) {
+	if (!r->active)
+		return;
+	pthread_mutex_lock(&r->mutex);
+	r->quit = true;
+	pthread_cond_signal(&r->changed);
+	pthread_mutex_unlock(&r->mutex);
+	pthread_join(r->thread, NULL);
+	pthread_mutex_destroy(&r->mutex);
+	pthread_cond_destroy(&r->changed);
+	r->active = false;
 }
 
 static bool global_tensor_loadable(const gguf_tensor *t) {
@@ -3219,15 +3252,17 @@ static status_code upload_all_weights(model *m) {
 	if (g_monitor && g_monitor->fd >= 0)
 		monitor_emit_load_readahead_done(g_monitor, (time_us() - ra_t0) / 1000);
 
-	if (bulk_read)
-		layer_reader_start(&reader, &m->gctx, 0);
+	if (bulk_read) {
+		layer_reader_open(&reader, &m->gctx);
+		layer_reader_start(&reader, 0);
+	}
 
 	progress_set_label(&prog, "Preparing embeddings");
 	s = upload_bound_tensors(m, -1);
 	if (s == OK)
 		s = upload_embeddings(m, &prog);
 	if (s != OK) {
-		layer_reader_stop(&reader);
+		layer_reader_close(&reader);
 		progress_finish(&prog);
 		return s;
 	}
@@ -3245,8 +3280,9 @@ static status_code upload_all_weights(model *m) {
 		if (bulk_read) {
 			s = layer_reader_wait(&reader);
 			if (s == OK && i + 1 < m->n_layers)
-				layer_reader_start(&reader, &m->gctx, i + 1);
+				layer_reader_start(&reader, i + 1);
 			if (s != OK) {
+				layer_reader_close(&reader);
 				progress_finish(&prog);
 				return s;
 			}
@@ -3261,12 +3297,13 @@ static status_code upload_all_weights(model *m) {
 		} else
 			s = upload_layer_weights(m, i, &prog);
 		if (s != OK) {
-			layer_reader_stop(&reader);
+			layer_reader_close(&reader);
 			progress_finish(&prog);
 			return s;
 		}
 	}
 
+	layer_reader_close(&reader);
 	progress_finish(&prog);
 
 	return OK;
@@ -4931,6 +4968,7 @@ void model_free(model *m) {
 	xfree(m->ngram.history);
 	xfree(m->ngram.cache_keys);
 	xfree(m->ngram.cache_rows);
+	xfree(m->ngram.table);
 	memset(&m->ngram, 0, sizeof(m->ngram));
 	gguf_free(&m->gctx);
 	XFREE(m->model_path);
