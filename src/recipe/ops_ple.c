@@ -48,8 +48,15 @@ static status_code qwen4_ngram_row(model *m, uint32_t row, float *dst) {
 	const gguf_tensor *t = gguf_find_tensor(&m->gctx, "per_layer_token_embd.weight");
 	if (!t)
 		return ERR_FORMAT;
-	size_t		row_bytes = ggml_row_size(t->type, (size_t)p->head_dim);
-	uint8_t	   *raw		  = xmalloc(row_bytes);
+	size_t row_bytes = ggml_row_size(t->type, (size_t)p->head_dim);
+	if (p->table) {
+		if (row >= t->byte_size / row_bytes)
+			return ERR_INVALID_ARG;
+		backend *host = backend_host();
+		return host->dequant_row(host, t->type, p->table + (size_t)row * row_bytes, p->head_dim,
+								 dst);
+	}
+	uint8_t	   *raw = xmalloc(row_bytes);
 	status_code st =
 		raw ? gguf_tensor_read_rows(&m->gctx, t, row, row_bytes, 1, raw) : ERR_OUT_OF_MEMORY;
 	if (st == OK) {

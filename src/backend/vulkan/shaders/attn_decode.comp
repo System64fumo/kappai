@@ -4,8 +4,6 @@
 
 #define WG 64
 #define MIN_CHUNK 16
-#define LANES 8
-#define PASS_TOKENS (WG / LANES)
 #define MAX_HEAD_DIM 512
 #define MAX_PAIR_SLOTS (MAX_HEAD_DIM / 2 / WG)
 
@@ -43,43 +41,57 @@ layout(push_constant) uniform Params {
 }
 pc;
 
-shared vec2	 q2[MAX_HEAD_DIM / 2];
-shared float partial[LANES * (WG + 1)];
+shared vec2	 q2[MAX_HEAD_DIM / 2 + 4];
 shared float e_tile[WG];
 shared float s_tile[WG];
 shared float m_part[WG / 4];
 shared vec2	 red[WG];
 shared float l_red[WG];
 
-float k_partial(uint row, int lane, int pairs) {
-	precise float a	 = 0.0;
-	int			  hh = lane & 1;
+uint k_bytes(uint at) {
+	uint word  = at >> 2u;
+	uint shift = (at & 3u) * 8u;
+	if (shift == 0u)
+		return kcache[word];
+	return (kcache[word] >> shift) | (kcache[word + 1u] << (32u - shift));
+}
+
+vec4 q8_values(float scale, uint packed) {
+	int v = int(packed);
+	return scale * vec4(bitfieldExtract(v, 0, 8), bitfieldExtract(v, 8, 8),
+						bitfieldExtract(v, 16, 8), bitfieldExtract(v, 24, 8));
+}
+
+void load_k8(uint row, int p, int pairs, out vec4 lo, out vec4 hi) {
 	if (pc.kv_q8 == 0) {
-		uint wb = row >> 1u;
-		for (int p = lane >> 1; p < pairs; p += 4) {
-			vec2  kv = unpackHalf2x16(kcache[wb + uint(p)]);
-			float kk = hh == 0 ? kv.x : kv.y;
-			float qq = hh == 0 ? q2[p].x : q2[p].y;
-			a		 = kfma(kk, qq, a);
-		}
-		return a;
+		uint wb = (row >> 1u) + uint(p);
+		lo		= vec4(unpackHalf2x16(kcache[wb]),
+				   p + 1 < pairs ? unpackHalf2x16(kcache[wb + 1u]) : vec2(0.0));
+		hi		= vec4(p + 2 < pairs ? unpackHalf2x16(kcache[wb + 2u]) : vec2(0.0),
+				   p + 3 < pairs ? unpackHalf2x16(kcache[wb + 3u]) : vec2(0.0));
+		return;
 	}
-	for (int p = lane >> 1; p < pairs; p += 4) {
-		int	  d0	= p * 2 + hh;
-		int	  b0	= d0 / 32;
-		int	  o0	= d0 % 32;
-		uint  soff0 = row + uint(b0) * 34u;
-		uint  w0	= kcache[soff0 >> 2u];
-		float s0	= unpackHalf2x16((w0 >> ((soff0 & 2u) * 8u)) & 0xFFFFu).x;
-		uint  wb0	= kcache[(soff0 + 2u + uint(o0)) >> 2u];
-		int	  q0	= int((wb0 >> (((soff0 + 2u + uint(o0)) & 3u) * 8u)) & 0xFFu);
-		if (q0 > 127)
-			q0 -= 256;
-		float v0 = s0 * float(q0);
-		float qq = hh == 0 ? q2[p].x : q2[p].y;
-		a		 = kfma(v0, qq, a);
+	int	  d		= p * 2;
+	uint  block = row + uint(d / 32) * 34u;
+	float scale = unpackHalf2x16(k_bytes(block)).x;
+	uint  at	= block + 2u + uint(d % 32);
+	lo			= q8_values(scale, k_bytes(at));
+	hi			= q8_values(scale, k_bytes(at + 4u));
+}
+
+float k_dot(uint row, int pairs) {
+	precise vec4 a = vec4(0.0);
+	precise vec4 b = vec4(0.0);
+	for (int p = 0; p < pairs; p += 4) {
+		vec4 lo, hi;
+		load_k8(row, p, pairs, lo, hi);
+		a = fma(lo, vec4(q2[p], q2[p + 1]), a);
+		b = fma(hi, vec4(q2[p + 2], q2[p + 3]), b);
 	}
-	return a;
+	precise float low  = (a.x + a.y) + (a.z + a.w);
+	precise float high = (b.x + b.y) + (b.z + b.w);
+	precise float sum  = low + high;
+	return sum;
 }
 
 void main() {
@@ -103,6 +115,8 @@ void main() {
 
 	for (int p = int(tid); p < pairs; p += WG)
 		q2[p] = vec2(q[q_base + uint(p * 2)], q[q_base + uint(p * 2) + 1u]);
+	if (tid < 4u)
+		q2[pairs + int(tid)] = vec2(0.0);
 	barrier();
 
 	uint row_stride = (pc.kv_q8 != 0) ? uint(pc.kv_row_bytes) : uint(head_dim);
@@ -112,8 +126,6 @@ void main() {
 	int	 slot_group	  = split_groups == 1 ? 0 : int(tid) / pairs;
 	int	 slot_pair	  = split_groups == 1 ? int(tid) : int(tid) % pairs;
 	bool v_active	  = split_groups == 1 || int(tid) < split_groups * pairs;
-	int	 lane		  = int(tid) % LANES;
-	int	 tok_in_pass  = int(tid) / LANES;
 
 	vec2 o_acc[MAX_PAIR_SLOTS];
 	for (int j = 0; j < MAX_PAIR_SLOTS; j++)
@@ -125,31 +137,10 @@ void main() {
 
 	for (int t0 = t_begin; t0 < t_end; t0 += WG) {
 		int len = min(WG, t_end - t0);
-		for (int base = 0; base < len; base += PASS_TOKENS) {
-			int	  tl = base + tok_in_pass;
-			float a	 = 0.0;
-			if (t0 + tl < t_end)
-				a = k_partial(kv_base + uint(t0 + tl) * row_stride, lane, pairs);
-			partial[lane * (WG + 1) + tl] = a;
-		}
-		barrier();
-
 		int			  tok	= t0 + int(tid);
 		precise float score = neg_inf;
-		if (tok < t_end) {
-			precise float p0  = partial[0 * (WG + 1) + int(tid)];
-			precise float p1  = partial[1 * (WG + 1) + int(tid)];
-			precise float p2  = partial[2 * (WG + 1) + int(tid)];
-			precise float p3  = partial[3 * (WG + 1) + int(tid)];
-			precise float p4  = partial[4 * (WG + 1) + int(tid)];
-			precise float p5  = partial[5 * (WG + 1) + int(tid)];
-			precise float p6  = partial[6 * (WG + 1) + int(tid)];
-			precise float p7  = partial[7 * (WG + 1) + int(tid)];
-			precise float tlo = (p0 + p1) + (p2 + p3);
-			precise float thi = (p4 + p5) + (p6 + p7);
-			precise float s	  = tlo + thi;
-			score			  = s * pc.scale;
-		}
+		if (tok < t_end)
+			score = k_dot(kv_base + uint(tok) * row_stride, pairs) * pc.scale;
 		s_tile[tid] = score;
 		barrier();
 

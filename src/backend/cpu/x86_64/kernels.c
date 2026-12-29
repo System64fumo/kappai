@@ -1,6 +1,6 @@
+#include "backend/cpu/x86_64/kernels.h"
 #include "backend/backend.h"
 #include "backend/cpu/common.h"
-#include "backend/cpu/x86_64/kernels.h"
 #include "common.h"
 #include <math.h>
 #include <pthread.h>
@@ -167,7 +167,6 @@ void cpu_partial_rope_qk_chunk(int begin, int end, int tid, void *ctx) {
 			cpu_rope_neox_one_avx(kr + ((size_t)h * j->head_dim), j->half, cosv, sinv);
 	}
 }
-
 
 void cpu_add_inplace_chunk(int begin, int end, int tid, void *ctx) {
 	UNUSED(tid);
@@ -408,7 +407,6 @@ int32_t cpu_argmax_f32(const float *restrict logits, int vocab) {
 	return best;
 }
 
-
 static void rmsnorm_inplace(float *x, const float *w, int n, float eps) {
 	float  inv	 = num_rms_scale(rmsnorm_sum_sq(x, n), n, eps);
 	__m256 inv_v = _mm256_set1_ps(inv);
@@ -439,7 +437,6 @@ status_code cpu_hc_final(backend *self, const hc_final_host_desc *d) {
 	}
 	return OK;
 }
-
 
 static void kda_heads(int begin, int end, int tid, void *arg) {
 	UNUSED(tid);
@@ -506,8 +503,6 @@ status_code cpu_kda(backend *self, const kda_host_desc *d) {
 status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	const int dim = d->dim, H = d->n_heads, R = d->kv_lora;
 	const int qk = d->qk_head, vh = d->v_head, ql = d->q_lora;
-	const int n_pos			 = d->pos + 1;
-	const int scratch_stride = n_pos + R;
 
 	float *qa	 = d->ws;
 	float *q	 = qa + ql;
@@ -528,20 +523,7 @@ status_code cpu_mla_absorbed(backend *self, const mla_absorbed_host_desc *d) {
 	rmsnorm_inplace(kv, d->kv_a_norm, R, d->norm_eps);
 	memcpy(d->latent_cache + (size_t)d->pos * R, kv, (size_t)R * sizeof(float));
 
-	for (int h = 0; h < H; h++) {
-		const float *qh = q + (size_t)h * qk;
-		const float *kh = d->k_b + (size_t)h * R * qk;
-		for (int r = 0; r < R; r++)
-			q_abs[(size_t)h * R + r] = dot_f32(kh + (size_t)r * qk, qh, qk);
-	}
-
-	mla_job job	 = {q_abs,			d->latent_cache,		d->v_b, ho, scr, n_pos, R, vh,
-					scratch_stride, 1.0f / sqrtf((float)qk)};
-	tpool  *pool = self->get_pool ? self->get_pool(self) : NULL;
-	if (pool && tpool_current_tid() < 0 && tpool_n_threads(pool) <= d->n_threads + 1)
-		tpool_parallel_for(pool, H, 1, cpu_mla_heads_chunk, &job);
-	else
-		cpu_mla_heads_chunk(0, H, -1, &job);
+	cpu_mla_absorbed_heads(self->get_pool ? self->get_pool(self) : NULL, d, q, q_abs, ho, scr);
 
 	return cpu_matmul_vec(self, &d->wo, ho, d->out, dim, H * vh);
 }
@@ -554,7 +536,6 @@ status_code cpu_ffn_activate_batch(backend *self, const buffer *gate, const buff
 	cpu_run_batch(p->pool, m, cpu_ffn_act_batch_chunk, &job);
 	return OK;
 }
-
 
 status_code cpu_hc_pre(backend *self, const hc_pre_host_desc *d) {
 	const int hc = d->n_hc, dim = d->dim, flat = hc * dim;
@@ -622,6 +603,3 @@ status_code cpu_hc_post(backend *self, const hc_post_host_desc *d) {
 	}
 	return OK;
 }
-
-
-

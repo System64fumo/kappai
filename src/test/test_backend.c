@@ -1536,13 +1536,14 @@ static float *run_kv_attention(backend *b, const kv_desc *kvd, float **k_all, fl
 	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &qb);
 	b->buffer_alloc_scratch(b, (size_t)n * sizeof(float), &out);
 	b->buffer_write_f32(b, &qb, q, n);
+	float *y = xnew0(float, (size_t)n);
+	b->buffer_write_f32(b, &out, y, n);
 	status_code st = b->attention(b, &qb, &kc, &vc, &out, 0, pos, n_heads, n_kv_heads, head_dim,
 								  n_ctx, flash, scale, n_kv_heads);
 	if (status)
 		*status = st;
 	if (b->synchronize)
 		b->synchronize(b);
-	float *y = xnew(float, (size_t)n);
 	b->buffer_read_f32(b, &out, y, n);
 	b->buffer_free(b, &ki);
 	b->buffer_free(b, &vi);
@@ -5644,6 +5645,8 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 	test_op_attention(ref, tgt, 8, 4, 64, 1024, 127, 0);
 	test_op_attention(ref, tgt, 8, 4, 64, 1024, 127, 1);
 	test_op_attention(ref, tgt, 8, 8, 64, 1024, 63, 1);
+	test_op_attention(ref, tgt, 28, 4, 128, 256, 127, 1);
+	test_op_attention(ref, tgt, 14, 2, 64, 256, 127, 1);
 	test_op_attention(ref, tgt, 32, 8, 128, 2048, 511, 0);
 	test_op_attention(ref, tgt, 32, 8, 128, 2048, 511, 1);
 	test_op_attention(ref, tgt, 8, 1, 256, 2048, 0, 0);

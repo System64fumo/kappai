@@ -33,12 +33,40 @@ pc;
 
 #include "qblock.glsl"
 
-shared uvec4 s_w[2u * BM];
-shared float s_dw[BM];
-shared float s_mw[BM];
-shared uvec4 s_x[2u * M_TILE];
-shared float s_dx[M_TILE];
-shared float s_sx[M_TILE];
+shared uvec4 s_w[2u][2u * BM];
+shared float s_dw[2u][BM];
+shared float s_mw[2u][BM];
+shared uvec4 s_x[2u][2u * M_TILE];
+shared float s_dx[2u][M_TILE];
+shared float s_sx[2u][M_TILE];
+#ifdef WEIGHT_BIAS
+shared int s_qsum[2u][M_TILE];
+#endif
+
+void stage(uint buf, uint lr, uint pp, bool mx, uint wa, uint wb, float wd, float wm, uint xa,
+		   uint xb, float xd, float xs, int qsum) {
+	uint swa = XW_A(pp) * BM + lr;
+	uint swb = XW_B(pp) * BM + lr;
+	s_w[buf][swa >> 2u][swa & 3u] = wa;
+	s_w[buf][swb >> 2u][swb & 3u] = wb;
+	if (mx) {
+		uint sxa = XW_A(pp) * M_TILE + lr;
+		uint sxb = XW_B(pp) * M_TILE + lr;
+		s_x[buf][sxa >> 2u][sxa & 3u] = xa;
+		s_x[buf][sxb >> 2u][sxb & 3u] = xb;
+		if (pp == 0u) {
+			s_dx[buf][lr] = xd;
+			s_sx[buf][lr] = xs;
+#ifdef WEIGHT_BIAS
+			s_qsum[buf][lr] = qsum;
+#endif
+		}
+	}
+	if (pp == 0u) {
+		s_dw[buf][lr] = wd;
+		s_mw[buf][lr] = wm;
+	}
+}
 
 void main() {
 	qblock_init();
@@ -66,41 +94,28 @@ void main() {
 
 	uint  wa, wb, xa, xb;
 	float wd, wm, xd, xs;
-	load_wpart_row(wrow, 0u, pp, wa, wb, wd, wm);
+	int	  qsum;
+	load_wpart_block(wrow, 0u, pp, wa, wb, wd, wm);
 	xa = mx ? xq[xbase + XW_A(pp)] : 0u;
 	xb = mx ? xq[xbase + XW_B(pp)] : 0u;
 	xd = mx ? uintBitsToFloat(xq[xbase + XQ_D_WORD]) : 0.0;
 	xs = mx ? uintBitsToFloat(xq[xbase + XQ_S_WORD]) : 0.0;
+	qsum = mx ? int(xq[xbase + XQ_SUM_WORD]) : 0;
+
+	stage(0u, lr, pp, mx, wa, wb, wd, wm, xa, xb, xd, xs, qsum);
+	barrier();
 
 	for (uint bi = 0u; bi < kb; bi++) {
-		barrier();
-		uint swa				 = XW_A(pp) * BM + lr;
-		uint swb				 = XW_B(pp) * BM + lr;
-		s_w[swa >> 2u][swa & 3u] = wa;
-		s_w[swb >> 2u][swb & 3u] = wb;
-		if (mx) {
-			uint sxa				 = XW_A(pp) * M_TILE + lr;
-			uint sxb				 = XW_B(pp) * M_TILE + lr;
-			s_x[sxa >> 2u][sxa & 3u] = xa;
-			s_x[sxb >> 2u][sxb & 3u] = xb;
-			if (pp == 0u) {
-				s_dx[lr] = xd;
-				s_sx[lr] = xs;
-			}
-		}
-		if (pp == 0u) {
-			s_dw[lr] = wd;
-			s_mw[lr] = wm;
-		}
-		barrier();
-
-		if (bi + 1u < kb) {
+		uint cur  = bi & 1u;
+		bool more = bi + 1u < kb;
+		if (more) {
 			xbase += XQ_BLOCK_WORDS;
-			load_wpart_row(wrow, bi + 1u, pp, wa, wb, wd, wm);
+			load_wpart_block(wrow, bi + 1u, pp, wa, wb, wd, wm);
 			xa = mx ? xq[xbase + XW_A(pp)] : 0u;
 			xb = mx ? xq[xbase + XW_B(pp)] : 0u;
 			xd = mx ? uintBitsToFloat(xq[xbase + XQ_D_WORD]) : 0.0;
 			xs = mx ? uintBitsToFloat(xq[xbase + XQ_S_WORD]) : 0.0;
+			qsum = mx ? int(xq[xbase + XQ_SUM_WORD]) : 0;
 		}
 
 		if (tc * 4u < mrow) {
@@ -108,28 +123,37 @@ void main() {
 			for (uint i = 0u; i < 16u; i++)
 				sumi[i] = 0;
 			for (uint wd8 = 0u; wd8 < 8u; wd8++) {
-				uvec4 a = s_w[wd8 * (BM / 4u) + tr];
-				uvec4 b = s_x[wd8 * (M_TILE / 4u) + tc];
+				uvec4 a = s_w[cur][wd8 * (BM / 4u) + tr];
+				uvec4 b = s_x[cur][wd8 * (M_TILE / 4u) + tc];
 				for (uint i = 0u; i < 4u; i++)
 					for (uint j = 0u; j < 4u; j++)
 						sumi[i * 4u + j] += dotPacked4x8EXT(int(a[i]), int(b[j]));
 			}
+#ifdef WEIGHT_BIAS
+			for (uint i = 0u; i < 16u; i++)
+				sumi[i] -= WEIGHT_BIAS * s_qsum[cur][tc * 4u + (i & 3u)];
+#endif
 			for (uint i = 0u; i < 4u; i++) {
-				float dwi = s_dw[tr * 4u + i];
-				float mwi = s_mw[tr * 4u + i];
+				float dwi = s_dw[cur][tr * 4u + i];
+				float mwi = s_mw[cur][tr * 4u + i];
 				for (uint j = 0u; j < 4u; j++) {
 					float a = acc[i * 4u + j];
 #ifdef HAS_MIN
-					a = fma(mwi, s_sx[tc * 4u + j], a);
+					a = fma(mwi, s_sx[cur][tc * 4u + j], a);
 #endif
 #ifdef IQ4_NL
-					precise float pr = (dwi * s_dx[tc * 4u + j]) * float(sumi[i * 4u + j]);
+					precise float pr = (dwi * s_dx[cur][tc * 4u + j]) * float(sumi[i * 4u + j]);
 					acc[i * 4u + j]	 = a + pr;
 #else
-					acc[i * 4u + j] = fma(dwi * s_dx[tc * 4u + j], float(sumi[i * 4u + j]), a);
+					acc[i * 4u + j] = fma(dwi * s_dx[cur][tc * 4u + j], float(sumi[i * 4u + j]), a);
 #endif
 				}
 			}
+		}
+
+		if (more) {
+			stage(cur ^ 1u, lr, pp, mx, wa, wb, wd, wm, xa, xb, xd, xs, qsum);
+			barrier();
 		}
 	}
 

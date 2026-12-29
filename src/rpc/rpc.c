@@ -102,6 +102,8 @@ static const rpc_field MLA_ABSORBED_FIELDS[] = {
 	FIELD(mla_absorbed_desc, kv_a_norm, RPC_F_CBUF),
 	FIELD(mla_absorbed_desc, k_b, RPC_F_CBUF),
 	FIELD(mla_absorbed_desc, v_b, RPC_F_CBUF),
+	FIELD(mla_absorbed_desc, k_b_type, RPC_F_I32),
+	FIELD(mla_absorbed_desc, v_b_type, RPC_F_I32),
 	FIELD(mla_absorbed_desc, latent_cache, RPC_F_BUF),
 	FIELD(mla_absorbed_desc, out, RPC_F_BUF),
 };

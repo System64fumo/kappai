@@ -1,0 +1,304 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_integer_dot_product : require
+
+#define XQ_UVEC4 19u
+#define XQ_D_UVEC4 16u
+
+layout(constant_id = 0) const uint MAX_COLS = 32u;
+layout(constant_id = 1) const uint ROWS	   = 64u;
+layout(local_size_x_id = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W {
+	uint w[];
+};
+layout(set = 0, binding = 0) readonly buffer W4 {
+	uvec4 w4[];
+};
+layout(set = 0, binding = 1) readonly buffer XQ {
+	uvec4 xq[];
+};
+layout(set = 0, binding = 2) buffer Y {
+	float y[];
+};
+layout(set = 0, binding = 3) readonly buffer R {
+	float res[];
+};
+
+layout(push_constant) uniform Params {
+	int n;
+	int kb;
+	int m;
+	int res_mode;
+}
+pc;
+
+#include "numeric.glsl"
+
+#ifndef REPACKED_GROUP_BYTES
+#error "repacked tile matmul requires REPACKED_GROUP_BYTES"
+#endif
+
+shared uvec4 s_xq[MAX_COLS * XQ_UVEC4];
+
+#if defined(IQ2_XXS) || defined(IQ2_S) || defined(IQ4_XS)
+shared uint s_lut[4][16];
+
+#ifdef IQ4_XS
+const int DECODE[16] =
+	int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+#else
+const int DECODE[16] = int[16](8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+#endif
+
+void decode_init() {
+	for (uint i = gl_LocalInvocationIndex; i < 64u; i += ROWS)
+		s_lut[i >> 4u][i & 15u] = (uint(DECODE[i & 15u]) & 0xFFu) << ((i >> 4u) * 8u);
+}
+
+uvec4 decode_lane(uint lane, uvec4 v) {
+	uvec4 c = (v >> (lane * 8u)) & 15u;
+	return uvec4(s_lut[lane][c.x], s_lut[lane][c.y], s_lut[lane][c.z], s_lut[lane][c.w]);
+}
+
+uvec4 decode(uvec4 v) {
+	return decode_lane(0u, v) | decode_lane(1u, v) | decode_lane(2u, v) | decode_lane(3u, v);
+}
+#else
+void decode_init() {
+}
+#endif
+
+#if defined(IQ3_XXS) || defined(IQ3_S)
+uvec4 decode(uvec4 v) {
+#ifdef IQ3_S
+	uvec4 magnitude = ((v & 0x07070707u) << 1u) | 0x01010101u;
+#else
+	uvec4 code		= v & 0x07070707u;
+	uvec4 magnitude = ((code << 3u) | 0x04040404u) + (((code + 0x01010101u) >> 2u) & 0x02020202u);
+#endif
+	uvec4 negative = (v >> 3u) & 0x01010101u;
+	return (magnitude ^ (negative * 0xFFu)) + negative;
+}
+#endif
+
+int dot16(uvec4 a, uvec4 b) {
+	return dotPacked4x8EXT(int(a.x), int(b.x)) + dotPacked4x8EXT(int(a.y), int(b.y)) +
+		   dotPacked4x8EXT(int(a.z), int(b.z)) + dotPacked4x8EXT(int(a.w), int(b.w));
+}
+
+float half_at(uint byte_off) {
+	return unpackHalf2x16(w[byte_off >> 2u])[(byte_off >> 1u) & 1u];
+}
+
+#if defined(Q4_K) || defined(Q5_K)
+int sub_sum(uint c, uint sub) {
+	uint word = 65u + sub;
+	return int(s_xq[c * XQ_UVEC4 + (word >> 2u)][word & 3u]);
+}
+
+#ifdef Q4_K
+void load_scales(uint base, uint r, out uint sc[8], out uint mn[8]) {
+	uint  at = (base + 32u + r * 12u) >> 2u;
+	uvec3 s	 = uvec3(w[at], w[at + 1u], w[at + 2u]);
+	for (uint i = 0u; i < 4u; i++) {
+		uint shift = i * 8u;
+		uint a	   = (s.x >> shift) & 0xFFu;
+		uint b	   = (s.y >> shift) & 0xFFu;
+		uint c	   = (s.z >> shift) & 0xFFu;
+		sc[i]	   = a & 63u;
+		mn[i]	   = b & 63u;
+		sc[i + 4u] = (c & 15u) | ((a >> 6u) << 4u);
+		mn[i + 4u] = (c >> 4u) | ((b >> 6u) << 4u);
+	}
+}
+#else
+void load_scales(uint base, uint r, out uint sc[8], out uint mn[8]) {
+	uvec4 s = w4[(base + 32u + r * 16u) >> 4u];
+	for (uint g = 0u; g < 4u; g++) {
+		sc[2u * g]		= s[g] & 0xFFu;
+		mn[2u * g]		= (s[g] >> 8u) & 0xFFu;
+		sc[2u * g + 1u] = (s[g] >> 16u) & 0xFFu;
+		mn[2u * g + 1u] = s[g] >> 24u;
+	}
+}
+#endif
+
+void accumulate(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
+	float d	   = half_at(base + r * 2u);
+	float dmin = half_at(base + 16u + r * 2u);
+	uint  sc[8], mn[8];
+	load_scales(base, r, sc, mn);
+	int isum[MAX_COLS];
+	int msum[MAX_COLS];
+	for (uint c = 0u; c < ncols; c++) {
+		isum[c] = 0;
+		msum[c] = 0;
+	}
+	for (uint g = 0u; g < 4u; g++) {
+#ifdef Q4_K
+		uint at = (base + 128u + r * 128u + g * 32u) >> 4u;
+#else
+		uint  at	= (base + 416u + r * 128u + g * 32u) >> 4u;
+		uint  ex	= (base + 160u + r * 32u) >> 4u;
+		uvec4 ea	= w4[ex] >> (2u * g);
+		uvec4 eb	= w4[ex + 1u] >> (2u * g);
+#endif
+		uvec4 qa = w4[at];
+		uvec4 qb = w4[at + 1u];
+		uvec4 la = qa & 0x0F0F0F0Fu;
+		uvec4 lb = qb & 0x0F0F0F0Fu;
+		uvec4 ha = (qa >> 4u) & 0x0F0F0F0Fu;
+		uvec4 hb = (qb >> 4u) & 0x0F0F0F0Fu;
+#ifdef Q5_K
+		la |= (ea & 0x01010101u) << 4u;
+		lb |= (eb & 0x01010101u) << 4u;
+		ha |= (ea & 0x02020202u) << 3u;
+		hb |= (eb & 0x02020202u) << 3u;
+#endif
+		for (uint c = 0u; c < ncols; c++) {
+			uint x	= c * XQ_UVEC4 + 4u * g;
+			int	 lo = dot16(la, s_xq[x]) + dot16(lb, s_xq[x + 1u]);
+			int	 hi = dot16(ha, s_xq[x + 2u]) + dot16(hb, s_xq[x + 3u]);
+			isum[c] += int(sc[2u * g]) * lo + int(sc[2u * g + 1u]) * hi;
+			msum[c] += int(mn[2u * g]) * sub_sum(c, 2u * g) +
+					   int(mn[2u * g + 1u]) * sub_sum(c, 2u * g + 1u);
+		}
+	}
+	for (uint c = 0u; c < ncols; c++) {
+		float dx	= uintBitsToFloat(s_xq[c * XQ_UVEC4 + XQ_D_UVEC4].x);
+		float block = fma(d, float(isum[c]), -dmin * float(msum[c]));
+		acc[c]		= fma(dx, block, acc[c]);
+	}
+}
+#elif defined(Q6_K)
+uvec4 center(uvec4 low, uvec4 high) {
+	uvec4 v = (low & 0x0F0F0F0Fu) | ((high & 0x03030303u) << 4u);
+	return ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+}
+
+int scale_at(uvec4 scales, uint i) {
+	return bitfieldExtract(int(scales[i >> 2u]), int((i & 3u) * 8u), 8);
+}
+
+void accumulate(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
+	float d		 = half_at(base + 1664u + r * 2u);
+	uvec4 scales = w4[(base + 1536u + r * 16u) >> 4u];
+	int	  isum[MAX_COLS];
+	for (uint c = 0u; c < ncols; c++)
+		isum[c] = 0;
+	for (uint i = 0u; i < 8u; i++) {
+		uint  h		= i >> 2u;
+		uvec4 ql	= w4[((base + r * 128u) >> 4u) + i];
+		uvec4 qh	= w4[((base + 1024u + r * 64u) >> 4u) + h * 2u + (i & 1u)];
+		uint  shift = ((i >> 1u) & 1u) * 2u;
+		uvec4 lo	= center(ql, qh >> shift);
+		uvec4 hi	= center(ql >> 4u, qh >> (shift + 4u));
+		uint  at	= h * 8u + (i & 3u);
+		int	  s_lo	= scale_at(scales, at);
+		int	  s_hi	= scale_at(scales, at + 4u);
+		for (uint c = 0u; c < ncols; c++) {
+			uint x = c * XQ_UVEC4 + at;
+			isum[c] += s_lo * dot16(lo, s_xq[x]) + s_hi * dot16(hi, s_xq[x + 4u]);
+		}
+	}
+	for (uint c = 0u; c < ncols; c++) {
+		float dx = uintBitsToFloat(s_xq[c * XQ_UVEC4 + XQ_D_UVEC4].x);
+		acc[c]	 = fma(d * dx, float(isum[c]), acc[c]);
+	}
+}
+#else
+#if defined(IQ2_XXS) || defined(IQ2_S)
+const float SCALE = 0.125;
+#elif defined(IQ3_XXS)
+const float SCALE = 0.25;
+#else
+const float SCALE = 1.0;
+#endif
+
+#if defined(IQ2_S)
+#define SCALE_WORDS 4u
+#elif defined(IQ3_S)
+#define SCALE_WORDS 1u
+#else
+#define SCALE_WORDS 2u
+#endif
+
+int scale_byte(uint words[SCALE_WORDS], uint i) {
+	return bitfieldExtract(int(words[i >> 2u]), int((i & 3u) * 8u), 8);
+}
+
+void accumulate(uint base, uint r, uint ncols, inout float acc[MAX_COLS]) {
+	float d = half_at(base + r * 2u);
+	uint  scales[SCALE_WORDS];
+	for (uint i = 0u; i < SCALE_WORDS; i++)
+		scales[i] = w[((base + 16u + r * SCALE_WORDS * 4u) >> 2u) + i];
+	int total[MAX_COLS];
+	for (uint c = 0u; c < ncols; c++)
+		total[c] = 0;
+	for (uint ib = 0u; ib < 8u; ib++) {
+		uvec4 q	 = w4[(base + REPACKED_QS_OFFSET + r * 128u + ib * 16u) >> 4u];
+		uvec4 lo = decode(q);
+		uvec4 hi = decode(q >> 4u);
+#if defined(IQ2_S)
+		int sc_lo = scale_byte(scales, 2u * ib);
+		int sc_hi = scale_byte(scales, 2u * ib + 1u);
+#elif defined(IQ3_S)
+		int sc = 1 + 2 * ((scale_byte(scales, ib >> 1u) >> int((ib & 1u) * 4u)) & 15);
+#else
+		int sc = scale_byte(scales, ib);
+#endif
+		for (uint c = 0u; c < ncols; c++) {
+			uint x = c * XQ_UVEC4 + ib * 2u;
+#ifdef IQ2_S
+			total[c] += sc_lo * dot16(lo, s_xq[x]) + sc_hi * dot16(hi, s_xq[x + 1u]);
+#else
+			total[c] += sc * (dot16(lo, s_xq[x]) + dot16(hi, s_xq[x + 1u]));
+#endif
+		}
+	}
+	for (uint c = 0u; c < ncols; c++) {
+		float dx = uintBitsToFloat(s_xq[c * XQ_UVEC4 + XQ_D_UVEC4].x);
+		acc[c]	 = fma(d * dx * SCALE, float(total[c]), acc[c]);
+	}
+}
+#endif
+
+void main() {
+	decode_init();
+	uint tid   = gl_LocalInvocationID.x;
+	uint row   = gl_WorkGroupID.y * ROWS + tid;
+	uint col0  = gl_WorkGroupID.x * MAX_COLS;
+	uint n	   = uint(pc.n);
+	uint m	   = uint(pc.m);
+	uint kb	   = uint(pc.kb) / 8u;
+	uint ncols = min(MAX_COLS, m - col0);
+	float acc[MAX_COLS];
+	for (uint c = 0u; c < ncols; c++)
+		acc[c] = 0.0;
+
+	for (uint bi = 0u; bi < kb; bi++) {
+		barrier();
+		for (uint i = tid; i < ncols * XQ_UVEC4; i += ROWS) {
+			uint c	= i / XQ_UVEC4;
+			s_xq[i] = xq[((col0 + c) * kb + bi) * XQ_UVEC4 + i - c * XQ_UVEC4];
+		}
+		barrier();
+		if (row < n) {
+			uint base = ((row >> 3u) * kb + bi) * REPACKED_GROUP_BYTES;
+			accumulate(base, row & 7u, ncols, acc);
+		}
+	}
+
+	if (row >= n)
+		return;
+	for (uint c = 0u; c < ncols; c++) {
+		uint  yi = (col0 + c) * n + row;
+		float v	 = acc[c];
+		if (pc.res_mode == 1)
+			v += res[row];
+		else if (pc.res_mode == 2)
+			v += y[yi];
+		y[yi] = v;
+	}
+}

@@ -248,6 +248,8 @@ status_code op_mla_absorbed(exec_ctx *ctx) {
 		.kv_a_norm = &L->kv_a_norm_w.buf,
 		.k_b	   = &L->k_b_w.buf,
 		.v_b	   = &L->v_b_w.buf,
+		.k_b_type  = L->k_b_w.type,
+		.v_b_type  = L->v_b_w.type,
 	};
 	exec_segments seg = exec_segments_of(ctx);
 	if (backend_has_cap(a, BCAP_IS_HOST)) {

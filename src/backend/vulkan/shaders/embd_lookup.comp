@@ -17,6 +17,7 @@ layout(push_constant) uniform Params {
 	int dim;
 	int type;
 	int row_stride;
+	int group_bytes;
 }
 params;
 
@@ -28,10 +29,67 @@ params;
 #define IQX_GRID_BINDING 2
 #include "iqx_grids.glsl"
 
-uint embd_read_u8(uint byte_offset) {
+uint g_token;
+uint g_row_off;
+
+uint repacked_field(uint r, uint f) {
+	switch (params.type) {
+	case 2:
+	case 20:
+		return f < 2u ? r * 2u + f : 16u + r * 16u + f - 2u;
+	case 3:
+		if (f < 4u)
+			return (f >> 1u) * 16u + r * 2u + (f & 1u);
+		return 32u + r * 16u + f - 4u;
+	case 6:
+		if (f < 2u)
+			return r * 2u + f;
+		return f < 6u ? 16u + r * 4u + f - 2u : 48u + r * 16u + f - 6u;
+	case 7:
+		if (f < 4u)
+			return (f >> 1u) * 16u + r * 2u + (f & 1u);
+		return f < 8u ? 32u + r * 4u + f - 4u : 64u + r * 16u + f - 8u;
+	case 8:
+		return f < 2u ? r * 2u + f : 16u + r * 32u + f - 2u;
+	case 12:
+		if (f < 4u)
+			return (f >> 1u) * 16u + r * 2u + (f & 1u);
+		return f < 16u ? 32u + r * 12u + f - 4u : 128u + r * 128u + f - 16u;
+	case 13:
+		if (f < 4u)
+			return (f >> 1u) * 16u + r * 2u + (f & 1u);
+		return f < 48u ? 160u + r * 32u + f - 16u : 416u + r * 128u + f - 48u;
+	default:
+		if (f < 128u)
+			return r * 128u + f;
+		if (f < 192u)
+			return 1024u + r * 64u + f - 128u;
+		return f < 208u ? 1536u + r * 16u + f - 192u : 1664u + r * 2u + f - 208u;
+	}
+}
+
+uint repacked_group(uint block) {
+	uint block_elems  = params.type >= 11 && params.type <= 14 ? 256u : 32u;
+	uint blocks_per_row = uint(params.dim) / block_elems;
+	return ((g_token >> 3u) * blocks_per_row + block) * uint(params.group_bytes);
+}
+
+uint repacked_address(uint byte_offset) {
+	uint block_elems = params.type >= 11 && params.type <= 14 ? 256u : 32u;
+	uint block_bytes = uint(params.row_stride) / (uint(params.dim) / block_elems);
+	uint relative	 = byte_offset - g_row_off;
+	uint block		 = relative / block_bytes;
+	return repacked_group(block) + repacked_field(g_token & 7u, relative - block * block_bytes);
+}
+
+uint embd_read_byte(uint byte_offset) {
 	uint word  = embd[byte_offset >> 2];
 	uint shift = (byte_offset & 3u) * 8u;
 	return (word >> shift) & 0xFFu;
+}
+
+uint embd_read_u8(uint byte_offset) {
+	return embd_read_byte(params.group_bytes != 0 ? repacked_address(byte_offset) : byte_offset);
 }
 
 uint embd_read_u16(uint byte_offset) {
@@ -62,6 +120,8 @@ void main() {
 
 	uint  token	  = params.token >= 0 ? uint(params.token) : token_reg[uint(-1 - params.token)];
 	uint  row_off = token * uint(params.row_stride);
+	g_token		  = token;
+	g_row_off	  = row_off;
 	float val	  = 0.0;
 
 	switch (params.type) {
@@ -187,7 +247,14 @@ void main() {
 		int	  pos		= in_group % 32;
 		uint  s_off		= block_off + 4u;
 		uint  sc_u, m_u;
-		get_scale_min_k4(s_off, group * 2 + is_hi, sc_u, m_u);
+		if (params.group_bytes != 0) {
+			uint at = repacked_group(uint(block_idx)) + 32u + (token & 7u) * 16u +
+					  uint(group * 4 + is_hi * 2);
+			sc_u = embd_read_byte(at);
+			m_u	 = embd_read_byte(at + 1u);
+		} else {
+			get_scale_min_k4(s_off, group * 2 + is_hi, sc_u, m_u);
+		}
 		float sc	  = float(sc_u);
 		float m		  = float(m_u);
 		uint  q_byte  = embd_read_u8(block_off + 48u + uint(group * 32 + pos));

@@ -1,6 +1,6 @@
+#include "backend/cpu/x86_64/attention.h"
 #include "backend/backend.h"
 #include "backend/cpu/common.h"
-#include "backend/cpu/x86_64/attention.h"
 #include "common.h"
 #include <math.h>
 #include <pthread.h>
@@ -134,7 +134,6 @@ static void zero_f32_avx(float *out, int n) {
 	for (; d < n; d++)
 		out[d] = 0.0f;
 }
-
 
 static void cpu_attention_inner(uint16_t *restrict k_slice, uint16_t *restrict v_slice,
 								int kv_stride, const float *qh, float *out_h, int head_dim,
@@ -726,8 +725,8 @@ void cpu_attn_batch_chunk(int begin, int end, int tid, void *ctx) {
 				j->klf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
 			const float *v_slice =
 				j->vlf_base + ((size_t)kvh * j->kvh_stride) + ((size_t)attn_start * j->hd_stride);
-			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, qh, out_h, j->head_dim,
-											 n_pos, j->scale, j->flash_attn, scores);
+			cpu_attention_inner_f32_fallback(k_slice, v_slice, j->hd_stride, j->key_pos, qh, out_h,
+											 j->head_dim, n_pos, j->scale, j->flash_attn, scores);
 			continue;
 		}
 		if (j->decode_order && j->p->kv_quant == KV_QUANT_F16) {
@@ -803,7 +802,6 @@ status_code cpu_attention_batch_impl(backend *self, const buffer *q, const buffe
 	return OK;
 }
 
-
 void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {
 	const float *slot		= j->layer_c + ((size_t)t * j->total_dim);
 	const float *k_pe		= slot + j->kv_lora;
@@ -832,8 +830,6 @@ void cpu_mla_krot_one(const cpu_mla_krot_job *j, int t) {
 		dst[(2 * jj) + 1] = fmaf(b, c, a * s);
 	}
 }
-
-
 
 void cpu_mla_krot_chunk(int begin, int end, int tid, void *ctx) {
 	UNUSED(tid);
@@ -887,8 +883,6 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 							  int v_head, int kv_lora, int n_ctx, const float *rope_cos_base,
 							  const float *rope_sin_base, uint32_t k_b_type, uint32_t v_b_type,
 							  float scale) {
-	UNUSED(k_b_type);
-	UNUSED(v_b_type);
 	cpu_priv	*p			  = self->priv;
 	int			 total_dim	  = kv_lora + qk_rope;
 	const float *qf			  = cpu_cf32(q);
@@ -916,6 +910,8 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 					   .layer_c		  = layer_c,
 					   .k_b			  = k_b,
 					   .v_b			  = v_b,
+					   .k_b_type	  = k_b_type,
+					   .v_b_type	  = v_b_type,
 					   .k_pe_rot_all  = k_pe_rot_all,
 					   .rope_cos_base = rope_cos_base,
 					   .rope_sin_base = rope_sin_base,
@@ -938,7 +934,6 @@ status_code cpu_attention_mla(backend *self, const buffer *q, const buffer *kv_c
 
 	return OK;
 }
-
 
 #define ATTN_DEC_WG 64
 
@@ -976,7 +971,6 @@ static inline float attn_dec_score_c(const float *restrict qh, const uint16_t *r
 	thi = (k4[0] + k4[1]) + (k4[2] + k4[3]);
 	return tlo + thi;
 }
-
 
 static inline int attn_dec_split_groups(int pairs) {
 	return pairs > ATTN_DEC_WG / 2 ? 1 : ATTN_DEC_WG / pairs;
@@ -1060,7 +1054,6 @@ static inline void attn_dec_merge_splits(const float *o_s, const float *l_s, con
 		out_h[2 * p + 1] = o1 * inv_l;
 	}
 }
-
 
 void cpu_attention_decode_f16(const uint16_t *k_slice, const uint16_t *v_slice, int kv_stride,
 							  const float *qh, float *out_h, int head_dim, int n_pos, int n_heads,

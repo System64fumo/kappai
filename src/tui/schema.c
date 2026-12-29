@@ -149,12 +149,13 @@ static const field_desc ENGINE_FIELDS[] = {
 	 .uik	  = UIK_SELECT},
 	S_BOOL("flash_attn", "Flash attention", "flash attention kernels", flash_attn),
 	S_INT("ctx_size", "Context size", "0 = max trained limit", ctx_size, 0, INT_MAX),
-	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto",
+	S_INT("ngram_cache_mb", "N-gram cache (MB)", "RAM cap for on-disk n-gram rows, 0 = all in RAM",
 		  ngram_cache_mb, 0, INT_MAX),
 	S_BOOL("mmap", "mmap weights", "memory-map model weights", use_mmap),
 	S_MULTI("repack", "Repack", "select weight types to repack", repack, SC_TEXT_MAX,
 			repack_choices, true),
 	S_BOOL("warmup", "Warmup", "pre-process chat template prefix at startup", warmup),
+	S_BOOL("time", "Timing", "print per-stage timing breakdown", profile_time),
 	S_STR("metrics", "Metrics", "comma list: pp, tg, ttft, mtp", metrics, SC_METRICS_MAX),
 };
 
@@ -174,8 +175,8 @@ static const field_desc MOE_FIELDS[] = {
 };
 
 static const field_desc NGRAM_FIELDS[] = {
-	S_INT("cache_mb", "Cache (MB)", "RAM cap for on-disk n-gram rows, 0 = auto", ngram_cache_mb, 0,
-		  INT_MAX),
+	S_INT("cache_mb", "Cache (MB)", "RAM cap for on-disk n-gram rows, 0 = all in RAM",
+		  ngram_cache_mb, 0, INT_MAX),
 };
 
 static const field_desc SAMPLING_FIELDS[] = {
@@ -1086,6 +1087,7 @@ void sc_materialize(const saved_config *sc, config *cfg, cli_args *a) {
 	cfg->moe_stream		 = sc->moe_stream;
 	cfg->moe_preload	 = sc->moe_preload;
 	cfg->ngram_cache_mb	 = sc->ngram_cache_mb;
+	cfg->profile_time	 = sc->profile_time;
 	int reasoning_toggle = parse_bool_token(sc->reasoning);
 	cfg->reasoning = reasoning_toggle < 0 ? strcmp(sc->reasoning, "none") != 0 : reasoning_toggle;
 	cfg->reasoning_effort =
