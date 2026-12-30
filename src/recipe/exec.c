@@ -1,8 +1,8 @@
-#include "recipe/ffn_shard.h"
-#include "recipe/shard.h"
 #include "recipe/exec.h"
 #include "profile.h"
+#include "recipe/ffn_shard.h"
 #include "recipe/internal.h"
+#include "recipe/shard.h"
 
 typedef status_code (*op_handler)(exec_ctx *ctx);
 
@@ -875,8 +875,7 @@ static const part_node *pipe_stage(const part_plan *p, int stage) {
 }
 
 static bool pipe_has_posted_reads(const backend *be) {
-	return backend_has_cap(be, BCAP_REMOTE) && be->buffer_read_f32_post &&
-		   be->buffer_read_f32_wait;
+	return backend_has_cap(be, BCAP_REMOTE) && be->buffer_read_f32_post && be->buffer_read_f32_wait;
 }
 
 static bool pipe_stage_usable(const part_plan *p, int stage) {
@@ -968,7 +967,7 @@ static status_code pipe_capture(const pipe_job *j, int stage, int k) {
 	batch_scratch *from = part_scratch(j->m, j->s, be);
 	if (!from)
 		return ERR_UNSUPPORTED;
-	const buffer *slots[PART_CARRY_MAX] = {NULL};
+	const buffer *slots[PART_CARRY_MAX]	 = {NULL};
 	int			  floats[PART_CARRY_MAX] = {0};
 	for (int i = 0; i < p->n_carry; i++) {
 		slots[i]  = batch_slot(from, p->carry[i].slot);
@@ -1000,8 +999,8 @@ static status_code pipe_collect(const pipe_job *j, int stage) {
 }
 
 static status_code pipe_deliver(const pipe_job *j, int stage, const backend *to_be, int k) {
-	pipe_chunk		 c = pipe_chunk_of(j, k);
-	const part_plan *p = j->m->recipe->part;
+	pipe_chunk		 c	= pipe_chunk_of(j, k);
+	const part_plan *p	= j->m->recipe->part;
 	status_code		 st = pipe_collect(j, stage);
 	if (st != OK)
 		return st;
@@ -1020,8 +1019,8 @@ static status_code pipe_deliver(const pipe_job *j, int stage, const backend *to_
 }
 
 static status_code pipe_compute(const pipe_job *j, int stage, int k) {
-	pipe_chunk		 c = pipe_chunk_of(j, k);
-	const part_plan *p = j->m->recipe->part;
+	pipe_chunk		 c	= pipe_chunk_of(j, k);
+	const part_plan *p	= j->m->recipe->part;
 	status_code		 st = OK;
 	if (stage == 0)
 		st = pipe_embed(j, k);
@@ -1035,11 +1034,10 @@ static status_code pipe_compute(const pipe_job *j, int stage, int k) {
 }
 
 static status_code pipe_logits(const pipe_job *j, int k, float *logits_out) {
-	pipe_chunk		 c = pipe_chunk_of(j, k);
-	model			*m = j->m;
-	const part_plan *p = m->recipe->part;
-	status_code		 st =
-		pipe_deliver(j, pipe_stage_count(p) - 1, m->backend, k);
+	pipe_chunk		 c	= pipe_chunk_of(j, k);
+	model			*m	= j->m;
+	const part_plan *p	= m->recipe->part;
+	status_code		 st = pipe_deliver(j, pipe_stage_count(p) - 1, m->backend, k);
 	if (st == OK)
 		st = part_run_gather(m, j->s, p, &p->nodes[p->n_nodes - 1], &c.rows);
 	if (st == OK)
@@ -1102,11 +1100,12 @@ static status_code pipe_lanes_layer(const pipe_job *j, pipe_lane *lanes, int n_l
 		if (!lane->cursor.paused_at)
 			continue;
 		requests[n_paused] =
-			(ffn_request){.li	 = lane->run.li,
-						  .rows	 = lane->chunk.n,
-						  .owner = lane->node->be,
-						  .x	 = *batch_slot(lane->run.bs, lane->cursor.paused_at->in[0]),
-						  .y	 = *batch_slot(lane->run.bs, lane->cursor.paused_at->out)};
+			(ffn_request){.li		  = lane->run.li,
+						  .rows		  = lane->chunk.n,
+						  .activation = lane->cursor.paused_at->u.matmul_ffn_down.activation,
+						  .owner	  = lane->node->be,
+						  .x		  = *batch_slot(lane->run.bs, lane->cursor.paused_at->in[0]),
+						  .y		  = *batch_slot(lane->run.bs, lane->cursor.paused_at->out)};
 		bool direct;
 		st = ffn_shard_start(j->m->ffn_shard, &requests[n_paused], &direct);
 		if (st == OK && direct)
@@ -1137,9 +1136,11 @@ static status_code pipe_compute_lockstep(const pipe_job *j, int tick, int n_chun
 			bool			 is_host = backend_has_cap(node->be, BCAP_IS_HOST);
 			if (is_host != on_host || tick < stage || tick - stage >= n_chunks)
 				continue;
-			lanes[n_lanes++] = (pipe_lane){
-				.node = node, .stage = stage, .k = tick - stage, .chunk = pipe_chunk_of(j, tick - stage)};
-			depth = MAX(depth, node->n_layers);
+			lanes[n_lanes++] = (pipe_lane){.node  = node,
+										   .stage = stage,
+										   .k	  = tick - stage,
+										   .chunk = pipe_chunk_of(j, tick - stage)};
+			depth			 = MAX(depth, node->n_layers);
 		}
 	status_code st = OK;
 	for (int i = 0; st == OK && i < n_lanes; i++)
@@ -1186,17 +1187,17 @@ status_code compute_prefill_pipelined_recipe(struct model *m, struct kvcache *ca
 	status_code st = compute_scratch_ensure_mirror(s, m);
 	if (st != OK)
 		return st;
-	const part_plan *p = m->recipe->part;
-	pipe_job		 j = {.m		  = m,
-						  .s		  = s,
-						  .cache	  = cache,
-						  .tokens	  = tokens,
-						  .pos_start  = pos_start,
-						  .chunk	  = chunk,
-						  .n_tokens	  = n_tokens,
-						  .flash_attn = flash_attn};
-	int n_stages = pipe_stage_count(p);
-	int n_chunks = (n_tokens + chunk - 1) / chunk;
+	const part_plan *p		  = m->recipe->part;
+	pipe_job		 j		  = {.m			 = m,
+								 .s			 = s,
+								 .cache		 = cache,
+								 .tokens	 = tokens,
+								 .pos_start	 = pos_start,
+								 .chunk		 = chunk,
+								 .n_tokens	 = n_tokens,
+								 .flash_attn = flash_attn};
+	int				 n_stages = pipe_stage_count(p);
+	int				 n_chunks = (n_tokens + chunk - 1) / chunk;
 	for (int stage = 0; stage < n_stages; stage++)
 		for (int i = 0; i < p->n_carry; i++)
 			j.carry[stage][i] =

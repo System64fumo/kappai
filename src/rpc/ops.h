@@ -41,6 +41,10 @@
 	X(prequantize_x, (const buffer *x, int k, uint32_t q8_type, buffer *x_q8_out),                 \
 	  (RPC_V(x), RPC_V(k), RPC_V(q8_type), RPC_V(x_q8_out)),                                       \
 	  (RPC_CB(0), RPC_I(1), RPC_U(2), RPC_VB(3)))                                                  \
+	X(quantize_rows,                                                                               \
+	  (const buffer *x, int k, int rows, uint32_t q8_type, buffer *out),                           \
+	  (RPC_V(x), RPC_V(k), RPC_V(rows), RPC_V(q8_type), RPC_V(out)),                               \
+	  (RPC_CB(0), RPC_I(1), RPC_I(2), RPC_U(3), RPC_VB(4)))                                        \
 	X(add_inplace, (buffer * x, const buffer *y, int n), (RPC_V(x), RPC_V(y), RPC_V(n)),           \
 	  (RPC_VB(0), RPC_CB(1), RPC_I(2)))                                                            \
 	X(scale_inplace, (buffer * x, float scale, int n), (RPC_V(x), RPC_V(scale), RPC_V(n)),         \

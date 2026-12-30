@@ -25,7 +25,7 @@
 #define PREFILL_CHUNK_WS_TARGET_BYTES (8ull << 20)
 
 #define PIPELINE_TARGET_CHUNKS 16
-#define PIPELINE_MIN_CHUNK	   16
+#define PIPELINE_MIN_CHUNK 16
 
 typedef struct {
 	progress		 *prog;
@@ -394,19 +394,27 @@ static status_code context_assign_shares(context *c, const config *cfg) {
 		status_code s  = context_open_device(c, d->name, &be);
 		if (s != OK)
 			return s;
-		c->m.shares[c->m.n_shares++] =
-			(shard_share){.be = be, .weight = d->compute_share};
+		c->m.shares[c->m.n_shares++] = (shard_share){.be = be, .weight = d->compute_share};
 	}
 	return OK;
 }
 
 static bool shards_ffn(const model *m) {
-	return m->n_shares && m->arch == ARCH_GEMMA4 && !m->arch_info->is_moe;
+	return m->n_shares && ffn_shard_supported(m);
 }
 
 static bool splits_head(const model *m) {
-	return m->n_shares && m->tie_embeddings && backend_has_cap(m->backend, BCAP_IS_HOST) &&
+	return m->n_shares && m->output_w.host_ptr && backend_has_cap(m->backend, BCAP_IS_HOST) &&
 		   model_output_size(m) == m->vocab_size;
+}
+
+static void warn_unused_shares(const model *m) {
+	if (!m->n_shares)
+		return;
+	if (!shards_ffn(m))
+		WARN("compute share: FFN is not split (needs a dense gated FFN)");
+	if (!splits_head(m))
+		WARN("compute share: output head is not split (needs a CPU primary)");
 }
 
 static void context_log_assignment(context *c, const config *cfg) {
@@ -659,6 +667,9 @@ status_code context_init(context *c, const config *cfg) {
 	s = context_assign_shares(c, cfg);
 	if (s == OK && shards_ffn(&c->m))
 		s = ffn_shard_create(&c->m);
+	if (s == OK && splits_head(&c->m))
+		s = split_head_create(&c->m);
+	warn_unused_shares(&c->m);
 	if (s != OK) {
 		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
@@ -668,13 +679,6 @@ status_code context_init(context *c, const config *cfg) {
 		ERROR("failed to upload weights for '%s'", cfg->model);
 		monitor_emit_load_phase_model_failed(c->monitor, s);
 		goto fail_model;
-	}
-	if (splits_head(&c->m)) {
-		s = split_head_create(&c->m);
-		if (s != OK) {
-			monitor_emit_load_phase_model_failed(c->monitor, s);
-			goto fail_model;
-		}
 	}
 	s = model_build_recipe(&c->m);
 	if (s != OK) {
@@ -1415,10 +1419,10 @@ int context_feed_tokens_batch(context *c, const int32_t *tokens, int n, bool qui
 		goto fail;
 	}
 	if (coop_st != OK && n > chunk && compute_prefill_pipelinable(&c->m)) {
-		chunk = pipelined_chunk_size(chunk, n);
+		chunk				 = pipelined_chunk_size(chunk, n);
 		pipelined_prefill pf = {.c = c, .prog = show_progress ? &prog : NULL, .n = n};
 		compute_set_layer_progress_cb(&c->scratch, NULL, NULL);
-		status_code pst		  = compute_forward_prefill_pipelined(
+		status_code pst = compute_forward_prefill_pipelined(
 			&c->m, &c->kv, &c->scratch, tokens, n, pos, chunk, c->flash_attn,
 			c->scratch.logits_host, pipelined_prefill_done, &pf);
 		compute_set_layer_progress_cb(&c->scratch, saved_cb, saved_cb_ud);

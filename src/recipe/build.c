@@ -1,3 +1,4 @@
+#include "recipe/ffn_shard.h"
 #include "recipe/internal.h"
 
 #define RECIPE_MAX_ARCHES 32
@@ -209,6 +210,13 @@ model_recipe *recipe_build(const struct model *m) {
 	model_recipe *r = m->variant ? m->variant->recipe(m) : (*fb)(m);
 	if (!r)
 		return NULL;
+
+	if (m->ffn_shard && ffn_shard_rewrite_recipe(r, m->n_layers) != OK) {
+		ERROR("recipe_build: compute share does not support this '%s' FFN layout",
+			  m->arch_info->gguf_name);
+		recipe_free(r);
+		return NULL;
+	}
 
 	if (recipe_resolve_bindings(r) != OK) {
 		ERROR("recipe_build: '%s' recipe lacks an embedding lookup or logits readback op",

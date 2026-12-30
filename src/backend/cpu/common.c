@@ -1214,11 +1214,11 @@ status_code cpu_kv_alloc(backend *self, const kv_desc *desc, buffer *k_out, buff
 	size_t total_bytes = 0;
 	p->kv_layer_off	   = xnew0(size_t, (size_t)n + 1);
 	for (int i = 0; i < n; i++) {
-		int kvh				= has_layer_dims ? desc->layer_n_kv_heads[i] : desc->n_kv_heads;
-		int head_dim		= has_layer_dims ? desc->layer_head_dim[i] : desc->head_dim;
+		int kvh			   = has_layer_dims ? desc->layer_n_kv_heads[i] : desc->n_kv_heads;
+		int head_dim	   = has_layer_dims ? desc->layer_head_dim[i] : desc->head_dim;
 		p->kv_layer_off[i] = total_bytes;
-		total_bytes += cpu_kv_layer_bytes(desc->kv_quant, (size_t)kvh, p->kv_pos_cap[i],
-										  (size_t)head_dim);
+		total_bytes +=
+			cpu_kv_layer_bytes(desc->kv_quant, (size_t)kvh, p->kv_pos_cap[i], (size_t)head_dim);
 	}
 	p->kv_layer_off[n] = total_bytes;
 
@@ -1819,7 +1819,10 @@ status_code cpu_backend_fill(backend *out, status_code (*init)(backend *, int)) 
 	out->matmul_independent				 = cpu_matmul_independent;
 	out->matmul_multi_batch				 = cpu_matmul_multi_batch;
 	out->matmul_qonly					 = cpu_matmul_qonly;
+	out->matmul_multi_qonly				 = cpu_matmul_multi_qonly;
 	out->prequantize_x					 = cpu_prequantize_x;
+	out->quantize_rows					 = cpu_quantize_rows;
+	out->ffn_activate_quantize			 = cpu_ffn_activate_quantize;
 	out->rope							 = cpu_rope;
 	out->rope_qk						 = cpu_rope_qk;
 	out->rope_ext						 = cpu_rope_ext;
@@ -3600,24 +3603,102 @@ status_code cpu_matmul_batch(backend *self, const buffer *w, uint32_t w_type, co
 	return cpu_matmul_job_execute(p, &job);
 }
 
+static int cpu_q8_class_of(uint32_t q8_type) {
+	switch (q8_type) {
+	case GGML_TYPE_Q8_0:
+		return QUANT_ACT_Q8_0;
+	case GGML_TYPE_Q8_1:
+		return QUANT_ACT_Q8_1;
+	case GGML_TYPE_Q8_K:
+		return QUANT_ACT_Q8_K;
+	default:
+		return -1;
+	}
+}
+
+typedef struct {
+	cpu_ffn_act_batch_job activation;
+	uint8_t				 *packed;
+	size_t				  block_bytes;
+	void (*quantize)(const float *restrict, void *restrict, int);
+} cpu_activate_quantize_job;
+
+static void cpu_activate_quantize_chunk(int begin, int end, int tid, void *ctx) {
+	cpu_activate_quantize_job *j = ctx;
+	cpu_ffn_act_batch_chunk(begin, end, tid, &j->activation);
+	int block = j->activation.n;
+	for (int i = begin; i < end; i++)
+		j->quantize(j->activation.o + (size_t)i * (size_t)block,
+					j->packed + (size_t)i * j->block_bytes, block);
+}
+
+status_code cpu_ffn_activate_quantize(backend *self, const buffer *gate, const buffer *up,
+									  buffer *act, buffer *packed, int n, int activation,
+									  uint32_t q8_type, int m) {
+	int q8_class = cpu_q8_class_of(q8_type);
+	if (q8_class < 0)
+		return ERR_UNSUPPORTED;
+	int block = q8_class == QUANT_ACT_Q8_K ? 256 : 32;
+	if (n % block)
+		return ERR_UNSUPPORTED;
+
+	cpu_priv				 *p	  = self->priv;
+	cpu_activate_quantize_job job = {
+		.activation	 = {.g			= cpu_f32(gate),
+						.u			= cpu_f32(up),
+						.o			= cpu_f32(act),
+						.n			= block,
+						.activation = activation},
+		.packed		 = (uint8_t *)cpu_bytes(packed),
+		.block_bytes = cpu_matmul_xq_row_stride(q8_class, block),
+		.quantize	 = cpu_quantize_class_fn(q8_class)};
+	cpu_run_batch(p->pool, m * (n / block), cpu_activate_quantize_chunk, &job);
+	return OK;
+}
+
+status_code cpu_matmul_multi_qonly(backend *self, const buffer **w, const uint32_t *w_types,
+								   const buffer *x_q8, uint32_t q8_type, buffer **y,
+								   const int *n_list, int k, int n_matmuls, int m) {
+	int q8_class = cpu_q8_class_of(q8_type);
+	if (q8_class < 0 || n_matmuls > CPU_MATMUL_MULTI_MAX)
+		return ERR_INVALID_ARG;
+
+	const void *weights[CPU_MATMUL_MULTI_MAX];
+	float	   *outputs[CPU_MATMUL_MULTI_MAX];
+	for (int i = 0; i < n_matmuls; i++) {
+		const quant_type_info *entry = matmul_kernel_lookup(w_types[i]);
+		if (!entry)
+			return ERR_UNSUPPORTED;
+		if (matmul_kernel_q8_class(entry) != q8_class)
+			return ERR_INVALID_ARG;
+		weights[i] = cpu_bytes(w[i]);
+		outputs[i] = cpu_f32(y[i]);
+	}
+	return cpu_matmul_multi_prequant(self, weights, w_types, cpu_bytes(x_q8),
+									 cpu_matmul_xq_row_stride(q8_class, k), outputs, n_list, k,
+									 n_matmuls, MAX(m, 1));
+}
+
+status_code cpu_quantize_rows(backend *self, const buffer *x, int k, int rows, uint32_t q8_type,
+							  buffer *out) {
+	UNUSED(self);
+	int q8_class = cpu_q8_class_of(q8_type);
+	if (q8_class < 0)
+		return ERR_UNSUPPORTED;
+	size_t stride = cpu_matmul_xq_row_stride(q8_class, k);
+	for (int row = 0; row < rows; row++)
+		cpu_quantize_class(cpu_f32(x) + (size_t)row * (size_t)k,
+						   (uint8_t *)cpu_bytes(out) + (size_t)row * stride, k, q8_class);
+	return OK;
+}
+
 status_code cpu_prequantize_x(backend *self, const buffer *x, int k, uint32_t q8_type,
 							  buffer *x_q8_out) {
 	cpu_priv *p = self->priv;
 
-	int q8_class;
-	switch (q8_type) {
-	case GGML_TYPE_Q8_0:
-		q8_class = QUANT_ACT_Q8_0;
-		break;
-	case GGML_TYPE_Q8_1:
-		q8_class = QUANT_ACT_Q8_1;
-		break;
-	case GGML_TYPE_Q8_K:
-		q8_class = QUANT_ACT_Q8_K;
-		break;
-	default:
+	int q8_class = cpu_q8_class_of(q8_type);
+	if (q8_class < 0)
 		return ERR_UNSUPPORTED;
-	}
 
 	size_t need = cpu_matmul_xq_row_stride(q8_class, k);
 	grow_buf_ensure(&p->xq8_buf, need, 1);
@@ -3631,20 +3712,16 @@ status_code cpu_prequantize_x(backend *self, const buffer *x, int k, uint32_t q8
 
 status_code cpu_matmul_qonly(backend *self, const buffer *w, uint32_t w_type, const buffer *x_q8,
 							 uint32_t q8_type, buffer *y, int n, int k, int m) {
-	UNUSED(self);
 	const quant_type_info *entry = matmul_kernel_lookup(w_type);
 	if (!entry)
 		return ERR_UNSUPPORTED;
-	uint32_t want_q8 = cpu_matmul_q8_expected_type(matmul_kernel_q8_class(entry));
+	int		 q8_class = matmul_kernel_q8_class(entry);
+	uint32_t want_q8  = cpu_matmul_q8_expected_type(q8_class);
 	if (!want_q8 || q8_type != want_q8)
 		return ERR_INVALID_ARG;
-	if (m <= 0)
-		m = 1;
-	size_t xq_row_stride_blocks = (size_t)(k / 32);
-	int	   y_row_stride			= n;
-	entry->qonly_fn(cpu_bytes(w), x_q8->handle, xq_row_stride_blocks, cpu_f32(y), y_row_stride, n,
-					k, m);
-	return OK;
+	return cpu_matmul_batch_prequant(self, cpu_bytes(w), w_type, cpu_bytes(x_q8),
+									 cpu_matmul_xq_row_stride(q8_class, k), cpu_f32(y), n, k,
+									 MAX(m, 1));
 }
 
 status_code cpu_matmul_thread_local(backend *self, const void *W, uint32_t w_type, const float *x,

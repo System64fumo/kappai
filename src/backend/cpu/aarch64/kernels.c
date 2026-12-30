@@ -412,6 +412,14 @@ static void cpu_ffn_gelu_chunk_neon(int begin, int end, int tid, void *ctx) {
 	}
 }
 
+void cpu_ffn_act_batch_chunk(int begin, int end, int tid, void *ctx) {
+	cpu_ffn_act_batch_job *j = ctx;
+	tpool_chunk_fn fn		 = j->activation == 1 ? cpu_ffn_gelu_chunk_neon : cpu_ffn_silu_chunk_neon;
+	cpu_ffn_act_args a		 = {.g = j->g, .u = j->u, .o = j->o};
+	for (int row = begin; row < end; row++)
+		fn(row * j->n, (row + 1) * j->n, tid, &a);
+}
+
 void cpu_ffn_down_act_chunk(int begin, int end, int tid, void *ctx) {
 	UNUSED(tid);
 	cpu_ffn_down_act_args *a = ctx;

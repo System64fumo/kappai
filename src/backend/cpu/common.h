@@ -1661,6 +1661,14 @@ status_code cpu_matmul_multi_batch(backend *self, const buffer **w, const uint32
 								   int n_matmuls, int m);
 status_code cpu_matmul_qonly(backend *self, const buffer *w, uint32_t w_type, const buffer *x_q8,
 							 uint32_t q8_type, buffer *y, int n, int k, int m);
+status_code cpu_ffn_activate_quantize(backend *self, const buffer *gate, const buffer *up,
+									  buffer *act, buffer *packed, int n, int activation,
+									  uint32_t q8_type, int m);
+status_code cpu_matmul_multi_qonly(backend *self, const buffer **w, const uint32_t *w_types,
+								   const buffer *x_q8, uint32_t q8_type, buffer **y,
+								   const int *n_list, int k, int n_matmuls, int m);
+status_code cpu_quantize_rows(backend *self, const buffer *x, int k, int rows, uint32_t q8_type,
+							  buffer *out);
 status_code cpu_prequantize_x(backend *self, const buffer *x, int k, uint32_t q8_type,
 							  buffer *x_q8_out);
 status_code cpu_rope(backend *self, buffer *vec, int n_heads, int head_dim, int pos,

@@ -409,7 +409,14 @@ static int set_root_key(hcs_loader *l, const char *key, const char *value, char 
 
 static int set_section_key(hcs_section *s, const char *key, const char *value, char *err,
 						   size_t errlen) {
-	enum { SEEN_TASKS = 1, SEEN_LAYERS = 2, SEEN_EXPERTS = 4, SEEN_PRIORITY = 8, SEEN_PINS = 16, SEEN_COMPUTE_SHARE = 32 };
+	enum {
+		SEEN_TASKS		   = 1,
+		SEEN_LAYERS		   = 2,
+		SEEN_EXPERTS	   = 4,
+		SEEN_PRIORITY	   = 8,
+		SEEN_PINS		   = 16,
+		SEEN_COMPUTE_SHARE = 32
+	};
 	unsigned bit = 0;
 	int		 rc	 = 0;
 	if (strcasecmp(key, "tasks") == 0) {
@@ -424,6 +431,8 @@ static int set_section_key(hcs_section *s, const char *key, const char *value, c
 	} else if (strcasecmp(key, "compute_share") == 0) {
 		bit = SEEN_COMPUTE_SHARE;
 		rc	= s->seen & bit ? 0 : hcs_parse_count(value, &s->dev.compute_share);
+		if (s->dev.compute_share == HCS_COUNT_ALL)
+			rc = -1;
 	} else if (strcasecmp(key, "priority") == 0) {
 		bit = SEEN_PRIORITY;
 		rc	= s->seen & bit ? 0 : hcs_parse_priority(value, &s->dev.priority);
@@ -973,15 +982,15 @@ static void hcs_materialize_monitor_devices(const hcs_config *raw, const hcs_con
 		config_hcs_device *dst = &cfg->hcs_devices[d];
 		memset(dst, 0, sizeof(*dst));
 		snprintf(dst->name, sizeof(dst->name), "%s", src->name);
-		dst->tasks		  = src->tasks;
+		dst->tasks		   = src->tasks;
 		dst->compute_share = cfg->n_hcs_devices > 1 ? MAX(src->compute_share, 0) : 0;
-		dst->layers		  = src->layers;
-		dst->layers_held  = probed ? held_layers[d] : 0;
-		dst->experts	  = src->experts;
-		dst->experts_held = n_experts > 0 ? held_experts[d] : 0;
-		dst->has_priority = src->has_priority;
-		dst->priority	  = src->priority;
-		dst->has_pins	  = src->pins[0] != '\0';
+		dst->layers		   = src->layers;
+		dst->layers_held   = probed ? held_layers[d] : 0;
+		dst->experts	   = src->experts;
+		dst->experts_held  = n_experts > 0 ? held_experts[d] : 0;
+		dst->has_priority  = src->has_priority;
+		dst->priority	   = src->priority;
+		dst->has_pins	   = src->pins[0] != '\0';
 		snprintf(dst->pins, sizeof(dst->pins), "%s", src->pins);
 	}
 }

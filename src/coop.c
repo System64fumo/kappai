@@ -165,6 +165,8 @@ static const char *coop_model_blocker(const model *m) {
 		return "full-sequence (embedding) models are not supported";
 	if (model_mixed_backend_mode(m))
 		return "layer-split (mixed backend) mode is active";
+	if (m->ffn_shard)
+		return "compute share is active";
 	if (ai->is_moe)
 		return "mixture-of-experts models are not supported";
 	if (ai->is_kda)

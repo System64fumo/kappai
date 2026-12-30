@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #define RPC_PROBE_TIMEOUT_MS 2000
 #define RPC_CONF_FILE "rpc.conf"
@@ -477,16 +478,29 @@ bool rpc_msg_desc(rpc_msg *m, void *desc, rpc_desc_kind kind) {
 	return !m->rd.bad;
 }
 
-static status_code write_all(int fd, const void *data, size_t n) {
-	const uint8_t *p = data;
-	while (n > 0) {
-		ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-		if (w < 0 && errno == EINTR)
+static void iov_advance(struct msghdr *message, size_t sent) {
+	while (message->msg_iovlen && sent >= message->msg_iov->iov_len) {
+		sent -= message->msg_iov->iov_len;
+		message->msg_iov++;
+		message->msg_iovlen--;
+	}
+	if (!message->msg_iovlen)
+		return;
+	message->msg_iov->iov_base = (uint8_t *)message->msg_iov->iov_base + sent;
+	message->msg_iov->iov_len -= sent;
+}
+
+static status_code write_frame(int fd, const void *header, size_t header_len, const void *payload,
+							   size_t len) {
+	struct iovec  parts[2] = {{(void *)header, header_len}, {(void *)payload, len}};
+	struct msghdr message  = {.msg_iov = parts, .msg_iovlen = len ? 2 : 1};
+	while (message.msg_iovlen) {
+		ssize_t sent = sendmsg(fd, &message, MSG_NOSIGNAL);
+		if (sent < 0 && errno == EINTR)
 			continue;
-		if (w <= 0)
+		if (sent <= 0)
 			return ERR_IO;
-		p += w;
-		n -= (size_t)w;
+		iov_advance(&message, (size_t)sent);
 	}
 	return OK;
 }
@@ -635,9 +649,8 @@ static status_code conn_flush_locked(rpc_conn *c) {
 	rpc_wr_init(&delta);
 	write_batch_delta(c, &delta);
 	uint32_t	header[2] = {RPC_CTL_BATCH, (uint32_t)delta.len};
-	status_code s		  = delta.bad ? ERR_IO : write_all(c->fd, header, sizeof(header));
-	if (s == OK)
-		s = write_all(c->fd, delta.p, delta.len);
+	status_code s =
+		delta.bad ? ERR_IO : write_frame(c->fd, header, sizeof(header), delta.p, delta.len);
 	rpc_wr_free(&delta);
 	c->out_len = 0;
 	return s == OK ? OK : conn_fail(c);
@@ -665,15 +678,30 @@ static status_code conn_queue_locked(rpc_conn *c, uint32_t op, const void *paylo
 	}
 	status_code s = conn_flush_locked(c);
 	if (s == OK)
-		s = write_all(c->fd, header, sizeof(header));
-	if (s == OK)
-		s = write_all(c->fd, payload, len);
+		s = write_frame(c->fd, header, sizeof(header), payload, len);
 	return s == OK ? OK : conn_fail(c);
 }
 
 status_code rpc_send(rpc_conn *c, uint32_t op, const void *payload, size_t len) {
 	pthread_mutex_lock(&c->mtx);
 	status_code s = conn_queue_locked(c, op, payload, len);
+	pthread_mutex_unlock(&c->mtx);
+	return s;
+}
+
+status_code rpc_send_split(rpc_conn *c, uint32_t op, const void *head, size_t head_len,
+						   const void *body, size_t body_len) {
+	uint8_t	 prefix[2 * sizeof(uint32_t) + RPC_MAX_SPLIT_HEAD];
+	uint32_t header[2] = {op, (uint32_t)(head_len + body_len)};
+	if (head_len > RPC_MAX_SPLIT_HEAD || head_len + body_len > RPC_MAX_FRAME)
+		return ERR_INVALID_ARG;
+	memcpy(prefix, header, sizeof(header));
+	memcpy(prefix + sizeof(header), head, head_len);
+
+	pthread_mutex_lock(&c->mtx);
+	status_code s = c->dead ? ERR_IO : conn_flush_locked(c);
+	if (s == OK && write_frame(c->fd, prefix, sizeof(header) + head_len, body, body_len) != OK)
+		s = conn_fail(c);
 	pthread_mutex_unlock(&c->mtx);
 	return s;
 }
@@ -772,12 +800,9 @@ status_code rpc_read_frame(int fd, uint32_t *op, uint8_t **payload, size_t *len)
 	return OK;
 }
 
-status_code rpc_write_reply(int fd, int32_t status, const void *payload,
-							size_t len) {
+status_code rpc_write_reply(int fd, int32_t status, const void *payload, size_t len) {
 	int32_t header[2] = {status, (int32_t)len};
-	if (write_all(fd, header, sizeof(header)) != OK)
-		return ERR_IO;
-	return len ? write_all(fd, payload, len) : OK;
+	return write_frame(fd, header, sizeof(header), payload, len);
 }
 
 int rpc_listen(const char *host, int port, char *err, size_t errlen) {

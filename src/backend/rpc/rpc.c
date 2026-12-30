@@ -832,51 +832,88 @@ static size_t stub_mem_total(backend *self) {
 	return p->mem_total;
 }
 
-static status_code send_message(backend *self, uint32_t op, rpc_wr *w) {
-	status_code st = w->bad ? ERR_INVALID_ARG : rpc_send(&priv_of(self)->conn, op, w->p, w->len);
-	rpc_wr_free(w);
+static status_code rpc_exchange(backend *self, const exchange_desc *desc) {
+	rpc_wr w;
+	rpc_wr_init(&w);
+	rpc_wr_u64(&w, desc->group);
+	rpc_wr_u32(&w, desc->self);
+	rpc_wr_i32(&w, desc->rows);
+	rpc_wr_u64(&w, desc->stride);
+	rpc_wr_u64(&w, desc->own_len);
+	rpc_wr_buf(&w, self, desc->own);
+	rpc_wr_i32(&w, desc->out != NULL);
+	if (desc->out)
+		rpc_wr_buf(&w, self, desc->out);
+	rpc_wr_u32(&w, (uint32_t)desc->n_members);
+	for (int i = 0; i < desc->n_members; i++) {
+		const exchange_member *member = &desc->members[i];
+		rpc_wr_u32(&w, member->index);
+		rpc_wr_u32(&w, member->kind);
+		rpc_wr_u64(&w, member->first);
+		rpc_wr_u64(&w, member->len);
+		rpc_wr_i32(&w, member->receives);
+		if (member->kind == EXCHANGE_PEER) {
+			const rpc_endpoint *endpoint = &priv_of(member->peer)->endpoint;
+			rpc_wr_str(&w, endpoint->host);
+			rpc_wr_i32(&w, endpoint->port);
+		}
+		if (member->kind != EXCHANGE_INLINE)
+			continue;
+		const char *from = (const char *)member->rows_data + member->first;
+		for (int row = 0; row < desc->rows; row++)
+			rpc_wr_bytes(&w, from + (size_t)row * desc->stride, member->len);
+	}
+	status_code st =
+		w.bad ? ERR_INVALID_ARG : rpc_send(&priv_of(self)->conn, RPC_CTL_EXCHANGE, w.p, w.len);
+	rpc_wr_free(&w);
 	return st;
 }
 
 static status_code rpc_ffn_publish(backend *self, const ffn_publication *publication) {
 	rpc_wr w;
 	rpc_wr_init(&w);
-	rpc_wr_u32(&w, publication->group);
+	rpc_wr_u64(&w, publication->group);
+	rpc_wr_u32(&w, publication->self);
 	rpc_wr_u32(&w, (uint32_t)publication->li);
 	rpc_wr_i32(&w, publication->dim);
-	rpc_wr_i32(&w, publication->columns);
-	for (int i = 0; i < 3; i++)
+	rpc_wr_i32(&w, publication->inter);
+	rpc_wr_u32(&w, publication->act_q8);
+	for (int i = 0; i < 3; i++) {
 		rpc_wr_u32(&w, publication->types[i]);
-	for (int i = 0; i < 3; i++)
 		rpc_wr_buf(&w, self, publication->weights[i]);
-	return send_message(self, RPC_CTL_FFN_PUBLISH, &w);
+	}
+	rpc_wr_u32(&w, (uint32_t)publication->n_members);
+	for (int i = 0; i < publication->n_members; i++) {
+		const ffn_member   *member	 = &publication->members[i];
+		const rpc_endpoint *endpoint = &priv_of(member->peer)->endpoint;
+		rpc_wr_u32(&w, member->index);
+		rpc_wr_u32(&w, member->input_q8);
+		rpc_wr_i32(&w, member->first);
+		rpc_wr_i32(&w, member->columns);
+		rpc_wr_i32(&w, member->out_first);
+		rpc_wr_i32(&w, member->outputs);
+		rpc_wr_str(&w, endpoint->host);
+		rpc_wr_i32(&w, endpoint->port);
+	}
+	status_code st = w.bad ? ERR_INVALID_ARG
+						   : rpc_send(&priv_of(self)->conn, RPC_CTL_FFN_PUBLISH, w.p, w.len);
+	rpc_wr_free(&w);
+	return st;
 }
 
-static status_code rpc_ffn_add_peer(backend *self, uint32_t index, backend *peer) {
-	const rpc_endpoint *ep = &priv_of(peer)->endpoint;
-	rpc_wr				w;
-	rpc_wr_init(&w);
-	rpc_wr_u32(&w, index);
-	rpc_wr_str(&w, ep->host);
-	rpc_wr_i32(&w, ep->port);
-	return send_message(self, RPC_CTL_FFN_PEER, &w);
-}
-
-static status_code rpc_ffn_run(backend *self, int li, const buffer *x, const buffer *y, int dim,
-							   int rows, const ffn_member *members, int n_members) {
+static status_code rpc_ffn_run(backend *self, uint64_t group, int li, int rows, int activation,
+							   const buffer *x, const buffer *y) {
 	rpc_wr w;
 	rpc_wr_init(&w);
+	rpc_wr_u64(&w, group);
 	rpc_wr_u32(&w, (uint32_t)li);
-	rpc_wr_i32(&w, dim);
 	rpc_wr_i32(&w, rows);
+	rpc_wr_i32(&w, activation);
 	rpc_wr_buf(&w, self, x);
 	rpc_wr_buf(&w, self, y);
-	rpc_wr_u32(&w, (uint32_t)n_members);
-	for (int i = 0; i < n_members; i++) {
-		rpc_wr_u32(&w, members[i].peer);
-		rpc_wr_u32(&w, members[i].group);
-	}
-	status_code st = send_message(self, RPC_CTL_FFN_RUN, &w);
+	status_code st =
+		w.bad ? ERR_INVALID_ARG : rpc_send(&priv_of(self)->conn, RPC_CTL_FFN_RUN, w.p, w.len);
+	rpc_wr_free(&w);
 	return st == OK ? rpc_flush(&priv_of(self)->conn) : st;
 }
 
@@ -1037,10 +1074,10 @@ static status_code rpc_backend_init(backend *self, int device_index) {
 		return s;
 	}
 	install_ops(self, present);
-	self->ffn_publish  = rpc_ffn_publish;
-	self->ffn_add_peer = rpc_ffn_add_peer;
-	self->ffn_run	   = rpc_ffn_run;
-	self->desc		  = p->desc;
+	self->exchange	  = rpc_exchange;
+	self->ffn_publish = rpc_ffn_publish;
+	self->ffn_run	  = rpc_ffn_run;
+	self->desc	   = p->desc;
 	log_tag("RPC", "Worker: %s (%s)", addr, p->device);
 	return OK;
 }

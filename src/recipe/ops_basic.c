@@ -454,9 +454,9 @@ status_code op_matmul_plain(exec_ctx *ctx) {
 	int				 n = op->u.matmul.n, k = op->u.matmul.k;
 	profile_scope	 ps = profile_begin(&ctx->s->prof, op->stage);
 	profile_weight_bytes(&ctx->s->prof, op->stage, wref->type, n, k);
-	backend	   *a	= exec_layer_backend(ctx);
-	float		cap = op->u.matmul.softcap;
-	status_code st	= ERR_UNSUPPORTED;
+	backend	   *a	  = exec_layer_backend(ctx);
+	float		cap	  = op->u.matmul.softcap;
+	status_code st	  = ERR_UNSUPPORTED;
 	bool		split = op->w_idx == WIDX_OUTPUT_W && ctx->m->split_head;
 	if (!split && cap > 0.0f && a->matmul_softcap_batch)
 		st = a->matmul_softcap_batch(a, &wref->buf, wref->type, exec_slot(ctx, op->in[0]),
@@ -530,11 +530,12 @@ static ffn_down_args ffn_down_args_of(exec_ctx *ctx) {
 }
 
 static status_code ffn_down_sharded(exec_ctx *ctx, backend *a) {
-	ffn_request request = {.li	  = ctx->li,
-						   .rows  = ctx->rows.n_rows,
-						   .owner = a,
-						   .x	  = *exec_slot(ctx, ctx->op->in[0]),
-						   .y	  = *exec_slot(ctx, ctx->op->out)};
+	ffn_request request = {.li		   = ctx->li,
+						   .activation = ctx->op->u.matmul_ffn_down.activation,
+						   .rows	   = ctx->rows.n_rows,
+						   .owner	   = a,
+						   .x		   = *exec_slot(ctx, ctx->op->in[0]),
+						   .y		   = *exec_slot(ctx, ctx->op->out)};
 	bool		direct;
 	status_code st = ffn_shard_start(ctx->m->ffn_shard, &request, &direct);
 	return st != OK || direct ? st : ffn_shard_forward(ctx->m->ffn_shard, &request, 1);

@@ -1,23 +1,31 @@
 #include "rpc/server/session.h"
 
+#include "loader/gguf.h"
 #include "log.h"
-#include "recipe.h"
 
 #include <pthread.h>
 #include <string.h>
+
+typedef struct {
+	uint32_t	 index, input_q8;
+	int			 first, columns, out_first, outputs;
+	rpc_endpoint endpoint;
+} direct_member;
 
 typedef struct publication {
 	struct publication *next;
 	const srv_session  *session;
 	backend			   *be;
-	uint32_t			group, li, types[3];
-	int					dim, columns, rows;
+	uint64_t			group;
+	uint32_t			self, li, act_q8, types[3];
+	int					dim, inter, n_members, rows;
+	direct_member		members[EXCHANGE_MAX_MEMBERS];
 	buffer				weights[3];
-	buffer				x, gate, up, act, out;
+	buffer				gate, up, act, packed, full, y, input;
 } publication;
 
 static publication	  *publications;
-static pthread_mutex_t compute_mtx	= PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t compute_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void direct_lock(void) {
 	pthread_mutex_lock(&compute_mtx);
@@ -27,207 +35,323 @@ void direct_unlock(void) {
 	pthread_mutex_unlock(&compute_mtx);
 }
 
-static void free_scratch(publication *p) {
-	if (!p->rows)
-		return;
-	backend *be = p->be;
-	be->buffer_free(be, &p->x);
-	be->buffer_free(be, &p->gate);
-	be->buffer_free(be, &p->up);
-	be->buffer_free(be, &p->act);
-	be->buffer_free(be, &p->out);
+static size_t act_bytes(uint32_t q8_type, int columns) {
+	return q8_type ? ggml_row_size(q8_type, (size_t)columns) : (size_t)columns * sizeof(float);
+}
+
+static int floats_for(int rows, size_t row_bytes) {
+	return (int)(((size_t)rows * row_bytes + sizeof(float) - 1) / sizeof(float));
+}
+
+static const direct_member *own_member(const publication *p) {
+	for (int i = 0; i < p->n_members; i++)
+		if (p->members[i].index == p->self)
+			return &p->members[i];
+	return NULL;
+}
+
+static publication *find_publication(uint64_t group, uint32_t li) {
+	direct_lock();
+	publication *p = publications;
+	while (p && (p->group != group || p->li != li))
+		p = p->next;
+	direct_unlock();
+	return p;
+}
+
+static void release_scratch(publication *p) {
+	buffer_release(&p->gate);
+	buffer_release(&p->up);
+	buffer_release(&p->act);
+	buffer_release(&p->packed);
+	buffer_release(&p->full);
+	buffer_release(&p->y);
+	buffer_release(&p->input);
 	p->rows = 0;
+}
+
+static status_code alloc_floats(backend *be, int rows, int width, buffer *out) {
+	return be->buffer_alloc_scratch(be, (size_t)rows * (size_t)width * sizeof(float), out);
 }
 
 static status_code ensure_scratch(publication *p, int rows) {
 	if (rows <= p->rows)
 		return OK;
-	free_scratch(p);
-	backend	   *be	 = p->be;
-	size_t		dim	 = (size_t)rows * (size_t)p->dim * sizeof(float);
-	size_t		cols = (size_t)rows * (size_t)p->columns * sizeof(float);
-	status_code st	 = be->buffer_alloc_scratch(be, dim, &p->x);
-	if (st == OK)
-		st = be->buffer_alloc_scratch(be, cols, &p->gate);
-	if (st == OK)
-		st = be->buffer_alloc_scratch(be, cols, &p->up);
-	if (st == OK)
-		st = be->buffer_alloc_scratch(be, cols, &p->act);
-	if (st == OK)
-		st = be->buffer_alloc_scratch(be, dim, &p->out);
+	release_scratch(p);
+	const direct_member *own		= own_member(p);
+	buffer				*buffers[] = {&p->gate, &p->up, &p->act, &p->packed, &p->full, &p->y, &p->input};
+	int					 widths[]  = {own->columns, own->columns, own->columns,
+									  own->columns, p->inter,	   own->outputs,
+									  p->dim};
+	status_code st = OK;
+	for (size_t i = 0; st == OK && i < ARRAY_LEN(buffers); i++)
+		st = alloc_floats(p->be, rows, widths[i], buffers[i]);
 	if (st == OK)
 		p->rows = rows;
 	return st;
 }
 
 status_code direct_publish(srv_session *s, rpc_msg *msg) {
-	publication p = {.session = s, .be = s->be};
-	p.group		  = rpc_rd_u32(&msg->rd);
-	p.li		  = rpc_rd_u32(&msg->rd);
-	p.dim		  = rpc_rd_i32(&msg->rd);
-	p.columns	  = rpc_rd_i32(&msg->rd);
-	for (int i = 0; i < 3; i++)
-		p.types[i] = rpc_rd_u32(&msg->rd);
+	rpc_rd		*rd = &msg->rd;
+	publication *p	= xnew0(publication, 1);
+	p->session		= s;
+	p->be			= s->be;
+	p->group		= rpc_rd_u64(rd);
+	p->self			= rpc_rd_u32(rd);
+	p->li			= rpc_rd_u32(rd);
+	p->dim			= rpc_rd_i32(rd);
+	p->inter		= rpc_rd_i32(rd);
+	p->act_q8		= rpc_rd_u32(rd);
+	bool valid		= backend_has_cap(p->be, BCAP_IS_HOST);
 	for (int i = 0; i < 3; i++) {
+		p->types[i]			 = rpc_rd_u32(rd);
 		const buffer *weight = rpc_msg_buf(msg);
-		if (!weight)
-			return ERR_FORMAT;
-		p.weights[i] = *weight;
+		valid				 = valid && weight;
+		if (weight)
+			p->weights[i] = *weight;
 	}
-	publication *stored = xnew(publication, 1);
-	*stored				= p;
-	stored->next		= publications;
-	publications		= stored;
+	p->n_members = (int)rpc_rd_u32(rd);
+	valid = valid && p->n_members > 0 && p->n_members <= EXCHANGE_MAX_MEMBERS;
+	for (int i = 0; valid && i < p->n_members; i++) {
+		direct_member *member = &p->members[i];
+		member->index		  = rpc_rd_u32(rd);
+		member->input_q8	  = rpc_rd_u32(rd);
+		member->first		  = rpc_rd_i32(rd);
+		member->columns		  = rpc_rd_i32(rd);
+		member->out_first	  = rpc_rd_i32(rd);
+		member->outputs		  = rpc_rd_i32(rd);
+		rpc_rd_str(rd, member->endpoint.host, sizeof(member->endpoint.host));
+		member->endpoint.port = rpc_rd_i32(rd);
+		valid = member->index < EXCHANGE_MAX_MEMBERS && member->first + member->columns <= p->inter &&
+				member->out_first + member->outputs <= p->dim;
+	}
+	if (rd->bad || !valid || !own_member(p)) {
+		xfree(p);
+		return ERR_FORMAT;
+	}
+	p->next		 = publications;
+	publications = p;
 	return OK;
 }
 
-static status_code compute_part(publication *p, const float *input, float *result, int rows) {
-	status_code st = ensure_scratch(p, rows);
-	if (st != OK)
-		return st;
-	backend *be = p->be;
-	st			= be->buffer_write_f32(be, &p->x, input, rows * p->dim);
-	if (st == OK)
-		st = be->matmul_batch(be, &p->weights[0], p->types[0], &p->x, &p->gate, p->columns, p->dim,
-							  rows);
-	if (st == OK)
-		st = be->matmul_batch(be, &p->weights[1], p->types[1], &p->x, &p->up, p->columns, p->dim,
-							  rows);
-	if (st == OK)
-		st = be->ffn_activate_batch(be, &p->gate, &p->up, &p->act, p->columns, ACTIVATION_GELU,
-									rows);
-	if (st == OK)
-		st = be->matmul_batch(be, &p->weights[2], p->types[2], &p->act, &p->out, p->dim,
-							  p->columns, rows);
-	return st == OK ? be->buffer_read_f32(be, &p->out, result, rows * p->dim) : st;
+static buffer host_view(const publication *p, const void *data, size_t size) {
+	return (buffer){.handle = (void *)data, .size = size, .owner = p->be};
 }
 
-static status_code compute_published(uint32_t group, uint32_t li, const float *input,
-									 float *result, int rows, int dim) {
+static status_code activate(publication *p, const float *input, uint32_t input_q8, int activation,
+							int rows) {
+	const direct_member *own = own_member(p);
+	backend				*be	 = p->be;
+	status_code			 st	 = ensure_scratch(p, rows);
+	buffer x = host_view(p, input, (size_t)rows * act_bytes(input_q8, p->dim));
+	const buffer *weights[]	 = {&p->weights[0], &p->weights[1]};
+	buffer		 *products[] = {&p->gate, &p->up};
+	const int	  columns[]	 = {own->columns, own->columns};
+	if (st == OK)
+		st = input_q8 ? be->matmul_multi_qonly(be, weights, p->types, &x, input_q8, products,
+											   columns, p->dim, 2, rows)
+					  : be->matmul_multi_batch(be, weights, p->types, &x, products, columns, p->dim,
+											   2, rows);
+	if (st != OK)
+		return st;
+	if (p->act_q8)
+		return be->ffn_activate_quantize(be, &p->gate, &p->up, &p->act, &p->packed, own->columns,
+										 activation, p->act_q8, rows);
+	return be->ffn_activate_batch(be, &p->gate, &p->up, &p->act, own->columns, activation, rows);
+}
+
+static status_code assemble(srv_session *s, publication *p, const float *own_act, int rows,
+							uint8_t *full) {
+	const direct_member *own	 = own_member(p);
+	size_t				 stride	 = act_bytes(p->act_q8, p->inter);
+	size_t				 own_len = act_bytes(p->act_q8, own->columns);
+	uint64_t			 group	 = (p->group << 10) | p->li;
+	status_code			 st		 = OK;
+	for (int i = 0; st == OK && i < p->n_members; i++) {
+		const direct_member *member = &p->members[i];
+		if (member == own)
+			continue;
+		rpc_conn *link = peer_connection(&s->links[member->index], &member->endpoint);
+		st = link ? send_part(link, part_key(group, p->self, member->index), own_act,
+							  (size_t)rows * own_len)
+				  : ERR_IO;
+	}
+	for (int i = 0; st == OK && i < p->n_members; i++) {
+		const direct_member *member = &p->members[i];
+		size_t				 len	= act_bytes(p->act_q8, member->columns);
+		size_t				 first	= act_bytes(p->act_q8, member->first);
+		if (member == own) {
+			scatter(full, stride, first, (const uint8_t *)own_act, len, rows);
+			continue;
+		}
+		part *received = take_part(part_key(group, member->index, p->self));
+		if (received && received->len == (size_t)rows * len)
+			scatter(full, stride, first, received->data, len, rows);
+		else
+			st = ERR_IO;
+		part_release(received);
+	}
+	return st;
+}
+
+static status_code run_down(publication *p, int rows) {
+	const direct_member *own = own_member(p);
+	backend				*be	 = p->be;
+	if (p->act_q8)
+		return be->matmul_qonly(be, &p->weights[2], p->types[2], &p->full, p->act_q8, &p->y,
+								own->outputs, p->inter, rows);
+	return be->matmul_batch(be, &p->weights[2], p->types[2], &p->full, &p->y, own->outputs,
+							p->inter, rows);
+}
+
+static status_code compute_published(srv_session *s, publication *p, const float *input,
+									 uint32_t input_q8, int activation, int rows) {
 	direct_lock();
-	publication *p = publications;
-	while (p && (p->group != group || p->li != li))
-		p = p->next;
-	status_code st = p && p->dim == dim ? compute_part(p, input, result, rows) : ERR_NOT_FOUND;
+	status_code st = activate(p, input, input_q8, activation, rows);
+	direct_unlock();
+	if (st == OK)
+		st = assemble(s, p, buffer_f32(p->act_q8 ? &p->packed : &p->act), rows,
+					  (uint8_t *)buffer_f32(&p->full));
+	if (st != OK)
+		return st;
+	direct_lock();
+	st = run_down(p, rows);
 	direct_unlock();
 	return st;
 }
 
-status_code direct_add_peer(srv_session *s, rpc_rd *rd) {
-	uint32_t	 index = rpc_rd_u32(rd);
-	rpc_endpoint ep	   = {0};
-	rpc_rd_str(rd, ep.host, sizeof(ep.host));
-	ep.port = rpc_rd_i32(rd);
-	if (rd->bad || index >= RPC_MAX_ENDPOINTS || s->peers[index])
-		return ERR_FORMAT;
-	rpc_conn   *peer = xnew0(rpc_conn, 1);
-	status_code st	 = rpc_connect(peer, &ep, RPC_CONNECT_TIMEOUT_MS);
-	if (st != OK) {
-		ERROR("rpc: cannot connect to peer %s:%d", ep.host, ep.port);
-		xfree(peer);
-		return st;
-	}
-	s->peers[index] = peer;
-	return OK;
-}
-
-static status_code post_part(rpc_conn *peer, uint32_t group, uint32_t li, const float *input,
-							 int rows, int dim) {
-	rpc_wr w;
-	rpc_wr_init(&w);
-	rpc_wr_u32(&w, group);
-	rpc_wr_u32(&w, li);
-	rpc_wr_i32(&w, rows);
-	rpc_wr_bytes(&w, input, (size_t)rows * (size_t)dim * sizeof(float));
-	status_code st = w.bad ? ERR_IO : rpc_call_begin(peer, RPC_CTL_FFN_PART, w.p, w.len);
-	rpc_wr_free(&w);
+static status_code quantize_input(publication *p, const float *input, uint32_t q8_type, int rows,
+								  float *out) {
+	backend *be		= p->be;
+	buffer	 x		= host_view(p, input, (size_t)rows * (size_t)p->dim * sizeof(float));
+	buffer	 packed = host_view(p, out, (size_t)rows * act_bytes(q8_type, p->dim));
+	direct_lock();
+	status_code st = be->quantize_rows(be, &x, p->dim, rows, q8_type, &packed);
+	direct_unlock();
 	return st;
 }
 
-static status_code collect_part(rpc_conn *peer, float *result, int n) {
+typedef struct {
+	uint64_t group;
+	uint32_t li;
+	int32_t	 rows, activation;
+	uint32_t input_q8;
+} job_header;
+
+static status_code post_job(srv_session *s, publication *p, const direct_member *member,
+							const float *input, uint32_t input_q8, int activation, int rows,
+							rpc_conn **posted) {
+	rpc_conn *peer = peer_connection(&s->peers[member->index], &member->endpoint);
+	if (!peer)
+		return ERR_IO;
+	job_header	header = {.group	   = p->group,
+						  .li		   = p->li,
+						  .rows		   = rows,
+						  .activation = activation,
+						  .input_q8   = input_q8};
+	size_t		bytes  = (size_t)floats_for(rows, act_bytes(input_q8, p->dim)) * sizeof(float);
+	status_code st =
+		rpc_send_split(peer, RPC_CTL_FFN_PART, &header, sizeof(header), input, bytes);
+	if (st == OK)
+		*posted = peer;
+	return st;
+}
+
+static void scatter_outputs(float *y, const publication *p, const direct_member *member,
+							const float *from, int rows) {
+	scatter((uint8_t *)y, (size_t)p->dim * sizeof(float),
+			(size_t)member->out_first * sizeof(float), (const uint8_t *)from,
+			(size_t)member->outputs * sizeof(float), rows);
+}
+
+static status_code collect_job(rpc_conn *peer, const publication *p, const direct_member *member,
+							   float *y, int rows) {
 	rpc_reply	reply;
 	status_code st = rpc_call_end(peer, &reply);
 	if (st != OK)
 		return st;
 	st = reply.status;
-	if (st == OK && reply.len != (size_t)n * sizeof(float))
+	if (st == OK && reply.len != (size_t)rows * (size_t)member->outputs * sizeof(float))
 		st = ERR_FORMAT;
 	if (st == OK)
-		memcpy(result, reply.data, reply.len);
+		scatter_outputs(y, p, member, (const float *)reply.data, rows);
 	rpc_reply_free(&reply);
 	return st;
 }
 
-status_code direct_run(srv_session *s, rpc_msg *msg) {
-	uint32_t	  li  = rpc_rd_u32(&msg->rd);
-	int			  dim  = rpc_rd_i32(&msg->rd);
-	int			  rows = rpc_rd_i32(&msg->rd);
-	const buffer *x	  = rpc_msg_buf(msg);
-	const buffer *out = rpc_msg_buf(msg);
-	uint32_t	  n	  = rpc_rd_u32(&msg->rd);
-	if (!x || !out || dim <= 0 || rows <= 0 || !n || n > RPC_MAX_ENDPOINTS)
-		return ERR_FORMAT;
-	uint32_t index[RPC_MAX_ENDPOINTS], group[RPC_MAX_ENDPOINTS];
-	for (uint32_t i = 0; i < n; i++) {
-		index[i] = rpc_rd_u32(&msg->rd);
-		group[i] = rpc_rd_u32(&msg->rd);
-		if (index[i] != RPC_FFN_SELF && (index[i] >= RPC_MAX_ENDPOINTS || !s->peers[index[i]]))
-			return ERR_FORMAT;
-	}
-	if (msg->rd.bad)
-		return ERR_FORMAT;
-
-	int			length = rows * dim;
-	float	   *input  = xnew(float, (size_t)length * 4);
-	float	   *part   = input + length;
-	float	   *own	   = part + length;
-	float	   *sum	   = own + length;
+static status_code run_members(srv_session *s, publication *p, const float *input, int activation,
+							   int rows, float *y) {
+	const direct_member *own	= own_member(p);
+	rpc_conn			*posted[EXCHANGE_MAX_MEMBERS] = {NULL};
+	uint32_t packed_q8 = 0;
 	direct_lock();
-	status_code st = s->be->buffer_read_f32(s->be, x, input, length);
+	status_code st = ensure_scratch(p, rows);
 	direct_unlock();
-	for (uint32_t i = 0; st == OK && i < n; i++)
-		if (index[i] != RPC_FFN_SELF)
-			st = post_part(s->peers[index[i]], group[i], li, input, rows, dim);
-	for (uint32_t i = 0; st == OK && i < n; i++)
-		if (index[i] == RPC_FFN_SELF)
-			st = compute_published(group[i], li, input, own, rows, dim);
-	memset(sum, 0, (size_t)length * sizeof(float));
-	for (uint32_t i = 0; st == OK && i < n; i++) {
-		const float *from = own;
-		if (index[i] != RPC_FFN_SELF) {
-			st	 = collect_part(s->peers[index[i]], part, length);
-			from = part;
+	float *packed = st == OK ? buffer_f32(&p->input) : NULL;
+	for (int i = 0; st == OK && i < p->n_members; i++) {
+		const direct_member *member = &p->members[i];
+		if (member == own)
+			continue;
+		if (member->input_q8 && member->input_q8 != packed_q8) {
+			st		  = quantize_input(p, input, member->input_q8, rows, packed);
+			packed_q8 = member->input_q8;
 		}
-		for (int j = 0; st == OK && j < length; j++)
-			sum[j] += from[j];
+		if (st == OK)
+			st = post_job(s, p, member, member->input_q8 ? packed : input, member->input_q8,
+						  activation, rows, &posted[i]);
 	}
-	if (st == OK) {
-		buffer y = *out;
-		direct_lock();
-		st = s->be->buffer_write_f32(s->be, &y, sum, length);
-		direct_unlock();
+	if (st == OK)
+		st = compute_published(s, p, input, 0, activation, rows);
+	if (st == OK)
+		scatter_outputs(y, p, own, buffer_f32(&p->y), rows);
+	for (int i = 0; i < p->n_members; i++) {
+		if (!posted[i])
+			continue;
+		status_code collected = collect_job(posted[i], p, &p->members[i], y, rows);
+		if (st == OK)
+			st = collected;
 	}
-	xfree(input);
 	return st;
 }
 
-status_code direct_part(rpc_rd *rd, rpc_wr *reply) {
-	uint32_t	group = rpc_rd_u32(rd);
-	uint32_t	li	  = rpc_rd_u32(rd);
-	int			rows  = rpc_rd_i32(rd);
-	size_t		bytes = rd->len - rd->pos;
-	const void *data  = rpc_rd_bytes(rd, bytes);
-	if (rd->bad || !data || rows <= 0 || !bytes)
+status_code direct_run(srv_session *s, rpc_msg *msg) {
+	uint64_t	  group		 = rpc_rd_u64(&msg->rd);
+	uint32_t	  li		 = rpc_rd_u32(&msg->rd);
+	int			  rows		 = rpc_rd_i32(&msg->rd);
+	int			  activation = rpc_rd_i32(&msg->rd);
+	const buffer *x			 = rpc_msg_buf(msg);
+	const buffer *out		 = rpc_msg_buf(msg);
+	if (msg->rd.bad || !x || !out || rows <= 0)
 		return ERR_FORMAT;
-	int	   length = (int)(bytes / sizeof(float));
-	float *input  = xnew(float, (size_t)length * 2);
-	float *result = input + length;
-	memcpy(input, data, bytes);
-	status_code st = compute_published(group, li, input, result, rows, length / rows);
-	if (st == OK)
-		rpc_wr_bytes(reply, result, bytes);
-	xfree(input);
-	return st;
+	publication *p = find_publication(group, li);
+	if (!p)
+		return ERR_NOT_FOUND;
+
+	return run_members(s, p, buffer_f32(x), activation, rows, buffer_f32(out));
+}
+
+status_code direct_part(srv_session *s, rpc_rd *rd) {
+	uint64_t	group	   = rpc_rd_u64(rd);
+	uint32_t	li		   = rpc_rd_u32(rd);
+	int			rows	   = rpc_rd_i32(rd);
+	int			activation = rpc_rd_i32(rd);
+	uint32_t	input_q8   = rpc_rd_u32(rd);
+	size_t		bytes	   = rd->len - rd->pos;
+	const void *data	   = rpc_rd_bytes(rd, bytes);
+	if (rd->bad || !data || rows <= 0)
+		return ERR_FORMAT;
+	publication *p = find_publication(group, li);
+	if (!p)
+		return ERR_NOT_FOUND;
+	if (bytes != (size_t)floats_for(rows, act_bytes(input_q8, p->dim)) * sizeof(float))
+		return ERR_FORMAT;
+
+	status_code st = compute_published(s, p, data, input_q8, activation, rows);
+	if (st != OK)
+		return st;
+	s->reply_view	  = buffer_f32(&p->y);
+	s->reply_view_len = (size_t)rows * (size_t)own_member(p)->outputs * sizeof(float);
+	return OK;
 }
 
 void direct_session_close(srv_session *s) {
@@ -239,14 +363,8 @@ void direct_session_close(srv_session *s) {
 			continue;
 		}
 		*link = p->next;
-		free_scratch(p);
+		release_scratch(p);
 		xfree(p);
 	}
 	direct_unlock();
-	for (int i = 0; i < RPC_MAX_ENDPOINTS; i++) {
-		if (!s->peers[i])
-			continue;
-		rpc_conn_close(s->peers[i]);
-		XFREE(s->peers[i]);
-	}
 }

@@ -294,15 +294,42 @@ typedef struct {
 	int			 n;
 } backend_matmul_task;
 
-typedef struct {
-	uint32_t	  group, types[3];
-	int			  li, dim, columns;
-	const buffer *weights[3];
-} ffn_publication;
+#define EXCHANGE_MAX_MEMBERS 32
+
+typedef enum { EXCHANGE_SELF, EXCHANGE_PEER, EXCHANGE_INLINE } exchange_kind;
 
 typedef struct {
-	uint32_t peer, group;
+	uint32_t	  index;
+	exchange_kind kind;
+	size_t		  first, len;
+	backend		 *peer;
+	bool		  receives;
+	const void	 *rows_data;
+} exchange_member;
+
+typedef struct {
+	uint64_t			   group;
+	uint32_t			   self;
+	int					   rows, n_members;
+	size_t				   stride, own_len;
+	const buffer		  *own;
+	buffer				  *out;
+	const exchange_member *members;
+} exchange_desc;
+
+typedef struct {
+	uint32_t index, input_q8;
+	int		 first, columns, out_first, outputs;
+	backend *peer;
 } ffn_member;
+
+typedef struct {
+	uint64_t		  group;
+	uint32_t		  self, act_q8, types[3];
+	int				  li, dim, inter, n_members;
+	const buffer	 *weights[3];
+	const ffn_member *members;
+} ffn_publication;
 
 struct backend {
 	const char		*name;
@@ -353,6 +380,18 @@ struct backend {
 
 	status_code (*matmul_qonly)(backend *self, const buffer *w, uint32_t w_type, const buffer *x_q8,
 								uint32_t q8_type, buffer *y, int n, int k, int m);
+	status_code (*matmul_multi_qonly)(backend *self, const buffer **w, const uint32_t *w_types,
+									  const buffer *x_q8, uint32_t q8_type, buffer **y,
+									  const int *n_list, int k, int n_matmuls, int m);
+	status_code (*exchange)(backend *self, const exchange_desc *desc);
+	status_code (*ffn_activate_quantize)(backend *self, const buffer *gate, const buffer *up,
+										 buffer *act, buffer *packed, int n, int activation,
+										 uint32_t q8_type, int m);
+	status_code (*ffn_publish)(backend *self, const ffn_publication *publication);
+	status_code (*ffn_run)(backend *self, uint64_t group, int li, int rows, int activation,
+						   const buffer *x, const buffer *y);
+	status_code (*quantize_rows)(backend *self, const buffer *x, int k, int rows, uint32_t q8_type,
+								 buffer *out);
 	status_code (*prequantize_x)(backend *self, const buffer *x, int k, uint32_t q8_type,
 								 buffer *x_q8_out);
 	status_code (*rope)(backend *self, buffer *vec, int n_heads, int head_dim, int pos,
@@ -555,10 +594,6 @@ struct backend {
 								   int norm_topk, float routed_scale, int n_group, int topk_group);
 	size_t (*mem_available)(backend *self);
 	size_t (*mem_total)(backend *self);
-	status_code (*ffn_publish)(backend *self, const ffn_publication *publication);
-	status_code (*ffn_add_peer)(backend *self, uint32_t index, backend *peer);
-	status_code (*ffn_run)(backend *self, int li, const buffer *x, const buffer *y, int dim,
-						   int rows, const ffn_member *members, int n_members);
 	cpu_cache_info (*cpu_info)(void);
 	void (*release_thread)(backend *self);
 	void (*bind_phase)(backend *self, unsigned phase);

@@ -825,16 +825,21 @@ static status_code exec_frame(srv_session *s, uint32_t op, const uint8_t *p, siz
 		return upload_begin(s, &rd);
 	case RPC_CTL_UPLOAD_DATA:
 		return upload_data(s, p, len);
+	case RPC_CTL_EXCHANGE:
+		if (!s->be)
+			return ERR_INVALID_ARG;
+		rpc_msg_init(s->msg, resolve_buffer, s, p, len);
+		return exchange_run(s, s->msg);
+	case RPC_CTL_PART:
+		return exchange_deliver(&rd);
 	case RPC_CTL_FFN_PUBLISH:
 	case RPC_CTL_FFN_RUN:
 		if (!s->be)
 			return ERR_INVALID_ARG;
 		rpc_msg_init(s->msg, resolve_buffer, s, p, len);
 		return op == RPC_CTL_FFN_RUN ? direct_run(s, s->msg) : direct_publish(s, s->msg);
-	case RPC_CTL_FFN_PEER:
-		return direct_add_peer(s, &rd);
 	case RPC_CTL_FFN_PART:
-		return direct_part(&rd, out);
+		return direct_part(s, &rd);
 	default:
 		break;
 	}
@@ -847,6 +852,7 @@ static status_code exec_frame(srv_session *s, uint32_t op, const uint8_t *p, siz
 }
 
 static void session_close(srv_session *s) {
+	exchange_session_close(s);
 	direct_session_close(s);
 	for (uint32_t i = 0; i < s->n_bufs; i++)
 		buf_release(s, i + 1);
@@ -866,7 +872,8 @@ static void session_close(srv_session *s) {
 static bool run_frame(srv_session *s, uint32_t op, const uint8_t *payload, size_t len) {
 	rpc_wr out;
 	rpc_wr_init(&out);
-	bool locks_itself = op == RPC_CTL_FFN_RUN || op == RPC_CTL_FFN_PART;
+	bool locks_itself = op == RPC_CTL_FFN_RUN || op == RPC_CTL_FFN_PART || op == RPC_CTL_PART ||
+						op == RPC_CTL_EXCHANGE;
 	if (!locks_itself)
 		direct_lock();
 	status_code st = exec_frame(s, op, payload, len, &out);
@@ -883,8 +890,11 @@ static bool run_frame(srv_session *s, uint32_t op, const uint8_t *payload, size_
 	int32_t status = st != OK ? st : s->sticky;
 	if (op != RPC_OP_synchronize)
 		s->sticky = OK;
-	bool sent = rpc_write_reply(s->fd, status, status == OK ? out.p : NULL,
-								status == OK ? out.len : 0) == OK;
+	const void *body	 = s->reply_view ? s->reply_view : out.p;
+	size_t		body_len = s->reply_view ? s->reply_view_len : out.len;
+	bool		sent	 = rpc_write_reply(s->fd, status, status == OK ? body : NULL,
+										   status == OK ? body_len : 0) == OK;
+	s->reply_view = NULL;
 	rpc_wr_free(&out);
 	return sent;
 }
