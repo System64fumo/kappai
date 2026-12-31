@@ -1217,6 +1217,10 @@ void matmul_generic_f32(const void *w, uint32_t w_type, const float *x, float *y
 	}
 }
 
+static inline __m256i q8_k_round(__m256 val, __m256i mant, __m256i bias) {
+	return _mm256_sub_epi32(_mm256_and_si256(_mm256_castps_si256(val), mant), bias);
+}
+
 void quantize_q8_0(const float *x, q8_0_block *dst, int n) {
 	int nb = n / 32;
 	for (int i = 0; i < nb; i++) {
@@ -1236,10 +1240,10 @@ void quantize_q8_0(const float *x, q8_0_block *dst, int n) {
 		dst[i].d = f32_to_f16(d);
 
 		__m256	id_v = _mm256_set1_ps(id);
-		__m256i q0	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v0, id_v)));
-		__m256i q1	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v1, id_v)));
-		__m256i q2	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v2, id_v)));
-		__m256i q3	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v3, id_v)));
+		__m256i q0	 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, id_v));
+		__m256i q1	 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, id_v));
+		__m256i q2	 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, id_v));
+		__m256i q3	 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, id_v));
 
 		__m128i n0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
 		__m128i n1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
@@ -1274,10 +1278,10 @@ void quantize_q8_1(const float *x, void *dst, int n) {
 		y[i].d	 = f32_to_f16(d);
 
 		__m256	id_v = _mm256_set1_ps(id);
-		__m256i q0	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v0, id_v)));
-		__m256i q1	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v1, id_v)));
-		__m256i q2	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v2, id_v)));
-		__m256i q3	 = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v3, id_v)));
+		__m256i q0	 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, id_v));
+		__m256i q1	 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, id_v));
+		__m256i q2	 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, id_v));
+		__m256i q3	 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, id_v));
 
 		__m256i s01	  = _mm256_add_epi32(q0, q1);
 		__m256i s23	  = _mm256_add_epi32(q2, q3);
@@ -1345,14 +1349,17 @@ void quantize_q8_k(const float *x, q8_k_block *y, int n) {
 		}
 		float		 iscale = -127.0f / max;
 		__m256		 is_v	= _mm256_set1_ps(iscale);
+		__m256		 magic	= _mm256_set1_ps(12582912.0f);
+		__m256i		 mant	= _mm256_set1_epi32(0x7FFFFF);
+		__m256i		 bias	= _mm256_set1_epi32(0x400000);
 		int8_t		*qsp	= y[i].qs;
 		const float *xp		= x;
 		for (int outer = 0; outer < 4; outer++) {
 			for (int sub = 0; sub < 4; sub++) {
 				__m256	v0	  = _mm256_loadu_ps(xp);
 				__m256	v1	  = _mm256_loadu_ps(xp + 8);
-				__m256i q0	  = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v0, is_v)));
-				__m256i q1	  = _mm256_cvtps_epi32(vround_away_ps(_mm256_mul_ps(v1, is_v)));
+				__m256i q0	  = q8_k_round(_mm256_fmadd_ps(is_v, v0, magic), mant, bias);
+				__m256i q1	  = q8_k_round(_mm256_fmadd_ps(is_v, v1, magic), mant, bias);
 				__m256i lo	  = _mm256_set1_epi32(-127);
 				__m256i hi	  = _mm256_set1_epi32(127);
 				q0			  = _mm256_max_epi32(_mm256_min_epi32(q0, hi), lo);
@@ -4406,25 +4413,459 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
-static inline int32_t plane_dot_i8(const int8_t *q, const int8_t *x, int n) {
-	if (n == 32) {
-		__m256i a	 = _mm256_loadu_si256((const __m256i *)q);
-		__m256i b	 = _mm256_loadu_si256((const __m256i *)x);
-		__m256i p	 = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
-		__m256i s	 = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
-		__m128i half = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
-		half		 = _mm_add_epi32(half, _mm_shuffle_epi32(half, 0x4E));
-		return _mm_cvtsi128_si32(_mm_add_epi32(half, _mm_shuffle_epi32(half, 0xB1)));
-	}
-	__m128i a = n == 16 ? _mm_loadu_si128((const __m128i *)q) : _mm_loadl_epi64((const __m128i *)q);
-	__m128i b = n == 16 ? _mm_loadu_si128((const __m128i *)x) : _mm_loadl_epi64((const __m128i *)x);
-	__m128i p = _mm_maddubs_epi16(_mm_sign_epi8(a, a), _mm_sign_epi8(b, a));
-	__m128i s = _mm_madd_epi16(p, _mm_set1_epi16(1));
-	s		  = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-	return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1)));
+#define PLANE_ROWS 8
+#define PLANE_LANES 16
+#define pl8_set1(v) _mm256_set1_ps(v)
+
+#if defined(__AVX512F__)
+#define PLANE_RT 4
+#define PLANE_MT 4
+
+typedef __m512	  plane_f16;
+typedef __m512i	  plane_i16;
+typedef __mmask16 plane_m16;
+
+#define pl_fmadd(a, b, c) _mm512_fmadd_ps((a), (b), (c))
+#define pl_mul(a, b) _mm512_mul_ps((a), (b))
+#define pl_add(a, b) _mm512_add_ps((a), (b))
+#define pl_sub(a, b) _mm512_sub_ps((a), (b))
+#define pl_xor(a, b) _mm512_xor_ps((a), (b))
+#define pl_cvt(a) _mm512_cvtepi32_ps(a)
+#define pl_set1(v) _mm512_set1_ps(v)
+#define pl_zero() _mm512_setzero_ps()
+#define pl_loadu(p) _mm512_loadu_ps(p)
+#define pl_storeu(p, v) _mm512_storeu_ps((p), (v))
+#define pl_join8(lo, hi) _mm512_insertf32x8(_mm512_castps256_ps512(lo), hi, 1)
+#define pl_mask_mov(s, m, v) _mm512_mask_mov_ps((s), (m), (v))
+#define pl_mask_xor(a, m, b) _mm512_mask_xor_ps((a), (m), (a), (b))
+#define pl_i_loadu(p) _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(p)))
+#define pl_i_load_s8(p) _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(p)))
+#define pl_i_cvt_u8(x) _mm512_cvtepu8_epi32(x)
+#define pl_i_cvt_s8(x) _mm512_cvtepi8_epi32(x)
+#define pl_i_load(p) _mm512_loadu_si512((const void *)(p))
+#define pl_i_set1(v) _mm512_set1_epi32(v)
+#define pl_i_srl(a, s) _mm512_srlv_epi32((a), (s))
+#define pl_i_srli(a, n) _mm512_srli_epi32((a), (n))
+#define pl_i_and(a, b) _mm512_and_si512((a), (b))
+#define pl_i_sub(a, b) _mm512_sub_epi32((a), (b))
+#define pl_i_mullo(a, b) _mm512_mullo_epi32((a), (b))
+#define pl_i_gt(a, b) _mm512_cmpgt_epi32_mask((a), (b))
+#define pl_i_mask_add(a, m, b) _mm512_mask_add_epi32((a), (m), (a), (b))
+
+static inline __m256 plane_halves_sum(plane_f16 a) {
+	return _mm256_add_ps(_mm512_castps512_ps256(a), _mm512_extractf32x8_ps(a, 1));
+}
+#else
+#define PLANE_RT 1
+#define PLANE_MT 4
+
+typedef struct {
+	__m256 lo, hi;
+} plane_f16;
+typedef struct {
+	__m256i lo, hi;
+} plane_i16;
+typedef plane_i16 plane_m16;
+
+static inline plane_f16 plane_f2(__m256 lo, __m256 hi) {
+	return (plane_f16){lo, hi};
+}
+static inline plane_i16 plane_i2(__m256i lo, __m256i hi) {
+	return (plane_i16){lo, hi};
+}
+static inline plane_f16 pl_fmadd(plane_f16 a, plane_f16 b, plane_f16 c) {
+	return plane_f2(_mm256_fmadd_ps(a.lo, b.lo, c.lo), _mm256_fmadd_ps(a.hi, b.hi, c.hi));
+}
+static inline plane_f16 pl_mul(plane_f16 a, plane_f16 b) {
+	return plane_f2(_mm256_mul_ps(a.lo, b.lo), _mm256_mul_ps(a.hi, b.hi));
+}
+static inline plane_f16 pl_add(plane_f16 a, plane_f16 b) {
+	return plane_f2(_mm256_add_ps(a.lo, b.lo), _mm256_add_ps(a.hi, b.hi));
+}
+static inline plane_f16 pl_sub(plane_f16 a, plane_f16 b) {
+	return plane_f2(_mm256_sub_ps(a.lo, b.lo), _mm256_sub_ps(a.hi, b.hi));
+}
+static inline plane_f16 pl_xor(plane_f16 a, plane_f16 b) {
+	return plane_f2(_mm256_xor_ps(a.lo, b.lo), _mm256_xor_ps(a.hi, b.hi));
+}
+static inline plane_f16 pl_cvt(plane_i16 a) {
+	return plane_f2(_mm256_cvtepi32_ps(a.lo), _mm256_cvtepi32_ps(a.hi));
+}
+static inline plane_f16 pl_set1(float v) {
+	return plane_f2(_mm256_set1_ps(v), _mm256_set1_ps(v));
+}
+static inline plane_f16 pl_zero(void) {
+	return plane_f2(_mm256_setzero_ps(), _mm256_setzero_ps());
+}
+static inline plane_f16 pl_loadu(const float *p) {
+	return plane_f2(_mm256_loadu_ps(p), _mm256_loadu_ps(p + 8));
+}
+static inline void pl_storeu(float *p, plane_f16 v) {
+	_mm256_storeu_ps(p, v.lo);
+	_mm256_storeu_ps(p + 8, v.hi);
+}
+static inline plane_f16 pl_join8(__m256 lo, __m256 hi) {
+	return plane_f2(lo, hi);
+}
+static inline plane_f16 pl_mask_mov(plane_f16 s, plane_m16 m, plane_f16 v) {
+	return plane_f2(_mm256_blendv_ps(s.lo, v.lo, _mm256_castsi256_ps(m.lo)),
+					_mm256_blendv_ps(s.hi, v.hi, _mm256_castsi256_ps(m.hi)));
+}
+static inline plane_f16 pl_mask_xor(plane_f16 a, plane_m16 m, plane_f16 b) {
+	return plane_f2(_mm256_blendv_ps(a.lo, _mm256_xor_ps(a.lo, b.lo), _mm256_castsi256_ps(m.lo)),
+					_mm256_blendv_ps(a.hi, _mm256_xor_ps(a.hi, b.hi), _mm256_castsi256_ps(m.hi)));
+}
+static inline plane_i16 pl_i_loadu(const uint8_t *p) {
+	return plane_i2(_mm256_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)p)),
+					_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(p + 8))));
+}
+static inline plane_i16 pl_i_load_s8(const int8_t *p) {
+	return plane_i2(_mm256_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)p)),
+					_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(p + 8))));
+}
+static inline plane_i16 pl_i_cvt_u8(__m128i x) {
+	return plane_i2(_mm256_cvtepu8_epi32(x), _mm256_cvtepu8_epi32(_mm_srli_si128(x, 8)));
+}
+static inline plane_i16 pl_i_cvt_s8(__m128i x) {
+	return plane_i2(_mm256_cvtepi8_epi32(x), _mm256_cvtepi8_epi32(_mm_srli_si128(x, 8)));
+}
+static inline plane_i16 pl_i_load(const int32_t *p) {
+	return plane_i2(_mm256_loadu_si256((const __m256i *)p),
+					_mm256_loadu_si256((const __m256i *)(p + 8)));
+}
+static inline plane_i16 pl_i_set1(int32_t v) {
+	return plane_i2(_mm256_set1_epi32(v), _mm256_set1_epi32(v));
+}
+static inline plane_i16 pl_i_srl(plane_i16 a, plane_i16 s) {
+	return plane_i2(_mm256_srlv_epi32(a.lo, s.lo), _mm256_srlv_epi32(a.hi, s.hi));
+}
+static inline plane_i16 pl_i_srli(plane_i16 a, int n) {
+	return plane_i2(_mm256_srli_epi32(a.lo, n), _mm256_srli_epi32(a.hi, n));
+}
+static inline plane_i16 pl_i_and(plane_i16 a, plane_i16 b) {
+	return plane_i2(_mm256_and_si256(a.lo, b.lo), _mm256_and_si256(a.hi, b.hi));
+}
+static inline plane_i16 pl_i_sub(plane_i16 a, plane_i16 b) {
+	return plane_i2(_mm256_sub_epi32(a.lo, b.lo), _mm256_sub_epi32(a.hi, b.hi));
+}
+static inline plane_i16 pl_i_mullo(plane_i16 a, plane_i16 b) {
+	return plane_i2(_mm256_mullo_epi32(a.lo, b.lo), _mm256_mullo_epi32(a.hi, b.hi));
+}
+static inline plane_m16 pl_i_gt(plane_i16 a, plane_i16 b) {
+	return plane_i2(_mm256_cmpgt_epi32(a.lo, b.lo), _mm256_cmpgt_epi32(a.hi, b.hi));
+}
+static inline plane_i16 pl_i_mask_add(plane_i16 a, plane_m16 m, plane_i16 b) {
+	return plane_i2(_mm256_add_epi32(a.lo, _mm256_and_si256(m.lo, b.lo)),
+					_mm256_add_epi32(a.hi, _mm256_and_si256(m.hi, b.hi)));
 }
 
-#include "backend/cpu/plane_kernels.h"
+static inline __m256 plane_halves_sum(plane_f16 a) {
+	return _mm256_add_ps(a.lo, a.hi);
+}
+#endif
+
+static const int32_t plane_lane_shifts[PLANE_LANES]	 = {0, 1, 2,  3,  4,  5,  6,  7,
+														8, 9, 10, 11, 12, 13, 14, 15};
+static const int32_t plane_q2_shifts[PLANE_LANES]	 = {0,	2,	4,	6,	8,	10, 12, 14,
+														16, 18, 20, 22, 24, 26, 28, 30};
+static const int32_t plane_trit_powers[PLANE_LANES]	 = {1, 1, 1, 1, 3,	3,	3,	3,
+														9, 9, 9, 9, 27, 27, 27, 27};
+static const int8_t	 plane_qh_replicate[PLANE_LANES] = {0, 1, 2, 3, 0, 1, 2, 3,
+														0, 1, 2, 3, 0, 1, 2, 3};
+
+static inline uint16_t plane_u16(const uint8_t *p) {
+	uint16_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline uint32_t plane_u32(const uint8_t *p) {
+	uint32_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline float plane_f32_bits(uint32_t b) {
+	float f;
+	memcpy(&f, &b, sizeof(f));
+	return f;
+}
+
+static inline float plane_reduce(plane_f16 a) {
+	__m256 s8 = plane_halves_sum(a);
+	__m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+	__m128 p  = _mm_add_ps(s4, _mm_shuffle_ps(s4, s4, _MM_SHUFFLE(2, 3, 0, 1)));
+	return _mm_cvtss_f32(_mm_add_ss(p, _mm_shuffle_ps(p, p, _MM_SHUFFLE(2, 2, 2, 2))));
+}
+
+static inline __attribute__((always_inline)) void plane_store_trits(plane_i16 v, plane_i16 ones,
+																	plane_f16 dv, float *dst) {
+	v			 = pl_i_and(v, pl_i_set1(0xFF));
+	plane_m16 m1 = pl_i_gt(v, pl_i_set1(85));
+	plane_m16 m2 = pl_i_gt(v, pl_i_set1(170));
+	plane_i16 t	 = pl_i_mask_add(pl_i_mask_add(pl_i_set1(-1), m1, ones), m2, ones);
+	pl_storeu(dst, pl_mul(pl_cvt(t), dv));
+}
+
+static inline __attribute__((always_inline)) void plane_decode_tq2_0(const uint8_t *blk, int r,
+																	 float *dst) {
+	const uint8_t *qs = blk + PLANE_ROWS * 2 + 64 * r;
+	plane_f16	   dv = pl_set1(f16_to_f32_fast(plane_u16(blk + 2 * r)));
+	for (int c = 0; c < 16; c++) {
+		plane_i16 q =
+			pl_i_and(pl_i_srli(pl_i_loadu(qs + 32 * (c >> 3) + 16 * (c & 1)), 2 * ((c >> 1) & 3)),
+					 pl_i_set1(3));
+		pl_storeu(dst + 16 * c, pl_mul(pl_cvt(pl_i_sub(q, pl_i_set1(1))), dv));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_tq1_0(const uint8_t *blk, int r,
+																	 float *dst) {
+	static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+	const uint8_t		*qh		 = blk + PLANE_ROWS * 2 + 4 * r;
+	const uint8_t		*qs		 = blk + PLANE_ROWS * 6 + 48 * r;
+	plane_f16			 dv		 = pl_set1(f16_to_f32_fast(plane_u16(blk + 2 * r)));
+	plane_i16			 ones	 = pl_i_set1(1);
+	for (int c = 0; c < 10; c++)
+		plane_store_trits(pl_i_mullo(pl_i_loadu(qs + 16 * (c & 1)), pl_i_set1(pow3[c >> 1])), ones,
+						  dv, dst + 16 * c);
+	for (int c = 0; c < 5; c++)
+		plane_store_trits(pl_i_mullo(pl_i_loadu(qs + 32), pl_i_set1(pow3[c])), ones, dv,
+						  dst + 160 + 16 * c);
+	__m128i bytes = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)plane_u32(qh)),
+									 _mm_loadu_si128((const __m128i *)plane_qh_replicate));
+	plane_store_trits(pl_i_mullo(pl_i_cvt_u8(bytes), pl_i_load(plane_trit_powers)), ones, dv,
+					  dst + 240);
+}
+
+static inline __attribute__((always_inline)) void plane_decode_q1_0(const uint8_t *blk, int r,
+																	float *dst) {
+	const uint8_t *qs	  = blk + PLANE_ROWS * 2 + 16 * r;
+	plane_f16	   dv	  = pl_set1(f16_to_f32_fast(plane_u16(blk + 2 * r)));
+	plane_f16	   ndv	  = pl_xor(dv, pl_set1(-0.0f));
+	plane_i16	   shifts = pl_i_load(plane_lane_shifts);
+	plane_i16	   zero	  = pl_i_set1(0);
+	plane_i16	   one	  = pl_i_set1(1);
+	for (int c = 0; c < 8; c++) {
+		plane_i16 bits = pl_i_and(pl_i_srl(pl_i_set1((int32_t)plane_u16(qs + 2 * c)), shifts), one);
+		pl_storeu(dst + 16 * c, pl_mask_mov(ndv, pl_i_gt(bits, zero), dv));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_q2_0(const uint8_t *blk, int r,
+																	float *dst) {
+	const uint8_t *qs	  = blk + PLANE_ROWS * 2 + 16 * r;
+	plane_f16	   dv	  = pl_set1(f16_to_f32_fast(plane_u16(blk + 2 * r)));
+	plane_i16	   shifts = pl_i_load(plane_q2_shifts);
+	uint32_t	   words[4];
+	memcpy(words, qs, sizeof(words));
+	for (int c = 0; c < 4; c++) {
+		plane_i16 q = pl_i_sub(
+			pl_i_and(pl_i_srl(pl_i_set1((int32_t)words[c]), shifts), pl_i_set1(3)), pl_i_set1(1));
+		pl_storeu(dst + 16 * c, pl_mul(pl_cvt(q), dv));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_q2_k(const uint8_t *blk, int r,
+																	float *dst) {
+	const float	   d	  = f16_to_f32_fast(plane_u16(blk + 2 * r));
+	const float	   dmin	  = f16_to_f32_fast(plane_u16(blk + PLANE_ROWS * 2 + 2 * r));
+	const uint8_t *scales = blk + PLANE_ROWS * 4 + 16 * r;
+	const uint8_t *qs	  = blk + PLANE_ROWS * 20 + 64 * r;
+	plane_i16	   sc	  = pl_i_loadu(scales);
+	float		   scale_f[16], min_f[16];
+	pl_storeu(scale_f, pl_mul(pl_cvt(pl_i_and(sc, pl_i_set1(0xF))), pl_set1(d)));
+	pl_storeu(min_f, pl_mul(pl_cvt(pl_i_srli(sc, 4)), pl_set1(dmin)));
+	for (int g = 0; g < 16; g++) {
+		plane_i16 q =
+			pl_i_and(pl_i_srli(pl_i_loadu(qs + 32 * (g >> 3) + 16 * (g & 1)), 2 * ((g & 7) >> 1)),
+					 pl_i_set1(3));
+		pl_storeu(dst + 16 * g, pl_sub(pl_mul(pl_cvt(q), pl_set1(scale_f[g])), pl_set1(min_f[g])));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_iq2_xs(const uint8_t *blk, int r,
+																	  float *dst) {
+	const float	   d	   = f16_to_f32_fast(plane_u16(blk + 2 * r));
+	const uint8_t *low	   = blk + PLANE_ROWS * 2 + 32 * r;
+	const uint8_t *high	   = blk + PLANE_ROWS * 34 + 32 * r;
+	const uint8_t *scales  = blk + PLANE_ROWS * 66 + 8 * r;
+	plane_i16	   shifts  = pl_i_load(plane_lane_shifts);
+	plane_i16	   one	   = pl_i_set1(1);
+	plane_i16	   zero	   = pl_i_set1(0);
+	plane_f16	   signbit = pl_set1(-0.0f);
+	float		   scale_f[16];
+	for (int c = 0; c < 16; c++)
+		scale_f[c] = (d * (0.5f + (float)((scales[c >> 1] >> (4 * (c & 1))) & 0xF))) * 0.25f;
+	for (int c = 0; c < 16; c++) {
+		int		  g		= 2 * c;
+		uint64_t  grid0 = ggml_iq2xs_grid[low[g] | ((high[g] & 1) << 8)];
+		uint64_t  grid1 = ggml_iq2xs_grid[low[g + 1] | ((high[g + 1] & 1) << 8)];
+		uint32_t  signs = (uint32_t)ggml_ksigns_iq2xs[high[g] >> 1] |
+						  ((uint32_t)ggml_ksigns_iq2xs[high[g + 1] >> 1] << 8);
+		plane_f16 f =
+			pl_mul(pl_cvt(pl_i_cvt_u8(_mm_set_epi64x(grid1, grid0))), pl_set1(scale_f[c]));
+		plane_i16 bits = pl_i_and(pl_i_srl(pl_i_set1((int32_t)signs), shifts), one);
+		pl_storeu(dst + 16 * c, pl_mask_xor(f, pl_i_gt(bits, zero), signbit));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_iq1_s(const uint8_t *blk, int r,
+																	 float *dst) {
+	const float		d  = f16_to_f32_fast(plane_u16(blk + 2 * r));
+	const uint16_t *qh = (const uint16_t *)(blk + PLANE_ROWS * 2 + 16 * r);
+	const uint8_t  *qs = blk + PLANE_ROWS * 18 + 32 * r;
+	for (int c = 0; c < 16; c++) {
+		int		  g		 = 2 * c;
+		uint16_t  h		 = qh[c >> 1];
+		uint16_t  idx0	 = qs[g] | (((h >> (3 * (g & 3))) & 7) << 8);
+		uint16_t  idx1	 = qs[g + 1] | (((h >> (3 * ((g + 1) & 3))) & 7) << 8);
+		float	  scale	 = d * (float)(2 * ((h >> 12) & 7) + 1);
+		plane_f16 deltas = pl_set1(plane_f32_bits(0x3E000000u | ((uint32_t)(h & 0x8000) << 16)));
+		plane_i16 grid	 = pl_i_cvt_s8(_mm_set_epi64x(ggml_iq1s_grid[idx1], ggml_iq1s_grid[idx0]));
+		plane_f16 f		 = pl_mul(pl_add(pl_cvt(grid), deltas), pl_set1(scale));
+		pl_storeu(dst + 16 * c, f);
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_decode_iq1_m(const uint8_t *blk, int r,
+																	 float *dst) {
+	const float	   d   = f16_to_f32_fast(plane_u16(blk + 2 * r));
+	const uint8_t *qh  = blk + PLANE_ROWS * 8 + 16 * r;
+	const uint8_t *qs  = blk + PLANE_ROWS * 24 + 32 * r;
+	uint64_t	   sub = 0;
+	memcpy(&sub, blk + PLANE_ROWS * 2 + 6 * r, 6);
+	for (int c = 0; c < 16; c++) {
+		uint8_t	  b		= qh[c];
+		uint16_t  idx0	= qs[2 * c] | ((b & 7) << 8);
+		uint16_t  idx1	= qs[2 * c + 1] | (((b >> 4) & 7) << 8);
+		float	  scale = d * (float)(2 * ((sub >> (3 * c)) & 7) + 1);
+		plane_f16 deltas =
+			pl_join8(pl8_set1(plane_f32_bits(0x3E000000u | ((uint32_t)(b & 8) << 28))),
+					 pl8_set1(plane_f32_bits(0x3E000000u | ((uint32_t)(b & 0x80) << 24))));
+		plane_i16 grid = pl_i_cvt_s8(_mm_set_epi64x(ggml_iq1s_grid[idx1], ggml_iq1s_grid[idx0]));
+		plane_f16 f	   = pl_mul(pl_add(pl_cvt(grid), deltas), pl_set1(scale));
+		pl_storeu(dst + 16 * c, f);
+	}
+}
+
+typedef void (*plane_decode_fn)(const uint8_t *blk, int r, float *dst);
+typedef void (*plane_dequant_x_fn)(const void *x, int k, float *dst);
+
+static inline __attribute__((always_inline)) void plane_dequant_x_q8_k(const void *x, int k,
+																	   float *dst) {
+	const q8_k_block *b = x;
+	for (int bi = 0; bi < k / 256; bi++) {
+		plane_f16 dv = pl_set1(b[bi].d);
+		for (int c = 0; c < 16; c++)
+			pl_storeu(dst + 256 * bi + 16 * c, pl_mul(pl_cvt(pl_i_load_s8(b[bi].qs + 16 * c)), dv));
+	}
+}
+
+static inline __attribute__((always_inline)) void plane_dequant_x_q8_0(const void *x, int k,
+																	   float *dst) {
+	const q8_0_block *b = x;
+	for (int bi = 0; bi < k / 32; bi++) {
+		plane_f16 dv = pl_set1(f16_to_f32_fast(b[bi].d));
+		for (int c = 0; c < 2; c++)
+			pl_storeu(dst + 32 * bi + 16 * c, pl_mul(pl_cvt(pl_i_load_s8(b[bi].qs + 16 * c)), dv));
+	}
+}
+
+static float *plane_scratch(size_t n_floats) {
+	static _Thread_local float *buf;
+	static _Thread_local size_t cap;
+	if (!buf || cap < n_floats) {
+		xfree(buf);
+		buf = xmalloc_aligned(n_floats * sizeof(float), 64);
+		tlocal_register((void **)&buf);
+		cap = n_floats;
+	}
+	return buf;
+}
+
+#define PLANE_DOT_TILE(rt, mt)                                                                     \
+	{                                                                                              \
+		plane_f16 acc[rt][mt];                                                                     \
+		for (int i = 0; i < (rt); i++)                                                             \
+			for (int e = 0; e < (mt); e++)                                                         \
+				acc[i][e] = pl_zero();                                                             \
+		for (int j = 0; j < k; j += PLANE_LANES) {                                                 \
+			for (int e = 0; e < (mt); e++) {                                                       \
+				plane_f16 xv = pl_loadu(xf + (size_t)(t0 + e) * k + j);                            \
+				for (int i = 0; i < (rt); i++)                                                     \
+					acc[i][e] = pl_fmadd(pl_loadu(wrow + (size_t)i * k + j), xv, acc[i][e]);       \
+			}                                                                                      \
+		}                                                                                          \
+		for (int i = 0; i < (rt); i++)                                                             \
+			for (int e = 0; e < (mt); e++)                                                         \
+				y[(size_t)(t0 + e) * y_row_stride + row0 + i] = plane_reduce(acc[i][e]);           \
+	}
+
+#define PLANE_DOT_RT(mt)                                                                           \
+	do {                                                                                           \
+		if (rt == PLANE_RT)                                                                        \
+			PLANE_DOT_TILE(PLANE_RT, mt)                                                           \
+		else if (rt == 3)                                                                          \
+			PLANE_DOT_TILE(3, mt)                                                                  \
+		else if (rt == 2)                                                                          \
+			PLANE_DOT_TILE(2, mt)                                                                  \
+		else                                                                                       \
+			PLANE_DOT_TILE(1, mt)                                                                  \
+	} while (0)
+
+static inline
+	__attribute__((always_inline)) void plane_dot_tiles(const float *wrow, const float *xf,
+														float *restrict y, int y_row_stride, int k,
+														int m, int row0, int rt) {
+	int t0 = 0;
+	for (; t0 + PLANE_MT <= m; t0 += PLANE_MT)
+		PLANE_DOT_RT(PLANE_MT);
+	for (; t0 < m; t0++)
+		PLANE_DOT_RT(1);
+}
+
+static inline __attribute__((always_inline)) void
+plane_matmul(const void *w, const void *xq, size_t xq_row_stride_blocks, size_t xq_block_bytes,
+			 float *restrict y, int y_row_stride, int n, int k, int m, int block_elems,
+			 size_t block_bytes, plane_dequant_x_fn dequant_x, plane_decode_fn decode) {
+	float *buf	= plane_scratch(((size_t)m + PLANE_RT) * (size_t)k);
+	float *xf	= buf;
+	float *wrow = buf + (size_t)m * k;
+	for (int t = 0; t < m; t++)
+		dequant_x((const uint8_t *)xq + (size_t)t * xq_row_stride_blocks * xq_block_bytes, k,
+				  xf + (size_t)t * k);
+	int blocks = k / block_elems;
+	for (int row0 = 0; row0 < n; row0 += PLANE_RT) {
+		int rt = n - row0 < PLANE_RT ? n - row0 : PLANE_RT;
+		for (int i = 0; i < rt; i++) {
+			int			   row	 = row0 + i;
+			const uint8_t *group = (const uint8_t *)w +
+								   (size_t)(row / PLANE_ROWS) * blocks * (PLANE_ROWS * block_bytes);
+			for (int bi = 0; bi < blocks; bi++)
+				decode(group + (size_t)bi * PLANE_ROWS * block_bytes, row % PLANE_ROWS,
+					   wrow + (size_t)i * k + (size_t)bi * block_elems);
+		}
+		plane_dot_tiles(wrow, xf, y, y_row_stride, k, m, row0, rt);
+	}
+}
+
+#define PLANE_KERNEL(type, act, elems, xq_type, xq_fn)                                             \
+	void matmul_##type##_repacked_##act##_qonly_f32(                                               \
+		const void *w, const xq_type *restrict xq, size_t xq_row_stride_blocks, float *restrict y, \
+		int y_row_stride, int n, int k, int m) {                                                   \
+		plane_matmul(w, xq, xq_row_stride_blocks, sizeof(xq_type), y, y_row_stride, n, k, m,       \
+					 elems, sizeof(type##_block), xq_fn, plane_decode_##type);                     \
+	}
+
+PLANE_KERNEL(q2_k, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq2_xs, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq1_s, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq1_m, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(tq1_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(tq2_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(q1_0, q8, 128, q8_0_block, plane_dequant_x_q8_0)
+PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 
 #else
 #include "backend/cpu/x86_64/quants.h"
