@@ -93,6 +93,16 @@
 #define scale_f32 CPU_QUANTS_RENAME(scale_f32)
 #define softmax_masked CPU_QUANTS_RENAME(softmax_masked)
 
+#define matmul_q2_k_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_q2_k_repacked_q8_k_qonly_f32)
+#define matmul_iq2_xs_repacked_q8_k_qonly_f32                                                      \
+	CPU_QUANTS_RENAME(matmul_iq2_xs_repacked_q8_k_qonly_f32)
+#define matmul_iq1_s_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_iq1_s_repacked_q8_k_qonly_f32)
+#define matmul_iq1_m_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_iq1_m_repacked_q8_k_qonly_f32)
+#define matmul_tq1_0_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_tq1_0_repacked_q8_k_qonly_f32)
+#define matmul_tq2_0_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_tq2_0_repacked_q8_k_qonly_f32)
+#define matmul_q1_0_repacked_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q1_0_repacked_q8_qonly_f32)
+#define matmul_q2_0_repacked_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q2_0_repacked_q8_qonly_f32)
+
 #include "backend/cpu/aarch64/quants.h"
 #include "common.h"
 #include "threadpool.h"
@@ -12454,6 +12464,25 @@ void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
+static inline int32_t plane_dot_i8(const int8_t *q, const int8_t *x, int n) {
+	if (n == 8)
+		return vaddlvq_s16(vmull_s8(vld1_s8(q), vld1_s8(x)));
+	int32x4_t sum = vdupq_n_s32(0);
+	for (int i = 0; i < n; i += 16) {
+		int8x16_t a = vld1q_s8(q + i);
+		int8x16_t b = vld1q_s8(x + i);
+#if defined(__ARM_FEATURE_DOTPROD)
+		sum = vdotq_s32(sum, a, b);
+#else
+		sum = vpadalq_s16(sum, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+		sum = vpadalq_s16(sum, vmull_high_s8(a, b));
+#endif
+	}
+	return vaddvq_s32(sum);
+}
+
+#include "backend/cpu/plane_kernels.h"
+
 #else
 #include "backend/cpu/aarch64/quants.h"
 #include "backend/cpu/common.h"
@@ -12572,6 +12601,38 @@ void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst) {
 	CPU_QONLY(X, matmul_q6_k_repacked_q8_k_qonly_f32, q8_k_block)                                  \
 	CPU_QONLY(X, matmul_q8_0_q8_qonly_f32, q8_0_block)                                             \
 	CPU_QONLY(X, matmul_q8_0_repacked_q8_qonly_f32, q8_0_block)                                    \
+	X(matmul_q2_k_repacked_q8_k_qonly_f32,                                                         \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq2_xs_repacked_q8_k_qonly_f32,                                                       \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq1_s_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq1_m_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_tq1_0_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_tq2_0_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q1_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q2_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
 	X(moe_activate_gelu,                                                                           \
 	  (float *act, const float *gate, const float *up, int n, float gs, float us),                 \
 	  (act, gate, up, n, gs, us))                                                                  \

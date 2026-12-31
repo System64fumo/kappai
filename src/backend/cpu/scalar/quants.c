@@ -1292,6 +1292,57 @@ void moe_activate_gelu(float *restrict act, const float *restrict gate, const fl
 		act[i] = num_gelu_tanh(gate[i] * gs) * (up[i] * us);
 }
 
+static void dequant_xq_row(const void *xq, size_t stride_blocks, int t, int k, int is_q8_k,
+						   float *dst) {
+	if (is_q8_k) {
+		const q8_k_block *b = (const q8_k_block *)xq + ((size_t)t * stride_blocks);
+		for (int j = 0; j < k; j++)
+			dst[j] = b[j / 256].d * (float)b[j / 256].qs[j % 256];
+		return;
+	}
+	const q8_0_block *b = (const q8_0_block *)xq + ((size_t)t * stride_blocks);
+	for (int j = 0; j < k; j++)
+		dst[j] = f16_to_f32(b[j / 32].d) * (float)b[j / 32].qs[j % 32];
+}
+
+static void matmul_plane_reference(uint32_t type, const void *w, const void *xq,
+								   size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
+								   int n, int k, int m, int is_q8_k) {
+	float *row_w = xnew(float, (size_t)k);
+	float *row_x = xnew(float, (size_t)k *(size_t)m);
+	for (int t = 0; t < m; t++)
+		dequant_xq_row(xq, xq_row_stride_blocks, t, k, is_q8_k, row_x + ((size_t)t * k));
+	for (int row = 0; row < n; row++) {
+		if (dequant_row_any(type, w, row, k, row_w) != OK)
+			memset(row_w, 0, (size_t)k * sizeof(float));
+		for (int t = 0; t < m; t++)
+			y[((size_t)t * y_row_stride) + row] = dot_f32(row_w, row_x + ((size_t)t * k), k);
+	}
+	xfree(row_w);
+	xfree(row_x);
+}
+
+#define MATMUL_PLANE_REFERENCE(name, type, xq_type, is_q8_k)                                       \
+	void name(const void *w, const xq_type *restrict xq, size_t xq_row_stride_blocks,              \
+			  float *restrict y, int y_row_stride, int n, int k, int m) {                          \
+		matmul_plane_reference(type, w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m,        \
+							   is_q8_k);                                                           \
+	}
+
+MATMUL_PLANE_REFERENCE(matmul_q2_k_repacked_q8_k_qonly_f32, GGML_TYPE_Q2_K_REPACKED, q8_k_block, 1)
+MATMUL_PLANE_REFERENCE(matmul_iq2_xs_repacked_q8_k_qonly_f32, GGML_TYPE_IQ2_XS_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_iq1_s_repacked_q8_k_qonly_f32, GGML_TYPE_IQ1_S_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_iq1_m_repacked_q8_k_qonly_f32, GGML_TYPE_IQ1_M_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_tq1_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ1_0_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_tq2_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ2_0_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_q1_0_repacked_q8_qonly_f32, GGML_TYPE_Q1_0_REPACKED, q8_0_block, 0)
+MATMUL_PLANE_REFERENCE(matmul_q2_0_repacked_q8_qonly_f32, GGML_TYPE_Q2_0_REPACKED, q8_0_block, 0)
+
 #define MATMUL_IQ_QONLY_SCALAR(name, block_t, tot_fn, factor)                                      \
 	void matmul_##name##_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y,   \
 										int ys, int n, int k, int m) {                             \

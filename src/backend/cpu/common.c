@@ -326,6 +326,125 @@ static cpu_cache_info cpu_info(void) {
 	return info;
 }
 
+void dequant_q1_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const q1_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++, dst += 128) {
+		float d = f16_to_f32(b[bi].d);
+		for (int j = 0; j < 128; j++)
+			dst[j] = (b[bi].qs[j / 8] >> (j % 8)) & 1 ? d : -d;
+	}
+}
+
+void dequant_q2_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const q2_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++, dst += 64) {
+		float d = f16_to_f32(b[bi].d);
+		for (int j = 0; j < 64; j++)
+			dst[j] = (float)(((b[bi].qs[j / 4] >> (2 * (j % 4))) & 3) - 1) * d;
+	}
+}
+
+void dequant_q2_k_row(const void *blocks, size_t n_blocks, float *dst) {
+	const q2_k_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d	   = f16_to_f32(b[bi].d);
+		float dmin = f16_to_f32(b[bi].dmin);
+		for (int group = 0; group < 16; group++, dst += 16) {
+			const uint8_t *q	 = b[bi].qs + (32 * (group / 8)) + (16 * (group % 2));
+			int			   shift = 2 * ((group % 8) / 2);
+			float		   scale = d * (float)(b[bi].scales[group] & 0xF);
+			float		   min	 = dmin * (float)(b[bi].scales[group] >> 4);
+			for (int l = 0; l < 16; l++)
+				dst[l] = (scale * (float)((q[l] >> shift) & 3)) - min;
+		}
+	}
+}
+
+void dequant_iq2_xs_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq2_xs_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		for (int group = 0; group < 32; group++, dst += 8) {
+			int			   nibble = (b[bi].scales[group / 4] >> (4 * ((group / 2) % 2))) & 0xF;
+			float		   scale  = d * (0.5f + (float)nibble) * 0.25f;
+			const uint8_t *grid	  = (const uint8_t *)(ggml_iq2xs_grid + (b[bi].qs[group] & 511));
+			uint8_t		   signs  = ggml_ksigns_iq2xs[b[bi].qs[group] >> 9];
+			for (int j = 0; j < 8; j++)
+				dst[j] = scale * (float)grid[j] * ((signs >> j) & 1 ? -1.0f : 1.0f);
+		}
+	}
+}
+
+static void dequant_iq1_group(int index, int negative_delta, float scale, float *dst) {
+	const int8_t *grid	= (const int8_t *)(ggml_iq1s_grid + index);
+	float		  delta = negative_delta ? -0.125f : 0.125f;
+	for (int j = 0; j < 8; j++)
+		dst[j] = scale * ((float)grid[j] + delta);
+}
+
+void dequant_iq1_s_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq1_s_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		for (int group = 0; group < 32; group++, dst += 8) {
+			uint16_t qh	   = b[bi].qh[group / 4];
+			int		 index = b[bi].qs[group] | (((qh >> (3 * (group % 4))) & 7) << 8);
+			float	 scale = d * (float)((2 * ((qh >> 12) & 7)) + 1);
+			dequant_iq1_group(index, qh & 0x8000, scale, dst);
+		}
+	}
+}
+
+void dequant_iq1_m_row(const void *blocks, size_t n_blocks, float *dst) {
+	const iq1_m_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		uint16_t sc[4];
+		memcpy(sc, b[bi].scales, sizeof(sc));
+		float d = f16_to_f32((uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+										((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
+		for (int group = 0; group < 32; group++, dst += 8) {
+			int	  ib	= group / 4;
+			int	  qh	= b[bi].qh[(2 * ib) + ((group % 4) / 2)] >> (4 * (group % 2));
+			int	  index = b[bi].qs[group] | ((qh & 7) << 8);
+			int	  shift = (6 * (ib % 2)) + (3 * ((group % 4) / 2));
+			float scale = d * (float)((2 * ((sc[ib / 2] >> shift) & 7)) + 1);
+			dequant_iq1_group(index, qh & 8, scale, dst);
+		}
+	}
+}
+
+static float trit_to_f32(uint8_t packed, int position, float scale) {
+	static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+	uint8_t				 shifted = (uint8_t)(packed * pow3[position]);
+	return (float)(((shifted * 3) >> 8) - 1) * scale;
+}
+
+void dequant_tq1_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const tq1_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		int	  j = 0;
+		for (int stage = 32; stage >= 16; j += stage, stage /= 2)
+			for (int n = 0; n < 5; n++)
+				for (int m = 0; m < stage; m++)
+					*dst++ = trit_to_f32(b[bi].qs[j + m], n, d);
+		for (int n = 0; n < 4; n++)
+			for (int h = 0; h < 4; h++)
+				*dst++ = trit_to_f32(b[bi].qh[h], n, d);
+	}
+}
+
+void dequant_tq2_0_row(const void *blocks, size_t n_blocks, float *dst) {
+	const tq2_0_block *b = blocks;
+	for (size_t bi = 0; bi < n_blocks; bi++) {
+		float d = f16_to_f32(b[bi].d);
+		for (int chunk = 0; chunk < 64; chunk += 32)
+			for (int shift = 0; shift < 8; shift += 2)
+				for (int m = 0; m < 32; m++)
+					*dst++ = (float)(((b[bi].qs[chunk + m] >> shift) & 3) - 1) * d;
+	}
+}
+
 void dequant_q3_k_row(const void *blocks, size_t n_blocks, float *dst) {
 	const q3_k_block *b		 = blocks;
 	const uint32_t	  kmask1 = 0x03030303;

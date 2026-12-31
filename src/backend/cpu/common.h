@@ -306,6 +306,76 @@ typedef struct {
 _Static_assert(sizeof(iq4_xs_block) == 136, "wrong iq4_xs block size");
 
 typedef struct {
+	uint16_t d;
+	uint8_t	 qs[16];
+} q1_0_block;
+_Static_assert(sizeof(q1_0_block) == 18, "wrong q1_0 block size");
+
+typedef struct {
+	uint16_t d;
+	uint8_t	 qs[16];
+} q2_0_block;
+_Static_assert(sizeof(q2_0_block) == 18, "wrong q2_0 block size");
+
+typedef struct {
+	uint8_t	 scales[16];
+	uint8_t	 qs[64];
+	uint16_t d;
+	uint16_t dmin;
+} q2_k_block;
+_Static_assert(sizeof(q2_k_block) == 84, "wrong q2_k block size");
+
+typedef struct {
+	uint16_t d;
+	uint16_t qs[32];
+	uint8_t	 scales[8];
+} iq2_xs_block;
+_Static_assert(sizeof(iq2_xs_block) == 74, "wrong iq2_xs block size");
+
+typedef struct {
+	uint16_t d;
+	uint8_t	 qs[32];
+	uint16_t qh[8];
+} iq1_s_block;
+_Static_assert(sizeof(iq1_s_block) == 50, "wrong iq1_s block size");
+
+typedef struct {
+	uint8_t qs[32];
+	uint8_t qh[16];
+	uint8_t scales[8];
+} iq1_m_block;
+_Static_assert(sizeof(iq1_m_block) == 56, "wrong iq1_m block size");
+
+typedef struct {
+	uint16_t d;
+	uint8_t	 index_low[32];
+	uint8_t	 index_high_signs[32];
+	uint8_t	 scales[8];
+} iq2_xs_repacked_block;
+_Static_assert(sizeof(iq2_xs_repacked_block) == sizeof(iq2_xs_block), "");
+
+typedef struct {
+	uint16_t d;
+	uint8_t	 sub_scales[6];
+	uint8_t	 qs[32];
+	uint8_t	 qh[16];
+} iq1_m_repacked_block;
+_Static_assert(sizeof(iq1_m_repacked_block) == sizeof(iq1_m_block), "");
+
+typedef struct {
+	uint8_t	 qs[48];
+	uint8_t	 qh[4];
+	uint16_t d;
+} tq1_0_block;
+_Static_assert(sizeof(tq1_0_block) == 54, "wrong tq1_0 block size");
+
+typedef struct {
+	uint8_t	 qs[64];
+	uint16_t d;
+} tq2_0_block;
+_Static_assert(sizeof(tq2_0_block) == 66, "wrong tq2_0 block size");
+
+typedef struct {
 	uint8_t	 hmask[32];
 	uint8_t	 qs[64];
 	uint8_t	 scales[12];
@@ -568,6 +638,14 @@ void dequant_iq2_xxs_row(const void *blocks, size_t n_blocks, float *dst);
 void dequant_iq3_xxs_row(const void *blocks, size_t n_blocks, float *dst);
 void dequant_iq2_s_row(const void *blocks, size_t n_blocks, float *dst);
 void dequant_iq4_xs_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_q1_0_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_q2_0_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_q2_k_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_iq2_xs_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_iq1_s_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_iq1_m_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_tq1_0_row(const void *blocks, size_t n_blocks, float *dst);
+void dequant_tq2_0_row(const void *blocks, size_t n_blocks, float *dst);
 void dequant_f16_row(const void *src, int n, float *dst);
 void dequant_bf16_row(const void *src, int n, float *dst);
 
@@ -626,6 +704,46 @@ void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m);
 
+void repack_q2_k_to_q2_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void repack_iq2_xs_to_iq2_xs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										   int k);
+void repack_iq1_s_to_iq1_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k);
+void repack_iq1_m_to_iq1_m_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k);
+void repack_tq1_0_to_tq1_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k);
+void repack_tq2_0_to_tq2_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k);
+void repack_q1_0_to_q1_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void repack_q2_0_to_q2_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k);
+void matmul_q2_k_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										 size_t		 xq_row_stride_blocks, float *restrict y,
+										 int y_row_stride, int n, int k, int m);
+void matmul_iq2_xs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										   size_t	   xq_row_stride_blocks, float *restrict y,
+										   int y_row_stride, int n, int k, int m);
+void matmul_iq1_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										  size_t	  xq_row_stride_blocks, float *restrict y,
+										  int y_row_stride, int n, int k, int m);
+void matmul_iq1_m_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										  size_t	  xq_row_stride_blocks, float *restrict y,
+										  int y_row_stride, int n, int k, int m);
+void matmul_tq1_0_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										  size_t	  xq_row_stride_blocks, float *restrict y,
+										  int y_row_stride, int n, int k, int m);
+void matmul_tq2_0_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										  size_t	  xq_row_stride_blocks, float *restrict y,
+										  int y_row_stride, int n, int k, int m);
+void matmul_q1_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m);
+void matmul_q2_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m);
 void repack_q4_0_to_q4_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k);
 void repack_q4_1_to_q4_1_repacked_rows(const void *src, void *dst, int row_begin, int row_end,

@@ -73,7 +73,15 @@
 #define rmsnorm_per_head CPU_QUANTS_RENAME(rmsnorm_per_head)
 #define softmax_masked CPU_QUANTS_RENAME(softmax_masked)
 
-
+#define matmul_q2_k_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_q2_k_repacked_q8_k_qonly_f32)
+#define matmul_iq2_xs_repacked_q8_k_qonly_f32                                                      \
+	CPU_QUANTS_RENAME(matmul_iq2_xs_repacked_q8_k_qonly_f32)
+#define matmul_iq1_s_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_iq1_s_repacked_q8_k_qonly_f32)
+#define matmul_iq1_m_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_iq1_m_repacked_q8_k_qonly_f32)
+#define matmul_tq1_0_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_tq1_0_repacked_q8_k_qonly_f32)
+#define matmul_tq2_0_repacked_q8_k_qonly_f32 CPU_QUANTS_RENAME(matmul_tq2_0_repacked_q8_k_qonly_f32)
+#define matmul_q1_0_repacked_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q1_0_repacked_q8_qonly_f32)
+#define matmul_q2_0_repacked_q8_qonly_f32 CPU_QUANTS_RENAME(matmul_q2_0_repacked_q8_qonly_f32)
 
 #include "backend/cpu/x86_64/quants.h"
 #include "common.h"
@@ -4398,6 +4406,26 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	}
 }
 
+static inline int32_t plane_dot_i8(const int8_t *q, const int8_t *x, int n) {
+	if (n == 32) {
+		__m256i a	 = _mm256_loadu_si256((const __m256i *)q);
+		__m256i b	 = _mm256_loadu_si256((const __m256i *)x);
+		__m256i p	 = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+		__m256i s	 = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+		__m128i half = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+		half		 = _mm_add_epi32(half, _mm_shuffle_epi32(half, 0x4E));
+		return _mm_cvtsi128_si32(_mm_add_epi32(half, _mm_shuffle_epi32(half, 0xB1)));
+	}
+	__m128i a = n == 16 ? _mm_loadu_si128((const __m128i *)q) : _mm_loadl_epi64((const __m128i *)q);
+	__m128i b = n == 16 ? _mm_loadu_si128((const __m128i *)x) : _mm_loadl_epi64((const __m128i *)x);
+	__m128i p = _mm_maddubs_epi16(_mm_sign_epi8(a, a), _mm_sign_epi8(b, a));
+	__m128i s = _mm_madd_epi16(p, _mm_set1_epi16(1));
+	s		  = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+	return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1)));
+}
+
+#include "backend/cpu/plane_kernels.h"
+
 #else
 #include "backend/cpu/x86_64/quants.h"
 #include "log.h"
@@ -4598,6 +4626,38 @@ void dequant_q5_1_row(const void *blocks, size_t n_blocks, float *dst) {
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
 	X(matmul_q8_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q2_k_repacked_q8_k_qonly_f32,                                                         \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq2_xs_repacked_q8_k_qonly_f32,                                                       \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq1_s_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq1_m_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_tq1_0_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_tq2_0_repacked_q8_k_qonly_f32,                                                        \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q1_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q2_0_repacked_q8_qonly_f32,                                                           \
 	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \

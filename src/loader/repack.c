@@ -19,6 +19,27 @@ uint32_t repack_base_type(uint32_t type) {
 	return info ? info->base_type : type;
 }
 
+typedef struct {
+	uint16_t src_off;
+	uint16_t dst_off;
+	uint16_t bytes;
+} repack_field;
+
+typedef struct {
+	int			 rows;
+	int			 block_elems;
+	size_t		 block_bytes;
+	size_t		 group_bytes;
+	int			 n_fields;
+	repack_field fields[4];
+	void (*convert)(const void *, void *);
+	void (*restore)(const void *, void *);
+} repack_layout;
+
+static const repack_layout *plane_layout_for(uint32_t type);
+static void repack_gather_block(const repack_layout *layout, const uint8_t *group, int r,
+								uint8_t *block);
+
 static void repack_k4_scales(const uint8_t *se, uint8_t *sc) {
 	memset(sc, 0, 12);
 	for (int j = 0; j < 8; j++) {
@@ -192,9 +213,14 @@ status_code repack_row_f32(void *ctx, repack_dequant_blocks_fn dequant, uint32_t
 		rowbuf_cap = row_bytes;
 		tlocal_register((void **)&rowbuf);
 	}
+	const repack_layout *layout = plane_layout_for(type);
 	for (int bi = 0; bi < bpr; bi++) {
 		const uint8_t *g = group + (size_t)bi * info->group_bytes;
 		uint8_t		  *b = rowbuf + (size_t)bi * info->block_bytes;
+		if (layout) {
+			repack_gather_block(layout, g, r, b);
+			continue;
+		}
 		switch (type) {
 		case GGML_TYPE_Q8_0_REPACKED:
 			memcpy(b, g + (size_t)r * 2, 2);
@@ -382,23 +408,9 @@ void repack_iq3_s_to_iq3_s_repacked_rows(const void *src, void *dst, int row_beg
 	}
 }
 
-typedef struct {
-	uint8_t src_off;
-	uint8_t dst_off;
-	uint8_t bytes;
-} repack_field;
-
-typedef struct {
-	int			 rows;
-	size_t		 block_bytes;
-	size_t		 group_bytes;
-	int			 n_fields;
-	repack_field fields[4];
-} repack_layout;
-
 static void repack_rows_fields(const void *src, void *dst, int row_begin, int row_end, int k,
 							   const repack_layout *layout) {
-	const int	   bpr		   = k / 32;
+	const int	   bpr		   = k / layout->block_elems;
 	const size_t   src_stride  = (size_t)bpr * layout->block_bytes;
 	const uint8_t *sp		   = src;
 	uint8_t		  *dp		   = dst;
@@ -410,6 +422,11 @@ static void repack_rows_fields(const void *src, void *dst, int row_begin, int ro
 			for (int r = 0; r < layout->rows; r++) {
 				const uint8_t *s =
 					sp + (size_t)(g + r) * src_stride + (size_t)bi * layout->block_bytes;
+				uint8_t converted[sizeof(iq2_xs_repacked_block)];
+				if (layout->convert) {
+					layout->convert(s, converted);
+					s = converted;
+				}
 				for (int f = 0; f < layout->n_fields; f++) {
 					const repack_field *field = &layout->fields[f];
 					memcpy(dblk + field->dst_off + (size_t)r * field->bytes, s + field->src_off,
@@ -422,6 +439,7 @@ static void repack_rows_fields(const void *src, void *dst, int row_begin, int ro
 
 static const repack_layout layout_iq4_nl = {
 	.rows		 = IQ4_NL_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(iq4_nl_block),
 	.group_bytes = (size_t)IQ4_NL_REPACKED_ROWS * sizeof(iq4_nl_block),
 	.n_fields	 = 2,
@@ -434,6 +452,7 @@ static const repack_layout layout_iq4_nl = {
 
 static const repack_layout layout_q8_0 = {
 	.rows		 = Q8_0_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(q8_0_block),
 	.group_bytes = Q8_0_REPACKED_GROUP_BYTES,
 	.n_fields	 = 2,
@@ -446,6 +465,7 @@ static const repack_layout layout_q8_0 = {
 
 static const repack_layout layout_q4_0 = {
 	.rows		 = Q4_0_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(q4_0_block),
 	.group_bytes = Q4_0_REPACKED_GROUP_BYTES,
 	.n_fields	 = 2,
@@ -458,6 +478,7 @@ static const repack_layout layout_q4_0 = {
 
 static const repack_layout layout_q4_1 = {
 	.rows		 = Q4_1_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(q4_1_block),
 	.group_bytes = Q4_1_REPACKED_GROUP_BYTES,
 	.n_fields	 = 3,
@@ -471,6 +492,7 @@ static const repack_layout layout_q4_1 = {
 
 static const repack_layout layout_q5_0 = {
 	.rows		 = Q5_0_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(q5_0_block),
 	.group_bytes = Q5_0_REPACKED_GROUP_BYTES,
 	.n_fields	 = 3,
@@ -484,6 +506,7 @@ static const repack_layout layout_q5_0 = {
 
 static const repack_layout layout_q5_1 = {
 	.rows		 = Q5_1_REPACKED_ROWS,
+	.block_elems = 32,
 	.block_bytes = sizeof(q5_1_block),
 	.group_bytes = Q5_1_REPACKED_GROUP_BYTES,
 	.n_fields	 = 4,
@@ -509,6 +532,228 @@ void repack_q8_0_to_q8_0_repacked_rows(const void *src, void *dst, int row_begin
 void repack_q4_0_to_q4_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
 									   int k) {
 	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_q4_0);
+}
+
+static void convert_iq2_xs(const void *src, void *dst) {
+	const iq2_xs_block	  *b = src;
+	iq2_xs_repacked_block *p = dst;
+	p->d					 = b->d;
+	for (int i = 0; i < 32; i++) {
+		p->index_low[i]		   = (uint8_t)(b->qs[i] & 0xFF);
+		p->index_high_signs[i] = (uint8_t)(b->qs[i] >> 8);
+	}
+	memcpy(p->scales, b->scales, sizeof(p->scales));
+}
+
+static void restore_iq2_xs(const void *src, void *dst) {
+	const iq2_xs_repacked_block *p = src;
+	iq2_xs_block				*b = dst;
+	b->d						   = p->d;
+	for (int i = 0; i < 32; i++)
+		b->qs[i] = (uint16_t)(p->index_low[i] | (p->index_high_signs[i] << 8));
+	memcpy(b->scales, p->scales, sizeof(b->scales));
+}
+
+static void convert_iq1_m(const void *src, void *dst) {
+	const iq1_m_block	 *b = src;
+	iq1_m_repacked_block *p = dst;
+	uint16_t			  sc[4];
+	uint64_t			  sub_scales = 0;
+	memcpy(sc, b->scales, sizeof(sc));
+	p->d = 0;
+	for (int i = 0; i < 4; i++) {
+		p->d |= (uint16_t)((sc[i] >> 12) << (4 * i));
+		sub_scales |= (uint64_t)(sc[i] & 0xFFF) << (12 * i);
+	}
+	memcpy(p->sub_scales, &sub_scales, sizeof(p->sub_scales));
+	memcpy(p->qs, b->qs, sizeof(p->qs));
+	memcpy(p->qh, b->qh, sizeof(p->qh));
+}
+
+static void restore_iq1_m(const void *src, void *dst) {
+	const iq1_m_repacked_block *p = src;
+	iq1_m_block				   *b = dst;
+	uint16_t					sc[4];
+	uint64_t					sub_scales = 0;
+	memcpy(&sub_scales, p->sub_scales, sizeof(p->sub_scales));
+	for (int i = 0; i < 4; i++)
+		sc[i] = (uint16_t)(((sub_scales >> (12 * i)) & 0xFFF) | (((p->d >> (4 * i)) & 0xF) << 12));
+	memcpy(b->scales, sc, sizeof(sc));
+	memcpy(b->qs, p->qs, sizeof(b->qs));
+	memcpy(b->qh, p->qh, sizeof(b->qh));
+}
+
+static const repack_layout layout_q2_k = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(q2_k_block),
+	.group_bytes = 8 * sizeof(q2_k_block),
+	.n_fields	 = 4,
+	.fields		 = {{offsetof(q2_k_block, d), 8 * 0, sizeof(((q2_k_block *)0)->d)},
+					{offsetof(q2_k_block, dmin), 8 * 2, sizeof(((q2_k_block *)0)->dmin)},
+					{offsetof(q2_k_block, scales), 8 * 4, sizeof(((q2_k_block *)0)->scales)},
+					{offsetof(q2_k_block, qs), 8 * 20, sizeof(((q2_k_block *)0)->qs)}},
+};
+
+void repack_q2_k_to_q2_k_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_q2_k);
+}
+
+static const repack_layout layout_iq2_xs = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(iq2_xs_block),
+	.group_bytes = 8 * sizeof(iq2_xs_block),
+	.n_fields	 = 4,
+	.fields = {{offsetof(iq2_xs_repacked_block, d), 8 * 0, sizeof(((iq2_xs_repacked_block *)0)->d)},
+			   {offsetof(iq2_xs_repacked_block, index_low), 8 * 2,
+				sizeof(((iq2_xs_repacked_block *)0)->index_low)},
+			   {offsetof(iq2_xs_repacked_block, index_high_signs), 8 * 34,
+				sizeof(((iq2_xs_repacked_block *)0)->index_high_signs)},
+			   {offsetof(iq2_xs_repacked_block, scales), 8 * 66,
+				sizeof(((iq2_xs_repacked_block *)0)->scales)}},
+	.convert = convert_iq2_xs,
+	.restore = restore_iq2_xs,
+};
+
+void repack_iq2_xs_to_iq2_xs_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										   int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_iq2_xs);
+}
+
+static const repack_layout layout_iq1_s = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(iq1_s_block),
+	.group_bytes = 8 * sizeof(iq1_s_block),
+	.n_fields	 = 3,
+	.fields		 = {{offsetof(iq1_s_block, d), 8 * 0, sizeof(((iq1_s_block *)0)->d)},
+					{offsetof(iq1_s_block, qh), 8 * 2, sizeof(((iq1_s_block *)0)->qh)},
+					{offsetof(iq1_s_block, qs), 8 * 18, sizeof(((iq1_s_block *)0)->qs)}},
+};
+
+void repack_iq1_s_to_iq1_s_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_iq1_s);
+}
+
+static const repack_layout layout_iq1_m = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(iq1_m_block),
+	.group_bytes = 8 * sizeof(iq1_m_block),
+	.n_fields	 = 4,
+	.fields	 = {{offsetof(iq1_m_repacked_block, d), 8 * 0, sizeof(((iq1_m_repacked_block *)0)->d)},
+				{offsetof(iq1_m_repacked_block, sub_scales), 8 * 2,
+				 sizeof(((iq1_m_repacked_block *)0)->sub_scales)},
+				{offsetof(iq1_m_repacked_block, qh), 8 * 8, sizeof(((iq1_m_repacked_block *)0)->qh)},
+				{offsetof(iq1_m_repacked_block, qs), 8 * 24,
+				 sizeof(((iq1_m_repacked_block *)0)->qs)}},
+	.convert = convert_iq1_m,
+	.restore = restore_iq1_m,
+};
+
+void repack_iq1_m_to_iq1_m_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_iq1_m);
+}
+
+static const repack_layout layout_tq1_0 = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(tq1_0_block),
+	.group_bytes = 8 * sizeof(tq1_0_block),
+	.n_fields	 = 3,
+	.fields		 = {{offsetof(tq1_0_block, d), 8 * 0, sizeof(((tq1_0_block *)0)->d)},
+					{offsetof(tq1_0_block, qh), 8 * 2, sizeof(((tq1_0_block *)0)->qh)},
+					{offsetof(tq1_0_block, qs), 8 * 6, sizeof(((tq1_0_block *)0)->qs)}},
+};
+
+void repack_tq1_0_to_tq1_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_tq1_0);
+}
+
+static const repack_layout layout_tq2_0 = {
+	.rows		 = 8,
+	.block_elems = 256,
+	.block_bytes = sizeof(tq2_0_block),
+	.group_bytes = 8 * sizeof(tq2_0_block),
+	.n_fields	 = 2,
+	.fields		 = {{offsetof(tq2_0_block, d), 8 * 0, sizeof(((tq2_0_block *)0)->d)},
+					{offsetof(tq2_0_block, qs), 8 * 2, sizeof(((tq2_0_block *)0)->qs)}},
+};
+
+void repack_tq2_0_to_tq2_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+										 int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_tq2_0);
+}
+
+static const repack_layout layout_q1_0 = {
+	.rows		 = 8,
+	.block_elems = 128,
+	.block_bytes = sizeof(q1_0_block),
+	.group_bytes = 8 * sizeof(q1_0_block),
+	.n_fields	 = 2,
+	.fields		 = {{offsetof(q1_0_block, d), 8 * 0, sizeof(((q1_0_block *)0)->d)},
+					{offsetof(q1_0_block, qs), 8 * 2, sizeof(((q1_0_block *)0)->qs)}},
+};
+
+void repack_q1_0_to_q1_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_q1_0);
+}
+
+static const repack_layout layout_q2_0 = {
+	.rows		 = 8,
+	.block_elems = 64,
+	.block_bytes = sizeof(q2_0_block),
+	.group_bytes = 8 * sizeof(q2_0_block),
+	.n_fields	 = 2,
+	.fields		 = {{offsetof(q2_0_block, d), 8 * 0, sizeof(((q2_0_block *)0)->d)},
+					{offsetof(q2_0_block, qs), 8 * 2, sizeof(((q2_0_block *)0)->qs)}},
+};
+
+void repack_q2_0_to_q2_0_repacked_rows(const void *src, void *dst, int row_begin, int row_end,
+									   int k) {
+	repack_rows_fields(src, dst, row_begin, row_end, k, &layout_q2_0);
+}
+
+static const repack_layout *plane_layout_for(uint32_t type) {
+	switch (type) {
+	case GGML_TYPE_Q2_K_REPACKED:
+		return &layout_q2_k;
+	case GGML_TYPE_IQ2_XS_REPACKED:
+		return &layout_iq2_xs;
+	case GGML_TYPE_IQ1_S_REPACKED:
+		return &layout_iq1_s;
+	case GGML_TYPE_IQ1_M_REPACKED:
+		return &layout_iq1_m;
+	case GGML_TYPE_TQ1_0_REPACKED:
+		return &layout_tq1_0;
+	case GGML_TYPE_TQ2_0_REPACKED:
+		return &layout_tq2_0;
+	case GGML_TYPE_Q1_0_REPACKED:
+		return &layout_q1_0;
+	case GGML_TYPE_Q2_0_REPACKED:
+		return &layout_q2_0;
+	default:
+		return NULL;
+	}
+}
+
+static void repack_gather_block(const repack_layout *layout, const uint8_t *group, int r,
+								uint8_t *block) {
+	uint8_t	 gathered[sizeof(iq2_xs_repacked_block)];
+	uint8_t *target = layout->restore ? gathered : block;
+	for (int f = 0; f < layout->n_fields; f++) {
+		const repack_field *field = &layout->fields[f];
+		memcpy(target + field->src_off, group + field->dst_off + (size_t)r * field->bytes,
+			   field->bytes);
+	}
+	if (layout->restore)
+		layout->restore(gathered, block);
 }
 
 static void q4_k_expand_scales(const uint8_t *restrict sc, uint8_t *restrict se) {

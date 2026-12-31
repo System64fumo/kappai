@@ -658,7 +658,18 @@ void fill_random_blocks(void *blocks, int n_blocks, size_t block_bytes, uint32_t
 
 		float	 d_val = 0.0005f + (0.02f * ((next_u32() % 997) / 997.0f));
 		uint16_t d16   = test_f32_to_f16(d_val);
-		if (type == GGML_TYPE_Q6_K) {
+		if (type == GGML_TYPE_Q2_K) {
+			memcpy(bp + 80, &d16, 2);
+			memcpy(bp + 82, &d16, 2);
+		} else if (type == GGML_TYPE_TQ1_0) {
+			memcpy(bp + 52, &d16, 2);
+		} else if (type == GGML_TYPE_TQ2_0) {
+			memcpy(bp + 64, &d16, 2);
+		} else if (type == GGML_TYPE_IQ1_M) {
+			for (int j = 0; j < 4; j++)
+				bp[49 + (2 * j)] =
+					(uint8_t)((bp[49 + (2 * j)] & 0x0F) | (((d16 >> (4 * j)) & 0xF) << 4));
+		} else if (type == GGML_TYPE_Q6_K) {
 			memcpy(bp + 208, &d16, 2);
 		} else if (type == GGML_TYPE_Q3_K) {
 			memcpy(bp + 108, &d16, 2);
@@ -722,7 +733,11 @@ static const test_repack_type TEST_REPACK_TYPES[] = {
 	{GGML_TYPE_Q5_0_REPACKED, GGML_TYPE_Q5_0},		 {GGML_TYPE_Q5_1_REPACKED, GGML_TYPE_Q5_1},
 	{GGML_TYPE_IQ2_XXS_REPACKED, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_S_REPACKED, GGML_TYPE_IQ2_S},
 	{GGML_TYPE_IQ3_XXS_REPACKED, GGML_TYPE_IQ3_XXS}, {GGML_TYPE_IQ4_XS_REPACKED, GGML_TYPE_IQ4_XS},
-	{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K},
+	{GGML_TYPE_Q3_K_REPACKED, GGML_TYPE_Q3_K},		 {GGML_TYPE_Q2_K_REPACKED, GGML_TYPE_Q2_K},
+	{GGML_TYPE_IQ2_XS_REPACKED, GGML_TYPE_IQ2_XS},	 {GGML_TYPE_IQ1_S_REPACKED, GGML_TYPE_IQ1_S},
+	{GGML_TYPE_IQ1_M_REPACKED, GGML_TYPE_IQ1_M},	 {GGML_TYPE_TQ1_0_REPACKED, GGML_TYPE_TQ1_0},
+	{GGML_TYPE_TQ2_0_REPACKED, GGML_TYPE_TQ2_0},	 {GGML_TYPE_Q1_0_REPACKED, GGML_TYPE_Q1_0},
+	{GGML_TYPE_Q2_0_REPACKED, GGML_TYPE_Q2_0},
 };
 
 static const test_repack_type *test_repack_type_for(uint32_t type) {
@@ -848,6 +863,22 @@ const qtype_info QTYPES[] = {
 	{"iq4_xs_repacked", GGML_TYPE_IQ4_XS_REPACKED, 256, 138},
 	{"iq4_nl", GGML_TYPE_IQ4_NL, 32, 18},
 	{"iq4_nl_repacked", GGML_TYPE_IQ4_NL_REPACKED, 32, 18},
+	{"q2_k", GGML_TYPE_Q2_K, 256, 84},
+	{"q2_k_repacked", GGML_TYPE_Q2_K_REPACKED, 256, 84},
+	{"iq2_xs", GGML_TYPE_IQ2_XS, 256, 74},
+	{"iq2_xs_repacked", GGML_TYPE_IQ2_XS_REPACKED, 256, 74},
+	{"iq1_s", GGML_TYPE_IQ1_S, 256, 50},
+	{"iq1_s_repacked", GGML_TYPE_IQ1_S_REPACKED, 256, 50},
+	{"iq1_m", GGML_TYPE_IQ1_M, 256, 56},
+	{"iq1_m_repacked", GGML_TYPE_IQ1_M_REPACKED, 256, 56},
+	{"tq1_0", GGML_TYPE_TQ1_0, 256, 54},
+	{"tq1_0_repacked", GGML_TYPE_TQ1_0_REPACKED, 256, 54},
+	{"tq2_0", GGML_TYPE_TQ2_0, 256, 66},
+	{"tq2_0_repacked", GGML_TYPE_TQ2_0_REPACKED, 256, 66},
+	{"q1_0", GGML_TYPE_Q1_0, 128, 18},
+	{"q1_0_repacked", GGML_TYPE_Q1_0_REPACKED, 128, 18},
+	{"q2_0", GGML_TYPE_Q2_0, 64, 18},
+	{"q2_0_repacked", GGML_TYPE_Q2_0_REPACKED, 64, 18},
 	{"f32", GGML_TYPE_F32, 1, sizeof(float)},
 	{"f32_repacked", GGML_TYPE_F32_REPACKED, 1, sizeof(float)},
 	{"f16", GGML_TYPE_F16, 1, sizeof(uint16_t)},

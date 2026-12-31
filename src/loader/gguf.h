@@ -46,12 +46,19 @@ typedef enum {
 	GGML_TYPE_Q6_K	  = 14,
 	GGML_TYPE_Q8_K	  = 15,
 	GGML_TYPE_IQ2_XXS = 16,
+	GGML_TYPE_IQ2_XS  = 17,
 	GGML_TYPE_IQ3_XXS = 18,
+	GGML_TYPE_IQ1_S	  = 19,
 	GGML_TYPE_IQ4_NL  = 20,
 	GGML_TYPE_IQ3_S	  = 21,
 	GGML_TYPE_IQ2_S	  = 22,
 	GGML_TYPE_IQ4_XS  = 23,
+	GGML_TYPE_IQ1_M	  = 29,
 	GGML_TYPE_BF16	  = 30,
+	GGML_TYPE_TQ1_0	  = 34,
+	GGML_TYPE_TQ2_0	  = 35,
+	GGML_TYPE_Q1_0	  = 41,
+	GGML_TYPE_Q2_0	  = 42,
 
 	GGML_TYPE_Q8_0_REPACKED	   = 0x43,
 	GGML_TYPE_Q4_0_REPACKED	   = 0x44,
@@ -71,6 +78,14 @@ typedef enum {
 	GGML_TYPE_F32_REPACKED	   = 0x52,
 	GGML_TYPE_F16_REPACKED	   = 0x53,
 	GGML_TYPE_BF16_REPACKED	   = 0x54,
+	GGML_TYPE_Q2_K_REPACKED	   = 0x55,
+	GGML_TYPE_IQ2_XS_REPACKED  = 0x56,
+	GGML_TYPE_IQ1_S_REPACKED   = 0x57,
+	GGML_TYPE_IQ1_M_REPACKED   = 0x58,
+	GGML_TYPE_TQ1_0_REPACKED   = 0x59,
+	GGML_TYPE_TQ2_0_REPACKED   = 0x5A,
+	GGML_TYPE_Q1_0_REPACKED	   = 0x5B,
+	GGML_TYPE_Q2_0_REPACKED	   = 0x5C,
 
 } ggml_type;
 
@@ -174,6 +189,8 @@ extern const uint32_t ggml_iq3s_grid[512];
 extern const uint64_t ggml_iq2xxs_grid[256];
 extern const uint64_t ggml_iq2s_grid[1024];
 extern const uint32_t ggml_iq3xxs_grid[256];
+extern const uint64_t ggml_iq2xs_grid[512];
+extern const uint64_t ggml_iq1s_grid[2048];
 extern const uint8_t  ggml_ksigns_iq2xs[128];
 
 static inline uint32_t wtype_to_q8type(uint32_t w_type) {
