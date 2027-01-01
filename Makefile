@@ -235,7 +235,8 @@ ifneq ($(HAS_VULKAN),)
 
 VK_SRC      := $(SRC_DIR)/backend/vulkan/shaders
 VK_OUT      := $(OBJ_DIR)/backend/vulkan
-VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
+VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) \
+  $(addprefix $(SRC_DIR)/backend/opengl/shaders/,numeric.glsl plane_decode.glsl)
 VK_SPVS     :=
 
 define vk_rule
@@ -384,6 +385,8 @@ $(GL_SHADER_STAMP): $(GL_SHADERS) $(firstword $(MAKEFILE_LIST))
 	for comp in $(GL_COMP_SHADERS); do \
 		base=$$(basename $$comp .comp); \
 		case $$base in \
+		matmul_plane) \
+			for type in Q1_0 Q2_0 Q2_K TQ1_0 TQ2_0 IQ1_S IQ1_M IQ2_XS; do check "$$comp" "-D$$type -DMT=4"; done;; \
 		matmul_legacy) \
 			check "$$comp" ""; \
 			check "$$comp" "-DQ4_0"; \

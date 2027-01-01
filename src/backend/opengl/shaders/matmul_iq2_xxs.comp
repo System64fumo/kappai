@@ -88,15 +88,6 @@ int dot_signed8(uint gw0, uint gw1, uint sb, uint xbq, int xb) {
 	return sum;
 }
 
-void store_row(uint idx, float acc) {
-	if (u_add_residual == 1)
-		y[g_mi * uint(u_n) + idx] = acc + res[idx];
-	else if (u_add_residual == 2)
-		y[g_mi * uint(u_n) + idx] += acc;
-	else
-		y[g_mi * uint(u_n) + idx] = acc;
-}
-
 #if defined(Q3_K)
 uint rb_u32(uint o) {
 	return rb(o) | (rb(o + 1u) << 8u) | (rb(o + 2u) << 16u) | (rb(o + 3u) << 24u);

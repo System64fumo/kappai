@@ -37,4 +37,13 @@ layout(location = 11) uniform int u_wg_base;
 
 uint g_mi;
 
+void store_row(uint idx, float acc) {
+	if (u_add_residual == 1)
+		y[g_mi * uint(u_n) + idx] = acc + res[idx];
+	else if (u_add_residual == 2)
+		y[g_mi * uint(u_n) + idx] += acc;
+	else
+		y[g_mi * uint(u_n) + idx] = acc;
+}
+
 #endif

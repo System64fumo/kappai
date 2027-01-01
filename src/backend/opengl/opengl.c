@@ -100,6 +100,7 @@ static const struct {
 	{"matmul_reduce.glsl", gl_shader_matmul_reduce_src},
 	{"matmul_store.glsl", gl_shader_matmul_store_src},
 	{"matmul_repack.glsl", gl_shader_matmul_repack_src},
+	{"plane_decode.glsl", gl_shader_plane_decode_src},
 	{"sample_final_common.glsl", gl_shader_sample_final_common_src},
 };
 
@@ -208,6 +209,14 @@ typedef enum {
 	GL_PIPE_MATMUL_Q4_1_TILED,
 	GL_PIPE_MATMUL_Q5_0_TILED,
 	GL_PIPE_MATMUL_Q5_1_TILED,
+	GL_PIPE_MATMUL_Q1_0_REPACKED,
+	GL_PIPE_MATMUL_Q2_0_REPACKED,
+	GL_PIPE_MATMUL_Q2_K_REPACKED,
+	GL_PIPE_MATMUL_TQ1_0_REPACKED,
+	GL_PIPE_MATMUL_TQ2_0_REPACKED,
+	GL_PIPE_MATMUL_IQ1_S_REPACKED,
+	GL_PIPE_MATMUL_IQ1_M_REPACKED,
+	GL_PIPE_MATMUL_IQ2_XS_REPACKED,
 	GL_PIPE_MATMUL_Q4_0_REPACKED,
 	GL_PIPE_MATMUL_Q8_0_REPACKED,
 	GL_PIPE_MATMUL_IQ4_NL_REPACKED,
@@ -1755,6 +1764,30 @@ static status_code gl_init(backend *self, int device_index) {
 								  GL_PIPE_F_MATMUL_WG | GL_PIPE_F_USES_XQK, GGML_TYPE_Q6_K, 4, 256},
 		[GL_PIPE_MATMUL_IQ3_S] = {"matmul_iq3_s", gl_shader_matmul_iq2_xxs_src, GL_PIPE_F_USES_XQK,
 								  GGML_TYPE_IQ3_S, 32, 256},
+		[GL_PIPE_MATMUL_Q1_0_REPACKED] = {"matmul_q1_0_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
+										GGML_TYPE_Q1_0_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_Q2_0_REPACKED] = {"matmul_q2_0_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQ,
+										GGML_TYPE_Q2_0_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_Q2_K_REPACKED] = {"matmul_q2_k_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK,
+										GGML_TYPE_Q2_K_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_TQ1_0_REPACKED] = {"matmul_tq1_0_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK,
+										GGML_TYPE_TQ1_0_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_TQ2_0_REPACKED] = {"matmul_tq2_0_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK,
+										GGML_TYPE_TQ2_0_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ1_S_REPACKED] = {"matmul_iq1_s_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID,
+										GGML_TYPE_IQ1_S_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ1_M_REPACKED] = {"matmul_iq1_m_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID,
+										GGML_TYPE_IQ1_M_REPACKED, 32, 256},
+		[GL_PIPE_MATMUL_IQ2_XS_REPACKED] = {"matmul_iq2_xs_repacked", gl_shader_matmul_plane_src,
+										GL_PIPE_F_TILED | GL_PIPE_F_USES_XQK | GL_PIPE_F_IQX_GRID,
+										GGML_TYPE_IQ2_XS_REPACKED, 32, 256},
 		[GL_PIPE_MATMUL_IQ3_S_REPACKED]	  = {"matmul_iq3_s_repacked", gl_shader_matmul_iq2_xxs_src,
 											 GL_PIPE_F_REPACKED | GL_PIPE_F_USES_XQK,
 											 GGML_TYPE_IQ3_S_REPACKED, 32, 256},
@@ -1975,6 +2008,14 @@ static status_code gl_init(backend *self, int device_index) {
 		{GL_PIPE_EMBD_LOOKUP_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16, "BF16"},
 		{GL_PIPE_MATMUL_BF16_TILED, "BF16"},
+		{GL_PIPE_MATMUL_Q1_0_REPACKED, "Q1_0"},
+		{GL_PIPE_MATMUL_Q2_0_REPACKED, "Q2_0"},
+		{GL_PIPE_MATMUL_Q2_K_REPACKED, "Q2_K"},
+		{GL_PIPE_MATMUL_TQ1_0_REPACKED, "TQ1_0"},
+		{GL_PIPE_MATMUL_TQ2_0_REPACKED, "TQ2_0"},
+		{GL_PIPE_MATMUL_IQ1_S_REPACKED, "IQ1_S"},
+		{GL_PIPE_MATMUL_IQ1_M_REPACKED, "IQ1_M"},
+		{GL_PIPE_MATMUL_IQ2_XS_REPACKED, "IQ2_XS"},
 		{GL_PIPE_MATMUL_F32, "F32"},
 		{GL_PIPE_MATMUL_F32_TILED, "F32"},
 		{GL_PIPE_MATMUL_F32_ACT, "F32"},
@@ -2162,7 +2203,8 @@ static status_code gl_init(backend *self, int device_index) {
 		gl_buf_alloc_ex(p, sizeof(ggml_iq3s_grid), GL_STATIC_DRAW, ggml_iq3s_grid, false, NULL);
 	{
 		static uint8_t iqx_data[sizeof(ggml_iq2s_grid) + sizeof(ggml_iq2xxs_grid) +
-								sizeof(ggml_iq3xxs_grid) + sizeof(ggml_ksigns_iq2xs)];
+								sizeof(ggml_iq3xxs_grid) + sizeof(ggml_ksigns_iq2xs) +
+								sizeof(ggml_iq2xs_grid) + sizeof(ggml_iq1s_grid)];
 		uint8_t		  *dp = iqx_data;
 		memcpy(dp, ggml_iq2s_grid, sizeof(ggml_iq2s_grid));
 		dp += sizeof(ggml_iq2s_grid);
@@ -2171,6 +2213,10 @@ static status_code gl_init(backend *self, int device_index) {
 		memcpy(dp, ggml_iq3xxs_grid, sizeof(ggml_iq3xxs_grid));
 		dp += sizeof(ggml_iq3xxs_grid);
 		memcpy(dp, ggml_ksigns_iq2xs, sizeof(ggml_ksigns_iq2xs));
+		dp += sizeof(ggml_ksigns_iq2xs);
+		memcpy(dp, ggml_iq2xs_grid, sizeof(ggml_iq2xs_grid));
+		dp += sizeof(ggml_iq2xs_grid);
+		memcpy(dp, ggml_iq1s_grid, sizeof(ggml_iq1s_grid));
 		p->iqx_grid = gl_buf_alloc_ex(p, sizeof(iqx_data), GL_STATIC_DRAW, iqx_data, false, NULL);
 	}
 	p->iq4nl_pairs =
@@ -3181,25 +3227,79 @@ static status_code gl_buf_read_range(gl_buf *b, size_t byte_off, size_t len, voi
 		return ERR_INVALID_ARG;
 	if (gl_ensure_context(b->owner) != OK)
 		return ERR_INTERNAL;
+	gl_priv	   *p  = b->owner;
+	gl_buf *staging = gl_buf_alloc_ex(p, len, GL_DYNAMIC_COPY, NULL, false, NULL);
+	if (!staging)
+		return ERR_OUT_OF_MEMORY;
 	gl_finish(b->owner);
 	gl_barrier(b->owner);
-	glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->name);
-	void *ptr = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, (GLintptr)byte_off, (GLsizeiptr)len,
-								 GL_MAP_READ_BIT);
-	if (!ptr)
-		return ERR_INTERNAL;
-	memcpy(dst, ptr, len);
-	glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-	glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-	return OK;
+	glBindBuffer(GL_COPY_READ_BUFFER, b->name);
+	glBindBuffer(GL_COPY_WRITE_BUFFER, staging->name);
+	glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)byte_off, 0,
+						(GLsizeiptr)len);
+	void	   *src;
+	status_code st = gl_readback_map(p, staging->name, 0, len, &src);
+	if (st == OK) {
+		memcpy(dst, src, len);
+		gl_readback_unmap();
+	}
+	gl_buf_free(p, staging);
+	return st;
 }
 
 static status_code gl_ensure_dummy(gl_priv *p);
+
+static uint32_t gl_plane_base_type(uint32_t type) {
+	static const uint32_t types[][2] = {
+		{GGML_TYPE_Q1_0_REPACKED, GGML_TYPE_Q1_0},
+		{GGML_TYPE_Q2_0_REPACKED, GGML_TYPE_Q2_0},
+		{GGML_TYPE_Q2_K_REPACKED, GGML_TYPE_Q2_K},
+		{GGML_TYPE_TQ1_0_REPACKED, GGML_TYPE_TQ1_0},
+		{GGML_TYPE_TQ2_0_REPACKED, GGML_TYPE_TQ2_0},
+		{GGML_TYPE_IQ1_S_REPACKED, GGML_TYPE_IQ1_S},
+		{GGML_TYPE_IQ1_M_REPACKED, GGML_TYPE_IQ1_M},
+		{GGML_TYPE_IQ2_XS_REPACKED, GGML_TYPE_IQ2_XS},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(types); i++)
+		if (types[i][0] == type)
+			return types[i][1];
+	return type;
+}
+
+static status_code gl_embd_lookup_plane_repacked(backend *self, const buffer *tok_embd,
+												 uint32_t type, uint32_t base_type, int token,
+												 int dim, buffer *x_out) {
+	backend *host = backend_host();
+	gl_buf	*ob	  = as_glbuf(x_out);
+	if (TOKEN_IS_REG(token) || !as_glbuf(tok_embd) || !ob || !host || !host->embd_lookup)
+		return ERR_UNSUPPORTED;
+	size_t	   group_bytes = 8 * ggml_row_size(base_type, (size_t)dim);
+	uint8_t	  *group	   = xnew(uint8_t, group_bytes);
+	gl_buf_sync_to_host(ob);
+	float	  *row		  = (float *)((uint8_t *)ob->host_mirror + x_out->offset);
+	buffer	   group_view = {.handle = group, .host_ptr = group, .size = group_bytes};
+	buffer	   row_view	  = {.handle = row, .host_ptr = row, .size = (size_t)dim * sizeof(float)};
+	status_code st = gl_buf_read_range(
+		as_glbuf(tok_embd), tok_embd->offset + (size_t)(token / 8) * group_bytes, group_bytes,
+		group);
+	if (st == OK)
+		st = host->embd_lookup(host, &group_view, type, token % 8, dim, &row_view);
+	xfree(group);
+	if (st != OK)
+		return st;
+	ob->host_dirty	 = 1;
+	ob->device_dirty = 0;
+	return OK;
+}
 
 static status_code gl_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_embd_type,
 								  int token, int dim, buffer *x_out) {
 	gl_priv *p = self->priv;
 	GL_ENTER(p);
+	uint32_t base_type = gl_plane_base_type(tok_embd_type);
+	if (base_type != tok_embd_type)
+		return gl_embd_lookup_plane_repacked(self, tok_embd, tok_embd_type, base_type, token, dim,
+											 x_out);
 	int tok_slot = -1;
 	if (TOKEN_IS_REG(token)) {
 		tok_slot = TOKEN_REG_INDEX(token);
@@ -4206,8 +4306,23 @@ static status_code gl_partial_rope_qk(backend *self, buffer *q, buffer *k, int n
 static status_code gl_repack_plan(backend *self, uint32_t type, uint64_t d0, uint64_t d1,
 								  uint32_t *re_type_out) {
 	UNUSED(self);
+	static const uint32_t plane_types[][2] = {
+		{GGML_TYPE_Q1_0, GGML_TYPE_Q1_0_REPACKED},
+		{GGML_TYPE_Q2_0, GGML_TYPE_Q2_0_REPACKED},
+		{GGML_TYPE_Q2_K, GGML_TYPE_Q2_K_REPACKED},
+		{GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_REPACKED},
+		{GGML_TYPE_TQ2_0, GGML_TYPE_TQ2_0_REPACKED},
+		{GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S_REPACKED},
+		{GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M_REPACKED},
+		{GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS_REPACKED},
+	};
 	uint32_t re_type = 0;
 	if (d1 % 8 == 0) {
+		for (size_t i = 0; i < ARRAY_LEN(plane_types); i++)
+			if (type == plane_types[i][0] && d0 % 256 == 0) {
+				*re_type_out = plane_types[i][1];
+				return OK;
+			}
 		if (type == GGML_TYPE_Q4_0 && d0 % 32 == 0)
 			re_type = GGML_TYPE_Q4_0_REPACKED;
 		else if (type == GGML_TYPE_Q8_0 && d0 % 32 == 0)
