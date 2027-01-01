@@ -20,12 +20,13 @@
 
 ## Quantizations
 
-| Family   | Quants                                                     |
-|----------|------------------------------------------------------------|
-| Legacy   | `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`                     |
-| K-quants | `Q4_K`, `Q5_K`, `Q6_K`                                     |
-| I-quants | `IQ2_S`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `IQ4_XS`, `IQ4_NL` |
-| Float    | `F32`, `F16`, `BF16`                                       |
+| Family   | Quants                                                              |
+|----------|---------------------------------------------------------------------|
+| Legacy   | `Q1_0`, `Q2_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`              |
+| K-quants | `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`                              |
+| I-quants | `IQ1_S`, `IQ2_S`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `IQ4_XS`, `IQ4_NL` |
+| Ternary  | `TQ1_0`, `TQ2_0`                                                    |
+| Float    | `F32`, `F16`, `BF16`                                                |
 
 ## Architectures
 

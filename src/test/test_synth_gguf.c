@@ -133,6 +133,13 @@ static const tsg_quant_desc TSG_QUANTS[] = {
 	{"f32", GGML_TYPE_F32, -1, -1, 0.0f, 0.0f},
 	{"f16", GGML_TYPE_F16, -1, -1, 0.0f, 0.0f},
 	{"bf16", GGML_TYPE_BF16, -1, -1, 0.0f, 0.0f},
+	{"q1_0", GGML_TYPE_Q1_0, 0, -1, 0.012f, 0.0f},
+	{"q2_0", GGML_TYPE_Q2_0, 0, -1, 0.008f, 0.0f},
+	{"q2_k", GGML_TYPE_Q2_K, 80, 82, 3e-4f, 3e-4f},
+	{"tq1_0", GGML_TYPE_TQ1_0, 52, -1, 0.012f, 0.0f},
+	{"tq2_0", GGML_TYPE_TQ2_0, 64, -1, 0.008f, 0.0f},
+	{"iq1_s", GGML_TYPE_IQ1_S, 0, -1, 1e-3f, 0.0f},
+	{"iq2_xs", GGML_TYPE_IQ2_XS, 0, -1, 3e-4f, 0.0f},
 	{"q4_0", GGML_TYPE_Q4_0, 0, -1, 0.012f, 0.0f},
 	{"q4_1", GGML_TYPE_Q4_1, 0, 2, 0.012f, -0.09f},
 	{"q5_0", GGML_TYPE_Q5_0, 0, -1, 0.005f, 0.0f},
@@ -171,7 +178,7 @@ uint32_t tsg_quant_by_name(const char *name) {
 }
 
 const char *tsg_quant_names(void) {
-	return "f32 f16 bf16 q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl q3_k q4_k q5_k q6_k iq4_xs iq3_s iq3_xxs "
+	return "f32 f16 bf16 q1_0 q2_0 q2_k tq1_0 tq2_0 iq1_s iq2_xs q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl q3_k q4_k q5_k q6_k iq4_xs iq3_s iq3_xxs "
 		   "iq2_xxs iq2_s";
 }
 
