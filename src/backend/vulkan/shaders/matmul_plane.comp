@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const int ROWS_PER_THREAD = 4;
+
+layout(set = 0, binding = 0) readonly buffer W0Buf {
+	uint w0[];
+};
+layout(set = 0, binding = 1) readonly buffer XBuf {
+	float x[];
+};
+layout(set = 0, binding = 2) writeonly buffer Y0Buf {
+	float y0[];
+};
+layout(set = 0, binding = 3) readonly buffer RBuf {
+	float residual[];
+};
+
+#include "matmul_push.glsl"
+
+#include "common.glsl"
+
+#include "weight_io.glsl"
+
+#include "plane_block.glsl"
+
+void main() {
+	uint k	 = uint(params.k);
+	uint row = gl_WorkGroupID.y;
+	uint blocks = k / BLOCK_ELEMS;
+
+	for (int r = 0; r < ROWS_PER_THREAD; r++) {
+		uint i = gl_GlobalInvocationID.x * uint(ROWS_PER_THREAD) + uint(r);
+		if (i >= uint(params.n0))
+			return;
+
+		float sum = 0.0;
+		for (uint bi = 0u; bi < blocks; bi++) {
+			uint base	= (i * blocks + bi) * BLOCK_BYTES;
+			uint x_base = row * k + bi * BLOCK_ELEMS;
+			for (uint g = 0u; g < BLOCK_ELEMS / 8u; g++) {
+				float weights[8];
+				decode_group(base, g, weights);
+				for (uint l = 0u; l < 8u; l++)
+					sum = fma(weights[l], x[x_base + g * 8u + l], sum);
+			}
+		}
+
+		uint y_index = row * uint(params.n0) + i;
+		y0[y_index]	 = sum + (params.res_mode != 0 ? residual[y_index] : 0.0);
+	}
+}

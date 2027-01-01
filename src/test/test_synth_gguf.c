@@ -138,16 +138,16 @@ static const tsg_quant_desc TSG_QUANTS[] = {
 	{"q5_0", GGML_TYPE_Q5_0, 0, -1, 0.005f, 0.0f},
 	{"q5_1", GGML_TYPE_Q5_1, 0, 2, 0.005f, -0.08f},
 	{"q8_0", GGML_TYPE_Q8_0, 0, -1, 0.0008f, 0.0f},
-	{"iq4_nl", GGML_TYPE_IQ4_NL, 0, -1, 0.0008f, 0.0f},
 	{"q3_k", GGML_TYPE_Q3_K, 108, -1, 6e-4f, 0.0f},
 	{"q4_k", GGML_TYPE_Q4_K, 0, 2, 1e-4f, 1e-4f},
 	{"q5_k", GGML_TYPE_Q5_K, 0, 2, 5e-5f, 5e-5f},
 	{"q6_k", GGML_TYPE_Q6_K, 208, -1, 2e-5f, 0.0f},
-	{"iq4_xs", GGML_TYPE_IQ4_XS, 0, -1, 2e-5f, 0.0f},
-	{"iq3_s", GGML_TYPE_IQ3_S, 0, -1, 3e-3f, 0.0f},
-	{"iq3_xxs", GGML_TYPE_IQ3_XXS, 0, -1, 1e-4f, 0.0f},
 	{"iq2_xxs", GGML_TYPE_IQ2_XXS, 0, -1, 3e-4f, 0.0f},
 	{"iq2_s", GGML_TYPE_IQ2_S, 0, -1, 3e-4f, 0.0f},
+	{"iq3_xxs", GGML_TYPE_IQ3_XXS, 0, -1, 1e-4f, 0.0f},
+	{"iq3_s", GGML_TYPE_IQ3_S, 0, -1, 3e-3f, 0.0f},
+	{"iq4_nl", GGML_TYPE_IQ4_NL, 0, -1, 0.0008f, 0.0f},
+	{"iq4_xs", GGML_TYPE_IQ4_XS, 0, -1, 2e-5f, 0.0f},
 };
 
 static uint32_t tsg_quant_type = GGML_TYPE_F32;

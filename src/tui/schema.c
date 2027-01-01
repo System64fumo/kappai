@@ -22,8 +22,21 @@ typedef struct {
 } ini_cursor;
 
 static const char *const repack_choices[] = {
-	"q4_0", "q4_1",	  "q5_0",	 "q5_1",  "q8_0",	 "iq4_nl", "q4_k", "q5_k",
-	"q6_k", "iq4_xs", "iq2_xxs", "iq2_s", "iq3_xxs", "iq3_s",  NULL,
+	"q4_0",
+	"q4_1",
+	"q5_0",
+	"q5_1",
+	"q8_0",
+	"q4_k",
+	"q5_k",
+	"q6_k",
+	"iq2_xxs",
+	"iq2_s",
+	"iq3_xxs",
+	"iq3_s",
+	"iq4_nl",
+	"iq4_xs",
+	NULL,
 };
 
 #define S_STR(k, l, h, f, cap)                                                                     \

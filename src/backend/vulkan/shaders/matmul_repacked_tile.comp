@@ -2,7 +2,11 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_integer_dot_product : require
 
+#if defined(Q1_0) || defined(Q2_0)
+#define XQ_UVEC4 24u
+#else
 #define XQ_UVEC4 19u
+#endif
 #define XQ_D_UVEC4 16u
 
 layout(constant_id = 0) const uint MAX_COLS = 32u;
@@ -91,7 +95,10 @@ float half_at(uint byte_off) {
 	return unpackHalf2x16(w[byte_off >> 2u])[(byte_off >> 1u) & 1u];
 }
 
-#if defined(Q4_K) || defined(Q5_K)
+#if defined(Q1_0) || defined(Q2_0) || defined(Q2_K) || defined(TQ1_0) || defined(TQ2_0) ||          \
+	defined(IQ1_S) || defined(IQ1_M) || defined(IQ2_XS)
+#include "plane_tile.glsl"
+#elif defined(Q4_K) || defined(Q5_K)
 int sub_sum(uint c, uint sub) {
 	uint word = 65u + sub;
 	return int(s_xq[c * XQ_UVEC4 + (word >> 2u)][word & 3u]);

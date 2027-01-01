@@ -1823,16 +1823,16 @@ matmul_q4q8_repacked_common(const void *w, const q8_0_block *restrict xq,
 	}
 }
 
-void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
-									   size_t	   xq_row_stride_blocks, float *restrict y,
-									   int y_row_stride, int n, int k, int m) {
-	matmul_q4q8_repacked_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 1);
-}
-
 void matmul_q4_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 									   size_t	   xq_row_stride_blocks, float *restrict y,
 									   int y_row_stride, int n, int k, int m) {
 	matmul_q4q8_repacked_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 0);
+}
+
+void matmul_q8_0_repacked_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
+									   size_t	   xq_row_stride_blocks, float *restrict y,
+									   int y_row_stride, int n, int k, int m) {
+	matmul_q4q8_repacked_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 1);
 }
 #undef NR
 
@@ -2281,6 +2281,12 @@ matmul_q5q51_qonly_common(const void *w, const void *xq, size_t xq_row_stride_bl
 	}
 }
 
+void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
+							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
+							  int n, int k, int m) {
+	matmul_q5q51_qonly_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 2);
+}
+
 void matmul_q5_0_q8_qonly_f32(const void *w, const q8_0_block *restrict xq,
 							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
 							  int n, int k, int m) {
@@ -2291,12 +2297,6 @@ void matmul_q5_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
 							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
 							  int n, int k, int m) {
 	matmul_q5q51_qonly_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 1);
-}
-
-void matmul_q4_1_q8_qonly_f32(const void *w, const q8_1_block *restrict xq,
-							  size_t xq_row_stride_blocks, float *restrict y, int y_row_stride,
-							  int n, int k, int m) {
-	matmul_q5q51_qonly_common(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, 2);
 }
 #undef NR
 #undef NR
@@ -3170,22 +3170,6 @@ static void iq_nk_repacked_matmul(const void *w, const q8_k_block *restrict xq,
 								  off_scales, off_qs, nscales);
 }
 
-void matmul_iq4_xs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-										   size_t	   xq_row_stride_blocks, float *restrict y,
-										   int y_row_stride, int n, int k, int m) {
-	iq_nk_repacked_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, kvalues_iq4nl,
-						  1.0f, IQ4_XS_REPACKED_ROW_BYTES, IQ4_XS_REPACKED_OFF_SCALES,
-						  IQ4_XS_REPACKED_OFF_QS, 8);
-}
-
-void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
-											size_t		xq_row_stride_blocks, float *restrict y,
-											int y_row_stride, int n, int k, int m) {
-	iq_nk_repacked_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m,
-						  iq3_xxs_repacked_decode, 0.25f, IQ3_XXS_REPACKED_ROW_BYTES,
-						  IQ3_XXS_REPACKED_OFF_SCALES, IQ3_XXS_REPACKED_OFF_QS, 8);
-}
-
 void matmul_iq2_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
 											size_t		xq_row_stride_blocks, float *restrict y,
 											int y_row_stride, int n, int k, int m) {
@@ -3200,6 +3184,22 @@ void matmul_iq2_s_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restr
 	iq_nk_repacked_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m,
 						  iq2_repacked_decode, 0.125f, IQ2_S_REPACKED_ROW_BYTES,
 						  IQ2_S_REPACKED_OFF_SCALES, IQ2_S_REPACKED_OFF_QS, 16);
+}
+
+void matmul_iq3_xxs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+											size_t		xq_row_stride_blocks, float *restrict y,
+											int y_row_stride, int n, int k, int m) {
+	iq_nk_repacked_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m,
+						  iq3_xxs_repacked_decode, 0.25f, IQ3_XXS_REPACKED_ROW_BYTES,
+						  IQ3_XXS_REPACKED_OFF_SCALES, IQ3_XXS_REPACKED_OFF_QS, 8);
+}
+
+void matmul_iq4_xs_repacked_q8_k_qonly_f32(const void *w, const q8_k_block *restrict xq,
+										   size_t	   xq_row_stride_blocks, float *restrict y,
+										   int y_row_stride, int n, int k, int m) {
+	iq_nk_repacked_matmul(w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m, kvalues_iq4nl,
+						  1.0f, IQ4_XS_REPACKED_ROW_BYTES, IQ4_XS_REPACKED_OFF_SCALES,
+						  IQ4_XS_REPACKED_OFF_QS, 8);
 }
 
 static inline void q4k_block_dot(const q4_k_block *b, const q8_k_block *xb, int32_t *sumi_out,
@@ -4858,14 +4858,14 @@ plane_matmul(const void *w, const void *xq, size_t xq_row_stride_blocks, size_t 
 					 elems, sizeof(type##_block), xq_fn, plane_decode_##type);                     \
 	}
 
-PLANE_KERNEL(q2_k, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
-PLANE_KERNEL(iq2_xs, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
-PLANE_KERNEL(iq1_s, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
-PLANE_KERNEL(iq1_m, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
-PLANE_KERNEL(tq1_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
-PLANE_KERNEL(tq2_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
 PLANE_KERNEL(q1_0, q8, 128, q8_0_block, plane_dequant_x_q8_0)
 PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
+PLANE_KERNEL(q2_k, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(tq1_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(tq2_0, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq1_s, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq1_m, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
+PLANE_KERNEL(iq2_xs, q8_k, 256, q8_k_block, plane_dequant_x_q8_k)
 
 #else
 #include "backend/cpu/x86_64/quants.h"
@@ -4884,12 +4884,8 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))
 
 #define CPU_QUANT_VOID_FUNCS(X)                                                                    \
-	X(dequant_bf16_row, (const void *src, int n, float *dst), (src, n, dst))                       \
 	X(dequant_f16_row, (const void *src, int n, float *dst), (src, n, dst))                        \
-	X(dequant_iq3_s_row, (const void *blocks, size_t n_blocks, float *dst),                        \
-	  (blocks, n_blocks, dst))                                                                     \
-	X(dequant_iq4_nl_row, (const void *blocks, size_t n_blocks, float *dst),                       \
-	  (blocks, n_blocks, dst))                                                                     \
+	X(dequant_bf16_row, (const void *src, int n, float *dst), (src, n, dst))                       \
 	X(dequant_q4_0_row, (const void *blocks, size_t n_blocks, float *dst),                         \
 	  (blocks, n_blocks, dst))                                                                     \
 	X(dequant_q4_1_row, (const void *blocks, size_t n_blocks, float *dst),                         \
@@ -4898,15 +4894,19 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (blocks, n_blocks, dst))                                                                     \
 	X(dequant_q5_1_row, (const void *blocks, size_t n_blocks, float *dst),                         \
 	  (blocks, n_blocks, dst))                                                                     \
-	X(matmul_bf16_f32,                                                                             \
-	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k),          \
+	X(dequant_iq3_s_row, (const void *blocks, size_t n_blocks, float *dst),                        \
+	  (blocks, n_blocks, dst))                                                                     \
+	X(dequant_iq4_nl_row, (const void *blocks, size_t n_blocks, float *dst),                       \
+	  (blocks, n_blocks, dst))                                                                     \
+	X(matmul_f32_f32,                                                                              \
+	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k),         \
 	  (w, x, y, n, k))                                                                             \
-	X(matmul_bf16_f32_batch,                                                                       \
-	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,    \
+	X(matmul_f32_f32_batch,                                                                        \
+	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,   \
 	   int x_row_stride, int y_row_stride),                                                        \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
-	X(matmul_bf16_f32_repacked_batch,                                                              \
-	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,    \
+	X(matmul_f32_f32_repacked_batch,                                                               \
+	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,   \
 	   int x_row_stride, int y_row_stride),                                                        \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_f16_f32,                                                                              \
@@ -4920,24 +4920,49 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,    \
 	   int x_row_stride, int y_row_stride),                                                        \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
-	X(matmul_f32_f32,                                                                              \
-	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k),         \
+	X(matmul_bf16_f32,                                                                             \
+	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k),          \
 	  (w, x, y, n, k))                                                                             \
-	X(matmul_f32_f32_batch,                                                                        \
-	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,   \
+	X(matmul_bf16_f32_batch,                                                                       \
+	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,    \
 	   int x_row_stride, int y_row_stride),                                                        \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
-	X(matmul_f32_f32_repacked_batch,                                                               \
-	  (const float *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,   \
+	X(matmul_bf16_f32_repacked_batch,                                                              \
+	  (const void *restrict w, const float *restrict x, float *restrict y, int n, int k, int m,    \
 	   int x_row_stride, int y_row_stride),                                                        \
 	  (w, x, y, n, k, m, x_row_stride, y_row_stride))                                              \
 	X(matmul_generic_f32,                                                                          \
 	  (const void *w, uint32_t w_type, const float *x, float *y, int n, int k),                    \
 	  (w, w_type, x, y, n, k))                                                                     \
-	X(matmul_iq2_s_q8_k_qonly_f32,                                                                 \
-	  (const void *w, const q8_k_block *x, size_t xs, float *y, int ys, int n, int k, int m),      \
-	  (w, x, xs, y, ys, n, k, m))                                                                  \
-	X(matmul_iq2_s_repacked_q8_k_qonly_f32,                                                        \
+	X(matmul_q4_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q4_1_q8_qonly_f32,                                                                    \
+	  (const void *w, const q8_1_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q4_1_repacked_q8_f32,                                                                 \
+	  (const void *w, const float *restrict x, float *restrict y, int n, int k,                    \
+	   quant_scratch *qs),                                                                         \
+	  (w, x, y, n, k, qs))                                                                         \
+	X(matmul_q4_1_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_1_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q3_k_q8_k_qonly_f32,                                                                  \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q3_k_repacked_q8_k_qonly_f32,                                                         \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q4_k_q8_k_qonly_f32,                                                                  \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q4_k_repacked_q8_k_qonly_f32,                                                         \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
@@ -4948,11 +4973,10 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_iq3_s_q8_k_qonly_f32,                                                                 \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_iq3_s_repacked_q8_k_qonly_f32,                                                        \
+	X(matmul_iq2_s_q8_k_qonly_f32,                                                                 \
+	  (const void *w, const q8_k_block *x, size_t xs, float *y, int ys, int n, int k, int m),      \
+	  (w, x, xs, y, ys, n, k, m))                                                                  \
+	X(matmul_iq2_s_repacked_q8_k_qonly_f32,                                                        \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
@@ -4960,6 +4984,14 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_k_block *x, size_t xs, float *y, int ys, int n, int k, int m),      \
 	  (w, x, xs, y, ys, n, k, m))                                                                  \
 	X(matmul_iq3_xxs_repacked_q8_k_qonly_f32,                                                      \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq3_s_q8_k_qonly_f32,                                                                 \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_iq3_s_repacked_q8_k_qonly_f32,                                                        \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
@@ -4978,39 +5010,15 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q3_k_q8_k_qonly_f32,                                                                  \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q3_k_repacked_q8_k_qonly_f32,                                                         \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_0_repacked_q8_qonly_f32,                                                           \
+	X(matmul_q4_q8_qonly_f32,                                                                      \
 	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_1_q8_qonly_f32,                                                                    \
-	  (const void *w, const q8_1_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	X(matmul_q1_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_1_repacked_q8_f32,                                                                 \
-	  (const void *w, const float *restrict x, float *restrict y, int n, int k,                    \
-	   quant_scratch *qs),                                                                         \
-	  (w, x, y, n, k, qs))                                                                         \
-	X(matmul_q4_1_repacked_q8_qonly_f32,                                                           \
-	  (const void *w, const q8_1_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_k_q8_k_qonly_f32,                                                                  \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_k_repacked_q8_k_qonly_f32,                                                         \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q4_q8_qonly_f32,                                                                      \
+	X(matmul_q2_0_repacked_q8_qonly_f32,                                                           \
 	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
@@ -5046,6 +5054,18 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_1_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q8_0_q8_qonly_f32,                                                                    \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q8_0_repacked_q8_qonly_f32,                                                           \
+	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
+	X(matmul_q2_k_repacked_q8_k_qonly_f32,                                                         \
+	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
+	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
+	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
 	X(matmul_q5_k_q8_k_qonly_f32,                                                                  \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
@@ -5062,19 +5082,11 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q8_0_q8_qonly_f32,                                                                    \
-	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q8_0_repacked_q8_qonly_f32,                                                           \
-	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q2_k_repacked_q8_k_qonly_f32,                                                         \
+	X(matmul_tq1_0_repacked_q8_k_qonly_f32,                                                        \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_iq2_xs_repacked_q8_k_qonly_f32,                                                       \
+	X(matmul_tq2_0_repacked_q8_k_qonly_f32,                                                        \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
@@ -5086,20 +5098,8 @@ PLANE_KERNEL(q2_0, q8, 64, q8_0_block, plane_dequant_x_q8_0)
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_tq1_0_repacked_q8_k_qonly_f32,                                                        \
+	X(matmul_iq2_xs_repacked_q8_k_qonly_f32,                                                       \
 	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_tq2_0_repacked_q8_k_qonly_f32,                                                        \
-	  (const void *w, const q8_k_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q1_0_repacked_q8_qonly_f32,                                                           \
-	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
-	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
-	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
-	X(matmul_q2_0_repacked_q8_qonly_f32,                                                           \
-	  (const void *w, const q8_0_block *restrict xq, size_t xq_row_stride_blocks,                  \
 	   float *restrict y, int y_row_stride, int n, int k, int m),                                  \
 	  (w, xq, xq_row_stride_blocks, y, y_row_stride, n, k, m))                                     \
 	X(moe_activate_gelu,                                                                           \

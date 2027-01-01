@@ -1185,12 +1185,6 @@ static void matmul_panel_batch(const void *restrict w, const float *restrict x, 
 	}
 }
 
-void matmul_bf16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y,
-						   int n, int k, int m, int x_row_stride, int y_row_stride) {
-	for (int t = 0; t < m; t++)
-		matmul_bf16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
-}
-
 void matmul_f32_f32_batch(const float *restrict w, const float *restrict x, float *restrict y,
 						  int n, int k, int m, int x_row_stride, int y_row_stride) {
 	if (m >= 2 && k % 4 == 0) {
@@ -1202,6 +1196,12 @@ void matmul_f32_f32_batch(const float *restrict w, const float *restrict x, floa
 	}
 	matmul_panel_batch(w, x, y, n, k, m, x_row_stride, y_row_stride, (size_t)k * sizeof(float),
 					   matmul_f32_row_thunk);
+}
+
+void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
+								   float *restrict y, int n, int k, int m, int x_row_stride,
+								   int y_row_stride) {
+	matmul_f32_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
 }
 
 void matmul_f16_f32(const void *restrict w, const float *restrict x, float *restrict y, int n,
@@ -1217,16 +1217,16 @@ void matmul_f16_f32_batch(const void *restrict w, const float *restrict x, float
 		matmul_f16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
 }
 
-void matmul_f32_f32_repacked_batch(const float *restrict w, const float *restrict x,
-								   float *restrict y, int n, int k, int m, int x_row_stride,
-								   int y_row_stride) {
-	matmul_f32_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
-}
-
 void matmul_f16_f32_repacked_batch(const void *restrict w, const float *restrict x,
 								   float *restrict y, int n, int k, int m, int x_row_stride,
 								   int y_row_stride) {
 	matmul_f16_f32_batch(w, x, y, n, k, m, x_row_stride, y_row_stride);
+}
+
+void matmul_bf16_f32_batch(const void *restrict w, const float *restrict x, float *restrict y,
+						   int n, int k, int m, int x_row_stride, int y_row_stride) {
+	for (int t = 0; t < m; t++)
+		matmul_bf16_f32(w, x + (size_t)t * x_row_stride, y + (size_t)t * y_row_stride, n, k);
 }
 
 void matmul_bf16_f32_repacked_batch(const void *restrict w, const float *restrict x,
@@ -1329,19 +1329,19 @@ static void matmul_plane_reference(uint32_t type, const void *w, const void *xq,
 							   is_q8_k);                                                           \
 	}
 
+MATMUL_PLANE_REFERENCE(matmul_q1_0_repacked_q8_qonly_f32, GGML_TYPE_Q1_0_REPACKED, q8_0_block, 0)
+MATMUL_PLANE_REFERENCE(matmul_q2_0_repacked_q8_qonly_f32, GGML_TYPE_Q2_0_REPACKED, q8_0_block, 0)
 MATMUL_PLANE_REFERENCE(matmul_q2_k_repacked_q8_k_qonly_f32, GGML_TYPE_Q2_K_REPACKED, q8_k_block, 1)
-MATMUL_PLANE_REFERENCE(matmul_iq2_xs_repacked_q8_k_qonly_f32, GGML_TYPE_IQ2_XS_REPACKED, q8_k_block,
+MATMUL_PLANE_REFERENCE(matmul_tq1_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ1_0_REPACKED, q8_k_block,
+					   1)
+MATMUL_PLANE_REFERENCE(matmul_tq2_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ2_0_REPACKED, q8_k_block,
 					   1)
 MATMUL_PLANE_REFERENCE(matmul_iq1_s_repacked_q8_k_qonly_f32, GGML_TYPE_IQ1_S_REPACKED, q8_k_block,
 					   1)
 MATMUL_PLANE_REFERENCE(matmul_iq1_m_repacked_q8_k_qonly_f32, GGML_TYPE_IQ1_M_REPACKED, q8_k_block,
 					   1)
-MATMUL_PLANE_REFERENCE(matmul_tq1_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ1_0_REPACKED, q8_k_block,
+MATMUL_PLANE_REFERENCE(matmul_iq2_xs_repacked_q8_k_qonly_f32, GGML_TYPE_IQ2_XS_REPACKED, q8_k_block,
 					   1)
-MATMUL_PLANE_REFERENCE(matmul_tq2_0_repacked_q8_k_qonly_f32, GGML_TYPE_TQ2_0_REPACKED, q8_k_block,
-					   1)
-MATMUL_PLANE_REFERENCE(matmul_q1_0_repacked_q8_qonly_f32, GGML_TYPE_Q1_0_REPACKED, q8_0_block, 0)
-MATMUL_PLANE_REFERENCE(matmul_q2_0_repacked_q8_qonly_f32, GGML_TYPE_Q2_0_REPACKED, q8_0_block, 0)
 
 #define MATMUL_IQ_QONLY_SCALAR(name, block_t, tot_fn, factor)                                      \
 	void matmul_##name##_q8_k_qonly_f32(const void *w, const q8_k_block *x, size_t xs, float *y,   \
@@ -1349,8 +1349,8 @@ MATMUL_PLANE_REFERENCE(matmul_q2_0_repacked_q8_qonly_f32, GGML_TYPE_Q2_0_REPACKE
 		iq_qonly_scalar(w, sizeof(block_t), tot_fn, factor, x, xs ? xs : (size_t)(k / 256), y, ys, \
 						n, k, m);                                                                  \
 	}
-MATMUL_IQ_QONLY_SCALAR(iq2_s, iq2_s_block, iq2_s_block_tot, 0.125f)
 MATMUL_IQ_QONLY_SCALAR(iq2_xxs, iq2_xxs_block, iq2_xxs_block_tot, 0.125f)
+MATMUL_IQ_QONLY_SCALAR(iq2_s, iq2_s_block, iq2_s_block_tot, 0.125f)
 MATMUL_IQ_QONLY_SCALAR(iq3_xxs, iq3_xxs_block, iq3_xxs_block_tot, 0.25f)
 MATMUL_IQ_QONLY_SCALAR(iq4_xs, iq4_xs_block, iq4_xs_block_tot, 1.0f)
 #undef MATMUL_IQ_QONLY_SCALAR

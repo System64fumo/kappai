@@ -2188,24 +2188,24 @@ static void release_original_weight_data(model *m, const void *host_ptr, size_t 
 
 int model_should_repack(uint32_t type, const char *repack_config) {
 	if (!repack_config)
-		return type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL ||
-			   type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-			   type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
-			   type == GGML_TYPE_Q5_1 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_S ||
-			   type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q2_K ||
-			   type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
-			   type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q1_0 ||
-			   type == GGML_TYPE_Q2_0;
+		return type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q4_0 ||
+			   type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
+			   type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K ||
+			   type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_TQ1_0 ||
+			   type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
+			   type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+			   type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL ||
+			   type == GGML_TYPE_IQ4_XS;
 	if (strcmp(repack_config, "all") == 0)
 		return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 ||
-			   type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0 ||
-			   type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-			   type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 ||
-			   type == GGML_TYPE_Q5_1 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_S ||
-			   type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q2_K ||
-			   type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
-			   type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q1_0 ||
-			   type == GGML_TYPE_Q2_0;
+			   type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q4_0 ||
+			   type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 ||
+			   type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K ||
+			   type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_TQ1_0 ||
+			   type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
+			   type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+			   type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL ||
+			   type == GGML_TYPE_IQ4_XS;
 	if (strcmp(repack_config, "none") == 0)
 		return 0;
 
@@ -2293,7 +2293,7 @@ static status_code upload_tensor_repack_to(model *m, const void *host_ptr, uint3
 	int remote	   = backend_has_cap(home, BCAP_REMOTE);
 	int can_repack = home_is_cpu || remote || (home && home->repack_plan && home->repack_weight);
 	int do_repack  = can_repack && n_dims == 2 && wc == WCLASS_MATMUL && d0 > 0 && d1 > 0 &&
-					 model_should_repack_cached(m, type);
+					model_should_repack_cached(m, type);
 
 	uint32_t re_type = 0;
 	if (do_repack && home->repack_plan)
@@ -2710,12 +2710,12 @@ static status_code upload_bound_tensors(model *m, int li) {
 	for (struct model_tensor_binding *b = m->bindings; b; b = b->next) {
 		if (b->layer != li)
 			continue;
-		const gguf_tensor *t = b->tensor;
-		status_code st = b->wc == WCLASS_MATMUL
-							 ? upload_one_repack_to(m, &b->ref, t->n_dims, t->dims[0],
-													t->n_dims == 2 ? t->dims[1] : 1, b->wc, be)
-							 : upload_one_to(m, NULL, &b->ref, t->type, t->n_dims, t->dims[0],
-											 t->n_dims == 2 ? t->dims[1] : 1, b->wc, be);
+		const gguf_tensor *t  = b->tensor;
+		status_code		   st = b->wc == WCLASS_MATMUL
+									? upload_one_repack_to(m, &b->ref, t->n_dims, t->dims[0],
+													   t->n_dims == 2 ? t->dims[1] : 1, b->wc, be)
+									: upload_one_to(m, NULL, &b->ref, t->type, t->n_dims, t->dims[0],
+												t->n_dims == 2 ? t->dims[1] : 1, b->wc, be);
 		if (st != OK)
 			return st;
 	}
@@ -2896,11 +2896,11 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 	layer_weights *L			 = &m->layers[i];
 	backend		  *layer_be		 = model_layer_backend(m, i);
 	int			   layer_is_host = backend_has_cap(layer_be, BCAP_IS_HOST) ||
-								   (layer_be && layer_be->mem.access == BACKEND_MEM_HOST_PTR);
-	backend		  *hc_be  = pick_backend(layer_be, layer_is_host,
-										 m->arch != ARCH_QWEN4 && layer_be && layer_be->hc_pre);
-	backend		  *ple_be = pick_backend(layer_be, layer_is_host, 0);
-	backend		  *kda_be = pick_backend(layer_be, layer_is_host, layer_be && layer_be->kda);
+						(layer_be && layer_be->mem.access == BACKEND_MEM_HOST_PTR);
+	backend *hc_be		= pick_backend(layer_be, layer_is_host,
+									   m->arch != ARCH_QWEN4 && layer_be && layer_be->hc_pre);
+	backend *ple_be		= pick_backend(layer_be, layer_is_host, 0);
+	backend *kda_be		= pick_backend(layer_be, layer_is_host, layer_be && layer_be->kda);
 	backend *mla_abs_be = pick_backend(layer_be, layer_is_host, layer_be && layer_be->mla_absorbed);
 	backend *mla_be		= pick_backend(layer_be, layer_is_host, 0);
 	if (m->arch_info->is_kda) {
@@ -2989,8 +2989,8 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 			int		 sh_inter	= m->moe.moe_intermediate * m->moe.n_shared_experts;
 			uint32_t fused_type = L->shexp_gate_w.type;
 			s					= upload_fused_gate_up_repack(
-				m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr, L->shexp_gate_w.type,
-				(uint64_t)m->dim, (uint64_t)sh_inter, layer_be, &L->shexp_gate_w.buf, &fused_type);
+				  m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr, L->shexp_gate_w.type,
+				  (uint64_t)m->dim, (uint64_t)sh_inter, layer_be, &L->shexp_gate_w.buf, &fused_type);
 			if (s == OK) {
 				L->shexp_fused_host = NULL;
 			} else {
@@ -3000,9 +3000,9 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 					build_fused_gate_up(m, L->shexp_gate_w.host_ptr, L->shexp_up_w.host_ptr,
 										L->shexp_gate_w.type, (uint64_t)m->dim, (uint64_t)sh_inter);
 				fused_type = L->shexp_gate_w.type;
-				s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
-											(uint64_t)2 * sh_inter, WCLASS_MATMUL, layer_be,
-											&L->shexp_gate_w.buf);
+				s		   = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
+													 (uint64_t)2 * sh_inter, WCLASS_MATMUL, layer_be,
+													 &L->shexp_gate_w.buf);
 				if (s != OK) {
 					xfree(fused);
 					return s;
@@ -3032,9 +3032,9 @@ static status_code upload_layer_weights(model *m, int i, progress *prog) {
 				build_fused_gate_up(m, L->gate_w.host_ptr, L->up_w.host_ptr, L->gate_w.type,
 									(uint64_t)m->dim, (uint64_t)intermediate);
 			fused_type = L->gate_w.type;
-			s = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
-										(uint64_t)2 * intermediate, WCLASS_MATMUL, layer_be,
-										&L->gate_up_w.buf);
+			s		   = upload_tensor_repack_to(m, fused, &fused_type, 2, m->dim,
+												 (uint64_t)2 * intermediate, WCLASS_MATMUL, layer_be,
+												 &L->gate_up_w.buf);
 			if (s != OK) {
 				xfree(fused);
 				return s;
