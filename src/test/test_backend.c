@@ -18,8 +18,13 @@ static float *test_float_activation_reference(backend *ref, const buffer *w_ref,
 #define RS_DIM 1536
 #define RS_PLE 256
 
-static const uint32_t RS_MATMUL_TYPES[] = {GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
-										   GGML_TYPE_F32, GGML_TYPE_BF16};
+static const uint32_t RS_MATMUL_TYPES[] = {
+	GGML_TYPE_F32,
+	GGML_TYPE_BF16,
+	GGML_TYPE_Q4_K,
+	GGML_TYPE_Q5_K,
+	GGML_TYPE_IQ4_NL,
+};
 #define RS_MATMUL_TYPES_N ((int)(sizeof(RS_MATMUL_TYPES) / sizeof(RS_MATMUL_TYPES[0])))
 
 static const int RS_MATMUL_SHAPES[][2] = {
@@ -3885,10 +3890,12 @@ static void test_edge_rmsnorm_zeros(backend *ref, backend *tgt) {
 	tgt->buffer_free(tgt, &y_tgt);
 }
 
+static const qtype_info *rs_qtype(uint32_t type);
+
 static void test_edge_determinism(backend *ref, backend *tgt) {
 	if (!tgt->matmul)
 		return;
-	const qtype_info *qt	   = &QTYPES[0];
+	const qtype_info *qt	   = rs_qtype(GGML_TYPE_Q4_0);
 	int				  N		   = 128;
 	int				  K		   = 256;
 	int				  n_blocks = N * (K / qt->block);
@@ -5474,10 +5481,23 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 								 24);
 	flush_family(OPFAM_MATMUL);
 	static const uint32_t repack_base[] = {
-		GGML_TYPE_F32,	  GGML_TYPE_F16,	 GGML_TYPE_BF16,  GGML_TYPE_Q4_0,	 GGML_TYPE_Q8_0,
-		GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,  GGML_TYPE_Q4_K,	 GGML_TYPE_Q5_K,
-		GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
-		GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
+		GGML_TYPE_F32,
+		GGML_TYPE_F16,
+		GGML_TYPE_BF16,
+		GGML_TYPE_Q4_0,
+		GGML_TYPE_Q5_0,
+		GGML_TYPE_Q5_1,
+		GGML_TYPE_Q8_0,
+		GGML_TYPE_Q3_K,
+		GGML_TYPE_Q4_K,
+		GGML_TYPE_Q5_K,
+		GGML_TYPE_Q6_K,
+		GGML_TYPE_IQ2_XXS,
+		GGML_TYPE_IQ2_S,
+		GGML_TYPE_IQ3_XXS,
+		GGML_TYPE_IQ3_S,
+		GGML_TYPE_IQ4_NL,
+		GGML_TYPE_IQ4_XS,
 	};
 	for (size_t i = 0; i < sizeof(repack_base) / sizeof(repack_base[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_base[i]);
@@ -5494,11 +5514,16 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 		uint32_t type;
 		int		 n, k, m;
 	} repack_tail_shapes[] = {
-		{GGML_TYPE_IQ4_NL, 1536, 1536, 6},	{GGML_TYPE_IQ4_NL, 1536, 1536, 17},
-		{GGML_TYPE_IQ4_NL, 1536, 6144, 17}, {GGML_TYPE_IQ4_NL, 2048, 1536, 17},
-		{GGML_TYPE_Q4_K, 512, 1536, 1},		{GGML_TYPE_Q4_K, 512, 1536, 17},
-		{GGML_TYPE_Q4_K, 512, 1536, 32},	{GGML_TYPE_Q5_K, 512, 1536, 1},
-		{GGML_TYPE_Q5_K, 512, 1536, 17},	{GGML_TYPE_Q5_K, 512, 1536, 32},
+		{GGML_TYPE_Q4_K, 512, 1536, 1},
+		{GGML_TYPE_Q4_K, 512, 1536, 17},
+		{GGML_TYPE_Q4_K, 512, 1536, 32},
+		{GGML_TYPE_Q5_K, 512, 1536, 1},
+		{GGML_TYPE_Q5_K, 512, 1536, 17},
+		{GGML_TYPE_Q5_K, 512, 1536, 32},
+		{GGML_TYPE_IQ4_NL, 1536, 1536, 6},
+		{GGML_TYPE_IQ4_NL, 1536, 1536, 17},
+		{GGML_TYPE_IQ4_NL, 1536, 6144, 17},
+		{GGML_TYPE_IQ4_NL, 2048, 1536, 17},
 	};
 	for (size_t i = 0; i < sizeof(repack_tail_shapes) / sizeof(repack_tail_shapes[0]); i++) {
 		const qtype_info *qt = rs_qtype(repack_tail_shapes[i].type);
@@ -5588,9 +5613,20 @@ void run_per_op_tests(backend *ref, backend *tgt) {
 
 	test_op_matmul_ffn_down_batch(ref, tgt, 128, 64);
 	static const uint32_t ffn_repack_base[] = {
-		GGML_TYPE_Q4_0,	   GGML_TYPE_Q8_0,	GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0,	 GGML_TYPE_Q5_1,
-		GGML_TYPE_Q4_K,	   GGML_TYPE_Q5_K,	GGML_TYPE_Q6_K,	  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
-		GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K,
+		GGML_TYPE_Q4_0,
+		GGML_TYPE_Q5_0,
+		GGML_TYPE_Q5_1,
+		GGML_TYPE_Q8_0,
+		GGML_TYPE_Q3_K,
+		GGML_TYPE_Q4_K,
+		GGML_TYPE_Q5_K,
+		GGML_TYPE_Q6_K,
+		GGML_TYPE_IQ2_XXS,
+		GGML_TYPE_IQ2_S,
+		GGML_TYPE_IQ3_XXS,
+		GGML_TYPE_IQ3_S,
+		GGML_TYPE_IQ4_NL,
+		GGML_TYPE_IQ4_XS,
 	};
 	static const int ffn_shapes[][2] = {{64, 96}, {96, 64}, {256, 512}, {512, 256}};
 	for (size_t i = 0; i < sizeof(ffn_repack_base) / sizeof(ffn_repack_base[0]); i++) {

@@ -170,13 +170,13 @@ typedef struct {
 } repack_spec;
 
 static const repack_spec REPACK_SPECS[] = {
-	{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0_REPACKED, 32, 34, 34, "q8_0_repacked"},
 	{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0_REPACKED, 32, 18, 18, "q4_0_repacked"},
-	{GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL_REPACKED, 32, 18, 18, "iq4_nl_repacked"},
-	{GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S_REPACKED, 256, 110, 134, "iq3_s_repacked"},
+	{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0_REPACKED, 32, 34, 34, "q8_0_repacked"},
 	{GGML_TYPE_Q4_K, GGML_TYPE_Q4_K_REPACKED, 256, 144, 144, "q4_k_repacked"},
 	{GGML_TYPE_Q5_K, GGML_TYPE_Q5_K_REPACKED, 256, 176, 180, "q5_k_repacked"},
 	{GGML_TYPE_Q6_K, GGML_TYPE_Q6_K_REPACKED, 256, 210, 210, "q6_k_repacked"},
+	{GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S_REPACKED, 256, 110, 134, "iq3_s_repacked"},
+	{GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL_REPACKED, 32, 18, 18, "iq4_nl_repacked"},
 };
 #define N_REPACK_SPECS ((int)(sizeof(REPACK_SPECS) / sizeof(REPACK_SPECS[0])))
 

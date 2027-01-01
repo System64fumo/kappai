@@ -29,7 +29,7 @@
 #define VK_PROF_SLOT_CAP 4096
 #define VK_QMM_MIN_M 16
 #define VK_MMF_TYPES 21
-#define VK_RP_TYPES 14
+#define VK_RP_TYPES 22
 #define VK_MOE_ROUTER_MAX_TOPK 64
 #define VK_MMF_FIRST_GRID 8
 #define VK_MV_FIRST 3
@@ -269,6 +269,7 @@ typedef struct {
 	vk_buf dummy_buf;
 	vk_buf iq3s_grid_buf;
 	vk_buf iqx_grid_buf;
+	vk_buf plane_grid_buf;
 	struct {
 		uint64_t dispatches;
 		uint64_t barriers;
@@ -376,6 +377,14 @@ typedef struct {
 	vk_pipeline_set p_matmul_iq2_xxs_batch;
 	vk_pipeline_set p_matmul_iq3_xxs_batch;
 	vk_pipeline_set p_matmul_iq4_xs_batch;
+	vk_pipeline_set p_matmul_q1_0_batch;
+	vk_pipeline_set p_matmul_q2_0_batch;
+	vk_pipeline_set p_matmul_q2_k_batch;
+	vk_pipeline_set p_matmul_tq1_0_batch;
+	vk_pipeline_set p_matmul_tq2_0_batch;
+	vk_pipeline_set p_matmul_iq1_s_batch;
+	vk_pipeline_set p_matmul_iq1_m_batch;
+	vk_pipeline_set p_matmul_iq2_xs_batch;
 	vk_pipeline_set p_matmul_f32_batch;
 	vk_pipeline_set p_matmul_f16_batch;
 	vk_pipeline_set p_matmul_bf16_batch;
@@ -511,6 +520,8 @@ typedef struct {
 	const uint32_t *tile_spv;
 	size_t			tile_len;
 	const char	   *name;
+	uint32_t		n_bufs;
+	int				quant_family;
 } vk_repacked_def;
 
 #define VK_RP_QCORE(TYPE)                                                                          \
@@ -519,7 +530,14 @@ typedef struct {
 	{                                                                                              \
 		.type = GGML_TYPE_##TYPE##_REPACKED, .tile_spv = shader_matmul_##suffix##_repacked_tile_spv, \
 		.tile_len = sizeof(shader_matmul_##suffix##_repacked_tile_spv),                              \
-		.name = "matmul_" #suffix "_repacked"                                           \
+		.name = "matmul_" #suffix "_repacked", .n_bufs = 4, .quant_family = 1                                           \
+	}
+
+#define VK_RP_PLANE(suffix, TYPE, bufs, family)                                                    \
+	{                                                                                              \
+		.type = GGML_TYPE_##TYPE##_REPACKED, .tile_spv = shader_matmul_##suffix##_repacked_tile_spv, \
+		.tile_len = sizeof(shader_matmul_##suffix##_repacked_tile_spv),                              \
+		.name = "matmul_" #suffix "_repacked", .n_bufs = bufs, .quant_family = family                \
 	}
 
 static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
@@ -529,6 +547,14 @@ static const vk_repacked_def VK_RP_DEFS[VK_RP_TYPES] = {
 	VK_RP_QCORE(Q4_1),
 	VK_RP_QCORE(Q5_0),
 	VK_RP_QCORE(Q5_1),
+	VK_RP_PLANE(q1_0, Q1_0, 4, 0),
+	VK_RP_PLANE(q2_0, Q2_0, 4, 0),
+	VK_RP_PLANE(q2_k, Q2_K, 4, 1),
+	VK_RP_PLANE(tq1_0, TQ1_0, 4, 1),
+	VK_RP_PLANE(tq2_0, TQ2_0, 4, 1),
+	VK_RP_PLANE(iq1_s, IQ1_S, 5, 1),
+	VK_RP_PLANE(iq1_m, IQ1_M, 5, 1),
+	VK_RP_PLANE(iq2_xs, IQ2_XS, 5, 1),
 	VK_RP_TILE(q4_k, Q4_K),
 	VK_RP_TILE(q6_k, Q6_K),
 	VK_RP_TILE(q5_k, Q5_K),
@@ -710,6 +736,14 @@ static const size_t vk_simple_pipeline_offsets[] = {
 	offsetof(vk_priv, p_matmul_iq2_xxs_batch),
 	offsetof(vk_priv, p_matmul_iq3_xxs_batch),
 	offsetof(vk_priv, p_matmul_iq4_xs_batch),
+	offsetof(vk_priv, p_matmul_q1_0_batch),
+	offsetof(vk_priv, p_matmul_q2_0_batch),
+	offsetof(vk_priv, p_matmul_q2_k_batch),
+	offsetof(vk_priv, p_matmul_tq1_0_batch),
+	offsetof(vk_priv, p_matmul_tq2_0_batch),
+	offsetof(vk_priv, p_matmul_iq1_s_batch),
+	offsetof(vk_priv, p_matmul_iq1_m_batch),
+	offsetof(vk_priv, p_matmul_iq2_xs_batch),
 	offsetof(vk_priv, p_matmul_f32_batch),
 	offsetof(vk_priv, p_matmul_f16_batch),
 	offsetof(vk_priv, p_matmul_bf16_batch),
@@ -2418,10 +2452,10 @@ static void vk_qcore_init(vk_priv *p) {
 				continue;
 			const uint32_t wide[2]	 = {vk_repacked_tile_cols(p), 64};
 			const uint32_t single[2] = {1, 128};
-			if (vk_create_pipeline_spec(p, def->tile_spv, def->tile_len, 4, 16, wide, sizeof(wide),
+			if (vk_create_pipeline_spec(p, def->tile_spv, def->tile_len, def->n_bufs, 16, wide, sizeof(wide),
 										&p->p_rp_tile[i]) == OK)
 				p->p_rp_tile[i].name = def->name;
-			if (!qcore && vk_create_pipeline_spec(p, def->tile_spv, def->tile_len, 4, 16, single,
+			if (!qcore && vk_create_pipeline_spec(p, def->tile_spv, def->tile_len, def->n_bufs, 16, single,
 												  sizeof(single), &p->p_rp_m1[i]) == OK)
 				p->p_rp_m1[i].name = def->name;
 		}
@@ -3090,6 +3124,22 @@ static status_code vk_init(backend *self, int device_index) {
 			memcpy(p->iq3s_grid_buf.mapped, ggml_iq3s_grid, sizeof(ggml_iq3s_grid));
 		}
 	}
+	s = vk_alloc_buffer(p,
+						sizeof(ggml_iq2xs_grid) + sizeof(ggml_iq1s_grid) + sizeof(ggml_ksigns_iq2xs),
+						VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vk_host_visible_flags(p),
+						&p->plane_grid_buf);
+	if (s != OK) {
+		WARN("vulkan: failed to allocate plane grid buffer");
+		return s;
+	}
+	{
+		uint8_t *grid = (uint8_t *)p->plane_grid_buf.mapped;
+		memcpy(grid, ggml_iq2xs_grid, sizeof(ggml_iq2xs_grid));
+		grid += sizeof(ggml_iq2xs_grid);
+		memcpy(grid, ggml_iq1s_grid, sizeof(ggml_iq1s_grid));
+		grid += sizeof(ggml_iq1s_grid);
+		memcpy(grid, ggml_ksigns_iq2xs, sizeof(ggml_ksigns_iq2xs));
+	}
 	{
 		uint8_t			  *iqx		 = NULL;
 		size_t			   iqx_bytes = sizeof(ggml_iq2s_grid) + sizeof(ggml_iq2xxs_grid) +
@@ -3148,6 +3198,15 @@ static status_code vk_init(backend *self, int device_index) {
 	VK_CREATE_BATCH_MATMUL_FIELD(iq2_xxs, matmul_iq2_xxs, 5, 24, spec_matmul_iq3s);
 	VK_CREATE_BATCH_MATMUL_FIELD(iq3_xxs, matmul_iq3_xxs, 5, 24, spec_matmul_iq3s);
 	VK_CREATE_BATCH_MATMUL_FIELD(iq4_xs, matmul_iq4_xs, 4, 24, spec_matmul_iq3s);
+
+	VK_CREATE_BATCH_MATMUL_FIELD(q1_0, matmul_q1_0, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(q2_0, matmul_q2_0, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(q2_k, matmul_q2_k, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(tq1_0, matmul_tq1_0, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(tq2_0, matmul_tq2_0, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(iq1_s, matmul_iq1_s, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(iq1_m, matmul_iq1_m, 5, 24, spec_matmul);
+	VK_CREATE_BATCH_MATMUL_FIELD(iq2_xs, matmul_iq2_xs, 5, 24, spec_matmul);
 
 	VK_CREATE_BATCH_MATMUL_FIELD(f16, matmul_f16, 4, 24, spec_matmul_dense_narrow);
 	VK_CREATE_BATCH_MATMUL_FIELD(bf16, matmul_bf16, 4, 24, spec_matmul_dense_narrow);
@@ -3371,6 +3430,8 @@ static void vk_free(backend *self) {
 		if (p->iq3s_grid_buf.buf) {
 			vk_free_buffer(p, &p->iq3s_grid_buf);
 		}
+		if (p->plane_grid_buf.buf)
+			vk_free_buffer(p, &p->plane_grid_buf);
 		if (p->iqx_grid_buf.buf) {
 			vk_free_buffer(p, &p->iqx_grid_buf);
 		}
@@ -5074,6 +5135,52 @@ static int vk_embd_type_native(backend *self, uint32_t type) {
 	return p->p_embd_lookup.pipeline && vk_embd_repacked_find(type);
 }
 
+static int vk_is_plane_type(uint32_t w_type) {
+	return w_type == GGML_TYPE_Q1_0 || w_type == GGML_TYPE_Q2_0 || w_type == GGML_TYPE_Q2_K ||
+		   w_type == GGML_TYPE_TQ1_0 || w_type == GGML_TYPE_TQ2_0 || w_type == GGML_TYPE_IQ1_S ||
+		   w_type == GGML_TYPE_IQ1_M || w_type == GGML_TYPE_IQ2_XS;
+}
+
+static status_code vk_embd_lookup_plane_repacked(backend *self, const buffer *tok_embd,
+												 uint32_t type, uint32_t base_type, int token,
+												 int dim, buffer *x_out) {
+	backend *host = backend_host();
+	if (TOKEN_IS_REG(token) || !host || !host->embd_lookup)
+		return ERR_UNSUPPORTED;
+	size_t		group_bytes = 8 * ggml_row_size(base_type, dim);
+	uint8_t	   *group		= xnew(uint8_t, group_bytes);
+	float	   *row			= xnew(float, (size_t)dim);
+	buffer		group_view	= {.handle = group, .host_ptr = group, .size = group_bytes};
+	buffer		row_view	= {.handle = row, .host_ptr = row, .size = (size_t)dim * sizeof(float)};
+	buffer		source		= buffer_slice(tok_embd, (size_t)(token / 8) * group_bytes, group_bytes);
+	status_code st =
+		self->buffer_read_f32(self, &source, (float *)group, (int)(group_bytes / sizeof(float)));
+	if (st == OK)
+		st = host->embd_lookup(host, &group_view, type, token % 8, dim, &row_view);
+	if (st == OK)
+		st = vk_buffer_write_f32(self, x_out, row, dim);
+	xfree(group);
+	xfree(row);
+	return st;
+}
+
+static uint32_t vk_plane_base_type(uint32_t type) {
+	static const uint32_t types[][2] = {
+		{GGML_TYPE_Q1_0_REPACKED, GGML_TYPE_Q1_0},
+		{GGML_TYPE_Q2_0_REPACKED, GGML_TYPE_Q2_0},
+		{GGML_TYPE_Q2_K_REPACKED, GGML_TYPE_Q2_K},
+		{GGML_TYPE_TQ1_0_REPACKED, GGML_TYPE_TQ1_0},
+		{GGML_TYPE_TQ2_0_REPACKED, GGML_TYPE_TQ2_0},
+		{GGML_TYPE_IQ1_S_REPACKED, GGML_TYPE_IQ1_S},
+		{GGML_TYPE_IQ1_M_REPACKED, GGML_TYPE_IQ1_M},
+		{GGML_TYPE_IQ2_XS_REPACKED, GGML_TYPE_IQ2_XS},
+	};
+	for (size_t i = 0; i < ARRAY_LEN(types); i++)
+		if (types[i][0] == type)
+			return types[i][1];
+	return type;
+}
+
 static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_t tok_embd_type,
 								  int token, int dim, buffer *x_out) {
 	vk_priv *p = self->priv;
@@ -5107,6 +5214,11 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		}
 		return ERR_UNSUPPORTED;
 	}
+
+	uint32_t base_type = vk_plane_base_type(tok_embd_type);
+	if (base_type != tok_embd_type)
+		return vk_embd_lookup_plane_repacked(self, tok_embd, tok_embd_type, base_type, token, dim,
+											 x_out);
 
 	const vk_embd_repacked *repacked	= vk_embd_repacked_find(tok_embd_type);
 	int						group_bytes = repacked ? repacked->group_bytes : 0;
@@ -5179,7 +5291,7 @@ static status_code vk_embd_lookup(backend *self, const buffer *tok_embd, uint32_
 		(tok_embd_type != GGML_TYPE_F32 && tok_embd_type != GGML_TYPE_F16 &&
 		 tok_embd_type != GGML_TYPE_IQ3_S && tok_embd_type != GGML_TYPE_IQ2_S &&
 		 tok_embd_type != GGML_TYPE_IQ2_XXS && tok_embd_type != GGML_TYPE_IQ3_XXS &&
-		 tok_embd_type != GGML_TYPE_IQ4_XS)) {
+		 tok_embd_type != GGML_TYPE_IQ4_XS && !vk_is_plane_type(tok_embd_type))) {
 		xfree(dst_host);
 		return ERR_UNSUPPORTED;
 	}
@@ -5547,7 +5659,8 @@ static status_code vk_mmf_run(backend *self, const buffer *w, uint32_t w_type, c
 }
 
 static int vk_repacked_tile_usable(vk_priv *p, int idx, int k) {
-	return p->qcore_ok && p->p_q8_quant[1].pipeline && p->p_rp_tile[idx].pipeline && k % 256 == 0;
+	return p->qcore_ok && p->p_q8_quant[VK_RP_DEFS[idx].quant_family].pipeline &&
+		   p->p_rp_tile[idx].pipeline && k % 256 == 0;
 }
 
 static int vk_repacked_usable(vk_priv *p, uint32_t w_type, int k) {
@@ -5563,21 +5676,21 @@ static int vk_repacked_usable(vk_priv *p, uint32_t w_type, int k) {
 }
 
 static status_code vk_repacked_tile_run(backend *self, vk_pipeline_set *ps, int tile_cols,
-										int tile_rows, const buffer *w, const buffer *x,
+										int tile_rows, uint32_t ps_bufs, int family, const buffer *w, const buffer *x,
 										const buffer *residual, buffer *y, int n, int k, int m) {
 	vk_priv	   *p  = self->priv;
-	status_code qs = vk_qcore_quantize(self, 1, x, NULL, -1, k, m);
+	status_code qs = vk_qcore_quantize(self, family, x, NULL, -1, k, m);
 	if (qs != OK)
 		return qs;
 	int res_mode = 0;
 	if (residual)
 		res_mode = (as_vkbuf(residual) == as_vkbuf(y) && residual->offset == y->offset) ? 2 : 1;
 	const int32_t push[4] = {n, k / 32, m, res_mode};
-	vk_buf		 *bufs[4] = {as_vkbuf(w), as_vkbuf(&p->xq_buf[1]), as_vkbuf(y),
-							 residual ? as_vkbuf(residual) : vk_dummy_buf(p)};
-	VkDeviceSize  offs[4] = {w->offset, p->xq_buf[1].offset, y->offset,
-							 residual ? residual->offset : 0};
-	return vk_dispatch_ex(p, ps, bufs, offs, NULL, 4, push, sizeof(push),
+	vk_buf		 *bufs[5] = {as_vkbuf(w), as_vkbuf(&p->xq_buf[family]), as_vkbuf(y),
+							 residual ? as_vkbuf(residual) : vk_dummy_buf(p), &p->plane_grid_buf};
+	VkDeviceSize  offs[5] = {w->offset, p->xq_buf[family].offset, y->offset,
+							 residual ? residual->offset : 0, 0};
+	return vk_dispatch_ex(p, ps, bufs, offs, NULL, (int)ps_bufs, push, sizeof(push),
 						  (uint32_t)((m + tile_cols - 1) / tile_cols),
 						  (uint32_t)((n + tile_rows - 1) / tile_rows), 1u << 2);
 }
@@ -5588,14 +5701,17 @@ static status_code vk_repacked_run(backend *self, const buffer *w, uint32_t w_ty
 	int		 idx = vk_repacked_index(w_type);
 	if (idx < 0)
 		return ERR_UNSUPPORTED;
+	const vk_repacked_def *def = &VK_RP_DEFS[idx];
 	int tiled = vk_repacked_tile_usable(p, idx, k);
 	if (vk_repacked_qcore_index(w_type) >= 0 && (!tiled || m < VK_QMM_MIN_M))
 		return vk_repacked_qcore_run(self, w_type, w, x, residual, y, n, k, m);
 	if (!tiled)
 		return ERR_UNSUPPORTED;
 	if (m == 1 && p->p_rp_m1[idx].pipeline)
-		return vk_repacked_tile_run(self, &p->p_rp_m1[idx], 1, 128, w, x, residual, y, n, k, m);
-	return vk_repacked_tile_run(self, &p->p_rp_tile[idx], (int)vk_repacked_tile_cols(p), 64, w, x,
+		return vk_repacked_tile_run(self, &p->p_rp_m1[idx], 1, 128, def->n_bufs, def->quant_family, w, x,
+									residual, y, n, k, m);
+	return vk_repacked_tile_run(self, &p->p_rp_tile[idx], (int)vk_repacked_tile_cols(p), 64, def->n_bufs,
+								def->quant_family, w, x,
 								residual, y, n, k, m);
 }
 
@@ -5644,6 +5760,8 @@ static status_code vk_matmul_legacy(vk_priv *p, const buffer *w, uint32_t w_type
 		bufs[n_bufs++] = &p->iq3s_grid_buf;
 	if (is_iqx_grid && p->iqx_grid_buf.buf)
 		bufs[n_bufs++] = &p->iqx_grid_buf;
+	if (vk_is_plane_type(w_type))
+		bufs[n_bufs++] = &p->plane_grid_buf;
 
 	vk_matmul_push push = {n, 0, 0, k, m, residual ? 1 : 0};
 	return vk_dispatch_2d_ex(p, ps, bufs, offs, NULL, n_bufs, &push, sizeof(push), groups_x,
@@ -7230,6 +7348,14 @@ static vk_pipeline_set *vk_matmul_batch_pipeline(vk_priv *p, uint32_t w_type, in
 		{GGML_TYPE_IQ2_XXS, offsetof(vk_priv, p_matmul_iq2_xxs_batch), 0},
 		{GGML_TYPE_IQ3_XXS, offsetof(vk_priv, p_matmul_iq3_xxs_batch), 0},
 		{GGML_TYPE_IQ4_XS, offsetof(vk_priv, p_matmul_iq4_xs_batch), 0},
+		{GGML_TYPE_Q1_0, offsetof(vk_priv, p_matmul_q1_0_batch), 0},
+		{GGML_TYPE_Q2_0, offsetof(vk_priv, p_matmul_q2_0_batch), 0},
+		{GGML_TYPE_Q2_K, offsetof(vk_priv, p_matmul_q2_k_batch), 0},
+		{GGML_TYPE_TQ1_0, offsetof(vk_priv, p_matmul_tq1_0_batch), 0},
+		{GGML_TYPE_TQ2_0, offsetof(vk_priv, p_matmul_tq2_0_batch), 0},
+		{GGML_TYPE_IQ1_S, offsetof(vk_priv, p_matmul_iq1_s_batch), 0},
+		{GGML_TYPE_IQ1_M, offsetof(vk_priv, p_matmul_iq1_m_batch), 0},
+		{GGML_TYPE_IQ2_XS, offsetof(vk_priv, p_matmul_iq2_xs_batch), 0},
 	};
 	for (size_t i = 0; i < ARRAY_LEN(map); i++)
 		if (map[i].type == w_type) {
@@ -8913,6 +9039,14 @@ static status_code vk_repack_plan(backend *self, uint32_t type, uint64_t d0, uin
 		uint32_t packed;
 		uint32_t align;
 	} map[] = {
+		{GGML_TYPE_Q1_0, GGML_TYPE_Q1_0_REPACKED, 256},
+		{GGML_TYPE_Q2_0, GGML_TYPE_Q2_0_REPACKED, 256},
+		{GGML_TYPE_Q2_K, GGML_TYPE_Q2_K_REPACKED, 256},
+		{GGML_TYPE_TQ1_0, GGML_TYPE_TQ1_0_REPACKED, 256},
+		{GGML_TYPE_TQ2_0, GGML_TYPE_TQ2_0_REPACKED, 256},
+		{GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S_REPACKED, 256},
+		{GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M_REPACKED, 256},
+		{GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS_REPACKED, 256},
 		{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0_REPACKED, 32},
 		{GGML_TYPE_Q4_1, GGML_TYPE_Q4_1_REPACKED, 32},
 		{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0_REPACKED, 32},

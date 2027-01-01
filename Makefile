@@ -235,7 +235,8 @@ ifneq ($(HAS_VULKAN),)
 
 VK_SRC      := $(SRC_DIR)/backend/vulkan/shaders
 VK_OUT      := $(OBJ_DIR)/backend/vulkan
-VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) $(SRC_DIR)/backend/opengl/shaders/numeric.glsl
+VK_INCLUDES := $(wildcard $(VK_SRC)/*.glsl) \
+  $(addprefix $(SRC_DIR)/backend/opengl/shaders/,numeric.glsl plane_decode.glsl)
 VK_SPVS     :=
 
 define vk_rule
@@ -259,6 +260,7 @@ VK_PLAIN := argmax argmax_reduce sample_topk sample_final sample_penalty sample_
 VK_MATMUL := matmul_q4_0 matmul_q4_1 matmul_q5_0 matmul_q5_1 matmul_q8_0 matmul_q3_k matmul_q4_k matmul_q5_k \
              matmul_q6_k matmul_iq3_s matmul_iq2_s matmul_iq2_xxs \
              matmul_iq3_xxs matmul_iq4_xs
+VK_PLANE := q1_0 q2_0 q2_k tq1_0 tq2_0 iq1_s iq1_m iq2_xs
 VK_QCORE := q4_0 q4_1 q5_0 q5_1 q8_0 iq4_nl
 VK_KQ    := q4_k q5_k q6_k
 VK_DENSE := f32 f16 bf16
@@ -272,7 +274,16 @@ upper_def = -D$(shell echo $(1) | tr a-z A-Z)
 
 $(foreach s,$(VK_PLAIN),$(call vk,$(s),$(s),))
 $(foreach s,$(VK_MATMUL),$(call vk,$(s)_batch,matmul_legacy,$(call upper_def,$(patsubst matmul_%,%,$(s))) -DBATCHED))
+$(foreach t,$(VK_PLANE),$(call vk,matmul_$(t)_batch,matmul_plane,$(call upper_def,$(t))))
 rp_tile = $(call vk,matmul_$(1)_repacked_tile,matmul_repacked_tile,$(call upper_def,$(1)) -DREPACKED_GROUP_BYTES=$(2)u $(3))
+$(call rp_tile,q1_0,288)
+$(call rp_tile,q2_0,576)
+$(call rp_tile,q2_k,672)
+$(call rp_tile,tq1_0,432)
+$(call rp_tile,tq2_0,528)
+$(call rp_tile,iq1_s,400)
+$(call rp_tile,iq1_m,448)
+$(call rp_tile,iq2_xs,592)
 $(call rp_tile,q4_k,1152)
 $(call rp_tile,q5_k,1440)
 $(call rp_tile,q6_k,1680)
@@ -374,6 +385,8 @@ $(GL_SHADER_STAMP): $(GL_SHADERS) $(firstword $(MAKEFILE_LIST))
 	for comp in $(GL_COMP_SHADERS); do \
 		base=$$(basename $$comp .comp); \
 		case $$base in \
+		matmul_plane) \
+			for type in Q1_0 Q2_0 Q2_K TQ1_0 TQ2_0 IQ1_S IQ1_M IQ2_XS; do check "$$comp" "-D$$type -DMT=4"; done;; \
 		matmul_legacy) \
 			check "$$comp" ""; \
 			check "$$comp" "-DQ4_0"; \

@@ -1,0 +1,158 @@
+#version 310 es
+#extension GL_EXT_gpu_shader5 : enable
+precision highp float;
+precision highp int;
+#include "numeric.glsl"
+
+layout(local_size_x = 32) in;
+#define MATMUL_XQ_TYPE uint
+#define MATMUL_XQ_NAME xq
+#include "matmul_buffers.glsl"
+#include "matmul_micro.glsl"
+
+#ifndef MT
+#define MT 1
+#endif
+#define MAX_COLS MT
+#define ROWS 32u
+
+#if defined(Q1_0) || defined(Q2_0)
+#define X_BLOCK_ELEMS 32u
+#define X_BLOCK_WORDS 44u
+#define X_STRIDE_WORDS (uint(u_x_stride) * 4u)
+#else
+#define X_BLOCK_ELEMS 256u
+#define X_BLOCK_WORDS 212u
+#define X_D_WORD 80u
+#define X_STRIDE_WORDS uint(u_x_stride)
+#endif
+#if defined(Q1_0)
+#define GROUP_STRIDE 288u
+#elif defined(Q2_0)
+#define GROUP_STRIDE 576u
+#elif defined(Q2_K)
+#define GROUP_STRIDE 672u
+#elif defined(TQ1_0)
+#define GROUP_STRIDE 432u
+#elif defined(TQ2_0)
+#define GROUP_STRIDE 528u
+#elif defined(IQ1_S)
+#define GROUP_STRIDE 400u
+#elif defined(IQ1_M)
+#define GROUP_STRIDE 448u
+#elif defined(IQ2_XS)
+#define GROUP_STRIDE 592u
+#endif
+
+shared ivec4 s_x[MT * 64];
+shared float s_d[MT * 8];
+
+uint word_at(uint byte_off) {
+	return w[byte_off >> 2u];
+}
+
+uvec4 load4(uint vector_index) {
+	uint first = vector_index * 4u;
+	return uvec4(w[first], w[first + 1u], w[first + 2u], w[first + 3u]);
+}
+
+float half_at(uint byte_off) {
+	return h2f((word_at(byte_off) >> ((byte_off & 3u) * 8u)) & 0xFFFFu);
+}
+
+#if defined(IQ2_XS) || defined(IQ1_S) || defined(IQ1_M)
+layout(std430, binding = 4) readonly buffer GridBuf {
+	uint grid_words[];
+};
+
+const uint KSIGNS_WORD		= 2816u;
+const uint IQ2_XS_GRID_WORD = 2848u;
+const uint IQ1_S_GRID_WORD	= 3872u;
+
+uint grids(uint index) {
+	return grid_words[index];
+}
+#endif
+
+ivec4 signed_bytes(uint word) {
+	return (ivec4(int(word)) << ivec4(24, 16, 8, 0)) >> 24;
+}
+
+int dot16(uvec4 q, uint first) {
+	ivec4 sum = signed_bytes(q.x) * s_x[first];
+	sum += signed_bytes(q.y) * s_x[first + 1u];
+	sum += signed_bytes(q.z) * s_x[first + 2u];
+	sum += signed_bytes(q.w) * s_x[first + 3u];
+	return sum.x + sum.y + sum.z + sum.w;
+}
+
+#if defined(Q1_0) || defined(Q2_0)
+void add_block(uvec4 low, uvec4 high, uint sub, float d, uint ncols, inout float acc[MAX_COLS]) {
+	for (uint c = 0u; c < ncols; c++) {
+		uint first = c * 64u + sub * 8u;
+		int	 sum   = dot16(low, first) + dot16(high, first + 4u);
+		acc[c]	   = num_fma(d * s_d[c * 8u + sub], float(sum), acc[c]);
+	}
+}
+#else
+void add_dots(uvec4 q, uint v, int scale, uint ncols, inout int total[MAX_COLS]) {
+	for (uint c = 0u; c < ncols; c++)
+		total[c] += scale * dot16(q, c * 64u + v * 4u);
+}
+
+void finish(float scale, int total[MAX_COLS], uint ncols, inout float acc[MAX_COLS]) {
+	for (uint c = 0u; c < ncols; c++)
+		acc[c] = num_fma(scale * s_d[c * 8u], float(total[c]), acc[c]);
+}
+#endif
+
+#include "plane_decode.glsl"
+
+void load_activations(uint col0, uint bi) {
+	uint last = uint(max(u_m, 1)) - 1u;
+	for (uint i = gl_LocalInvocationID.x; i < uint(MT) * 64u; i += 32u) {
+		uint c		 = i / 64u;
+		uint element = (i % 64u) * 4u;
+		uint x_row	 = min(col0 + c, last) * X_STRIDE_WORDS;
+		uint block	 = bi * (256u / X_BLOCK_ELEMS) + element / X_BLOCK_ELEMS;
+		s_x[i] = signed_bytes(xq[x_row + block * X_BLOCK_WORDS + (element % X_BLOCK_ELEMS) / 4u]);
+	}
+	uint i = gl_LocalInvocationID.x;
+	if (i >= uint(MT) * 8u)
+		return;
+	uint x_row = min(col0 + i / 8u, last) * X_STRIDE_WORDS;
+#if defined(Q1_0) || defined(Q2_0)
+	s_d[i] = uintBitsToFloat(xq[x_row + (bi * 8u + i % 8u) * X_BLOCK_WORDS + 8u]);
+#else
+	s_d[i] = uintBitsToFloat(xq[x_row + bi * X_BLOCK_WORDS + X_D_WORD]);
+#endif
+}
+
+void main(void) {
+	uint wgid = gl_WorkGroupID.x + uint(u_wg_base);
+	uint mb	  = uint(max(u_m, 1));
+	uint mtl  = (mb + uint(MT) - 1u) / uint(MT);
+	uint col0 = (wgid % mtl) * uint(MT);
+	uint row  = (wgid / mtl) * ROWS + gl_LocalInvocationID.x;
+	bool valid = int(row) < u_n;
+
+	float acc[MT];
+	for (int c = 0; c < MT; c++)
+		acc[c] = 0.0;
+	for (int bi = 0; bi < u_k_blocks; bi++) {
+		barrier();
+		load_activations(col0, uint(bi));
+		barrier();
+		if (valid)
+			accumulate(((row >> 3u) * uint(u_k_blocks) + uint(bi)) * GROUP_STRIDE, row & 7u,
+					   uint(MT), acc);
+	}
+	if (!valid)
+		return;
+	for (int c = 0; c < MT; c++) {
+		if (col0 + uint(c) < mb) {
+			g_mi = col0 + uint(c);
+			store_row(row, acc[c]);
+		}
+	}
+}
